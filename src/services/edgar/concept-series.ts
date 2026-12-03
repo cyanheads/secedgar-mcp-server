@@ -671,9 +671,9 @@ export function relatedTagReadings(
  * newest one — a filer that moved its figure to the related tag (Broadcom's and
  * Ford's net income to `ProfitLoss`) or tags only it (Illinois Tool Works). It names
  * the related tag reaching furthest, its note, its newest period, and the call that
- * reads it. That call's `period_type` defaults to annual, so a newest period that is
- * a duration quarter is named with the period type that reaches it, unless the
- * concept's own series is already a quarterly one.
+ * reads it. That call's `period_type` defaults to annual whatever the concept's own
+ * series ends on, so a newest period that is a duration quarter is named with the
+ * period type that reaches it (Ford's `NetIncomeLoss` ends at a quarter too).
  */
 function relatedTagCaveat(
   newest: FramedUnit | undefined,
@@ -690,11 +690,9 @@ function relatedTagCaveat(
   const lead = newest
     ? `This series ends at ${newest.frame} (period ending ${newest.end}), but this filer reports ${tag} through ${reach}.`
     : `None of this concept’s tags carries a standard-period value for this filer, but it reports ${tag} through ${reach}.`;
-  const quarterly =
-    DURATION_QUARTER_FRAME.test(ahead.newest.frame) &&
-    !(newest && DURATION_QUARTER_FRAME.test(newest.frame))
-      ? ` (period_type "quarterly" reaches ${ahead.newest.frame})`
-      : '';
+  const quarterly = DURATION_QUARTER_FRAME.test(ahead.newest.frame)
+    ? ` (period_type "quarterly" reaches ${ahead.newest.frame})`
+    : '';
   return `${lead} ${tag} has a different definition and is never substituted for this concept: ${note} Pass "${tag}" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, to read it${quarterly}.`;
 }
 

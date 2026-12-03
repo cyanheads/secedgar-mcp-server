@@ -1725,9 +1725,11 @@ describe('conceptLineCaveats (#258)', () => {
   });
 
   it('names the quarterly period type only for a quarter the call it recommends would not return by default', () => {
-    // A quarterly series already reads quarters; an annual or instant frame is in the annual default.
+    // The recommended call defaults to annual whatever the concept's own series ends on: Ford's
+    // NetIncomeLoss ends at a quarter, and its ProfitLoss quarter needs period_type to be read.
+    // An annual or instant frame is in the annual default.
     expect(
-      conceptLineCaveats(framed('CY2025Q4', '2025-12-31'), [PROFIT_LOSS])[0]?.endsWith(close()),
+      conceptLineCaveats(framed('CY2025Q2', '2025-06-30'), [PROFIT_LOSS])[0]?.endsWith(tail),
     ).toBe(true);
     expect(
       conceptLineCaveats(framed('CY2024', '2024-12-31'), [
