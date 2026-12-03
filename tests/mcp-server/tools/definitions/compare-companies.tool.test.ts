@@ -13,6 +13,7 @@ import {
   type MockContextLogger,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
+import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   compareCompaniesTool,
@@ -1133,6 +1134,79 @@ describe('compareCompaniesTool', () => {
           c.includes('the newest period this filer reports (ending 2025-12-31)'),
         ),
       ).toBe(true);
+    });
+  });
+
+  describe('related-tag pointer from the payload in hand (#258)', () => {
+    const profitLoss = (facts: CompanyConceptUnit[]) => ({
+      label: 'Net Income (Loss), Including Portion Attributable to Noncontrolling Interest',
+      units: { USD: facts },
+    });
+    const year = (y: number, val: number) =>
+      fact({ frame: `CY${y}`, start: `${y}-01-01`, end: `${y}-12-31`, val });
+    const q2 = fact({
+      frame: 'CY2026Q2',
+      start: '2026-04-01',
+      end: '2026-06-30',
+      form: '10-Q',
+      fp: 'Q2',
+      val: 4_965,
+    });
+    /** Broadcom's shape: net income moved from NetIncomeLoss to ProfitLoss after CY2024. */
+    const movedFiler: CompanyFactsResponse = {
+      facts: {
+        'us-gaap': {
+          NetIncomeLoss: {
+            label: 'Net Income (Loss)',
+            units: { USD: [year(2023, 14), year(2024, 5)] },
+          },
+          ProfitLoss: profitLoss([year(2023, 14), year(2024, 5), year(2025, 23), q2]),
+        },
+      },
+    };
+    /** Illinois Tool Works' shape: ProfitLoss only. */
+    const totalOnlyFiler: CompanyFactsResponse = {
+      facts: { 'us-gaap': { ProfitLoss: profitLoss([year(2024, 3), year(2025, 3), q2]) } },
+    };
+    const tail =
+      'ProfitLoss has a different definition and is never substituted for this concept: Net income including the portion attributable to noncontrolling interests; the primary line for filers that tag only the consolidated total. Pass "ProfitLoss" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, to read it (period_type "quarterly" reaches CY2026Q2).';
+
+    beforeEach(() => {
+      const filers = new Map([
+        ['MOV', { cik: '0001730168', name: 'MOVED CO', facts: movedFiler }],
+        ['TOT', { cik: '0000049826', name: 'TOTAL CO', facts: totalOnlyFiler }],
+      ]);
+      mockApi.resolveCik.mockImplementation(async (q: string) => filers.get(q));
+      mockApi.tryGetCompanyFacts.mockImplementation(
+        async (cik: string) => [...filers.values()].find((f) => f.cik === cik)?.facts,
+      );
+    });
+
+    it('names ProfitLoss on the line that stopped and on the gap, from companyfacts alone, on both surfaces', async () => {
+      const result = await runToolContract(compareCompaniesTool, {
+        companies: ['MOV', 'TOT'],
+        concepts: ['net_income'],
+        periods: 2,
+      });
+
+      const stopped = `MOVED CO / net_income: This series ends at CY2024 (period ending 2024-12-31), but this filer reports ProfitLoss through CY2026Q2 (period ending 2026-06-30). ${tail}`;
+      const gap = `TOTAL CO / net_income: None of this concept’s tags carries a standard-period value for this filer, but it reports ProfitLoss through CY2026Q2 (period ending 2026-06-30). ${tail}`;
+      const { caveats } = result.structuredContent as { caveats: string[] };
+      expect(caveats.filter((c) => c.includes('different definition'))).toEqual([stopped, gap]);
+      const text = blockText(result.content);
+      expect(text).toContain(`\nCaveat: ${escapeMarkdownInline(stopped)}`);
+      expect(text).toContain(`\nCaveat: ${escapeMarkdownInline(gap)}`);
+      expect(mockApi.tryGetCompanyFacts).toHaveBeenCalledTimes(2);
+    });
+
+    it('names nothing under ifrs-full', async () => {
+      const result = await runToolContract(compareCompaniesTool, {
+        companies: ['MOV', 'TOT'],
+        concepts: ['net_income'],
+        taxonomy: 'ifrs-full',
+      });
+
+      expect(blockText(result.content)).not.toContain('different definition');
     });
   });
 

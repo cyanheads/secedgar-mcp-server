@@ -7,6 +7,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import {
+  conceptLineCaveats,
   type FramedUnit,
   filerFiscalYearEnds,
   filerFiscalYearEndsWithComparatives,
@@ -16,7 +17,10 @@ import {
   matchesPeriodType,
   newestReportedPeriod,
   preferredTagIndex,
+  type RelatedTagReading,
   rankSeriesUnits,
+  relatedTagReadings,
+  relatedTagsFor,
   resolveFrameSeries,
   resolveFrameSeriesByUnit,
   seriesFromCompanyFacts,
@@ -1580,5 +1584,176 @@ describe('seriesStalenessCaveats — current tag whose series stops (#102)', () 
     expect(caveats).toHaveLength(1);
     expect(caveats[0]).toContain('retired from the taxonomy');
     expect(caveats[0]).not.toContain('is a current tag');
+  });
+});
+
+const PROFIT_LOSS_NOTE =
+  'Net income including the portion attributable to noncontrolling interests; the primary line for filers that tag only the consolidated total.';
+
+describe('relatedTagsFor (#258)', () => {
+  it('gives a catalog name its related tags under us-gaap', () => {
+    expect(relatedTagsFor('net_income', 'us-gaap')).toEqual([
+      { tag: 'ProfitLoss', note: PROFIT_LOSS_NOTE },
+    ]);
+    expect(relatedTagsFor('equity', 'us-gaap').map((r) => r.tag)).toEqual([
+      'StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest',
+    ]);
+  });
+
+  it('gives none under ifrs-full or dei, whose reads never take a us-gaap element', () => {
+    expect(relatedTagsFor('net_income', 'ifrs-full')).toEqual([]);
+    expect(relatedTagsFor('net_income', 'dei')).toEqual([]);
+  });
+
+  it('gives a raw tag none', () => {
+    expect(relatedTagsFor('NetIncomeLoss', 'us-gaap')).toEqual([]);
+  });
+});
+
+describe('relatedTagReadings (#258)', () => {
+  const FY2021 = { start: '2021-01-01', end: '2021-12-31' };
+  const fxTag =
+    'EffectOfExchangeRateOnCashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents';
+  const payload: CompanyFactsResponse = {
+    facts: {
+      'us-gaap': {
+        // Merck's shape: a DEF 14A holds the CY2021 frame, a later 10-K carries the period.
+        ProfitLoss: {
+          label: 'Profit Loss',
+          units: {
+            USD: [
+              fact({
+                ...FY2021,
+                accn: 'proxy',
+                filed: '2026-04-08',
+                form: 'DEF 14A',
+                fp: null,
+                frame: 'CY2021',
+                fy: null,
+                val: 12_345,
+              }),
+              fact({
+                ...FY2021,
+                accn: 'ten-k',
+                filed: '2024-02-27',
+                form: '10-K',
+                fp: 'FY',
+                fy: 2023,
+                val: 13_049,
+              }),
+            ],
+          },
+        },
+        // Amazon's shape: two of four facts are trailing-twelve-month frames from a 10-Q.
+        [fxTag]: { label: 'FX', units: { USD: amazonFxFacts } },
+        NetIncomeLoss: {
+          label: 'Net Income (Loss)',
+          units: {
+            USD: [
+              fact({
+                accn: '0001018724-22-000005',
+                start: '2021-01-01',
+                end: '2021-12-31',
+                filed: '2022-02-04',
+                frame: 'CY2021',
+              }),
+            ],
+          },
+        },
+        UnframedOnly: { label: 'Unframed', units: { USD: [fact({ end: '2026-06-30' })] } },
+      },
+    },
+  };
+
+  it('reads each related tag’s newest value by the series rules: the filer’s own report, no trailing-twelve-month frame', () => {
+    const readings = relatedTagReadings(payload, [
+      { tag: 'ProfitLoss', note: 'n1' },
+      { tag: fxTag, note: 'n2' },
+    ]);
+    expect(
+      readings.map(({ tag, note, newest }) => [tag, note, newest.frame, newest.end, newest.accn]),
+    ).toEqual([
+      ['ProfitLoss', 'n1', 'CY2021', '2021-12-31', 'ten-k'],
+      [fxTag, 'n2', 'CY2022Q1', '2022-03-31', '0001018724-22-000013'],
+    ]);
+  });
+
+  it('leaves out a tag the filer does not report and one with no framed value', () => {
+    expect(
+      relatedTagReadings(payload, [
+        { tag: 'NotReported', note: 'n' },
+        { tag: 'UnframedOnly', note: 'n' },
+      ]),
+    ).toEqual([]);
+  });
+});
+
+describe('conceptLineCaveats (#258)', () => {
+  const reading = (tag: string, frame: string, end: string): RelatedTagReading => ({
+    tag,
+    note: PROFIT_LOSS_NOTE,
+    newest: framed(frame, end),
+  });
+  const PROFIT_LOSS = reading('ProfitLoss', 'CY2026Q2', '2026-06-30');
+  /** The pointer's close; a quarter the annual default does not return names the period type (#258). */
+  const close = (quarter?: string) =>
+    `ProfitLoss has a different definition and is never substituted for this concept: ${PROFIT_LOSS_NOTE} Pass "ProfitLoss" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, to read it${quarter ? ` (period_type "quarterly" reaches ${quarter})` : ''}.`;
+  const tail = close('CY2026Q2');
+
+  it('names the related tag when the concept’s own tags hold no standard-period value', () => {
+    expect(conceptLineCaveats(undefined, [PROFIT_LOSS])).toEqual([
+      `None of this concept’s tags carries a standard-period value for this filer, but it reports ProfitLoss through CY2026Q2 (period ending 2026-06-30). ${tail}`,
+    ]);
+  });
+
+  it('names it in place of the staleness caveats when the series ends before it', () => {
+    expect(
+      conceptLineCaveats(framed('CY2024', '2024-12-31'), [PROFIT_LOSS], ['generic staleness']),
+    ).toEqual([
+      `This series ends at CY2024 (period ending 2024-12-31), but this filer reports ProfitLoss through CY2026Q2 (period ending 2026-06-30). ${tail}`,
+    ]);
+  });
+
+  it('keeps the staleness caveats, or nothing, when the series reaches every related tag', () => {
+    const sameEnd = framed('CY2026Q2', '2026-06-30');
+    expect(conceptLineCaveats(sameEnd, [PROFIT_LOSS], ['generic staleness'])).toEqual([
+      'generic staleness',
+    ]);
+    expect(conceptLineCaveats(sameEnd, [PROFIT_LOSS])).toEqual([]);
+    expect(conceptLineCaveats(framed('CY2026Q3', '2026-09-30'), [PROFIT_LOSS])).toEqual([]);
+    expect(conceptLineCaveats(undefined, [], ['generic staleness'])).toEqual(['generic staleness']);
+  });
+
+  it('names the quarterly period type only for a quarter the call it recommends would not return by default', () => {
+    // A quarterly series already reads quarters; an annual or instant frame is in the annual default.
+    expect(
+      conceptLineCaveats(framed('CY2025Q4', '2025-12-31'), [PROFIT_LOSS])[0]?.endsWith(close()),
+    ).toBe(true);
+    expect(
+      conceptLineCaveats(framed('CY2024', '2024-12-31'), [
+        reading('ProfitLoss', 'CY2025', '2025-12-31'),
+      ])[0]?.endsWith(close()),
+    ).toBe(true);
+    expect(
+      conceptLineCaveats(framed('CY2024Q4I', '2024-12-31'), [
+        reading('ProfitLoss', 'CY2026Q2I', '2026-06-30'),
+      ])[0]?.endsWith(close()),
+    ).toBe(true);
+    expect(
+      conceptLineCaveats(framed('CY2024Q4I', '2024-12-31'), [PROFIT_LOSS])[0]?.endsWith(tail),
+    ).toBe(true);
+  });
+
+  it('names the related tag reaching furthest', () => {
+    const [caveat] = conceptLineCaveats(framed('CY2023', '2023-12-31'), [
+      reading('EarlierTag', 'CY2025', '2025-12-31'),
+      reading('LaterTag', 'CY2026Q1', '2026-03-31'),
+      reading('MiddleTag', 'CY2025Q3', '2025-09-30'),
+    ]);
+    expect(
+      caveat?.startsWith(
+        'This series ends at CY2023 (period ending 2023-12-31), but this filer reports LaterTag through CY2026Q1 (period ending 2026-03-31). LaterTag has',
+      ),
+    ).toBe(true);
   });
 });

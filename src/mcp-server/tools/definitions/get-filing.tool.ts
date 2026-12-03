@@ -17,6 +17,7 @@ import { filingArchiveUrl, getEdgarApiService } from '@/services/edgar/edgar-api
 import type { FilingDocumentHeader, FilingHeaders } from '@/services/edgar/filing-headers.js';
 import {
   type CachedExtract,
+  deleteExtractCache,
   detectHeadings,
   type FilingHeading,
   filingToExtract,
@@ -161,10 +162,25 @@ type ResolveOutcome =
     }
   | {
       ok: false;
+      kind: 'filing_not_served';
+      /** The CIKs whose directory answered 404 for the filing's listing, in the order tried. */
+      ciksTried: string[];
+      evidence: FilingEvidence;
+      filerLookupFailed: boolean;
+    }
+  | {
+      ok: false;
       kind: 'filing_not_found';
       providedCik: string | undefined;
       filerLookupFailed: boolean;
     };
+
+/**
+ * What shows EDGAR holds a filing whose directory listing every CIK tried answered
+ * 404 for (#256): full-text search listing the accession, or SEC serving the
+ * filing's index page, which it does for any accession that exists (#203).
+ */
+type FilingEvidence = 'full_text_search' | 'index_page';
 
 const documentEntrySchema = z
   .object({
@@ -195,7 +211,7 @@ const contentLimit = limitClamp({
   bound: 1_000_000,
   shape: (n) => n.default(50000),
   description:
-    'Maximum characters of document text to return per page. 10-K filings can exceed 500,000 characters; S-1/A can exceed 1,000,000. Default 50,000 captures ~12,000 words (typically business overview, risk factors, and MD&A). Increase to 200,000 for full financial statements, or decrease for quick summaries. Page on with offset; section and find open a page at a heading or a phrase.',
+    'Characters of document text per page. Default 50,000 (about 12,000 words); 200,000 fits full financial statements, and a 10-K can pass 500,000. Page on with offset; section and find open a page at a heading or a phrase.',
 });
 
 export const getFilingTool = tool('secedgar_get_filing', {
@@ -245,8 +261,16 @@ export const getFilingTool = tool('secedgar_get_filing', {
     {
       reason: 'filing_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'No filing matches the accession number under any candidate CIK',
+      when: 'No EDGAR source lists the accession number — no directory tried holds it, full-text search has no record of it, and SEC serves no index page for it — or the lookups that could show it were unavailable',
       recovery: 'Verify the accession number and pass the company CIK explicitly.',
+    },
+    {
+      reason: 'filing_not_served',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'EDGAR shows the filing exists — full-text search lists it, SEC serves its index page, or this server read it earlier — but the SEC archive answered 404 for its directory listing under every CIK tried, an answer SEC caches for several minutes',
+      recovery:
+        'Retry the same call in a few minutes — the SEC archive is not serving this existing filing right now, and nothing in the request needs to change.',
+      retryable: true,
     },
     {
       reason: 'offset_out_of_range',
@@ -286,7 +310,7 @@ export const getFilingTool = tool('secedgar_get_filing', {
       .regex(/^\d{1,10}$/, 'Expected a CIK of 1-10 digits')
       .optional()
       .describe(
-        "Filer CIK, digits only (resolve via secedgar_company_search if you have a ticker or name). Optional but recommended — speeds up archive lookup. If omitted, the filer is looked up from the accession number through EDGAR full-text search (2001 onward) and the accession number's own prefix, which for many filings is a filing agent's CIK, and when none of those directories serves the filing, through the filers its index page names.",
+        "Filer CIK, digits only (from secedgar_company_search). Optional but faster. Omitted, the filer is found from the accession number through full-text search (2001 on) and its prefix, often a filing agent's CIK, then through the filers its index page names.",
       ),
     content_limit: contentLimit.schema(true),
     document: z
@@ -299,7 +323,7 @@ export const getFilingTool = tool('secedgar_get_filing', {
       .boolean()
       .default(false)
       .describe(
-        'Include XBRL viewer artifacts and machine-readable taxonomy files (R*.htm fragments, *_cal/_def/_lab/_pre.xml linkbases, *_htm.xml inline instance, *.xsd schemas, MetaLinks.json, FilingSummary.xml, Show.js, report.css, *-xbrl.zip, Financial_Report.xlsx, EX-101.* technical exhibits) under documents.xbrl. Off by default — these dominate filing indexes (~100 entries on a typical 10-K) and are rarely relevant when reading filing content.',
+        'List XBRL viewer artifacts and taxonomy files (R*.htm, linkbase and instance .xml, .xsd, MetaLinks.json, FilingSummary.xml, Show.js, report.css, *-xbrl.zip, Financial_Report.xlsx, EX-101.* exhibits) under documents.xbrl. Off by default: about 100 entries on a typical 10-K, rarely needed to read it.',
       ),
     offset: z
       .number()
@@ -314,14 +338,14 @@ export const getFilingTool = tool('secedgar_get_filing', {
       .min(1)
       .optional()
       .describe(
-        "Jump to a named section, matched against every detected heading and the document's own lines (e.g. 'risk factors', 'item 7', 'item 2.02', 'certain relationships'). The first match wins, in this order: a heading equal to the value, or whose title after its Item/Part marker equals it; the first Item or Part heading containing it; a document line equal to it — a subheading the outline omits ('Liquidity and Capital Resources') — unless the line labels a table row; the first other heading containing it; a table-row label equal to it, else a document line starting with it. In a proxy statement (DEF 14A and its variants), whose ITEM headings are ballot proposals, the first heading of any kind containing the value comes before both document-line steps. Within each heading step a body heading wins over a table-of-contents row, which lands only when nothing else at that step matches; a table-of-contents row that links to its section lands on that section. A line landing says so in the notice; table-of-contents rows and wrapped cross-references are never line landings. A leading 20-F sub-item label on a heading or line ('3D.', 'B.') is ignored, so 'risk factors' reaches '3D. RISK FACTORS'; the value itself is matched as given. A value ending in a number matches only that number: 'item 1' reaches Item 1 and Item 1A, never Items 10–16, and 'part i' never reaches Part II. Every step ignores case, whitespace, and quote style, so a heading copied from the outline resolves whether it carries the filing's non-breaking spaces and curly quotes or plain ones; the steps comparing a whole heading or line (equal to, starting with) also ignore the punctuation between an Item or Part marker and its title, so 'Item 1A Risk Factors' reaches 'Item 1A. – Risk Factors'. For a phrase in the text that is not a heading, use find. Takes precedence over find and offset, so leave it out when paging on with next_offset. On a miss, the error message includes the detected outline so you can pick the correct heading.",
+        "Jump to a heading or document line (e.g. 'risk factors', 'item 7'), ignoring case, whitespace, and quote style; 'item 1' never reaches Item 10. For a phrase that is not a heading, use find. Outranks find and offset, so leave it out when paging with next_offset.",
       ),
     find: z
       .string()
       .max(MAX_FIND_CHARS)
       .optional()
       .describe(
-        "Open the page at a phrase in the document's text (e.g. 'net revenue retention') and list where it occurs. Matched as a substring, ignoring case, whitespace runs, and quote style, so a phrase broken across a line matches; no patterns or whole-word matching. The page opens at the first occurrence at or after offset — at its line's start when that is at most 200 characters earlier, else at the first word starting within those 200 — and occurrences lists up to 20 from there with context, occurrences_total counting the whole document. Blank reads as omitted. With find, offset is where the search starts, so leave find out when paging on with next_offset; section takes precedence over find.",
+        "Open the page at a phrase (e.g. 'net revenue retention') and list up to 20 occurrences from there. A substring match ignoring case, whitespace runs, and quote style; no patterns. The search starts at offset, so leave find out when paging with next_offset; section outranks it. Blank is omitted.",
       ),
   }),
 
@@ -461,7 +485,8 @@ export const getFilingTool = tool('secedgar_get_filing', {
       const resolved = await resolveFilingArchive(api, scope, accn, input.cik, document);
       if (!resolved.ok) {
         // Each miss below comes after every directory the filer lookups found was
-        // tried, so the filer's own CIK is the way out an archive miss offers (#203).
+        // tried, so the filer's own CIK is the way out an archive miss offers (#203) —
+        // except a filing EDGAR shows exists, which only a retry reaches (#256).
         const lookupNote =
           resolved.kind !== 'binary_document' && resolved.filerLookupFailed
             ? `${FILER_LOOKUP_UNAVAILABLE} `
@@ -546,11 +571,35 @@ export const getFilingTool = tool('secedgar_get_filing', {
             },
           );
         }
+        if (resolved.kind === 'filing_not_served') {
+          const source =
+            resolved.evidence === 'full_text_search'
+              ? 'EDGAR full-text search lists it'
+              : 'SEC serves its index page';
+          const { ciksTried } = resolved;
+          throw ctx.fail(
+            'filing_not_served',
+            `Filing '${accn}' exists — ${source} — but the SEC archive answered 404 for its directory listing under ${ciksTried.length === 1 ? 'CIK' : 'CIKs'} ${ciksTried.join(', ')}.`,
+            {
+              accession_number: accn,
+              ciks_tried: ciksTried,
+              ...(resolved.filerLookupFailed && {
+                recovery: {
+                  hint: `${lookupNote}${ctx.recoveryFor('filing_not_served').recovery.hint}`,
+                },
+              }),
+            },
+          );
+        }
         const cikSuffix = resolved.providedCik
           ? ` (CIK ${resolved.providedCik.padStart(10, '0')})`
           : '';
+        // A lookup that could have shown the filing exists was unavailable, so a retry
+        // can reach what this call could not (#215, #256).
         const recoveryHint = resolved.providedCik
-          ? `${lookupNote}Verify the accession number and CIK are correct.`
+          ? resolved.filerLookupFailed
+            ? `${lookupNote}Verify the accession number and CIK are correct, or retry in a minute.`
+            : 'Verify the accession number and CIK are correct.'
           : resolved.filerLookupFailed
             ? `${lookupNote}Pass ${FILER_CIK}, or retry in a minute.`
             : 'Verify the accession number and pass the company CIK explicitly.';
@@ -580,14 +629,19 @@ export const getFilingTool = tool('secedgar_get_filing', {
     } else {
       // Cache hit — still need metadata. Re-resolve the index under the CIK whose
       // archive served the cached text (no candidate search, no document body fetch).
-      // A resolution failure here is a real failure (EDGAR index unavailable or the
-      // filing gone): fail honestly rather than fabricating placeholder metadata.
+      // The cached text shows the filing exists, so an archive that no longer serves
+      // its listing there is SEC's to clear, not a missing filing (#256): fail as
+      // such rather than fabricating placeholder metadata. The entry goes, so the
+      // next call resolves the filing in full and answers what SEC shows then —
+      // a filing SEC has since removed fails filing_not_found there.
       const metaResolved = await resolveFilingMeta(api, scope, accn, cached.cik, document);
       if (!metaResolved.ok) {
-        throw ctx.fail('filing_not_found', `Filing '${accn}' could not be resolved.`, {
-          accession_number: accn,
-          cik: input.cik,
-        });
+        deleteExtractCache(cacheKey);
+        throw ctx.fail(
+          'filing_not_served',
+          `Filing '${accn}' exists — this server read it earlier under CIK ${cached.cik} — but the SEC archive is not serving it there now.`,
+          { accession_number: accn, ciks_tried: [cached.cik] },
+        );
       }
       resolvedCik = cached.cik;
       index = metaResolved.index;
@@ -650,6 +704,8 @@ export const getFilingTool = tool('secedgar_get_filing', {
         lineNotice = `No detected heading matches section '${sectionText}', so this page starts at the first document line that does.`;
       } else if (landing?.source === 'line-over-heading') {
         lineNotice = `No detected heading equals section '${sectionText}', so this page starts at the first document line that does, ahead of headings that only contain it.`;
+      } else if (landing?.source === 'line-over-toc') {
+        lineNotice = `No detected heading outside the table of contents matches section '${sectionText}', so this page starts at the first document line that does.`;
       }
       if (landing === undefined) {
         // Render the outline into the message itself — clients reliably see only
@@ -875,7 +931,7 @@ export function createGetFilingTool(options: LimitClampOptions) {
 }
 
 /**
- * A heading or `section` value folded for {@link sectionMatches}: Unicode
+ * A heading or `section` value folded for {@link sectionMatchRank}: Unicode
  * whitespace runs and typographic quotes folded on both operands, so a heading
  * re-sent from a rendered outline still matches the bytes it came from (#106),
  * with a space read in where a marker runs straight into its title
@@ -887,72 +943,115 @@ function foldForSectionMatch(value: string): string {
 }
 
 /**
- * Whether a folded `section` needle matches a folded heading: a substring match,
- * except that a needle ending in a number never continues into a longer one.
- * A trailing digit never runs on into another digit — `item 1` matches `Item 1.`
- * and `Item 1A`, never `Item 12`. Plain-text outlines keep their TOC rows (they
- * are worded differently from the body heading, so dedup leaves them), and a TOC
- * row for Item 10–16 precedes the body Item 1, so a bare substring test landed
- * `item 1` on the wrong Item (#136). A trailing roman numeral (`part i`, a word
- * of `i`, `v`, and `x`) ends at a space, punctuation, or the heading's end, so
- * `part i` never matches `PART II`, `PART III`, or `PART IV` — a 10-Q printing
- * Part I only in its table of contents otherwise landed `part i` on its body
- * `PART II - OTHER INFORMATION`. Every occurrence is checked, not just the first.
- * Both operands arrive folded with a run-in marker spaced
- * ({@link foldForSectionMatch}), so the numeral of "Part IFinancial Information"
- * ends where heading detection ends it (#180).
+ * How a `section` needle ending in a number reads the character after an
+ * occurrence: a digit (`item 9`) or a roman numeral (`part i`).
  */
-function sectionMatches(heading: string, needle: string): boolean {
-  const continuation = /\d$/.test(needle)
-    ? /\d/
+type NumberedEnd = 'digit' | 'roman';
+
+/**
+ * How a folded `section` needle matches a folded heading: 0 for a substring
+ * match, 1 for a match only where a needle ending in a digit runs on into a
+ * letter, undefined for none. Rank 0 is falsy, so a caller tests for undefined.
+ *
+ * A needle ending in a number never continues into a longer one. A trailing
+ * digit never runs on into another digit — `item 1` matches `Item 1.` and `Item
+ * 1A`, never `Item 12`. Plain-text outlines keep their TOC rows (they are worded
+ * differently from the body heading, so dedup leaves them), and a TOC row for
+ * Item 10–16 precedes the body Item 1, so a bare substring test landed `item 1`
+ * on the wrong Item (#136). A trailing roman numeral (`part i`, a word of `i`,
+ * `v`, and `x`) ends at a space, punctuation, or the heading's end, so `part i`
+ * never matches `PART II`, `PART III`, or `PART IV` — a 10-Q printing Part I only
+ * in its table of contents otherwise landed `part i` on its body `PART II -
+ * OTHER INFORMATION`.
+ *
+ * A digit running on into a letter ranks 1, after every match where the number
+ * ends: `item 9` takes Item 9 ahead of Items 9A–9C, and `item 7` Item 7 ahead of
+ * Item 7A. Intel's 10-K (0000050863-26-000011) prints Item 9 only on a
+ * cross-reference index row, and `item 9` landed on its Item 9C row (#257).
+ *
+ * Every occurrence is checked and the best kept, not just the first ("ITEM 1A
+ * AND ITEM 1" ranks 0 for `item 1`). Both operands arrive folded with a run-in
+ * marker spaced ({@link foldForSectionMatch}), so the numeral of "Part
+ * IFinancial Information" ends where heading detection ends it (#180).
+ */
+function sectionMatchRank(heading: string, needle: string): 0 | 1 | undefined {
+  const end: NumberedEnd | undefined = /\d$/.test(needle)
+    ? 'digit'
     : /(?:^|\s)[ivx]{1,4}$/.test(needle)
-      ? /[\p{L}\p{N}]/u
+      ? 'roman'
       : undefined;
   const at = heading.indexOf(needle);
-  if (at === -1) return false;
-  if (continuation === undefined || !continuation.test(heading.charAt(at + needle.length))) {
-    return true;
-  }
-  return occursBeforeBoundary(heading, needle, at + 1, continuation);
+  if (at === -1) return;
+  if (end === undefined) return 0;
+  const first = occurrenceRank(heading.charAt(at + needle.length), end);
+  return first === 0 ? 0 : bestOccurrenceRank(heading, needle, at + 1, end, first);
 }
 
 /**
- * Whether `needle` occurs in `heading` at or after `from` with no `continuation`
- * character after it, over every occurrence in one Knuth–Morris–Pratt pass.
- * Reached only after a first occurrence that runs on.
+ * The rank of one occurrence of a needle ending in `end`, from the character
+ * after it (`next`, empty at the heading's end): 0 where no letter or digit
+ * follows, 1 where a digit runs on into a letter, else undefined.
  */
-function occursBeforeBoundary(
+function occurrenceRank(next: string, end: NumberedEnd): 0 | 1 | undefined {
+  if (!/[\p{L}\p{N}]/u.test(next)) return 0;
+  return end === 'digit' && !/\d/.test(next) ? 1 : undefined;
+}
+
+/**
+ * The best rank of `needle` in `heading` over `best` and every occurrence at or
+ * after `from`, in one Knuth–Morris–Pratt pass that stops at the first rank-0
+ * occurrence. Reached only after a first occurrence that runs on.
+ */
+function bestOccurrenceRank(
   heading: string,
   needle: string,
   from: number,
-  continuation: RegExp,
-): boolean {
+  end: NumberedEnd,
+  best: 1 | undefined,
+): 0 | 1 | undefined {
   const fallback = new Int32Array(needle.length);
   for (let i = 1, k = 0; i < needle.length; i++) {
     while (k > 0 && needle[i] !== needle[k]) k = fallback[k - 1] ?? 0;
     if (needle[i] === needle[k]) k++;
     fallback[i] = k;
   }
+  let rank = best;
   for (let i = from, k = 0; i < heading.length; i++) {
     while (k > 0 && heading[i] !== needle[k]) k = fallback[k - 1] ?? 0;
     if (heading[i] === needle[k]) k++;
     if (k === needle.length) {
-      if (!continuation.test(heading.charAt(i + 1))) return true;
+      const found = occurrenceRank(heading.charAt(i + 1), end);
+      if (found === 0) return 0;
+      rank ??= found;
       k = fallback[k - 1] ?? 0;
     }
   }
-  return false;
+  return rank;
+}
+
+/**
+ * Whether an Item or Part heading's title — the text after its marker — opens on
+ * the keyed value `key`, which ends where no letter or digit follows: "Item 15.
+ * Exhibits and Financial Statement Schedules" opens on `exhibits`; "Item 16. Form
+ * 10-K Summary" does not open on `summary`, and no title opens on a marker value
+ * (`item 6`).
+ */
+function titleOpensOn(heading: FilingHeading, key: string): boolean {
+  const title = MARKER_TITLE_RE.exec(headingKey(heading.heading))?.[2];
+  return title?.startsWith(key) === true && !/[\p{L}\p{N}]/u.test(title.charAt(key.length));
 }
 
 /**
  * Where `section` lands: a detected heading, which a table-of-contents row's
  * link can carry on to its section (#239), or a document line. `line` is a line
  * no heading tier supplied; `line-over-heading` is an equal line that outranked
- * a heading merely containing the value, which the notice words apart.
+ * a heading merely containing the value; `line-over-toc` is a line that an Item
+ * or Part table-of-contents row pointing at its section gave way to (#257). The
+ * notice words each apart.
  */
 type SectionLanding =
   | { heading: FilingHeading; offset: number; source: 'heading' }
-  | { offset: number; source: 'line' | 'line-over-heading' };
+  | { offset: number; source: 'line' | 'line-over-heading' | 'line-over-toc' };
 
 /**
  * Where `section` lands, over every detected heading (#169) and the document's
@@ -965,18 +1064,26 @@ type SectionLanding =
  *    II") has no title and is never a candidate here. This tier keeps "risk
  *    factors" on "Item 1A. Risk Factors." when an earlier all-caps heading
  *    merely contains the words.
- * 2. The first Item or Part heading that {@link sectionMatches}: a value inside
- *    an Item title names that Item ("compensation" → "Item 11. Executive
- *    Compensation"), where a line equal to it is often a table-row label.
+ * 2. The first Item or Part heading that contains the value
+ *    ({@link sectionMatchRank}): a value inside an Item title names that Item
+ *    ("compensation" → "Item 11. Executive Compensation"), where a line equal to
+ *    it is often a table-row label. A TOC row here whose title opens on the
+ *    value ({@link titleOpensOn}) points at a section printed under a line, so
+ *    it gives way to tiers 3–5 and lands only when no line matches the value
+ *    (#257): Intel's 10-K (0000050863-26-000011) prints its Items only on a
+ *    cross-reference index, and its "Item 15. Exhibits and Financial Statement
+ *    Schedules" row took `exhibits` from the body's "Exhibits" line. A marker
+ *    value (`item 6`) opens no title, so a TOC row still takes it (#174).
  * 3. A document line equal to the value ({@link matchSectionLine}) that labels
  *    no table row.
- * 4. The first other heading that {@link sectionMatches}. One that merely holds
- *    the word ("NOTE 3. BUSINESS COMBINATIONS" for "business", "COST OF
- *    REVENUES" for "revenue") ranks after a line printing the value alone.
+ * 4. The first other heading that contains the value. One that merely holds the
+ *    word ("NOTE 3. BUSINESS COMBINATIONS" for "business", "COST OF REVENUES"
+ *    for "revenue") ranks after a line printing the value alone.
  * 5. A document line equal to the value that labels a table row, else one
- *    starting with the value. A row label ranks after every heading containing
- *    the value (#184): every line equal to `revenue` in Microsoft's 2004 10-K
- *    labels a row, and in tier 3 one took the value from its MD&A heading.
+ *    starting with the value, else a table's column-header row whose first cell
+ *    equals it (#257). A row label ranks after every heading containing the
+ *    value (#184): every line equal to `revenue` in Microsoft's 2004 10-K labels
+ *    a row, and in tier 3 one took the value from its MD&A heading.
  *
  * Inside each heading tier, a heading on a table-of-contents row
  * ({@link isTocHeading}) ranks after every body heading of the tier, and lands
@@ -988,9 +1095,12 @@ type SectionLanding =
  * line. They are not pushed behind the line tiers: a body heading over a page
  * number reads as a TOC row too, and behind the line tiers CCC's `item 6` left
  * its body "Item 6. Reserved." for a bare TOC marker line. The line tiers skip
- * TOC rows already.
+ * TOC rows already. In tiers 2 and 4 the match rank goes first: a value's number
+ * ending (`item 9` in "Item 9.") ahead of one running on into a letter ("Item
+ * 9A"), so the order is exact body, exact TOC, letter body, letter TOC.
  *
- * The line tiers share one pass over the text, run only when tiers 1 and 2 miss.
+ * The line tiers share one pass over the text, run only when tiers 1 and 2 miss
+ * or tier 2's match is a TOC row that gives way.
  *
  * A proxy statement (`proxy`) keeps tier 1, then every heading containing the
  * value, then the line tiers: its ITEM headings are ballot proposals, not the
@@ -1006,34 +1116,39 @@ function resolveSection(
   proxy: boolean,
 ): SectionLanding | undefined {
   /**
-   * The earliest heading of the best rank `rank` gives (0, then 1; undefined is
-   * no match), every body heading ahead of every TOC row.
+   * The earliest heading in the lowest slot: `rank` gives each heading's match
+   * rank (0, then 1; undefined is no match), and `slot` places a match by its
+   * rank and whether it sits on a TOC row — read for matches only.
    */
-  const best = (rank: (h: FilingHeading) => 0 | 1 | undefined): FilingHeading | undefined => {
+  const best = (
+    rank: (h: FilingHeading) => 0 | 1 | undefined,
+    slot: (rank: 0 | 1, toc: 0 | 1) => number,
+  ): FilingHeading | undefined => {
     const earliest: Array<FilingHeading | undefined> = [];
     for (const h of headings) {
       const r = rank(h);
       if (r === undefined) continue;
-      const slot = r + (isTocHeading(text, h) ? 2 : 0);
-      if (slot === 0) return h;
-      earliest[slot] ??= h;
+      const s = slot(r, isTocHeading(text, h) ? 1 : 0);
+      if (s === 0) return h;
+      earliest[s] ??= h;
     }
     return earliest.find((h) => h !== undefined);
   };
-  /** The first heading `matches` accepts, a body heading ahead of every TOC row. */
-  const first = (matches: (h: FilingHeading) => boolean) =>
-    best((h) => (matches(h) ? 0 : undefined));
   const exactNeedle = headingKey(section);
-  const exact = best((h) => {
-    const key = headingKey(h.heading);
-    const title = MARKER_TITLE_RE.exec(key)?.[2];
-    if (title === '') return;
-    if (key === exactNeedle || title === exactNeedle) return 0;
-    const labelled = [key, title].some(
-      (k) => k !== undefined && withoutSubItemLabel(k) === exactNeedle,
-    );
-    return labelled ? 1 : undefined;
-  });
+  // Tier 1: every body heading ahead of every TOC row, then the equal ahead of the labelled.
+  const exact = best(
+    (h) => {
+      const key = headingKey(h.heading);
+      const title = MARKER_TITLE_RE.exec(key)?.[2];
+      if (title === '') return;
+      if (key === exactNeedle || title === exactNeedle) return 0;
+      const labelled = [key, title].some(
+        (k) => k !== undefined && withoutSubItemLabel(k) === exactNeedle,
+      );
+      return labelled ? 1 : undefined;
+    },
+    (r, toc) => r + 2 * toc,
+  );
   const onHeading = (heading: FilingHeading): SectionLanding => ({
     heading,
     offset: heading.offset,
@@ -1041,21 +1156,31 @@ function resolveSection(
   });
   if (exact) return onHeading(exact);
   const needle = foldForSectionMatch(section);
-  const contains = (h: FilingHeading) => sectionMatches(foldForSectionMatch(h.heading), needle);
+  /** The first heading `keep` accepts that contains the value, ranked as tiers 2 and 4 rank. */
+  const firstContaining = (keep: (h: FilingHeading) => boolean) =>
+    best(
+      (h) => (keep(h) ? sectionMatchRank(foldForSectionMatch(h.heading), needle) : undefined),
+      (r, toc) => 2 * r + toc,
+    );
   if (proxy) {
-    const heading = first(contains);
+    const heading = firstContaining(() => true);
     if (heading) return onHeading(heading);
     const line = matchSectionLine(text, section);
     return line ? { offset: line.offset, source: 'line' } : undefined;
   }
-  const itemOrPart = first((h) => isStructuralHeading(h) && contains(h));
-  if (itemOrPart) return onHeading(itemOrPart);
+  const itemOrPart = firstContaining(isStructuralHeading);
+  const pointer =
+    itemOrPart !== undefined &&
+    titleOpensOn(itemOrPart, exactNeedle) &&
+    isTocHeading(text, itemOrPart);
+  if (itemOrPart && !pointer) return onHeading(itemOrPart);
   const line = matchSectionLine(text, section);
-  // Tier 2 missed, so any heading containing the value is a non-Item one.
-  const other = first(contains);
-  if (line?.equal) return { offset: line.offset, source: other ? 'line-over-heading' : 'line' };
+  if (itemOrPart && !line) return onHeading(itemOrPart);
+  const other = firstContaining((h) => !isStructuralHeading(h));
+  const lineSource = itemOrPart ? 'line-over-toc' : 'line';
+  if (line?.equal) return { offset: line.offset, source: other ? 'line-over-heading' : lineSource };
   if (other) return onHeading(other);
-  if (line) return { offset: line.offset, source: 'line' };
+  if (line) return { offset: line.offset, source: lineSource };
   return;
 }
 
@@ -1261,11 +1386,12 @@ function normalizeAccessionNumber(input: string): string {
 }
 
 /**
- * At most this many parties the filing's index page names are tried past the
- * candidate CIKs (#203). A filing lives under every party's directory, so the
- * first untried one almost always serves it; a group filing can name dozens.
+ * At most this many filers are tried past the candidate CIKs: the parties the
+ * filing's index page names (#203), or, with `cik`, the filers full-text search
+ * records (#256). A filing lives under every party's directory, so the first
+ * untried one almost always serves it; a group filing can name dozens.
  */
-const INDEX_PAGE_PARTY_CAP = 3;
+const FALLBACK_FILER_CAP = 3;
 
 /** What an archive search has learned so far, across the candidate CIKs and the index page's parties. */
 interface ArchiveSearch {
@@ -1284,7 +1410,7 @@ interface ArchiveSearch {
  * Used on cache misses to get both the document content and index metadata.
  *
  * When no candidate directory serves the filing, the filing's index page names its
- * parties, and up to {@link INDEX_PAGE_PARTY_CAP} of them not yet tried are
+ * parties, and up to {@link FALLBACK_FILER_CAP} of them not yet tried are
  * searched the same way (#203). A pre-2001 accession filed through an agent needs
  * it: full-text search has no record before 2001, and the agent's directory, the
  * only other candidate, holds no copy the archive serves. The page costs one
@@ -1292,6 +1418,16 @@ interface ArchiveSearch {
  * listing named the target but the archive did not serve it, or no directory
  * answered at all — a document no listing names is missing from every party's
  * directory alike.
+ *
+ * SEC's archive also answers 404 for an existing filing's listing at times, and
+ * caches that answer for minutes, longer than the call's failure budget, so a
+ * filing no directory serves is told apart from one that does not exist by what
+ * shows EDGAR holds it (#256): the full-text search hit already in hand, or the
+ * index page answering.
+ * With `cik`, which skips the search, one full-text search is sent when neither the
+ * directories nor the page answered, and the filers it names are tried like the
+ * page's parties. A filing shown to exist fails `filing_not_served`; the success
+ * path sends no request for any of this.
  */
 async function resolveFilingArchive(
   api: ReturnType<typeof getEdgarApiService>,
@@ -1302,6 +1438,7 @@ async function resolveFilingArchive(
 ): Promise<ResolveOutcome> {
   const candidates = await resolveCandidateCiks(api, scope, accessionNumber, providedCik);
   let filerLookupFailed = candidates.filerLookupFailed;
+  let evidence: FilingEvidence | undefined = candidates.listed ? 'full_text_search' : undefined;
   const search: ArchiveSearch = {
     tried: new Set(),
     requestedNotServed: false,
@@ -1321,9 +1458,16 @@ async function resolveFilingArchive(
   if (!search.lastIndexed?.items.length || search.requestedNotServed || search.primaryNotServed) {
     const parties = await readFilingParties(api, scope, accessionNumber);
     filerLookupFailed ||= parties === undefined;
-    const untried = (parties ?? [])
-      .filter((cik) => !search.tried.has(cik))
-      .slice(0, INDEX_PAGE_PARTY_CAP);
+    // The page answering at all shows the filing exists, whatever parties it names.
+    if (parties) evidence ??= 'index_page';
+    let others = parties ?? [];
+    if (providedCik && !parties && !search.lastIndexed) {
+      const listed = await lookUpFilingCiks(api, scope, accessionNumber);
+      filerLookupFailed ||= listed === undefined;
+      if (listed?.length) evidence ??= 'full_text_search';
+      others = listed ?? [];
+    }
+    const untried = others.filter((cik) => !search.tried.has(cik)).slice(0, FALLBACK_FILER_CAP);
     if (untried.length > 0) {
       const refound = await searchArchive(
         api,
@@ -1339,6 +1483,16 @@ async function resolveFilingArchive(
 
   const { lastIndexed } = search;
   if (!lastIndexed?.items.length) {
+    // Every directory tried answered 404 for the listing, while a source shows the filing.
+    if (evidence && !lastIndexed) {
+      return {
+        ok: false,
+        kind: 'filing_not_served',
+        ciksTried: [...search.tried],
+        evidence,
+        filerLookupFailed,
+      };
+    }
     return { ok: false, kind: 'filing_not_found', providedCik, filerLookupFailed };
   }
 
@@ -1542,23 +1696,46 @@ async function readFilingRecords(
  * the CIK the accession number opens with — the filer's own, or a filing agent's.
  * When SEC cannot answer the search (#215), the prefix alone is searched and
  * `filerLookupFailed` says so; the caller's cancellation and a rate-limit refusal
- * still end the call.
+ * still end the call. `listed` says the search found the accession, which shows
+ * EDGAR holds the filing (#256).
  */
 async function resolveCandidateCiks(
   api: ReturnType<typeof getEdgarApiService>,
   scope: CallScope,
   accessionNumber: string,
   providedCik: string | undefined,
-): Promise<{ ciks: string[]; filerLookupFailed: boolean }> {
-  if (providedCik) return { ciks: [providedCik.padStart(10, '0')], filerLookupFailed: false };
+): Promise<{ ciks: string[]; filerLookupFailed: boolean; listed: boolean }> {
+  if (providedCik) {
+    return { ciks: [providedCik.padStart(10, '0')], filerLookupFailed: false, listed: false };
+  }
 
-  const searched = await unlessSecUnavailable(scope, () =>
-    api.findFilingCiks(accessionNumber, scope),
-  );
+  const searched = await lookUpFilingCiks(api, scope, accessionNumber);
   return {
     ciks: [...new Set([...(searched ?? []), accessionPrefixCik(accessionNumber)])],
     filerLookupFailed: searched === undefined,
+    listed: Boolean(searched?.length),
   };
+}
+
+/**
+ * The filers EDGAR full-text search records for the accession, in SEC's order, or
+ * `undefined` when SEC could not answer the search: unavailable as
+ * {@link unlessSecUnavailable} reads it, or the search endpoint answering 404, which
+ * it never does for a search it ran — one matching nothing answers 200 (#256).
+ */
+function lookUpFilingCiks(
+  api: ReturnType<typeof getEdgarApiService>,
+  scope: CallScope,
+  accessionNumber: string,
+): Promise<string[] | undefined> {
+  return unlessSecUnavailable(scope, async () => {
+    try {
+      return await api.findFilingCiks(accessionNumber, scope);
+    } catch (error) {
+      if (error instanceof McpError && error.code === JsonRpcErrorCode.NotFound) return;
+      throw error;
+    }
+  });
 }
 
 /**

@@ -4,7 +4,7 @@
  * @module mcp-server/tools/definitions/get-financials
  */
 
-import { tool, z } from '@cyanheads/mcp-ts-core';
+import { type Context, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { ambiguousMatches } from '@/mcp-server/tools/ambiguous-matches.js';
@@ -25,13 +25,17 @@ import {
   resolveConceptTarget,
 } from '@/services/edgar/concept-map.js';
 import {
+  conceptLineCaveats,
   describingTag,
   type FramedUnit,
   filerFiscalYearEnds,
   filerFiscalYearEndsWithComparatives,
   isQuarterlyForm,
   matchesPeriodType,
+  type RelatedTagReading,
   rankSeriesUnits,
+  relatedTagReadings,
+  relatedTagsFor,
   resolveFrameSeriesByUnit,
   seriesStalenessCaveats,
   type TagPrioritizedUnit,
@@ -44,6 +48,7 @@ import type {
   CompanyFactsConcept,
   CompanyFactsResponse,
   ConceptTaxonomy,
+  RelatedTag,
 } from '@/services/edgar/types.js';
 
 /** The taxonomies the `taxonomy` input accepts — the only ones a retry hint may name. */
@@ -103,6 +108,58 @@ function describeUnitFrames(unitKey: string, frames: Iterable<FramedUnit>): stri
   return `${unitKey} (${ordered.length} period${ordered.length === 1 ? '' : 's'}, ${span})`;
 }
 
+/** How long the related-tag reads may take, queue time included, before they are dropped. */
+const RELATED_READ_DEADLINE_MS = 3_000;
+
+/**
+ * The filer's related-tag facts (#258), one companyconcept read per tag gathered
+ * under `facts['us-gaap']` as companyfacts holds them. Best-effort: each read gets
+ * one attempt, under its own deadline beside the caller's signal, so a 404, a
+ * failure, or a stall only leaves that tag out — a cancelled call still fails.
+ * `undefined` when the concept has no related tags.
+ */
+async function readRelatedFacts(
+  cik: string,
+  related: readonly RelatedTag[],
+  ctx: Context,
+): Promise<CompanyFactsResponse | undefined> {
+  if (related.length === 0) return;
+  const deadline = new AbortController();
+  const timer = setTimeout(
+    () => deadline.abort(new DOMException('Related-tag read deadline passed', 'TimeoutError')),
+    RELATED_READ_DEADLINE_MS,
+  );
+  const scope = new CallScope(AbortSignal.any([ctx.signal, deadline.signal]), {
+    singleAttempt: true,
+  });
+  try {
+    const reads = await Promise.allSettled(
+      related.map(({ tag }) =>
+        getEdgarApiService().tryGetCompanyConcept(cik, 'us-gaap', tag, scope),
+      ),
+    );
+    // Keyed by the catalog's own tag names, never by a string from the response.
+    const namespace: Record<string, CompanyFactsConcept> = {};
+    for (const [index, { tag }] of related.entries()) {
+      const read = reads[index];
+      if (read?.status === 'rejected') {
+        if (ctx.signal.aborted) throw read.reason;
+        ctx.log.warning('related-tag companyconcept read failed', {
+          cik,
+          tag,
+          error: read.reason instanceof Error ? read.reason.message : String(read.reason),
+        });
+      } else if (read?.value) {
+        const { description, label, units } = read.value;
+        namespace[tag] = { label, units, ...(description ? { description } : {}) };
+      }
+    }
+    return { facts: { 'us-gaap': namespace } };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export const getFinancialsTool = tool('secedgar_get_financials', {
   description:
     'Get historical XBRL financial data for a company. Accepts friendly concept names (e.g., "revenue", "net_income", "assets") or raw XBRL tags. Discover available friendly names with secedgar_search_concepts. Handles historical tag changes and deduplicates data automatically. The full series is also staged as df_<id> when a canvas is available — inspect it with secedgar_dataframe_describe, then analyze it with secedgar_dataframe_query.',
@@ -117,7 +174,7 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       .string()
       .optional()
       .describe(
-        'Guidance when the inline series was capped, or when the full series is staged as a dataframe.',
+        'Guidance when the inline series was capped or the full series is staged as a dataframe.',
       ),
     truncated: z.boolean().optional().describe('True when the inline data[] was capped by limit.'),
     shown: z.number().optional().describe('Number of periods shown inline.'),
@@ -185,7 +242,7 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       .string()
       .min(1)
       .describe(
-        'Financial concept — friendly name (e.g., "revenue", "net_income", "assets", "eps_diluted") or raw XBRL tag (e.g., "AccountsPayableCurrent"). Friendly names auto-resolve to the correct XBRL tags and handle historical tag changes. A friendly name matches in any case or separator form, in lowerCamelCase ("operatingIncome"), or spelled from its label ("capital_expenditures" for capex); UpperCamelCase input is always a raw tag.',
+        'Friendly name ("revenue", "eps_diluted") or raw XBRL tag ("AccountsPayableCurrent"). Friendly names follow historical tag changes and match in any case or separator form, in lowerCamelCase ("operatingIncome"), or by label ("capital_expenditures" for capex); UpperCamelCase is always a raw tag.',
       ),
     taxonomy: z
       .enum(TAXONOMIES)
@@ -204,7 +261,7 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       .min(1)
       .optional()
       .describe(
-        'SEC unit key to read the series in, for a concept reported in more than one (e.g. "ZAR" and a "USD" convenience translation, or "USD/EUR" among exchange-rate pairs). "USD-per-shares" is read as "USD/shares". When omitted, the series takes the unit of its newest value, then the unit with more periods; any other units are named in caveats.',
+        'SEC unit key, for a concept reported in several (e.g. "ZAR" beside a "USD" translation, or "USD/EUR"); "USD-per-shares" reads as "USD/shares". Omitted: the unit of the newest value, then the one with more periods; caveats name the other units.',
       ),
     limit: z
       .number()
@@ -223,12 +280,12 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
     company: z.string().describe('Resolved entity name (SEC-conformed).'),
     cik: z.string().describe('Resolved CIK, zero-padded to 10 digits.'),
     concept: z.string().describe('XBRL tag behind the newest value; each row names its own tag.'),
-    label: z.string().describe('Human-readable taxonomy label of the concept tag.'),
+    label: z.string().describe('Taxonomy label of the concept tag.'),
     description: z
       .string()
       .optional()
       .describe(
-        'XBRL taxonomy description of the tag. Often absent for extension tags and older concepts.',
+        'Taxonomy description of the tag. Often absent for extension tags and older concepts.',
       ),
     unit: z
       .string()
@@ -277,7 +334,7 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
     tags_tried: z
       .array(z.string())
       .optional()
-      .describe('XBRL tags attempted, when a friendly name maps to several.'),
+      .describe('XBRL tags tried, when a friendly name maps to several.'),
     dataset: datasetSchema
       .optional()
       .describe(
@@ -287,7 +344,7 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       .array(z.string())
       .optional()
       .describe(
-        'Completeness warnings, absent when none apply: other units reported, with period counts and spans (pass unit to read one); quarters missing every recent year (fiscal Q4 appears only in the 10-K); a series ending well before today (a retired or dropped tag).',
+        'Completeness warnings, absent when none apply: other units reported, with counts and spans (pass unit to read one); quarters missing every recent year (fiscal Q4 is only in the 10-K); a series ending well before today (a retired or dropped tag) or a related tag the filer reports.',
       ),
   }),
 
@@ -378,12 +435,17 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
      * and a slow answer SEC still gives is never charged to the failure budget, so reads
      * one after another could sum past the client's request timeout. They settle together,
      * and a failure fails the call as the first in tag order once none is left running.
+     * Each related tag (#258) is read beside them, so a concept the filer reports only
+     * under one already has its pointer when its own reads come back empty.
      */
-    const conceptReads = (
-      await Promise.allSettled(
+    const related = relatedTagsFor(input.concept, input.taxonomy);
+    const [settled, relatedFacts] = await Promise.all([
+      Promise.allSettled(
         tags.map((tag) => api.tryGetCompanyConcept(match.cik, taxonomy, tag, scope)),
-      )
-    ).map((read) => {
+      ),
+      readRelatedFacts(match.cik, related, ctx),
+    ]);
+    const conceptReads = settled.map((read) => {
       if (read.status === 'rejected') throw read.reason;
       return read.value;
     });
@@ -447,6 +509,15 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
     };
 
     /**
+     * Each related tag's newest standard-period value (#258): from companyfacts when
+     * this call read it, else from the related-tag reads; none when neither is in hand.
+     */
+    const relatedReadings = (): RelatedTagReading[] => {
+      const source = facts ?? relatedFacts;
+      return source ? relatedTagReadings(source, related) : [];
+    };
+
+    /**
      * Collapse to one value per standard calendar period within each unit key —
      * frame-bearing entries only, a proxy-held frame answered by the filer's
      * reporting-form fact, same-frame collisions resolved by tag priority then
@@ -492,7 +563,9 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       if (facts === undefined) facts = await api.tryGetCompanyFacts(match.cik, scope);
       const availableNamespaces = facts ? Object.keys(facts.facts) : [];
 
-      let hint: string;
+      /** A taxonomy that answers the concept leads, then a related tag the filer reports (#258). */
+      let retry: string | undefined;
+      let summary: string;
       if (facts && availableNamespaces.length > 0) {
         const { facts: namespaces } = facts;
         const namespaceSummary = availableNamespaces
@@ -508,15 +581,16 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
               : `${ns} (${nsTags.length} tags)`;
           })
           .join('; ');
-        const summary = `This filer reports under: ${namespaceSummary}. Try a raw XBRL tag from one of these namespaces, or switch taxonomy to match.`;
-        const retry = taxonomyRetry(input.concept, taxonomy, namespaces);
-        hint = retry ? `${retry} ${summary}` : summary;
+        summary = `This filer reports under: ${namespaceSummary}. Try a raw XBRL tag from one of these namespaces, or switch taxonomy to match.`;
+        retry = taxonomyRetry(input.concept, taxonomy, namespaces);
       } else {
-        hint =
+        summary =
           taxonomy === 'ifrs-full'
             ? 'Try a raw XBRL tag instead of a friendly name, or check the company uses IFRS.'
             : "This company may use a different tag or taxonomy. Try 'ifrs-full' for foreign filers.";
       }
+      const pointer = conceptLineCaveats(undefined, relatedReadings())[0];
+      const hint = [retry, pointer, summary].filter(Boolean).join(' ');
 
       throw ctx.fail(
         'no_concept_data',
@@ -558,10 +632,11 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       undefined,
     );
     if (!newestFramed) {
+      const pointer = conceptLineCaveats(undefined, relatedReadings())[0];
       throw ctx.fail(
         'no_frame_data',
         `'${conceptTag}' exists for this company but has no standard-period data.`,
-        { tag: conceptTag },
+        { ...(pointer ? { recovery: { hint: pointer } } : {}), tag: conceptTag },
       );
     }
 
@@ -673,17 +748,23 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
        * happens exactly when no current tag reports for this filer; the values
        * look ordinary and the taxonomy label is the only tell (#98). A current
        * tag whose series simply stops carries no tell at all, so the gap to
-       * today is the signal — one companyconcept payload is all this tool reads,
-       * and it holds no filer-wide period to compare against (#102).
+       * today is the signal — the concept's companyconcept payloads hold no
+       * filer-wide period to compare against (#102). A related tag the filer
+       * reports past the concept's own newest value is named in their place
+       * (#258).
        */
-      ...(conceptStopped
-        ? seriesStalenessCaveats(
-            conceptTag,
-            conceptResponse.label,
-            newestFramed,
-            stalenessReference,
-          )
-        : []),
+      ...conceptLineCaveats(
+        newestAcrossUnits,
+        relatedReadings(),
+        conceptStopped
+          ? seriesStalenessCaveats(
+              conceptTag,
+              conceptResponse.label,
+              newestFramed,
+              stalenessReference,
+            )
+          : [],
+      ),
       ...(otherUnits.length > 0
         ? [
             `Also reported in ${otherUnitSpans}. This series holds ${newestFramed.unit} values only — values in different units never share a series; pass unit: "${otherUnits[0]}" to read another.`,

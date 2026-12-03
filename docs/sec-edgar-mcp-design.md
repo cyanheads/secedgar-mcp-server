@@ -132,13 +132,14 @@ The submissions API returns both entity metadata and filings in a single call. S
 ```ts
 input: z.object({
   query: z.string()
-    .describe('Company ticker symbol (e.g., "AAPL"), name (e.g., "Apple"), or CIK number (e.g., "320193"). '
-      + 'Ticker is the fastest lookup. Name search does fuzzy matching.'),
+    .describe('Company ticker ("AAPL"; equities, ETFs, and mutual funds), name ("Apple"), or CIK ("320193"). '
+      + 'Tickers resolve in feed spellings ("BRK.B", "UEC.N") and former tickers. '
+      + 'Names match current and former names; the corporate suffix can be left off, but one you include must match.'),
   include_filings: z.boolean().default(true)
     .describe('Include recent filings in the response. Set to false for entity-info-only lookups.'),
   forms: z.array(z.string()).optional()
-    .describe('Filter filings to specific form types (e.g., ["10-K", "10-Q", "8-K"]). '
-      + 'Without this, returns all form types.'),
+    .describe('Filter filings to specific form types (e.g., ["10-K", "10-Q", "8-K"]), matched exactly (case-insensitive) — '
+      + 'list an amendment such as "10-K/A" to include it. Without this, returns all form types.'),
   filing_limit: z.number().int().min(1).max(1000).default(10) // served at min(filing_limit, 50)
     .describe('Maximum number of filings to return. The API\'s recent window holds the last year or 1,000 filings per company, whichever is more.'),
 })
@@ -212,8 +213,9 @@ input: z.object({
       + 'entity targeting (one cik:320193 or ticker:AAPL term, never led by - or NOT). '
       + 'Terms are AND\'d by default.'),
   forms: z.array(z.string()).optional()
-    .describe('Filter to specific form types (e.g., ["10-K", "10-Q", "8-K"]). '
-      + 'Without this, searches all form types.'),
+    .describe('Form types to filter to (e.g. ["10-K", "8-K"]); omit for all. "10-K" also matches 10-K/A. '
+      + '"SC 13D"/"SC 13G" became "SCHEDULE 13D"/"SCHEDULE 13G" on 2024-12-18; list both across that date. '
+      + 'Forms 3, 4, 5 index by reporting person, with no trades; secedgar_get_insider_transactions parses Form 4.'),
   filed_after: z.string().optional()
     .describe('Only include filings filed on or after this date (YYYY-MM-DD). Use alone or with filed_before; alone, the search runs through today (UTC).'),
   filed_before: z.string().optional()
@@ -221,13 +223,19 @@ input: z.object({
   limit: z.number().int().min(1).max(1000).default(20) // served at min(limit, 100)
     .describe('Results per page. Capped at 100: a larger value, up to 1000, returns what 100 returns. Default 20 to keep responses concise.'),
   offset: z.number().int().min(0).max(9999).default(0)
-    .describe('Pagination offset. Increment by limit for next page. Under sort=relevance on a 2001-onward search without entity scope, EDGAR pages server-side and serves offsets up to 9900, where a page of 100 ends at its 10,000-document cap; a deeper offset is rejected.'),
+    .describe("Where the page starts; pass next_offset to page on. Under sort=relevance on a 2001-onward search it counts documents (a filing can recur); EDGAR serves offsets up to 9900 there, and a deeper offset is rejected. Elsewhere it indexes this call's rows; the notice says when only narrowing reaches more."),
+  sort: z.enum(['filing_date_desc', 'filing_date_asc', 'relevance']).default('filing_date_desc')
+    .describe('"filing_date_desc" (default, newest first), "filing_date_asc", or "relevance" (SEC\'s search score). '
+      + 'Date sorts reorder the top 100 hits, so a broad search without ticker:/cik: scope can miss newer filings past them. '
+      + 'A no-query browse and pre-2001 rows have no score; there relevance is newest first.'),
 })
 
 output: z.object({
   total: z.number().describe("Matching filings, one per accession — for a search, exact when one 100-document window held every match, else a lower bound; for a forms- or entity-only browse from 2001 on, EDGAR's own count; a range crossing 2001-01-01 sums the archive rows and one window's filings."),
   total_is_exact: z.boolean().describe('False when total is a lower bound.'),
   total_documents: z.number().optional().describe('EFTS document count (capped at 10,000).'),
+  next_offset: z.number().optional()
+    .describe("The next page's offset (documents under sort=relevance). Absent on the last page or when only narrowing reaches more."),
   results: z.array(z.object({
     accession_number: z.string().describe('Use with secedgar_get_filing to retrieve content.'),
     form: z.string(),
@@ -255,6 +263,8 @@ output: z.object({
 **Key design decisions:**
 - Default `limit: 20` (not 100) — most searches don't need 100 results and it keeps LLM context lean
 - One row per filing, with `total` and `form_distribution` counting filings — EFTS returns a hit per matching document, so a filing whose body and exhibits match would otherwise fill several rows. EFTS counts only documents (`hits.total.value`, and the `form_filter` aggregation, whose buckets also fold amendments into the root form) and serves 100 hits per request whatever `size` asks, so a search's exact filing count exists only when one window holds every match; past that, `total` is the window's filings with `total_is_exact: false`, and `total_documents` keeps EFTS's count. A browse (no `q`) is the exception: EFTS matches each filing's primary document alone, so `hits.total.value` is the filing count and becomes `total`, trusted while the window shows one document per accession. `form_distribution` describes the filings in hand rather than the whole match set (#124)
+- `next_offset` names the next page, and `truncated` marks only filings past it
+  - *Decision:* `next_offset` is `offset` plus the applied (clamped) `limit` in each path's offset unit, documents under `sort=relevance` and the call's assembled filings elsewhere, present only when that offset returns rows. A relevance page is last when `offset + limit ≥ total_documents` with relation `eq`, never by `offset` plus the documents fetched, since EDGAR returns up to 100 documents from `from` whatever `size` asks. Past 9,900 `next_offset` is omitted, not clamped, and a page ending a date-sort or entity window short of the match set keeps `truncated` with narrowing guidance, because no offset reaches those matches and naming one would only fail (#259).
 - Entity filtering via one `cik:` / `ticker:` term in the `query` string, resolved to a CIK passed through EFTS's plural `ciks` param (the singular `entity` param is ignored) — server-side scope, so filings under a former company name on the same CIK are included. A `ticker:` term takes every spelling `resolveCik` reads (`UEC.N`, `CFGPH`, `GLOP`, #235), and `effectiveQuery` names the reading beside the CIK, `(entity scope: CIK 0001334933, UEC.N read as UEC (URANIUM ENERGY CORP))`, identically on every page, since each page resolves the term again
   - *Decision:* a term led by `-` or a `NOT` term, or a second entity term, fails `unsupported_entity_scope` before any request (#243). `ciks` only scopes in, so an exclusion has no scope to become, and passed through as text it changes nothing (full-text search returns the same documents with or without `-ticker:AAPL`), while a second term sent as text matches nothing. A `+` before the term is removed with it, a term inside a quoted phrase still scopes with the phrase read without it, and attached punctuation (`(ticker:AAPL)`) keeps failing `unresolved_ticker` / `invalid_cik`.
 - A relevance `offset` past 9,900 fails as `offset_out_of_range` before any request — EFTS refuses a `from` past 9,900 whatever the query, so sending it can only fail
@@ -275,7 +285,7 @@ output: z.object({
 ```ts
 input: z.object({
   accession_number: z.string(),          // "0000320193-23-000106" or "000032019323000106"
-  cik: z.string().optional(),            // speeds the lookup; without it, full-text search, the accession prefix, then the index page's filers
+  cik: z.string().optional(),            // speeds the lookup; without it, full-text search, the accession prefix, then the index page's filers; with it, full-text search is consulted only after the archive misses
   content_limit: z.number().int().min(1000).max(1000000).default(50000), // a page is served at min(content_limit, 200000)
   document: z.string().optional(),       // an exhibit or other filename; omitted or blank: the primary
   include_xbrl: z.boolean().default(false), // XBRL viewer and taxonomy files, under documents.xbrl
@@ -315,7 +325,7 @@ output: z.object({
 
 **Handler flow:**
 1. Normalize accession number (ensure dash format for display, no-dash for URL path)
-2. Without `cik`, the candidate CIKs are the filers EDGAR full-text search records for the accession, then the accession number's prefix (the filer's CIK or a filing agent's); a search SEC cannot answer degrades to the prefix alone, while a cancel or a rate-limit refusal ends the call (#215). Each candidate runs steps 3–5 in turn; when none serves the filing, read `<accn>-index.html` under the prefix CIK and run up to three of the parties it names (`browse-edgar?CIK=` links) not yet tried — the filer of a pre-2001 agent-filed accession, which full-text search does not cover (#203)
+2. Without `cik`, the candidate CIKs are the filers EDGAR full-text search records for the accession, then the accession number's prefix (the filer's CIK or a filing agent's); a search SEC cannot answer degrades to the prefix alone, while a cancel or a rate-limit refusal ends the call (#215). Each candidate runs steps 3–5 in turn; when none serves the filing, read `<accn>-index.html` under the prefix CIK and run up to three of the parties it names (`browse-edgar?CIK=` links) not yet tried — the filer of a pre-2001 agent-filed accession, which full-text search does not cover (#203). When every `index.json` read answers 404 but a source shows the filing exists — the full-text hit in hand, the index page answering, or, with `cik`, one full-text lookup sent after the miss when the page did not answer, whose untried filers are searched like the page's parties — the call fails `filing_not_served`, with no in-call retry (#256)
 3. Fetch filing index: `www.sec.gov/Archives/edgar/data/{cik}/{accn_nodashes}/index.json`, with the CIK unpadded (a zero-padded archive path answers 301)
 4. Determine target document (primary or specified). With the index, read the `<accn>-index-headers.html` page and the filer's submissions feed together (both also feed the response metadata). The primary is the feed's `primaryDocument` (last path segment) when the accession is in its recent window, else the document the header page types with the submission's form, else the largest readable document, never an `R<n>.htm` viewer page. Size alone picks an 8-K's larger press-release exhibit, so it is only the fallback
 5. Fetch document HTML. A primary the feed records through a stylesheet path (`xslSCHEDULE_13D_X02/primary_doc.xml`) is read as SEC renders it at that path while the index lists the raw file at 600,000 bytes or less: the raw XML strips to one unlabeled line, and a holdings report's rendering runs about 20 times its raw size. A rendering that answers 404, or that SEC cannot serve, gives way to the raw file, and `documents` keeps the raw file as the primary (#216). A sequence-numbered name that answers 404 (`0001.htm`, common in 2000–2001 indexes) is read again as `<accession>-0001.htm` in the same directory, and a caller-named document resolves in either spelling (#213). `primary_document` and `filing_url` name the path read. When the primary the index names is served under neither spelling — the prefixed read answering 404, or SEC unable to serve it, as with a rendering — read the full submission `<accession>.txt` instead and say so in the response notice; a caller-named document served under neither fails with a hint naming the submission (unless it is the submission) and `cik`. Index entries with no filename are dropped, and a blank `document` reads as omitted
@@ -324,7 +334,8 @@ output: z.object({
 8. Cut `content_limit` characters from there at a word boundary; a cut page reports `next_offset`
 
 **Error guidance:**
-- 404 → `"Filing not found. Verify the accession number. Format: '0000320193-23-000106' (with dashes)."`
+- No EDGAR source lists the accession (no directory serves it, full-text search has no record, SEC serves no index page) → `filing_not_found`: `"Filing not found. Verify the accession number. Format: '0000320193-23-000106' (with dashes)."`
+- A filing EDGAR shows exists whose archive listing answers 404 under every CIK tried → `filing_not_served` (`ServiceUnavailable`, `retryable: true`), naming the CIKs tried and the evidence, with a hint to retry the same call in a few minutes; SEC caches that 404 for minutes, so the call does not retry it
 - Document not in filing → `"Document '{name}' not found in this filing. Available documents: {list}. Use one of these names."`
 - `section` matches nothing → `section_not_found` with the outline, pointing a phrase that is not a heading at `find`
 - No occurrence of `find` at or after `offset` → `phrase_not_found`, saying how many occur before `offset`
@@ -344,16 +355,17 @@ input: z.object({
   company: z.string()
     .describe('Ticker symbol (e.g., "AAPL") or CIK number. Ticker is preferred.'),
   concept: z.string()
-    .describe('Financial concept — friendly name (e.g., "revenue", "net_income", "assets", "eps_diluted") '
-      + 'or raw XBRL tag (e.g., "AccountsPayableCurrent"). '
-      + 'Friendly names auto-resolve to the correct XBRL tags and handle historical tag changes. '
-      + 'See secedgar://concepts for the full list of supported names and mappings.'),
+    .describe('Friendly name ("revenue", "eps_diluted") or raw XBRL tag ("AccountsPayableCurrent"). '
+      + 'Friendly names follow historical tag changes and match in any case or separator form, '
+      + 'in lowerCamelCase ("operatingIncome"), or by label ("capital_expenditures" for capex); UpperCamelCase is always a raw tag.'),
   taxonomy: z.enum(['us-gaap', 'ifrs-full', 'dei']).default('us-gaap')
     .describe('XBRL taxonomy. us-gaap for US companies, ifrs-full for foreign filers, dei for entity info (shares outstanding).'),
   period_type: z.enum(['annual', 'quarterly', 'all']).optional()
-    .describe('Filter to annual (FY) or quarterly (Q1-Q4) data. "all" returns both. When omitted, annual, except that an instant concept returns its full series.'),
+    .describe('Filter to annual (FY) or quarterly (Q1-Q4) data. "all" returns both. For an instant (balance-sheet) concept, "annual" returns the values dated on the filer\'s fiscal-year ends. '
+      + 'When omitted, defaults to "annual", except that an instant concept returns its full series.'),
   unit: z.string().optional()
-    .describe('SEC unit key to read the series in, for a concept reported in more than one (e.g. "ZAR" and a "USD" convenience translation).'),
+    .describe('SEC unit key, for a concept reported in several (e.g. "ZAR" beside a "USD" translation, or "USD/EUR"); "USD-per-shares" reads as "USD/shares". '
+      + 'Omitted: the unit of the newest value, then the one with more periods; caveats name the other units.'),
 })
 
 output: z.object({
@@ -422,7 +434,7 @@ output: z.object({
 | `cogs` | `CostOfGoodsAndServicesSold`, `CostOfRevenue`, `CostOfGoodsSold` | `CostOfSales` | us-gaap | USD |
 | `gross_profit` | `GrossProfit` | `GrossProfit` | us-gaap | USD |
 | `interest_expense` | `InterestExpense`, `InterestExpenseDebt`, `InterestExpenseNonoperating`, `InterestExpenseOperating` | `InterestExpense`, `FinanceCosts` | us-gaap | USD |
-| `net_income` | `NetIncomeLoss` | `ProfitLoss` | us-gaap | USD |
+| `net_income` | `NetIncomeLoss` | `ProfitLossAttributableToOwnersOfParent`, `ProfitLoss` | us-gaap | USD |
 | `operating_income` | `OperatingIncomeLoss` | `ProfitLossFromOperatingActivities` | us-gaap | USD |
 | `pretax_income` | `IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest`, `IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments` | `ProfitLossBeforeTax` | us-gaap | USD |
 | `rd_expense` | `ResearchAndDevelopmentExpense` | `ResearchAndDevelopmentExpense` | us-gaap | USD |
@@ -434,7 +446,7 @@ output: z.object({
 | `eps_diluted` | `EarningsPerShareDiluted` | `DilutedEarningsLossPerShare` | us-gaap | USD/shares |
 | `shares_diluted` | `WeightedAverageNumberOfDilutedSharesOutstanding` | `AdjustedWeightedAverageShares` | us-gaap | shares |
 
-Alternate-definition tags (`cash` incl. restricted cash, `equity` incl. noncontrolling interests, the continuing-operations cash-flow variants, `ppe_net` incl. finance-lease right-of-use assets) are `relatedTags` — surfaced as hints, never walked as fallbacks.
+Alternate-definition tags (`cash` incl. restricted cash, `equity` and `net_income` (`ProfitLoss`) incl. noncontrolling interests, the continuing-operations cash-flow variants, `ppe_net` incl. finance-lease right-of-use assets) are `relatedTags`, never walked as fallbacks. `secedgar_fetch_frames` and `secedgar_search_concepts` list them; `secedgar_get_financials`, `secedgar_get_snapshot`, and `secedgar_compare_companies` name one in a caveat, in place of the generic staleness caveat, when the filer reports it past where the concept's own tags stop or those tags hold nothing (Illinois Tool Works reports no `NetIncomeLoss`; Broadcom and Ford moved to `ProfitLoss`). The caveat gives the tag, its note, its newest period, and the call that reads it, with `period_type: "quarterly"` when that period is a quarter the annual default stops short of, and no value is substituted, since the definitions differ. They are us-gaap elements, so none is read or named under `ifrs-full` or `dei`. `get_financials` reads each one's companyconcept best-effort (one attempt, a 3 s deadline); `get_snapshot` and `compare_companies` read the companyfacts payload in hand.
 
 Revenue is the most complex: companies switched from `SalesRevenueNet` to `RevenueFromContractWithCustomerExcludingAssessedTax` around 2017-2018 (ASC 606 adoption). The handler tries all variants and merges for full history.
 
@@ -457,27 +469,24 @@ Revenue is the most complex: companies switched from `SalesRevenueNet` to `Reven
 ```ts
 input: z.object({
   concept: z.string()
-    .describe('Financial concept — same friendly names as secedgar_get_financials '
-      + '(e.g., "revenue", "assets", "eps_basic") or raw XBRL tag.'),
+    .describe('Financial concept — same friendly names and spellings as secedgar_get_financials '
+      + '(e.g., "revenue", "assets", "eps_basic", "capital_expenditures") or raw XBRL tag.'),
   taxonomy: z.enum(['us-gaap', 'dei']).default('us-gaap')
-    .describe('Frames namespace a raw XBRL tag is read from. A friendly name keeps its own '
-      + 'mapped taxonomy unless dei is passed.'),
+    .describe('Namespace a raw tag is read from: us-gaap for statement tags, dei for cover-page tags (EntityCommonStockSharesOutstanding); SEC has frames for no other. '
+      + 'A friendly name keeps its mapped taxonomy (shares_outstanding reads dei) unless dei is passed, as in secedgar_get_financials.'),
   period: z.string()
-    .describe('Calendar period. Formats:\n'
-      + '  "CY2023" — full year 2023 (duration, for income statement items)\n'
-      + '  "CY2024Q2" — Q2 2024 (duration, for quarterly income items)\n'
-      + '  "CY2023Q4I" — Q4 2023 instant (balance sheet items like assets, cash)\n'
-      + 'Use duration periods (no I suffix) for income/cash flow items. '
-      + 'Use instant periods (I suffix) for balance sheet items.'),
-  unit: z.enum(['USD', 'USD-per-shares', 'shares', 'pure']).default('USD')
-    .describe('Unit of measure. Use "USD-per-shares" for EPS, "shares" for share counts, "pure" for ratios.'),
+    .describe('Calendar period. Use duration periods (no I suffix) for income/cash-flow items: "CY2023" (full year), "CY2024Q2" (single quarter). '
+      + 'Use instant periods (I suffix) for balance-sheet items: "CY2023Q4I" (snapshot at Q4 close).'),
+  unit: z.enum(['USD', 'USD-per-shares', 'USD/shares', 'shares', 'pure']).default('USD')
+    .describe('Unit of measure. Use "USD-per-shares" (or equivalently "USD/shares") for EPS, "shares" for share counts, "pure" for ratios. '
+      + 'Ignored when concept resolves to a friendly name with a known unit.'),
   limit: z.number().int().min(1).max(1000).default(25) // served at min(limit, 100)
     .describe('Number of companies to return. Results are sorted by value.'),
   offset: z.number().int().min(0).default(0)
-    .describe('Rank to start the page at, 0-based. Pass next_offset from the previous response.'),
+    .describe('Rank to start the page at, 0-based, over the sorted frame. Pass the next_offset from the previous response to read the next page — the ranked list is fetched whole and sliced, so paging is stable and gap-free. '
+      + 'An offset at or past total_companies returns an empty page.'),
   sort: z.enum(['desc', 'asc']).default('desc')
-    .describe('Sort direction. "desc" for highest values first (typical for revenue, assets). '
-      + '"asc" for lowest values (useful for finding companies with losses or small positions).'),
+    .describe('Sort direction. "desc" for highest values first (typical for revenue, assets). "asc" for lowest values.'),
 })
 
 output: z.object({
@@ -622,9 +631,14 @@ function filingToText(html: string, limit?: number): {
 };
 ```
 
-**Why `html-to-text`:** Purpose-built for HTML→text with native table support — tables render as aligned columns. `htmlparser2` is tolerant of malformed markup (common in pre-2010 SEC filings). Lightweight, well-maintained, no browser/DOM dependency.
+**Why `html-to-text`:** Purpose-built for HTML→text, with a formatter hook for tables (below). `htmlparser2` is tolerant of malformed markup (common in pre-2010 SEC filings). Lightweight, well-maintained, no browser/DOM dependency.
 
 **Known limitations:** Pre-2005 filings use deeply nested layout tables (not data tables), producing noisier output. Some filings embed data in images or PDFs within HTML — invisible to any HTML parser. Both acceptable for v1. The library's DOM walk is recursive, so conversion caps it at 512 levels (`limits.maxDepth`) and prints `[…]` where markup nests deeper — the stack otherwise overflows near 1,360 levels on Node. Legacy SGML `<PAGE>` markers, which the parser never closes, are replaced with line breaks first so a long text document does not reach the cap. A plain-text SGML `<TEXT>` body (no `<html`, `<body`, `<p`, `<div`, `<br`, `<font`, `<tr`, `<td`, or `<xml` in it) has its tags dropped and goes through as a `<pre>` block, so pre-2001 submissions and 2000s ASCII primary documents keep their lines and their headings; input with no plain body converts exactly as before. The library converts only `<body>` elements when the input has one, so in a submission holding an HTML document each plain body goes in a `<body>` of its own and every document converts in order; uuencoded payloads, machine-readable files (`.xml`, `.xsd`, `.css`, `.js`, `.json`), and the XBRL renderer's generated files (`<TYPE>XML`: the `R*.htm` viewer pages and their script and stylesheet) stay out. Input over the library's 16,777,216-character `maxInputLength` is truncated without an ellipsis; no measured filing reaches it.
+
+**Key design decisions:**
+- A table prints one row per line, its cells tab-separated, through a custom `table` formatter (`formatTableRows`)
+  - *Decision:* tab-separated rows rather than html-to-text's `dataTable`. `dataTable` pads columns and wraps cells, which measured +24.8% text size, left 814 multi-word cell texts no longer contiguous (a cell's second line sits beside its neighbours' first, so `find` misses them), and made the marked conversion differ from the unmarked one on 12 of 14 filings (its column widths count the link sentinels). The tab layout keeps the non-whitespace character sequence of the previous conversion on all 14 and the marked conversion identical to the unmarked (#257).
+  - *Decision:* a row whose text sits in one cell is layout and prints as the block layout did, with its line breaks and no tabs. Spacer cells, captions, and wrappers around nested tables are such rows, as is prose a filer places in a table cell; printing it as a data row would fold its line breaks and run together the paragraphs of a 13D/A Item 4 as SEC renders it (#216).
 
 ---
 
@@ -736,6 +750,19 @@ The two amendment types are honored by meaning: a RESTATEMENT replaces everythin
 Discovery continues through the relevant submissions archive coverage, bounded at ten pages; incomplete discovery is explicit. Header lookup failures preserve amendment identity and the successful original, while cancellation propagates. All chained reads, table reads included, share one `CallScope` and failure budget; a rate-limit block or exhausted budget stops further optional reads.
 
 `secedgar_find_holders` keeps its five-page document sample. Its continuation notice reuses `secedgar_search_filings` with the exact query, filing dates, relevance sort and fetched-document offset, avoiding a second paging API. The call is written as JSON in a code span, so `content[]` rendered as Markdown keeps the quoted phrase's escaping and parses back to the JSON `structuredContent` carries (#220). Results are filtered by reporting period and deduplicated across both tools by filer CIK and latest filing date. Reachable documents are `min(total_filings, 10000)`; a lower-bound total does not claim paging can reach beyond EDGAR's window.
+
+### Why select a reporting owner's rows by file number?
+
+Under `secedgar_get_insider_transactions` `role: "reporting_owner"`, `company` is the insider who filed, and the call reads that filer's own Form 4s across every issuer.
+
+- *Decision:* a submissions row is read only when the feed gives it a non-empty `fileNumber`. EDGAR lists a Form 4 with the issuer's file number in each reporting owner's feed and with none in the issuer's own feed, so the field tells the two apart without fetching a filing; the rows without one name this filer as the issuer and are counted, not read. The owner is matched by CIK within the filing, and the #157 exclusion of filings naming another issuer does not apply, since under this role those are the filings read (#260).
+
+### Why does the insider scan read whole filing dates?
+
+A Form 4 scan resumes with `filed_before`, which is inclusive. 71–90% of Form 4s share a filing date with another, so a continuation that stopped mid-date would repeat or skip filings on it.
+
+- *Decision:* a scan ends on a whole filing date, and the continuation is `filed_before=<the day before>`. A date holding more Form 4s than one call reads is the exception: its first filings are read and the notice names that date with a larger `limit`.
+- *Decision:* when `limit` cuts `transactions[]` and no staged dataset holds the rest, the cut resumes at the cut row's own filing date, and that call's rows for the date replace the earlier ones. Deduplicating on `accession_number` would lose rows, because a filing's rows can straddle the cut (#261). A date holding more transactions than one call returns is read once at `limit=100`, then stepped past with `filed_before=<the day before>`, so the walk shows as many of its rows as one call can before leaving it.
 
 ### Why answer an over-cap comparison up to its caps?
 

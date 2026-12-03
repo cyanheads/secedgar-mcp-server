@@ -207,7 +207,7 @@ export const findHoldersTool = tool('secedgar_find_holders', {
       .trim()
       .min(1, 'Issuer cannot be blank')
       .describe(
-        'The portfolio company whose holders you want — a ticker ("AAPL"), a 10-digit CIK ("0000320193"), or a company name. Without cusip, this resolves to the company\'s EDGAR-conformed name, and that name, minus a trailing qualifier such as \\DE\\ or /OH/, is phrase-matched against 13F information tables, so it must identify one company. With cusip supplied, it is used only to label the result.',
+        'The portfolio company: a ticker ("AAPL"), 10-digit CIK, or name. Without cusip, its EDGAR name, minus a qualifier such as \\DE\\ or /OH/, is phrase-matched against 13F information tables, so it must identify one company; with cusip, it only labels the result.',
       ),
     cusip: z
       .union([
@@ -219,7 +219,7 @@ export const findHoldersTool = tool('secedgar_find_holders', {
       ])
       .optional()
       .describe(
-        'The issuer\'s 9-character CUSIP (e.g. "037833100" for Apple common stock; foreign issuers use a CINS starting with a letter, e.g. "H1467J104"). The precise match key — information tables identify every position by CUSIP, so this avoids the name-phrase misses. Each share class has its own CUSIP, so a multi-class issuer needs one call per class. Read a CUSIP off the holdings returned by secedgar_get_institutional_holdings.',
+        'The issuer\'s 9-character CUSIP ("037833100", Apple common) or CINS ("H1467J104"): the precise match key, free of name-phrase misses. Each share class has its own, so call once per class. Read one off the holdings secedgar_get_institutional_holdings returns.',
       ),
     quarter: z
       .union([
@@ -231,7 +231,7 @@ export const findHoldersTool = tool('secedgar_find_holders', {
       ])
       .optional()
       .describe(
-        'Reporting quarter to search, "YYYY-QN" (e.g. "2026-Q1"). Omit for the newest quarter whose 45-day filing deadline has passed — the applied quarter and its filing window are echoed in the response. A quarter still inside its deadline returns only the managers that filed early, so its set is incomplete until the deadline passes.',
+        'Quarter, "YYYY-QN" (e.g. "2026-Q1"). Omit for the newest quarter past its 45-day filing deadline; the response echoes the quarter and filing window. A quarter still inside its deadline holds only the managers that filed early.',
       ),
     limit: holdersLimit.schema(true),
   }),

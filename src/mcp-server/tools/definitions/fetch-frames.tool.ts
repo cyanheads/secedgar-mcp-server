@@ -31,6 +31,7 @@ import {
   resolveConcept,
   resolveConceptTarget,
 } from '@/services/edgar/concept-map.js';
+import { relatedTagsFor } from '@/services/edgar/concept-series.js';
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 import { fiscalQ4Caveats } from '@/services/edgar/fiscal-periods.js';
 
@@ -97,7 +98,7 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
       .enum(['us-gaap', 'dei'])
       .default('us-gaap')
       .describe(
-        'Frames namespace a raw XBRL tag is read from: us-gaap for financial-statement tags, dei for cover-page entity tags such as EntityCommonStockSharesOutstanding. SEC publishes frames for no other taxonomy. A friendly name keeps its own mapped taxonomy (shares_outstanding reads dei) unless dei is passed, which reads its tags from dei instead — the same rule as secedgar_get_financials.',
+        'Namespace a raw tag is read from: us-gaap for statement tags, dei for cover-page tags (EntityCommonStockSharesOutstanding); SEC has frames for no other. A friendly name keeps its mapped taxonomy (shares_outstanding reads dei) unless dei is passed, as in secedgar_get_financials.',
       ),
     period: z
       .string()
@@ -385,7 +386,8 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
       max: sortedEnds[sortedEnds.length - 1] ?? '',
     };
 
-    const relatedTags = mapping?.relatedTags ?? [];
+    // us-gaap elements: none is named for a read under ifrs-full or dei (#258).
+    const relatedTags = [...relatedTagsFor(concept, input.taxonomy)];
     const caveats = fiscalQ4Caveats(input.period);
 
     /**

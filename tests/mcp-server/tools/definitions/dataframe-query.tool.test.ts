@@ -882,6 +882,26 @@ describe('dataframeQueryTool', () => {
 
     expect(blockText(blocks)).toContain('No rows');
   });
+
+  it('renders a value a row holds under a key columns does not name, so content[] carries every value structuredContent does', async () => {
+    // `rows` does not tie a row's keys to `columns`; the key first appears on the second row.
+    const rows = [{ a: 1 }, { a: 2, b: 'later|row' }, { a: 3 }];
+    vi.mocked(getCanvasBridge).mockReturnValue(mockBridge as any);
+    mockBridge.query.mockResolvedValue({
+      result: { columns: ['a'], rowCount: 3, rows },
+      meta: undefined,
+    });
+
+    const result = await runToolContract(dataframeQueryTool, {
+      sql: 'SELECT * FROM df_ABCDE_FGHIJ',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({ columns: ['a'], row_count: 3, rows });
+    expect(blockText(result.content)).toContain(
+      '| a | b |\n| --- | --- |\n| 1 |  |\n| 2 | later\\|row |\n| 3 |  |',
+    );
+  });
 });
 
 // preview and row_limit above 10000 are served at 10000 while EDGAR_CLAMP_OVERSIZED_LIMITS
@@ -1298,5 +1318,51 @@ describe('on the real DuckDB canvas (#252)', () => {
       notice:
         'Showing 5 rows. The query matched more than row_limit (10000), so row_count is that cap and the full size is not in this response. Use register_as to materialize the whole result — its row_count is then exact — or raise preview.',
     });
+  });
+
+  it('renders the table in projection order, an integer-like column name included, each cell under its own column', async () => {
+    // A JS object lists integer-like keys first, so a row's own key order is not the projection order.
+    const result = await runToolContract(dataframeQueryTool, {
+      sql: `SELECT 'Apple' AS name, 11 AS "2024", 22 AS "2023" FROM range(1)`,
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      columns: ['name', '2024', '2023'],
+      rows: [{ name: 'Apple', '2024': 11, '2023': 22 }],
+    });
+    expect(blockText(result.content)).toContain(
+      '| name | 2024 | 2023 |\n| --- | --- | --- |\n| Apple | 11 | 22 |',
+    );
+  });
+
+  it('renders each value of a duplicated column name under the key its row holds it by', async () => {
+    // `columns` repeats the name; the row keys the second value `a:1`.
+    const result = await runToolContract(dataframeQueryTool, {
+      sql: 'SELECT 1 AS a, 2 AS b, 3 AS a FROM range(1)',
+    });
+
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as Record<string, unknown>;
+    expect(structured.columns).toEqual(['a', 'b', 'a']);
+    expect(structured.rows).toEqual([{ a: 1, b: 2, 'a:1': 3 }]);
+    expect(blockText(result.content)).toContain(
+      '| a | b | a:1 |\n| --- | --- | --- |\n| 1 | 2 | 3 |',
+    );
+  });
+
+  it('keeps projection order when a name repeats before another column', async () => {
+    // The k-th repeat of `a` sits where it was projected, not after the columns named once.
+    const result = await runToolContract(dataframeQueryTool, {
+      sql: 'SELECT 1 AS a, 2 AS a, 3 AS b, 4 AS a FROM range(1)',
+    });
+
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as Record<string, unknown>;
+    expect(structured.columns).toEqual(['a', 'a', 'b', 'a']);
+    expect(structured.rows).toEqual([{ a: 1, 'a:1': 2, b: 3, 'a:2': 4 }]);
+    expect(blockText(result.content)).toContain(
+      '| a | a:1 | b | a:2 |\n| --- | --- | --- | --- |\n| 1 | 2 | 3 | 4 |',
+    );
   });
 });

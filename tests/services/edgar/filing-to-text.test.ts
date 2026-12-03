@@ -2899,6 +2899,49 @@ describe('findSectionLine — the whole-document scan stays linear (#166)', () =
       (n: number) => `Competition\n${fill('§1 x', n)}\ny`,
     ],
     ['an equal line over breaks throughout', (n: number) => `Competition\n${fill('  \r\n', n)}`],
+    // The column-header test reads each equal-labelled row's fields (#257).
+    [
+      'an equal-labelled row of header cells on one long line ending in a break',
+      (n: number) => `Competition\t${fill('Ab\t', n)}\ny`,
+    ],
+    [
+      'equal-labelled header rows ending in breaks throughout',
+      (n: number) => fill('Competition\tVoting options\tVote requirement  \r\n', n),
+    ],
+    [
+      'an equal-labelled header row over breaks throughout',
+      (n: number) => `Competition\tAb\tCd\n${fill('  \r\n', n)}`,
+    ],
+    [
+      'an equal-labelled row whose last cell is a long run of quotes',
+      (n: number) => `Competition\tAb\t${'”'.repeat(n)}.\n`,
+    ],
+    [
+      'an equal-labelled row whose last cell is a long whitespace run',
+      (n: number) => `Competition\tAb\t${' '.repeat(n)}x\n`,
+    ],
+    // The figure-cell test reads each row ending in a short figure (#257).
+    [
+      'an equal-labelled row of figure cells on one long line ending in a break',
+      (n: number) => `Competition\t${fill('Ab\t', n)}$\t63\ny`,
+    ],
+    [
+      'equal-labelled rows ending in short figures and breaks throughout',
+      (n: number) => fill('Competition\t\t$\t295\t\t$\t63  \r\n', n),
+    ],
+    // The later-cell test reads each row's fields until one opens on the value and a figure (#257).
+    [
+      'a row of cells opening on the value with no figure, on one long line ending in a break',
+      (n: number) => `Revenue\t${fill('Competition x\t', n)}\ny`,
+    ],
+    [
+      'rows of cells opening on the value with no figure, breaks throughout',
+      (n: number) => fill('Revenue\tCompetition x\tCompetition y  \r\n', n),
+    ],
+    [
+      'a cell opening on the value, then a long whitespace run',
+      (n: number) => `Revenue\tCompetition${' '.repeat(n)}x\n`,
+    ],
   ])(
     '%s',
     (_label, build) => {
@@ -3557,12 +3600,12 @@ describe('filingToExtract — nesting depth and SGML page markers (#118)', () =>
     const text = filingToExtract(html);
 
     expect(text).toBe(
-      'PART I\n\nItem 1. Business\n\nWe make widgets.\n\nRevenue100\n\nItem 1A. Risk Factors\n\nRisks abound.',
+      'PART I\n\nItem 1. Business\n\nWe make widgets.\n\nRevenue\t100\n\nItem 1A. Risk Factors\n\nRisks abound.',
     );
     expect(detectHeadings(text)).toEqual([
       { heading: 'PART I', offset: 0 },
       { heading: 'Item 1. Business', offset: 8 },
-      { heading: 'Item 1A. Risk Factors', offset: 56 },
+      { heading: 'Item 1A. Risk Factors', offset: 57 },
     ]);
   });
 
@@ -3708,7 +3751,7 @@ describe('filingToExtract — input with no plain <TEXT> body converts as before
     const text = filingToExtract(sgml);
 
     expect(text).toBe(
-      'PART I\n\nItem 1. Business\n\nWe design personal computers.\n\nNet sales9,833',
+      'PART I\n\nItem 1. Business\n\nWe design personal computers.\n\nNet sales\t9,833',
     );
     expect(detectHeadings(text)).toEqual([
       { heading: 'PART I', offset: 0 },
@@ -3802,7 +3845,7 @@ describe('filingToExtract — every document of a submission holding an HTML doc
       '<P>EXHIBIT 10.2</P>\n<TABLE><TR><TD>Monthly rent</TD><TD>$1,000</TD></TR></TABLE>\n',
     );
     expect(filingToExtract(submission(HTML_10Q, fragments, HTML_EX99))).toBe(
-      `${HTML_10Q_TEXT}\n\nEXHIBIT 10.2\n\nMonthly rent$1,000\n\nEXHIBIT 99\n\nPress release.`,
+      `${HTML_10Q_TEXT}\n\nEXHIBIT 10.2\n\nMonthly rent\t$1,000\n\nEXHIBIT 99\n\nPress release.`,
     );
   });
 
@@ -3976,6 +4019,558 @@ describe('filingToExtract — filer text in an SEC rendering keeps its breaks (#
   });
 });
 
+/**
+ * A table prints one row per line, each cell a tab-separated field (#257). The
+ * html-to-text `table` format printed the whole table as one block, so span cells
+ * ran together ("Total current assets125,605") and `<p>` cells lost their rows.
+ */
+describe('filingToExtract — a table prints one row per line, cells tab-separated (#257)', () => {
+  const table = (rows: string) =>
+    `<html><body><p>Before</p><table>${rows}</table><p>After</p></body></html>`;
+
+  it('prints an inline-XBRL statement row, its span cells apart, in document order', () => {
+    const html = table(
+      '<tr><td><span>Total current assets</span></td><td></td><td><span>$</span></td><td><span>125,605</span></td><td>&#160;</td><td><span>$</span></td><td><span>80,126</span></td></tr>' +
+        '<tr><td><span>Property and equipment, net</span></td><td></td><td></td><td><span>10,383</span></td><td></td><td></td><td><span>6,283</span></td></tr>',
+    );
+    expect(filingToExtract(html)).toBe(
+      'Before\n\nTotal current assets\t\t$\t125,605\t\t$\t80,126\nProperty and equipment, net\t\t\t10,383\t\t\t6,283\n\nAfter',
+    );
+  });
+
+  it('prints a <p>-celled table-of-contents row on one line, keeping its leading empty fields', () => {
+    const html = table(
+      '<tr><td><p>&#160;</p></td><td></td><td><p>ITEM 3.</p></td><td></td><td></td><td><p>KEY INFORMATION</p></td><td><p>6</p></td></tr>',
+    );
+    expect(filingToExtract(html)).toBe('Before\n\n\t\tITEM 3.\t\t\tKEY INFORMATION\t6\n\nAfter');
+  });
+
+  it('keeps the line breaks of a row whose text sits in one cell, printed as a block with no fields, beside a two-cell row that folds', () => {
+    // SEC's 13D rendering sets the filer's Item text in a largetext div in the second cell, after a spacer (#216).
+    const html = table(
+      '<tr><td width="8%">Item 4.</td><td><p>Purpose of</p><p>Transaction</p></td></tr>' +
+        '<tr><td>&#160;</td><td><div class="largetext">as follows:\n\nOn October 28, 2026,  the Company agreed.</div></td><td></td></tr>' +
+        '<tr><td></td><td><p>Second paragraph.</p><p>Third paragraph.</p></td></tr>',
+    );
+    expect(filingToExtract(html)).toBe(
+      'Before\n\nItem 4.\tPurpose of Transaction\nas follows:\n\nOn October 28, 2026,  the Company agreed.\nSecond paragraph.\n\nThird paragraph.\n\nAfter',
+    );
+  });
+
+  it('keeps the NBSP indentation of a one-text-cell row, so an indented caption stays out of the outline, while a data row trims it', () => {
+    // Goldman Sachs' committee table: the committee name in a colspan cell over its members.
+    const html = table(
+      '<tr><td colspan="2">&#160;&#160;COMPENSATION</td><td>&#160;</td></tr>' +
+        '<tr><td>&#160;All Independent</td><td>&#160;</td><td>Key Responsibilities&#160;</td></tr>',
+    );
+    const text = filingToExtract(html);
+    expect(text).toBe('Before\n\n  COMPENSATION\nAll Independent\t\tKey Responsibilities\n\nAfter');
+    expect(detectHeadings(text)).toEqual([]);
+  });
+
+  it('keeps the rows of a table nested in a one-cell row', () => {
+    const html = table(
+      '<tr><td>&#160;</td><td><table><tr><td>Revenue</td><td>100</td></tr><tr><td>Cost</td><td>40</td></tr></table></td></tr>',
+    );
+    expect(filingToExtract(html)).toBe('Before\n\nRevenue\t100\nCost\t40\n\nAfter');
+  });
+
+  it("folds a cell's own line breaks, and a nested table's tabs, to one space", () => {
+    const html = table(
+      '<tr><td><p>Cover Page Interactive</p><p>Data File</p></td><td>104<br>(a)</td></tr>' +
+        '<tr><td><table><tr><td>inner</td><td>cells</td></tr><tr><td>second</td></tr></table></td><td>x</td></tr>',
+    );
+    expect(filingToExtract(html)).toBe(
+      'Before\n\nCover Page Interactive Data File\t104 (a)\ninner cells second\tx\n\nAfter',
+    );
+  });
+
+  it('drops a row with no text and trims trailing empty fields', () => {
+    const html = table(
+      '<tr><td>&#160;</td><td> </td><td>&#160;&#160;</td></tr>' +
+        '<tr><td>Revenue</td><td>100</td><td></td><td>&#160;</td></tr>' +
+        '<tr></tr><tr><td></td></tr>' +
+        '<tr><td>Cost</td><td>40</td></tr>',
+    );
+    expect(filingToExtract(html)).toBe('Before\n\nRevenue\t100\nCost\t40\n\nAfter');
+  });
+
+  it("follows a cell's colspan with empty fields, so each period's figures fall inside its header's span", () => {
+    const text = filingToExtract(
+      table(
+        '<tr><td></td><td colspan="3">Year Ended</td></tr>' +
+          '<tr><td></td><td colspan="2">Jan 25, 2026</td><td colspan="2">Jan 26, 2025</td></tr>' +
+          '<tr><td>Revenue</td><td>$</td><td>130,497</td><td>$</td><td>60,922</td></tr>',
+      ),
+    );
+    // `Year Ended` is the row's one text field, so it prints as a layout row, with no fields.
+    expect(text).toBe(
+      'Before\n\nYear Ended\n\tJan 25, 2026\t\tJan 26, 2025\nRevenue\t$\t130,497\t$\t60,922\n\nAfter',
+    );
+    const [periods = '', figures = ''] = text.split('\n').slice(3, 5);
+    const fieldOf = (line: string, value: string) => line.split('\t').indexOf(value);
+    // Jan 25, 2026 spans fields 1–2 and Jan 26, 2025 fields 3–4.
+    expect(fieldOf(periods, 'Jan 25, 2026')).toBe(1);
+    expect(fieldOf(figures, '130,497')).toBe(2);
+    expect(fieldOf(periods, 'Jan 26, 2025')).toBe(3);
+    expect(fieldOf(figures, '60,922')).toBe(4);
+  });
+
+  it.each([
+    ['3px', 'a\t\t\tb'],
+    ['0', 'a\tb'],
+    ['wide', 'a\tb'],
+    ['100000', `a${'\t'.repeat(100)}b`],
+  ])('reads colspan="%s" as HTML does, at most 100 fields', (colspan, row) => {
+    expect(filingToExtract(table(`<tr><td colspan="${colspan}">a</td><td>b</td></tr>`))).toBe(
+      `Before\n\n${row}\n\nAfter`,
+    );
+  });
+
+  it('keeps every text outside a cell in its place: a caption, wrapped rows, stray text, cells outside a row', () => {
+    const html = table(
+      '<caption>Table 1</caption><thead><tr><th>Name</th><th>Age</th></tr></thead>' +
+        '<font size="2"><tr><td>Ann</td><td>41</td></tr></font>' +
+        '<tr><td>Bob</td><font><td>52</td></font> note</tr>' +
+        'stray<td>Cy</td><td>60</td>',
+    );
+    expect(filingToExtract(html)).toBe(
+      'Before\n\nTable 1\nName\tAge\nAnn\t41\nBob\t52\tnote\nstray\tCy\t60\n\nAfter',
+    );
+  });
+
+  it('prints a table with no text as nothing', () => {
+    expect(filingToExtract(table('<tr><td>&#160;</td></tr><tr><td> </td></tr>'))).toBe(
+      'Before\n\nAfter',
+    );
+  });
+
+  it('keeps a <th> cell as written, never uppercased', () => {
+    expect(filingToExtract(table('<tr><th>Fiscal Year</th><th>Total</th></tr>'))).toBe(
+      'Before\n\nFiscal Year\tTotal\n\nAfter',
+    );
+  });
+
+  // Timeout 0: a sync body can't be interrupted; a wall-clock limit only fails it under load.
+  it('converts a long table in time linear in its rows (5k → 80k characters of rows)', () => {
+    const row = '<tr><td><span>Net revenue</span></td><td>$</td><td>1,234</td><td>&#160;</td></tr>';
+    expectLinear(filingToExtract, (n) => table(fill(row, n)), 80_000, 2_000);
+  }, 0);
+
+  it('keeps the fold and the trims linear on long cells: a preformatted space run, an NBSP run', () => {
+    expectLinear(
+      filingToExtract,
+      (n) =>
+        table(
+          `<tr><td><pre>a${' '.repeat(n)}b</pre></td><td>${'&#160;'.repeat(n / 12)}x${'&#160;'.repeat(n / 12)}</td></tr>`,
+        ),
+      320_000,
+      500,
+    );
+  }, 0);
+});
+
+describe('heading detection and section lines read a tab as the cell separator (#257)', () => {
+  it('reads no line holding a tab as an all-caps heading', () => {
+    const text = 'BOARD COMMITTEES\n\nAC\t\t\tCC\t\t\tNCGC\nFWGR 1\t—\t—\nANNUAL MEETING';
+    expect(detectHeadings(text)).toEqual([
+      { heading: 'BOARD COMMITTEES', offset: 0 },
+      { heading: 'ANNUAL MEETING', offset: text.indexOf('ANNUAL MEETING') },
+    ]);
+  });
+
+  it('reads an all-caps table-of-contents row, one title field and one page cell, as a heading of its title', () => {
+    const text =
+      'Table of Contents\nPROSPECTUS SUMMARY\t4\nRISK FACTORS\t\t\t27\nNOTE 10\tREVENUE\t5\n\nWe are offering shares.\n';
+    const headings = detectHeadings(text);
+    expect(headings).toEqual([
+      { heading: 'PROSPECTUS SUMMARY', offset: text.indexOf('PROSPECTUS') },
+      { heading: 'RISK FACTORS', offset: text.indexOf('RISK') },
+    ]);
+    expect(headings.map((heading) => isTocHeading(text, heading))).toEqual([true, true]);
+  });
+
+  it.each([
+    [
+      'a cross-reference index row',
+      'Item 1A.\t\t\tRisk Factors\t\t\tPages 37-51',
+      'Item 1A. Risk Factors',
+    ],
+    [
+      'an all-caps row with its page cell',
+      'ITEM 3.\t\t\tKEY INFORMATION\t6',
+      'ITEM 3. KEY INFORMATION',
+    ],
+    [
+      'a titled marker field',
+      'Item 7. Management’s Discussion\t40',
+      'Item 7. Management’s Discussion',
+    ],
+    ['a Part row', 'PART II\tOTHER INFORMATION\t42', 'PART II OTHER INFORMATION'],
+    ['a marker over a page cell alone', 'Item 4.\t\t\t31', 'Item 4.'],
+  ])(
+    'reads an Item or Part heading on %s as its marker and title fields',
+    (_label, row, heading) => {
+      const text = `Introduction text.\n\n${row}\nBody follows.`;
+      expect(detectHeadings(text)).toEqual([{ heading, offset: text.indexOf(row) }]);
+    },
+  );
+
+  it('bounds a table-row Item title by its own field, not the fields after it', () => {
+    const row = `Item 1A.\tRisk Factors\t${'A long description of the section that runs on. '.repeat(4)}`;
+    const text = `Intro.\n\n${row}\nBody.`;
+    expect(detectHeadings(text)).toEqual([{ heading: 'Item 1A. Risk Factors', offset: 8 }]);
+  });
+
+  it('takes the first field with text of a table row as a bare marker’s title', () => {
+    const text = 'Intro.\n\nItem 1.\n\nBusiness\tOverview of the company\nBody.';
+    expect(detectHeadings(text)).toEqual([{ heading: 'Item 1. Business', offset: 8 }]);
+  });
+
+  it('dedups a table-of-contents row against the body heading it copies, keeping the body', () => {
+    const text =
+      'Item 1A.\tRisk Factors\t12\nItem 7.\tManagement’s Discussion\t40\n\nItem 1A. Risk Factors\nWe face risks.\n\nItem 7. Management’s Discussion\nResults.';
+    expect(detectHeadings(text)).toEqual([
+      { heading: 'Item 1A. Risk Factors', offset: text.indexOf('Item 1A. Risk Factors') },
+      {
+        heading: 'Item 7. Management’s Discussion',
+        offset: text.indexOf('Item 7. Management’s Discussion'),
+      },
+    ]);
+  });
+
+  it('reads a table-row Item heading as titled on its own line, a table-of-contents row', () => {
+    const text =
+      'Contents\nItem 1A.\t\tRisk Factors\t12\nItem 1B.\t\tUnresolved Staff Comments\t30\n\nThe company makes chips.\n';
+    const headings = detectHeadings(text);
+    expect(headings).toEqual([
+      { heading: 'Item 1A. Risk Factors', offset: 9 },
+      { heading: 'Item 1B. Unresolved Staff Comments', offset: text.indexOf('Item 1B.') },
+    ]);
+    // The last row's own line holds its page cell; the prose under it is no title line.
+    expect(headings.map((heading) => isTocHeading(text, heading))).toEqual([true, true]);
+  });
+
+  it('reads a table row ending on a comma as no sentence, so the line under it is no wrapped prose', () => {
+    const text =
+      'Results\n\n\tJune 30,\tDecember 31,\nItem 8 Financial Statements\nThe statements follow.';
+    expect(detectHeadings(text)).toEqual([
+      { heading: 'Item 8 Financial Statements', offset: text.indexOf('Item 8') },
+    ]);
+    const prose =
+      'Results\n\nas described in Part II,\nItem 8 Financial Statements\nThe statements follow.';
+    expect(detectHeadings(prose)).toEqual([]);
+  });
+
+  // A row label ranks ahead of a line that only starts with the value (#184).
+  it('ranks a table-row label equal to the value as a row label, its own fields the figures', () => {
+    const text =
+      'Overview\n\nRevenue by segment is shown below.\n\nRevenue\t\t$\t9,350\t\t$\t8,000\nCost of revenue\t\t\t4,000\t\t\t3,500\n';
+    expect(matchSectionLine(text, 'revenue')).toEqual({
+      equal: false,
+      offset: text.indexOf('Revenue\t'),
+    });
+  });
+
+  it('reads a row as figures whatever ends its label, so a label over it ranks as a row label', () => {
+    // Microsoft's 10-K: the note heading contains the value; the table's label line equals it.
+    const below =
+      'NOTE 2 — EARNINGS PER SHARE\n\nBasic EPS is computed on weighted shares.\n\nEarnings Per Share\nBasic (A/B)\t$\t18.00\t$\t13.70\nDiluted (A/C)\t$\t17.94\t$\t13.64\n';
+    expect(matchSectionLine(below, 'earnings per share')).toEqual({
+      equal: false,
+      offset: below.indexOf('Earnings Per Share'),
+    });
+  });
+
+  it('reads a column-header row of years as no figures, so the heading over it stays an equal line', () => {
+    // AMC Robotics' S-1 MD&A: "Revenue" over its table's column headers, the notes' "Revenue" later.
+    const text =
+      'Results\n\nRevenue\nThree months ended June 30,\t\t2026\t\t\t\t2025\t\t\t\t$ Change\t\t\t\t% Change\nProduct revenue\t\t$\t157,947\t\t\t$\t749,313\n\nNotes\n\nRevenue\nThe Company generated revenues.\n';
+    expect(matchSectionLine(text, 'revenue')).toEqual({
+      equal: true,
+      offset: text.indexOf('Revenue'),
+    });
+  });
+
+  it('reads a row of nil cells behind a label, on its own row or the next, as figures', () => {
+    const own =
+      'Notes\n\nGoodwill is tested annually.\n\nGoodwill\t—\t—\nIntangibles\t1,200\t900\n';
+    expect(matchSectionLine(own, 'goodwill')).toEqual({
+      equal: false,
+      offset: own.indexOf('Goodwill\t'),
+    });
+    const below = 'Notes\n\nGoodwill\n—\t—\n';
+    expect(matchSectionLine(below, 'goodwill')).toEqual({
+      equal: false,
+      offset: below.indexOf('Goodwill'),
+    });
+  });
+
+  it('reads a table-row label whose later fields are text as an equal line', () => {
+    const text = 'Glossary\n\nCompetition\tWe face intense competition in every market we serve.\n';
+    expect(matchSectionLine(text, 'competition')).toEqual({
+      equal: true,
+      offset: text.indexOf('Competition'),
+    });
+  });
+
+  /**
+   * The shape of JPMorgan Chase's DEF 14A 0000019617-26-000096: proposal lines in
+   * the proxy summary and the body, then the voting table, whose header row's
+   * first cell equals `proposal`.
+   */
+  const PROPOSAL_LINES = [
+    '2026 Proxy summary',
+    '',
+    'PROPOSAL 1:',
+    '\t\t\tElection of directors\t\t\tpage 7',
+    'The Board of Directors has nominated 11 individuals.',
+    '',
+    'Corporate governance',
+    '',
+    'PROPOSAL 1:',
+    'Election of directors',
+    'Our Board of Directors has nominated 11 directors.',
+    '',
+    'Requirements for each proposal: What is the voting requirement for each proposal?',
+    '',
+  ].join('\n');
+
+  it.each([
+    [
+      'its footnoted column headers',
+      'Proposal\t\t\tVoting options\t\t\tVote requirement\t\t\tEffect of abstentions1\t\t\tEffect of broker non-votes2',
+    ],
+    [
+      'a column header ending on a question mark',
+      'Proposal\tVoting Options\tEffect of Abstentions\tBroker Discretionary Voting Allowed?',
+    ],
+  ])(
+    'ranks a column-header row of %s after the first line starting with the value',
+    (_label, header) => {
+      const text = `${PROPOSAL_LINES}\n${header}\nCorporate governance:\n– Election of directors3\t\t\tFOR, AGAINST or ABSTAIN\t\t\tMajority of the votes cast\t\t\tNo effect\n`;
+      expect(matchSectionLine(text, 'proposal')).toEqual({
+        equal: false,
+        offset: text.indexOf('PROPOSAL 1:'),
+      });
+    },
+  );
+
+  it('still lands on a column-header row when no other line matches the value', () => {
+    const text =
+      'Voting matters\n\nProposal\t\t\tVoting options\t\t\tVote requirement\nElection of directors\t\t\tFOR or AGAINST\t\t\tMajority of votes cast\n';
+    expect(matchSectionLine(text, 'proposal')).toEqual({
+      equal: false,
+      offset: text.indexOf('Proposal'),
+    });
+  });
+
+  // Characterization: rows that are no column header keep their equal-line reading.
+  it.each([
+    // Apple's DEF 14A 0001193125-21-001987: one later field, a two-column table or a side heading.
+    ['one later field', 'Proposal\t\tRecommendation of the Board'],
+    // NVIDIA's DEF 14A 0001045810-26-000036: a figure with its unit is no header cell.
+    [
+      'a later field holding a digit before its last letter',
+      'Proposal\t$193.5 billion (1)\t$22.5 billion (1)',
+    ],
+    [
+      'a later field over 60 characters',
+      `Proposal\tVoting options\t${'Majority of votes cast '.repeat(3)}`,
+    ],
+    [
+      'a later field ending a sentence',
+      'Proposal\tVoting options\tThe Board recommends a vote FOR.',
+    ],
+  ])('keeps a row with %s an equal line ahead of a line starting with the value', (_label, row) => {
+    const text = `${PROPOSAL_LINES}\n${row}\nThe vote follows.\n`;
+    expect(matchSectionLine(text, 'proposal')).toEqual({ equal: true, offset: text.indexOf(row) });
+  });
+
+  // Characterization: a column-header row over figures labels them, ranking ahead of a prefix line (#184).
+  it('keeps a column-header row over a figure row in the row-label tier', () => {
+    const header = 'Proposal\tVotes for\tVotes against';
+    const text = `${PROPOSAL_LINES}\n${header}\n\t1,200,000\t35,000\n`;
+    expect(matchSectionLine(text, 'proposal')).toEqual({
+      equal: false,
+      offset: text.indexOf(header),
+    });
+  });
+
+  /**
+   * JPMorgan Chase's DEF 14A 0000019617-26-000096: a highlights row whose cells
+   * each hold a label and its figure, firm-wide, then a segment row.
+   */
+  const FIRM_ROW =
+    'Revenue $182.4B Reported\t\t\t\t\t\tPre-tax income $72.6B Reported\t\t\t\t\t\tNet income $57.0B\t\t\t\t\t\t\t\t\tReturn on equity (“ROE”) 17%';
+  const FIRM_ROW_2 =
+    '$185.6B Managed1,2\t\t\t\t\t\t$80.1B Excluding loan loss reserves (“ex. LLR”)1,2\t\t\t\t\t\tEarnings per share (“EPS”) $20.02\t\t\t\t\t\t\t\t\tNet capital distributions3 $46.1B';
+  const DASHBOARD = [
+    '2026 Proxy summary',
+    '',
+    'The Firm demonstrated strong financial performance in 2025',
+    '',
+    'JPMorganChase',
+    '',
+    FIRM_ROW,
+    FIRM_ROW_2,
+    '',
+    'Consumer & Community Banking (“CCB”)\t\t\tRevenue1 $76.0B\t\t\tPre-tax income ex. LLR1,2 $27.5B',
+    'Net income $18.2B\t\t\tROE 32%',
+    '',
+  ].join('\n');
+
+  it.each([
+    ['net income', FIRM_ROW],
+    ['earnings per share', FIRM_ROW_2],
+  ])('lands %s on the row whose later cell opens on the value and its figure', (section, row) => {
+    expect(matchSectionLine(DASHBOARD, section)).toEqual({
+      equal: false,
+      offset: DASHBOARD.indexOf(row),
+    });
+  });
+
+  // Characterization: a later cell holding no figure past the value, or opening lowercase, is no landing.
+  it.each([
+    ['no figure past the value', 'Board skills\t\t\tHuman capital management\t\t\tRisk oversight'],
+    ['a lowercase opening', 'Board skills\t\t\thuman capital $2.0B\t\t\tRisk oversight'],
+  ])('reads no landing in a later cell with %s', (_label, row) => {
+    expect(matchSectionLine(`Directors\n\n${row}\n`, 'human capital')).toBeUndefined();
+  });
+});
+
+describe('table-of-contents rows: a page list after a Page word, and a group label between rows (#257)', () => {
+  it('reads an Item row over a sub-row ending in a Pages range as a table-of-contents row', () => {
+    // The cross-reference index of Intel's 10-K 0000050863-26-000011.
+    const text =
+      'Form 10-K Cross-Reference Index\n\nItem Number\t\tItem\nPart II\nItem 6.\t\t[Reserved]\n' +
+      'Item 7.\t\tManagement’s Discussion and Analysis of Financial Condition and Results of Operations:\n' +
+      '\t\tLiquidity and capital resources\t\tPages 29-32\n' +
+      'Item 9.\t\tChanges in and Disagreements with Accountants\t\tNone\n';
+    const heading = {
+      heading:
+        'Item 7. Management’s Discussion and Analysis of Financial Condition and Results of Operations:',
+      offset: text.indexOf('Item 7.'),
+    };
+    expect(detectHeadings(text)).toContainEqual(heading);
+    expect(isTocHeading(text, heading)).toBe(true);
+  });
+
+  it('skips a sub-row ending in a list of pages and ranges as a section line', () => {
+    const text =
+      'Part I\nItem 1.\t\tBusiness:\n\t\tGeneral development of business\t\tPages 3-5, 18\n' +
+      '\t\tDescription of business\t\tPages 6-20\n\nGeneral development of business\nWe were founded in 1968.\n';
+    expect(matchSectionLine(text, 'general')).toEqual({
+      equal: false,
+      offset: text.indexOf('\nGeneral development') + 1,
+    });
+  });
+
+  it.each([
+    ['a Pages range', 'Item 1A. Risk Factors      Pages 37-51', 'Item 1A. Risk Factors'],
+    [
+      'a Pages list',
+      'Item 15. Exhibits and Financial Statement Schedules      Pages 56-108, 110-115',
+      'Item 15. Exhibits and Financial Statement Schedules',
+    ],
+  ])('drops %s set off by spaces from a plain-text Item heading', (_label, row, heading) => {
+    const text = `Introduction text.\n\n${row}\nBody follows.`;
+    expect(detectHeadings(text)).toEqual([{ heading, offset: text.indexOf(row) }]);
+  });
+
+  // Characterization: a range with no Page word before it is no page cell.
+  it('keeps a bare page range on a plain-text Item heading', () => {
+    const row = 'Item 1A. Risk Factors      37-51';
+    const text = `Introduction text.\n\n${row}\nBody follows.`;
+    expect(detectHeadings(text)).toEqual([{ heading: row, offset: text.indexOf(row) }]);
+  });
+
+  // Characterization: a roman page number after a Page word is still a page cell on its own line.
+  it('reads "Page ii" on its own line as the page cell of the line above', () => {
+    const text =
+      'Contents\n\nForward-Looking Statements\n\nPage ii\n\nItem 1. Business\n\nPage 1\n\nWe make chips.\n';
+    expect(matchSectionLine(text, 'forward-looking statements')).toBeUndefined();
+  });
+
+  it('skips a group label, a line holding no tab between two table-of-contents rows, as a section line', () => {
+    // The front table of contents of Intel's 10-K 0000050863-26-000011.
+    const text =
+      'Table of Contents\n\t\tPage\nOur Business\t\t6\nManagement’s Discussion and Analysis\n' +
+      'Operating Segment Results\t\t21\nLiquidity and Capital Resources\t\t29\n\n' +
+      'Our Business\n\nWe make semiconductors.\n\nManagement’s Discussion and Analysis\n\nOur MD&A begins with an overview.\n';
+    expect(matchSectionLine(text, "management's discussion")).toEqual({
+      equal: false,
+      offset: text.lastIndexOf('Management’s'),
+    });
+  });
+
+  // Characterization: a row ending in a short figure has a field with no letter, so it is no
+  // table-of-contents row and the caption between two of them is no group label.
+  it('reads a caption between two figure rows as a section line', () => {
+    const text =
+      'Results\n\nRevenue\t\t$\t9,350\t\t$\t812\nOperating expenses\nResearch and development\t\t$\t4,000\t\t$\t350\n';
+    expect(matchSectionLine(text, 'operating expenses')).toEqual({
+      equal: false,
+      offset: text.indexOf('Operating'),
+    });
+  });
+
+  // Characterization: a group label needs a table-of-contents row on both sides.
+  it.each([
+    [
+      'over',
+      'We expect revenue growth to continue.\n\nLiquidity and Capital Resources\nIntel Corporation Annual Report\t\t45\n\nCash rose in the year.\n',
+      false,
+    ],
+    [
+      'under',
+      'We expect revenue growth to continue.\nIntel Corporation Annual Report\t\t45\nLiquidity and Capital Resources\n\nCash rose in the year.\n',
+      true,
+    ],
+  ])(
+    'reads a heading line %s a single page-footer row as a section line',
+    (_label, text, equal) => {
+      expect(matchSectionLine(text, 'liquidity and capital resources')).toEqual({
+        equal,
+        offset: text.indexOf('Liquidity'),
+      });
+    },
+  );
+
+  // Apple's 10-Q 0001104659-05-003520: an income-statement row whose last figure is short.
+  it('reads a figure row ending in a short figure as a row label, not a table-of-contents row', () => {
+    const text =
+      'Statements of Operations\n\nNet income\t\t$\t295\t\t$\t63\nEarnings per common share:\n\nNotes\n\nNet income per common share - as reported\t\t$\t0.75\n';
+    expect(matchSectionLine(text, 'net income')).toEqual({
+      equal: false,
+      offset: text.indexOf('Net income\t'),
+    });
+  });
+
+  // Apple's 10-K 0001104659-05-058421: a balance-sheet row with no currency cell is the only match.
+  it('lands on a figure row of short figures when no other line matches', () => {
+    const text =
+      'Balance Sheets\n\nGoodwill\t\t80\t\t\t80\nAcquired intangible assets\t\t16\t\t\t17\n';
+    expect(matchSectionLine(text, 'goodwill')).toEqual({
+      equal: false,
+      offset: text.indexOf('Goodwill'),
+    });
+  });
+
+  // Characterization: a table-of-contents row keeps its page cell — titled, numbered, or Item-led.
+  it.each([
+    ['a titled row', 'Consolidated Balance Sheets\t\t\t45'],
+    ['a row numbered in a cell of its own', '1.\tConsolidated Balance Sheets\t45'],
+    ['an Item-led row', 'Item 8.\t\t\tConsolidated Balance Sheets\t\t\t45'],
+  ])('still skips %s ending in a page cell, landing on the body line', (_label, row) => {
+    const text = `Contents\n${row}\n\nBody prose.\n\nConsolidated Balance Sheets\nAssets follow.\n`;
+    expect(matchSectionLine(text, 'consolidated balance sheets')).toEqual({
+      equal: true,
+      offset: text.lastIndexOf('Consolidated Balance Sheets'),
+    });
+  });
+});
+
 describe('filingToExtract — <TEXT> body scan worst cases stay linear (#136, #159, #160)', () => {
   // Timeout 0: a sync body can't be interrupted; a wall-clock limit only fails it under load.
   it.each([
@@ -4135,5 +4730,147 @@ describe('get_filing section — a table-of-contents row lands on the section it
     const content = (result.structuredContent as { content: string }).content;
     expect(content).toBe(text.slice(page));
     expect(contentText(result)).toContain('28\nTable of Contents\nRisk Factors\n\nInvesting');
+  });
+});
+
+/**
+ * The shape of Intel's 10-K 0000050863-26-000011: a front table of contents with
+ * a group label, body sections under heading lines heading detection does not
+ * list, and a cross-reference index whose Item rows carry no page cell, a page
+ * cell on a sub-row, or one after a `Pages` word.
+ */
+const CROSS_REFERENCE_10K = [
+  '<html><body>',
+  '<table>',
+  '<tr><td></td><td></td><td>Page</td></tr>',
+  '<tr><td>Our Business</td><td></td><td>6</td></tr>',
+  '<tr><td>Management&#8217;s Discussion and Analysis</td><td></td><td></td></tr>',
+  '<tr><td>Operating Segment Results</td><td></td><td>21</td></tr>',
+  '<tr><td>Liquidity and Capital Resources</td><td></td><td>29</td></tr>',
+  '<tr><td>Exhibits</td><td></td><td>110</td></tr>',
+  '</table>',
+  '<p>Our Business</p><p>We make semiconductors.</p>',
+  '<p>Management&#8217;s Discussion and Analysis</p><p>Our MD&amp;A begins with an overview.</p>',
+  '<p>Summary of activities:</p><p>Stock units outstanding rose.</p>',
+  '<p>Exhibits</p><p>The exhibits are listed in the index.</p>',
+  '<p>Form 10-K Cross-Reference Index</p>',
+  '<table>',
+  '<tr><td>Item Number</td><td></td><td>Item</td></tr>',
+  '<tr><td>Part II</td></tr>',
+  '<tr><td>Item 6.</td><td></td><td>[Reserved]</td></tr>',
+  '<tr><td>Item 7.</td><td></td><td>Management&#8217;s Discussion and Analysis of Financial Condition and Results of Operations:</td></tr>',
+  '<tr><td></td><td></td><td>Liquidity and capital resources</td><td></td><td>Pages 29-32</td></tr>',
+  '<tr><td>Item 9.</td><td></td><td>Changes in and Disagreements with Accountants on Accounting and Financial Disclosure</td><td></td><td>None</td></tr>',
+  '<tr><td>Item 9A.</td><td></td><td>Controls and Procedures</td><td></td><td>Page 109</td></tr>',
+  '<tr><td>Item 9C.</td><td></td><td>Disclosure Regarding Foreign Jurisdictions that Prevent Inspections</td><td></td><td>None</td></tr>',
+  '<tr><td>Part IV</td></tr>',
+  '<tr><td>Item 15.</td><td></td><td>Exhibits and Financial Statement Schedules</td><td></td><td>Pages 56-108, 110-115</td></tr>',
+  '<tr><td>Item 16.</td><td></td><td>Form 10-K Summary</td><td></td><td>None</td></tr>',
+  '</table>',
+  '</body></html>',
+].join('\n');
+
+describe('get_filing section — a 10-K whose Items appear only on a cross-reference index (#257)', () => {
+  const accession = '0000050863-26-000011';
+
+  /** The section page over {@link CROSS_REFERENCE_10K}, beside the full text it was cut from. */
+  async function indexPage(section: string) {
+    serveHtmlFiling(accession, '10-K', CROSS_REFERENCE_10K);
+    const result = await runToolContract(getFilingTool, {
+      accession_number: accession,
+      cik: '1994000',
+      section,
+      content_limit: 1000,
+    });
+    expect(result.isError).toBeFalsy();
+    const sc = result.structuredContent as { content: string; notice?: string };
+    return {
+      full: filingToExtract(CROSS_REFERENCE_10K),
+      content: sc.content,
+      notice: sc.notice,
+      rendered: contentText(result),
+    };
+  }
+
+  it.each([
+    [
+      "management's discussion",
+      'Management’s Discussion and Analysis\n\nOur MD&A',
+      "No detected heading outside the table of contents matches section 'management's discussion', so this page starts at the first document line that does.",
+    ],
+    [
+      'exhibits',
+      'Exhibits\n\nThe exhibits',
+      "No detected heading outside the table of contents matches section 'exhibits', so this page starts at the first document line that does.",
+    ],
+  ])(
+    'lands %s on the body line its index row points at, under the TOC line notice',
+    async (section, start, notice) => {
+      const page = await indexPage(section);
+      expect(page.content).toBe(page.full.slice(page.full.indexOf(start)));
+      expect(page.notice).toBe(notice);
+      expect(page.rendered).toContain(notice);
+    },
+  );
+
+  it('lands item 9 on the Item 9 index row, not the Item 9C row after it', async () => {
+    const page = await indexPage('item 9');
+    expect(page.content).toBe(page.full.slice(page.full.indexOf('Item 9.\t')));
+    expect(page.notice).toBeUndefined();
+  });
+
+  // Characterization: an index row whose title does not open on the value stays the landing.
+  it.each([
+    ['item 7', 'Item 7.\t'],
+    ['summary', 'Item 16.\t'],
+  ])('lands %s on its index row', async (section, start) => {
+    const page = await indexPage(section);
+    expect(page.content).toBe(page.full.slice(page.full.indexOf(start)));
+    expect(page.notice).toBeUndefined();
+  });
+});
+
+/**
+ * The shape of JPMorgan Chase's DEF 14A 0000019617-26-000096: a proposal line
+ * in the proxy summary, then the voting table, whose header row prints as tab
+ * fields with `Proposal` first.
+ */
+const VOTING_TABLE_PROXY = [
+  '<html><body>',
+  '<p>2026 Proxy summary</p>',
+  '<p>PROPOSAL 1:</p>',
+  '<p>Election of directors</p>',
+  '<p>The Board of Directors has nominated 11 individuals for election.</p>',
+  '<p>Requirements for each proposal: What is the voting requirement for each proposal?</p>',
+  '<table>',
+  '<tr><th>Proposal</th><th>Voting options</th><th>Vote requirement</th><th>Effect of abstentions<sup>1</sup></th></tr>',
+  '<tr><td>Election of directors</td><td>FOR, AGAINST or ABSTAIN</td><td>Majority of the votes cast</td><td>No effect</td></tr>',
+  '</table>',
+  '</body></html>',
+].join('\n');
+
+describe('get_filing section — a proxy voting table’s column-header row (#257)', () => {
+  it('lands proposal on the proposal line, not the header row, on both surfaces', async () => {
+    const accession = '0000019617-26-000096';
+    serveHtmlFiling(accession, 'DEF 14A', VOTING_TABLE_PROXY);
+    const full = filingToExtract(VOTING_TABLE_PROXY);
+    expect(full).toContain('Proposal\tVoting options\tVote requirement\tEffect of abstentions1');
+
+    const result = await runToolContract(getFilingTool, {
+      accession_number: accession,
+      cik: '19617',
+      section: 'proposal',
+      content_limit: 1000,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const sc = result.structuredContent as { content: string; notice?: string };
+    expect(sc.content).toBe(full.slice(full.indexOf('PROPOSAL 1:')));
+    const notice =
+      "No detected heading matches section 'proposal', so this page starts at the first document line that does.";
+    expect(sc.notice).toBe(notice);
+    const rendered = contentText(result);
+    expect(rendered).toContain('PROPOSAL 1:\n\nElection of directors');
+    expect(rendered).toContain(notice);
   });
 });

@@ -1,8 +1,9 @@
 /**
- * @fileoverview Bounds the output and enrichment field descriptions every tool
- *   advertises as `outputSchema` in `tools/list` (#131): their total size, the
- *   size of each, sentences repeated across one tool's descriptions, and a
- *   description on every field.
+ * @fileoverview Bounds what every tool advertises in `tools/list`. Output and
+ *   enrichment descriptions (#131): their total size, the size of each, sentences
+ *   repeated across one tool's descriptions, and a description on every field.
+ *   Input descriptions (#262): the size of each, at any depth. The whole surface
+ *   (#262): tool descriptions plus input and output schemas, summed.
  * @module tests/mcp-server/tools/definitions/output-descriptions
  */
 
@@ -12,13 +13,24 @@ import { buildToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
 
 /** Combined UTF-8 bytes of every output and enrichment description, across all tools. */
 const TOTAL_BYTE_BUDGET = 40_000;
-/** UTF-8 bytes any one description may take. */
+/**
+ * Combined UTF-8 bytes, across every definition, of the tool description plus the
+ * serialized `z.toJSONSchema` of its input schema (as clients see it, `io: 'input'`)
+ * and of `output.extend(enrichment)` — the whole surface this repo writes into
+ * `tools/list`, short of the error envelope the framework adds (#262). Set at the size
+ * after the #262 trim. A change that adds bytes pays for itself in the same change:
+ * trim elsewhere, or raise this constant deliberately.
+ */
+const SURFACE_BYTE_BUDGET = 123_710;
+/** UTF-8 bytes any one description may take, input and output alike. */
 const DESCRIPTION_BYTE_LIMIT = 300;
 /** Sentences at least this long may appear in only one description string per tool. */
 const REPEATED_SENTENCE_MIN_LENGTH = 40;
 
 interface DefinitionSchemas {
+  description: string;
   enrichment?: z.ZodRawShape;
+  input: z.ZodObject;
   name: string;
   output: z.ZodObject;
 }
@@ -26,15 +38,20 @@ interface DefinitionSchemas {
 const encoder = new TextEncoder();
 
 /**
- * The success schema the framework advertises — `output.extend(enrichment)` — for
- * every definition, the drop tool included while its gate is off.
+ * Every definition, the drop tool included while its gate is off, with the success
+ * schema the framework advertises — `output.extend(enrichment)`.
  */
 const tools = (
   buildToolDefinitions({
     dropEnabled: false,
     clampOversizedLimits: true,
   }) as unknown as DefinitionSchemas[]
-).map((def) => ({ name: def.name, schema: def.output.extend(def.enrichment ?? {}) }));
+).map((def) => ({
+  name: def.name,
+  description: def.description,
+  input: def.input,
+  schema: def.output.extend(def.enrichment ?? {}),
+}));
 
 /** Every `description` string in a JSON Schema, in document order. */
 function descriptionsIn(node: unknown): string[] {
@@ -113,5 +130,33 @@ describe('output and enrichment descriptions', () => {
     );
 
     expect(undescribed).toEqual([]);
+  });
+});
+
+describe('input descriptions', () => {
+  /** Every property, array `items`, and `anyOf` branch: `descriptionsIn` walks the whole schema. */
+  it(`keep each description to ${DESCRIPTION_BYTE_LIMIT} bytes, at any depth`, () => {
+    const oversized = tools.flatMap(({ name, input }) =>
+      descriptionsIn(z.toJSONSchema(input, { io: 'input' }))
+        .filter((text) => bytesOf(text) > DESCRIPTION_BYTE_LIMIT)
+        .map((text) => `${name} (${bytesOf(text)} bytes): ${text}`),
+    );
+
+    expect(oversized).toEqual([]);
+  });
+});
+
+describe('tools/list surface', () => {
+  it(`total at most ${SURFACE_BYTE_BUDGET} bytes of tool descriptions and schemas`, () => {
+    const total = tools.reduce(
+      (sum, { description, input, schema }) =>
+        sum +
+        bytesOf(description) +
+        bytesOf(JSON.stringify(z.toJSONSchema(input, { io: 'input' }))) +
+        bytesOf(JSON.stringify(z.toJSONSchema(schema))),
+      0,
+    );
+
+    expect(total).toBeLessThanOrEqual(SURFACE_BYTE_BUDGET);
   });
 });

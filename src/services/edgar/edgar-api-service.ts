@@ -216,11 +216,14 @@ type Unreadable =
   | { readonly kind: 'unexpected_body'; readonly rejection: unknown };
 
 /**
- * How a request's retry ladder ended: on which attempt, and whether the call's
- * failure budget ended it — retries it stopped, or a last wait it cut short (#179).
+ * How a request's retry ladder ended: on which attempt of how many its scope allows,
+ * and whether the call's failure budget ended it — retries it stopped, or a last
+ * wait it cut short (#179).
  */
 interface LadderEnd {
   readonly attempt: number;
+  /** `MAX_RETRIES`, or 1 under a single-attempt scope (#258). */
+  readonly attempts: number;
   readonly budgetStopped: boolean;
 }
 
@@ -239,9 +242,10 @@ interface SharedLoad<T> {
 /**
  * `data.reason` on every SEC rate-limit failure — the upstream 429 and a call
  * refused locally while the cool-down after one runs — so a caller branches the
- * same way on either (#116). Both also set `data.retryable: true`: the tools
- * declare the reason retryable, but only `ctx.fail` copies that onto `data`, so
- * a service-thrown error has to carry it itself (#122).
+ * same way on either (#116). Both also set `data.retryable: true` (#122): the
+ * tools declare the reason retryable, and the framework copies that onto a
+ * service throw only at the tool boundary, so the error carries it itself to hold
+ * wherever it surfaces.
  */
 const RATE_LIMITED_REASON = 'rate_limited';
 
@@ -1569,47 +1573,6 @@ class EdgarApiService {
   }
 
   /**
-   * Search EDGAR submissions for recent filings of specified form types, newest first.
-   * Returns up to `limit` matches from the submissions recent-filings window. Each carries
-   * `reportDate` (the period-of-report end date) for callers that target a specific period.
-   */
-  async getRecentFilingsByForm(
-    cik: string,
-    formTypes: string[],
-    limit: number,
-    scope: CallScope,
-  ): Promise<
-    Array<{
-      accessionNumber: string;
-      filingDate: string;
-      primaryDocument: string;
-      reportDate: string;
-    }>
-  > {
-    const submissions = await this.getSubmissions(cik, scope);
-    const recent = submissions.filings.recent;
-    const results: Array<{
-      accessionNumber: string;
-      filingDate: string;
-      primaryDocument: string;
-      reportDate: string;
-    }> = [];
-
-    for (let i = 0; i < recent.form.length && results.length < limit; i++) {
-      if (formTypes.includes(recent.form[i] ?? '')) {
-        results.push({
-          accessionNumber: recent.accessionNumber[i] ?? '',
-          filingDate: recent.filingDate[i] ?? '',
-          primaryDocument: recent.primaryDocument[i] ?? '',
-          reportDate: recent.reportDate[i] ?? '',
-        });
-      }
-    }
-
-    return results;
-  }
-
-  /**
    * Fetch every XBRL fact a company has reported. Returns `null` on 404.
    * Backs the whole-company reads (`get_snapshot`, `compare_companies`) and the
    * no-data error path, which surfaces the namespaces and tags a filer uses.
@@ -1859,7 +1822,8 @@ class EdgarApiService {
    * The body is read inside the ladder (#181): a 5xx, an attempt that got no HTTP
    * response, a 2xx whose body failed to read, and — for a request that opts in
    * with `backendFailure` — a 2xx whose whole body relays a transient failure of
-   * the search backend (#206) all retry up to `MAX_RETRIES` attempts, and then
+   * the search backend (#206) all retry up to `MAX_RETRIES` attempts (one under a
+   * single-attempt scope, #258), and then
    * the last attempt decides — a 5xx throws `sec_unavailable` (#233), a backend
    * failure `efts_degraded_response`, the other two `sec_unreachable`. Other
    * non-OK statuses throw at once, as does the local refusal while SEC's
@@ -1884,6 +1848,7 @@ class EdgarApiService {
 
     /** The previous attempt's failure, which a request the budget stops before its next attempt ends with. */
     let failed: FailedAttempt | undefined;
+    const attempts = scope.singleAttempt ? 1 : MAX_RETRIES;
     for (let attempt = 1; ; attempt++) {
       const outcome = scope.remainingMs > 0 ? await this.send(url, headers, scope) : BUDGET_SPENT;
       if (scope.signal.aborted) {
@@ -1899,7 +1864,7 @@ class EdgarApiService {
         throw await this.ladderFailure(
           url,
           failed,
-          { attempt: attempt - 1, budgetStopped: true },
+          { attempt: attempt - 1, attempts, budgetStopped: true },
           null,
         );
       }
@@ -1926,7 +1891,12 @@ class EdgarApiService {
 
       const transient = last.kind !== 'answered' || RETRYABLE_STATUSES.has(last.response.status);
       if (!transient) {
-        throw await this.ladderFailure(url, last, { attempt, budgetStopped: false }, scope);
+        throw await this.ladderFailure(
+          url,
+          last,
+          { attempt, attempts, budgetStopped: false },
+          scope,
+        );
       }
 
       // A failed body read adds its own wait to the wait for the headers.
@@ -1934,7 +1904,7 @@ class EdgarApiService {
         last.kind === 'body_failed' || last.kind === 'backend_failed' ? last.waitedMs : 0;
       scope.charge(outcome.waitedMs + readWaitMs);
       const backoffMs = BASE_BACKOFF_MS * 2 ** (attempt - 1);
-      if (attempt < MAX_RETRIES && scope.remainingMs > backoffMs) {
+      if (attempt < attempts && scope.remainingMs > backoffMs) {
         if (last.kind === 'answered') await discardBody(last.response);
         scope.charge(backoffMs);
         await sleep(backoffMs, scope.signal);
@@ -1945,7 +1915,7 @@ class EdgarApiService {
       const error = await this.ladderFailure(
         url,
         last,
-        { attempt, budgetStopped: attempt < MAX_RETRIES || cut },
+        { attempt, attempts, budgetStopped: attempt < attempts || cut },
         scope,
       );
       // A wait this call's budget cut spends what is left of it, so no attempt follows one:
@@ -3104,11 +3074,15 @@ function unreadableText(
 /**
  * Where a ladder's failure says it ended: on the last of its attempts, or — when the
  * call's failure budget ended it — on the attempt it reached, naming the budget (#179).
+ * A single-attempt scope's request ends on its only attempt either way (#258).
  */
 function ladderEndText(end: LadderEnd | undefined): { close: string; onAttempt: string } {
+  const attempts = end?.attempts ?? MAX_RETRIES;
+  const close = end?.budgetStopped ? `; ${BUDGET_STOP_TEXT}.` : '.';
+  if (attempts === 1) return { onAttempt: 'its only attempt', close };
   return end?.budgetStopped
-    ? { onAttempt: `attempt ${end.attempt} of ${MAX_RETRIES}`, close: `; ${BUDGET_STOP_TEXT}.` }
-    : { onAttempt: `the last of ${MAX_RETRIES} attempts`, close: '.' };
+    ? { onAttempt: `attempt ${end.attempt} of ${attempts}`, close }
+    : { onAttempt: `the last of ${attempts} attempts`, close };
 }
 
 /**

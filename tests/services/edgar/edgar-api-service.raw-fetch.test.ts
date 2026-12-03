@@ -630,6 +630,49 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
     expect(error.data).toMatchObject({ status: 503, retryAfter: '120' });
   });
 
+  describe('a single-attempt scope (#258)', () => {
+    const singleAttempt = () =>
+      new CallScope(new AbortController().signal, { singleAttempt: true });
+
+    it('sends one request on a 503 and fails as sec_unavailable on its only attempt', async () => {
+      const fetchMock = stubStatus(503);
+
+      const error = await rejectionWithTimers(
+        getEdgarApiService().fetchText(DOCUMENT_URL, singleAttempt()),
+      );
+
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect(error.message).toBe('SEC EDGAR (www.sec.gov) answered HTTP 503 on its only attempt.');
+      expect(error.data).toEqual(unavailableData(503));
+    });
+
+    it('sends one request when the attempt gets no HTTP response', async () => {
+      const { fetchMock } = stubSequence(nodeReset);
+
+      const error = await rejectionWithTimers(
+        getEdgarApiService().fetchText(DOCUMENT_URL, singleAttempt()),
+      );
+
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(error.data).toEqual(unreachableData());
+      expect(error.message).toBe(
+        'No HTTP response from SEC EDGAR (www.sec.gov) on its only attempt, which ended with ECONNRESET.',
+      );
+    });
+
+    it('returns a 200 body as any scope does', async () => {
+      const fetchMock = vi.fn(async () => new Response('filing text', { status: 200 }));
+      vi.stubGlobal('fetch', fetchMock);
+
+      const text = getEdgarApiService().fetchText(DOCUMENT_URL, singleAttempt());
+      await vi.advanceTimersByTimeAsync(1000);
+
+      await expect(text).resolves.toBe('filing text');
+      expect(fetchMock).toHaveBeenCalledOnce();
+    });
+  });
+
   it('fails a 501 on its one request with its status mapping and no reason', async () => {
     const fetchMock = stubStatus(501);
 

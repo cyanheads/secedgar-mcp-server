@@ -24,7 +24,7 @@ const FISCAL_Q4_EXAMPLES: Record<string, string> = {
 };
 
 /** Duration quarterly frame (`CY2024Q2`). Instant frames (`CY2024Q2I`) are excluded. */
-const DURATION_QUARTER_FRAME = /^CY(\d{4})Q([1-4])$/;
+export const DURATION_QUARTER_FRAME = /^CY(\d{4})Q([1-4])$/;
 
 /**
  * A year needs at least this many reported quarters before its gaps carry

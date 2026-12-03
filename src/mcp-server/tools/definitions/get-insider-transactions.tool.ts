@@ -42,13 +42,19 @@ const SALE_CODES = new Set(['S']);
  * When a canvas is available, scan at least this many recent Form 4 filings —
  * as many as the submissions window offers (one rate-limited fetch each) — so
  * the dataframe holds a useful aggregation window even when the inline `limit`
- * is small (#63). Without a canvas, scanning stops as soon as the inline limit
- * is met — no extra latency.
+ * is small (#63). Without a canvas, scanning stops at the end of the filing date
+ * on which the inline limit is met.
  */
 const INSIDER_CANVAS_FILING_SCAN = 40;
 
 /** Most Form 4 filings one call parses — one rate-limited document request each. */
 const INSIDER_FILING_SCAN_CAP = 100;
+
+/** Form 4 filings a call reaches for per transaction asked, for multi-transaction filings and filter losses. */
+const FILINGS_PER_TRANSACTION = 5;
+
+/** Transactions the inline list holds at most; `limit` clamps here (#197). */
+const INLINE_TRANSACTION_CAP = 100;
 
 /** Structured Form 4 XML became mandatory for filings on and after this date. */
 const STRUCTURED_FORM4_START = '2003-06-30';
@@ -60,23 +66,147 @@ interface Form4Filing {
   primaryDocument: string;
 }
 
+/** Whose Form 4s a call reads: the company's insiders', or the company's own as an insider (#260). */
+type Role = 'issuer' | 'reporting_owner';
+
 /**
- * The Form 4 / 4-A rows of a submissions block filed inside the window, in block order
- * (newest first). Only rows whose primary document is ownership XML — EDGAR's
- * structured Form 4 began in mid-2003, and an earlier HTML or text filing has nothing
- * this tool can parse, so fetching it would spend a request on an empty result.
+ * The Form 4 / 4-A rows of a submissions block filed inside the window that `role` reads,
+ * in block order (newest first). Only rows whose primary document is ownership XML —
+ * EDGAR's structured Form 4 began in mid-2003, and an earlier HTML or text filing has
+ * nothing this tool can parse, so fetching it would spend a request on an empty result.
+ * Under `reporting_owner`, only rows the feed lists with a file number: EDGAR lists a
+ * Form 4 in each reporting owner's feed under the issuer's file number and in the
+ * issuer's own feed under none, so the rest name this filer as their issuer and are
+ * counted in `issuerRows` instead of read (#260).
  */
-function windowForm4Rows(block: FilingsRecent, inWindow: (date: string) => boolean): Form4Filing[] {
+function windowForm4Rows(
+  block: FilingsRecent,
+  inWindow: (date: string) => boolean,
+  role: Role,
+): { rows: Form4Filing[]; issuerRows: number } {
   const rows: Form4Filing[] = [];
+  let issuerRows = 0;
   for (let i = 0; i < block.form.length; i++) {
     const form = block.form[i];
     const filingDate = block.filingDate[i] ?? '';
     const primaryDocument = block.primaryDocument[i] ?? '';
     if ((form !== '4' && form !== '4/A') || !inWindow(filingDate)) continue;
     if (!/\.xml$/i.test(primaryDocument)) continue;
+    if (role === 'reporting_owner' && !block.fileNumber?.[i]) {
+      issuerRows++;
+      continue;
+    }
     rows.push({ accessionNumber: block.accessionNumber[i] ?? '', filingDate, primaryDocument });
   }
-  return rows;
+  return { rows, issuerRows };
+}
+
+/**
+ * The filings a scan of at most `cap` reads from `batch` (newest first), ending on a whole
+ * filing date so a `filed_before` continuation neither skips nor repeats one (#261): the
+ * first `cap` rows, less the date the row after them continues. When that date opens the
+ * batch — more Form 4s filed on it than the cap — its first `cap` rows are read and it is
+ * returned as `overCapDate`.
+ */
+function capAtWholeDate(
+  batch: Form4Filing[],
+  cap: number,
+): { rows: Form4Filing[]; overCapDate?: string } {
+  const rows = batch.slice(0, cap);
+  const next = batch[cap];
+  const start = next ? rows.findIndex((filing) => filing.filingDate === next.filingDate) : -1;
+  if (!next || start === -1) return { rows };
+  return start === 0 ? { rows, overCapDate: next.filingDate } : { rows: rows.slice(0, start) };
+}
+
+/** A YYYY-MM-DD date one day earlier, in UTC. */
+function dayBefore(date: string): string {
+  const day = new Date(`${date}T00:00:00Z`);
+  day.setUTCDate(day.getUTCDate() - 1);
+  return day.toISOString().slice(0, 10);
+}
+
+/** The way past an archive walk the page cap ended: the date its oldest page starts on. */
+function archiveCapNote(walk: SubmissionsArchiveWalk): string {
+  return `The archive scan stopped after ${walk.pagesRead} pages, at filings from ${walk.scannedThrough}; narrow the window with filed_before=${walk.scannedThrough} to reach older ones.`;
+}
+
+/**
+ * The way on when `limit` cut `transactions[]` and no dataset holds the rows past the cut
+ * (#261): `filed_before` the filing date of the first row cut, where the rows shown from that
+ * date repeat and the next call's rows for it replace them — a dedupe on accession_number
+ * would drop the rest of a filing the cut split. When every row shown is from that date, the
+ * next call needs a larger `limit` to get past them, so one is named; a date holding more
+ * transactions than one call returns is read once at the inline cap, then stepped past, so
+ * no continuation repeats a call's rows.
+ */
+function cutContinuation(scan: {
+  /** Filing date of every transaction parsed, newest first; longer than `limit`. */
+  dates: string[];
+  limit: number;
+  /** The filings read, when they all fall on one date holding more (`capAtWholeDate`'s `overCapDate`). */
+  overCapScan: number | undefined;
+  /** The least `limit` at which a dated call scans 100 filings: 20 without a canvas, none with one. */
+  scanFillLimit: number;
+  /** Whether Form 4 filings may exist filed before a date. */
+  olderBefore: (date: string) => boolean;
+}): string {
+  const { dates, limit } = scan;
+  const cut = dates[limit] as string;
+  const total = dates.filter((date) => date === cut).length;
+  const shown = dates.slice(0, limit).filter((date) => date === cut).length;
+  const repeat =
+    shown === 0
+      ? ''
+      : shown === 1
+        ? ` The row shown from ${cut} repeats there; that call's rows for ${cut} replace it, since a filing's rows can straddle the cut.`
+        : ` The ${shown} rows shown from ${cut} repeat there; that call's rows for ${cut} replace them, since a filing's rows can straddle the cut.`;
+  if (shown < limit) {
+    return `The transactions past the ${limit} shown start on ${cut}; pass filed_before=${cut} to read on.${repeat}`;
+  }
+  if (total > INLINE_TRANSACTION_CAP && limit < INLINE_TRANSACTION_CAP) {
+    return `${cut} holds more than ${INLINE_TRANSACTION_CAP} transactions, more than one call returns; pass filed_before=${cut} with limit=${INLINE_TRANSACTION_CAP} to read ${INLINE_TRANSACTION_CAP} of them.${repeat}`;
+  }
+  if (total > INLINE_TRANSACTION_CAP) {
+    const older = scan.olderBefore(cut)
+      ? `; pass filed_before=${dayBefore(cut)} to read the older ones`
+      : '';
+    return `${cut} holds more than ${INLINE_TRANSACTION_CAP} transactions, more than one call returns${older}.`;
+  }
+  if (scan.overCapScan !== undefined && scan.overCapScan < INSIDER_FILING_SCAN_CAP) {
+    return `${cut} holds more Form 4 filings than the ${scan.overCapScan} this call read; pass filed_before=${cut} with limit=${Math.max(total, scan.scanFillLimit)} to read up to ${INSIDER_FILING_SCAN_CAP} of them.${repeat}`;
+  }
+  return `This call read ${total} transactions filed on ${cut} and shows ${limit} of them; pass filed_before=${cut} with limit=${total} to read them all.${repeat}`;
+}
+
+/** Closes every notice that reports filings naming another issuer (#260). */
+const ROLE_LEVER = 'Pass role: "reporting_owner" to read them as this filer\'s own trades.';
+
+/** `<count> of <scanned> names a different issuer … and contributes none.`, closed by the role lever (#157). */
+function otherIssuerSentence(count: number, scanned: string): string {
+  const one = count === 1;
+  return `${count} of ${scanned} ${one ? 'names' : 'name'} a different issuer — a Form 4 this company filed as a reporting owner of another company — and ${one ? 'contributes' : 'contribute'} none. ${ROLE_LEVER}`;
+}
+
+/** The `<N> name it as the issuer` close of a `reporting_owner` miss, naming the default role as the way to them. */
+function issuerFilingsNote(count: number): string {
+  return `${count} ${count === 1 ? 'names' : 'name'} it as the issuer, which omitting role reads.`;
+}
+
+/** ` at Tesla, Inc. (TSLA, CIK 0001318605)` for a `reporting_owner` row; nothing for an issuer-role row. */
+function issuerClause(tx: {
+  issuer_cik?: string | undefined;
+  issuer_name?: string | undefined;
+  issuer_ticker?: string | undefined;
+}) {
+  const ids = [
+    tx.issuer_ticker && escapeMarkdownInline(tx.issuer_ticker),
+    tx.issuer_cik && `CIK ${tx.issuer_cik}`,
+  ]
+    .filter(Boolean)
+    .join(', ');
+  if (!tx.issuer_name) return ids ? ` at ${ids}` : '';
+  return ` at ${escapeMarkdownInline(tx.issuer_name)}${ids ? ` (${ids})` : ''}`;
 }
 
 /** "between A and B" / "on or after A" / "on or before B" for notices. */
@@ -104,9 +234,6 @@ function ownerRelationship(owner: ReportingOwner): string {
   return parts.join(', ') || 'Unknown';
 }
 
-/** Transactions the inline list holds at most; `limit` clamps here (#197). */
-const INLINE_TRANSACTION_CAP = 100;
-
 /** `limit`: the inline list holds at most 100 transactions (#197). */
 const transactionsLimit = limitClamp({
   tool: 'secedgar_get_insider_transactions',
@@ -122,7 +249,7 @@ const transactionsLimit = limitClamp({
 export const getInsiderTransactionsTool = tool('secedgar_get_insider_transactions', {
   title: 'Get Insider Transactions',
   description:
-    'Fetch Form 4 insider transactions (purchases, sales, grants, exercises) for a company by parsing SEC EDGAR ownership XML. Returns the reporting person, their relationship to the issuer, transaction date, type, shares traded (absolute magnitude), direction (acquire/dispose), price per share, and shares owned after the transaction. Covers nonDerivative transactions (open-market buys/sells, gifts) and derivative transactions (option exercises, RSU vests). Without a date window it reads the newest Form 4 filings; filed_after / filed_before read any period since mid-2003, reaching past the recent submissions window into the archive (e.g. insider trades in the quarter before an earnings miss). When a canvas is available, the full set of transactions parsed from the scanned filings is materialized as df_<id> (the inline list is a preview capped at limit) — inspect it with secedgar_dataframe_describe, then query it with secedgar_dataframe_query to aggregate net buy/sell by insider: SUM(CASE WHEN direction=\'dispose\' THEN -shares_traded ELSE shares_traded END). Use secedgar_search_filings with forms=["4"] to search Form 4 filings across all companies.',
+    'Fetch Form 4 insider transactions (purchases, sales, grants, exercises) for a company by parsing SEC EDGAR ownership XML. Returns the reporting person, their relationship to the issuer, transaction date, type, shares traded (absolute magnitude), direction (acquire/dispose), price per share, and shares owned after the transaction. Covers nonDerivative transactions (open-market buys/sells, gifts) and derivative transactions (option exercises, RSU vests). With role "reporting_owner", company is instead the insider who filed (a person by CIK, or a fund or company holding 10%), and the result is that filer\'s own trades across every issuer, each transaction naming its issuer. Without a date window it reads the newest Form 4 filings; filed_after / filed_before read any period since mid-2003, reaching past the recent submissions window into the archive (e.g. insider trades in the quarter before an earnings miss). When a canvas is available, the full set of transactions parsed from the scanned filings is materialized as df_<id> (the inline list is a preview capped at limit) — inspect it with secedgar_dataframe_describe, then query it with secedgar_dataframe_query to aggregate net buy/sell by insider: SUM(CASE WHEN direction=\'dispose\' THEN -shares_traded ELSE shares_traded END). Use secedgar_search_filings with forms=["4"] to search Form 4 filings across all companies.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   errors: [
@@ -141,7 +268,7 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
     {
       reason: 'no_filings_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'A call without a date window finds no Form 4 filings in the recent submissions window',
+      when: 'A call without a date window finds no Form 4 filings in the recent submissions window, or under role reporting_owner none listing the company as a reporting owner',
       recovery:
         'Pass filed_after / filed_before to read an older period, or use secedgar_search_filings with forms=["4"] to find the filings.',
     },
@@ -153,7 +280,13 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
       .string()
       .min(1)
       .describe(
-        'The issuer whose Form 4 filings to read — the company, not the reporting person. A ticker symbol (e.g., "AAPL"), a CIK with or without zero-padding (e.g., "320193" or "0000320193"), or a company name (current or former). A name matching several companies fails and lists them, so retry with one\'s ticker or CIK.',
+        'The issuer whose Form 4 filings to read, or under role reporting_owner the insider who filed them. A ticker (e.g., "AAPL"), a CIK with or without zero-padding (e.g., "320193"), or a current or former company name; a person only by CIK. A name matching several companies fails and lists them.',
+      ),
+    role: z
+      .enum(['issuer', 'reporting_owner'])
+      .default('issuer')
+      .describe(
+        'Whose Form 4s to read. "issuer" (default): those of the company\'s insiders. "reporting_owner": those the company filed as an insider itself (a person, or a 10% holder), across every issuer, each transaction naming its issuer.',
       ),
     transaction_type: z
       .enum(['purchase', 'sale', 'all'])
@@ -172,7 +305,7 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
       ])
       .optional()
       .describe(
-        'Only read Form 4 filings filed on or after this date (YYYY-MM-DD). A date window reaches filings older than the recent submissions window by paging into the archive, and with a canvas every Form 4 filed inside it is parsed, up to 100. Structured Form 4 XML begins in mid-2003, so an earlier window finds nothing.',
+        'Only read Form 4 filings filed on or after this date (YYYY-MM-DD). A date window pages into the archive past the recent submissions window, and with a canvas every Form 4 filed inside it is parsed, up to 100. Structured Form 4 XML begins in mid-2003, so an earlier window finds nothing.',
       ),
     filed_before: z
       .union([
@@ -203,6 +336,10 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
     issuer_name: z.string().describe('Issuer entity name (SEC-conformed).'),
     issuer_cik: z.string().describe('Issuer CIK, zero-padded to 10 digits.'),
     issuer_ticker: z.string().optional().describe('Issuer ticker symbol when available.'),
+    role: z
+      .literal('reporting_owner')
+      .optional()
+      .describe('Present only under role reporting_owner, where issuer_* name the filer.'),
     transactions: z
       .array(
         z
@@ -211,14 +348,28 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
             period_of_report: z
               .string()
               .optional()
-              .describe('Transaction date per the filing period (YYYY-MM-DD).'),
+              .describe(
+                "The filing's period of report: its earliest transaction date (YYYY-MM-DD).",
+              ),
             accession_number: z
               .string()
-              .describe('Form 4 accession number — pass to secedgar_get_filing for the raw XML.'),
+              .describe('Form 4 accession number, for secedgar_get_filing.'),
             reporting_person: z.string().describe('Name of the insider who filed the Form 4.'),
             relationship: z
               .string()
               .describe('Relationship to issuer (e.g., "Director", "Officer (CEO)", "10% Owner").'),
+            issuer_cik: z
+              .string()
+              .optional()
+              .describe('Issuer CIK, zero-padded (role reporting_owner only).'),
+            issuer_name: z
+              .string()
+              .optional()
+              .describe('Issuer name as filed (role reporting_owner only).'),
+            issuer_ticker: z
+              .string()
+              .optional()
+              .describe('Issuer ticker as filed (role reporting_owner only).'),
             security_title: z.string().describe('Security type (e.g., "Common Stock").'),
             transaction_date: z
               .string()
@@ -227,7 +378,7 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
             transaction_code: z
               .string()
               .describe(
-                'SEC transaction code: P purchase, S sale, M exercise, A award, G gift, F tax withholding, C conversion, among others.',
+                'SEC transaction code: P purchase, S sale, M exercise, A award, G gift, F tax withholding, among others.',
               ),
             transaction_type: z
               .string()
@@ -236,9 +387,7 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
               ),
             is_derivative: z
               .boolean()
-              .describe(
-                'True for derivative securities (options, RSUs, convertible notes); false for direct equity.',
-              ),
+              .describe('True for derivative securities (options, RSUs, convertible notes).'),
             shares_traded: z
               .number()
               .optional()
@@ -265,7 +414,7 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
               .enum(['direct', 'indirect'])
               .optional()
               .describe(
-                'Direct, or indirect (through a trust, family member, etc.). Absent when not reported.',
+                'Direct, or indirect (trust, family member, etc.). Absent when not reported.',
               ),
             ownership_nature: z
               .string()
@@ -277,7 +426,7 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
           .describe('One insider transaction parsed from a Form 4 filing.'),
       )
       .describe(
-        'Insider transactions, newest filing first, capped at limit; the dataframe holds the full parsed set.',
+        "Insider transactions, newest filing first, capped at limit; dataset or the notice's next call reaches the rest.",
       ),
     filings_scanned: z
       .number()
@@ -285,25 +434,25 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
     filings_other_issuer: z
       .number()
       .describe(
-        "Scanned Form 4 filings naming a different issuer, filed by this company as that issuer's reporting owner (e.g., a 10% holder of a fund); they add no transactions here or to the dataframe.",
+        'Scanned Form 4s naming another issuer, filed by this company as its reporting owner; they add no transactions. Role reporting_owner reads them.',
       ),
     history_scanned_through: z
       .string()
       .optional()
       .describe(
-        'Filing date of the oldest Form 4 parsed (YYYY-MM-DD). Present only with a date window that held a Form 4.',
+        'Filing date of the oldest Form 4 the scan reached (YYYY-MM-DD); absent when it reached none.',
       ),
     dataset: datasetSchema
       .extend({
         truncated: z
           .boolean()
           .describe(
-            "True when Form 4 filings exist past those parsed (the newest-filings sample, or a window's 100-filing or 10-page cap); narrow the window to reach them.",
+            'True when Form 4 filings exist, or may exist on archive pages, past those read; the notice names the filed_before reaching them.',
           ),
       })
       .optional()
       .describe(
-        'Dataframe of every parsed transaction, issuer keys on each row, for net buy/sell by insider and cross-issuer joins. Absent when canvas is unavailable or nothing parsed.',
+        'Dataframe of every parsed transaction with issuer keys, for net buy/sell by insider and cross-issuer joins; absent without a canvas or rows.',
       ),
   }),
 
@@ -312,13 +461,10 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
       .string()
       .optional()
       .describe(
-        'Why the result is empty (the filter, or every scanned filing naming another issuer), and the dataframe pointer when staged.',
+        "Why the result is empty, the dataframe pointer, and the next call's filed_before and limit.",
       ),
-    truncated: z
-      .boolean()
-      .optional()
-      .describe('True when the inline transactions[] was capped by limit.'),
-    shown: z.number().optional().describe('Number of transactions shown inline.'),
+    truncated: z.boolean().optional().describe('True when limit capped transactions[].'),
+    shown: z.number().optional().describe('Transactions shown inline.'),
     cap: z.number().optional().describe('The limit cap applied.'),
     resolvedAs: resolvedAsField,
   },
@@ -361,9 +507,9 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
     const dateWindow = filedAfter || filedBefore ? { filedAfter, filedBefore } : undefined;
 
     // With a canvas available, scan deeper than the inline `limit` so the dataframe
-    // holds a useful window for aggregation; without one, stop as soon as the inline
-    // limit is met (preserves the fast, low-fetch path). A date window already bounds
-    // the set, so with a canvas every filing inside it is parsed, up to the cap (#127).
+    // holds a useful window for aggregation; without one, stop at the end of the filing
+    // date on which the inline limit is met (the low-fetch path). A date window already
+    // bounds the set, so with a canvas every filing inside it is parsed, up to the cap (#127).
     const bridge = getCanvasBridge();
     const scanFloor = bridge
       ? dateWindow
@@ -371,13 +517,12 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
         : INSIDER_CANVAS_FILING_SCAN
       : 0;
 
-    // Over-fetch Form 4 metadata by 5x to account for multi-transaction filings and
-    // filter losses; with a canvas, also fetch at least the scan floor so a small inline
-    // `limit` doesn't under-scan the dataframe window (#63). Capped at 100; the +1
-    // sentinel row (metadata only) detects Form 4 filings beyond the scan window so
-    // `dataset.truncated` is truthful.
+    // Reach for 5x the filings `limit` asks for, to account for multi-transaction filings
+    // and filter losses; with a canvas, also for at least the scan floor so a small inline
+    // `limit` doesn't under-scan the dataframe window (#63). Capped at 100; the row past
+    // the cap, when the feed holds one, shows Form 4 filings beyond the scan window.
     const scanCap = Math.min(
-      bridge ? Math.max(limit * 5, scanFloor) : limit * 5,
+      Math.max(limit * FILINGS_PER_TRANSACTION, scanFloor),
       INSIDER_FILING_SCAN_CAP,
     );
 
@@ -400,7 +545,7 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
           ctx.log.debug('CIK has no submissions feed', { cik: match.cik });
           throw ctx.fail(
             'company_not_found',
-            `No issuer found for CIK ${match.cik}. If this looks like an accession-number prefix, it's the filing agent, not the issuer — use secedgar_company_search to find the company.`,
+            `No EDGAR filer found for CIK ${match.cik}. If this looks like an accession-number prefix, it's the filing agent, not the issuer — use secedgar_company_search to find the company.`,
             { ...ctx.recoveryFor('company_not_found') },
           );
         }
@@ -408,16 +553,23 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
       }
     };
 
-    let filingBatch: Form4Filing[];
+    const ownerRole = input.role === 'reporting_owner';
+    // The Form 4 rows the role reads, newest first: the recent window, then in a date
+    // window the archive pages overlapping it, read until the scan budget plus one
+    // sentinel row is in hand or the shared page cap ends the walk.
+    const submissions = await readSubmissionsFeed(api.getSubmissions(match.cik, scope));
+    /** In-window Form 4 rows naming the company as their issuer, which `reporting_owner` leaves unread. */
+    let issuerRows = 0;
+    const inWindow = (date: string) =>
+      (!filedAfter || date >= filedAfter) && (!filedBefore || date <= filedBefore);
+    const select = (block: FilingsRecent) => {
+      const selected = windowForm4Rows(block, inWindow, input.role);
+      issuerRows += selected.issuerRows;
+      return selected.rows;
+    };
+    const filingBatch = select(submissions.filings.recent);
     let walk: SubmissionsArchiveWalk | undefined;
     if (dateWindow) {
-      // In-window Form 4 rows, newest first: the recent window, then the archive pages
-      // overlapping the window, read until the scan budget plus one sentinel row is in
-      // hand or the shared page cap ends the walk.
-      const submissions = await readSubmissionsFeed(api.getSubmissions(match.cik, scope));
-      const inWindow = (date: string) =>
-        (!filedAfter || date >= filedAfter) && (!filedBefore || date <= filedBefore);
-      filingBatch = windowForm4Rows(submissions.filings.recent, inWindow);
       walk = new SubmissionsArchiveWalk(
         api,
         submissions,
@@ -426,23 +578,25 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
       );
       if (filingBatch.length <= scanCap) {
         for await (const { block } of walk) {
-          filingBatch.push(...windowForm4Rows(block, inWindow));
+          filingBatch.push(...select(block));
           if (filingBatch.length > scanCap) break;
         }
       }
-    } else {
-      filingBatch = await readSubmissionsFeed(
-        api.getRecentFilingsByForm(match.cik, ['4', '4/A'], scanCap + 1, scope),
-      );
     }
-    // Form 4 filings exist past the scan: the sentinel row turned up, or — in a date
-    // window — archive pages overlapping it went unread.
-    const moreBeyondWindow = filingBatch.length > scanCap || Boolean(walk?.truncated);
-    const filingsToScan = filingBatch.slice(0, scanCap);
+    const { rows: filingsToScan, overCapDate } = capAtWholeDate(filingBatch, scanCap);
 
     if (filingBatch.length === 0 && !dateWindow) {
-      throw ctx.fail('no_filings_found', `No Form 4 filings found for '${input.company}'.`);
+      throw ctx.fail(
+        'no_filings_found',
+        issuerRows > 0
+          ? `No Form 4 in the recent filings of '${input.company}' names it as a reporting owner; ${issuerFilingsNote(issuerRows)}`
+          : `No Form 4 filings found for '${input.company}'.`,
+      );
     }
+
+    // The ticker file names listed companies only; a person or an unlisted filer takes the
+    // name its submissions document carries, already read (#260).
+    const companyName = match.name ?? submissions.name;
 
     const transactions: Array<{
       filing_date: string;
@@ -450,6 +604,10 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
       accession_number: string;
       reporting_person: string;
       relationship: string;
+      /** The filing's own issuer, on a `reporting_owner` row only. */
+      issuer_cik?: string;
+      issuer_name?: string;
+      issuer_ticker?: string;
       security_title: string;
       transaction_date: string | undefined;
       transaction_code: string;
@@ -466,15 +624,22 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
 
     let filingsScanned = 0;
     let filingsOtherIssuer = 0;
-    /** Filing date of the last filing parsed — the oldest, since filings run newest first. */
-    let oldestParsed: string | undefined;
-    let scannedWholeWindow = true;
+    /** Filings the scan reached, and the filing date of the last — the oldest, since filings run newest first. */
+    let reached = 0;
+    let scannedThrough: string | undefined;
 
     for (const filing of filingsToScan) {
-      if (transactions.length >= limit && filingsScanned >= scanFloor) {
-        scannedWholeWindow = false;
+      // Whole filing dates only: once limit and the floor are in hand, stop where the
+      // next date begins, so filed_before the day before resumes without a gap (#261).
+      if (
+        transactions.length >= limit &&
+        filingsScanned >= scanFloor &&
+        filing.filingDate !== scannedThrough
+      ) {
         break;
       }
+      reached++;
+      scannedThrough = filing.filingDate;
 
       // primaryDocument may be prefixed with xslF345X06/ — strip to get the bare filename
       const docName = filing.primaryDocument.replace(/^xsl[^/]+\//, '');
@@ -487,7 +652,6 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
       if (!xmlText) continue;
 
       filingsScanned++;
-      oldestParsed = filing.filingDate;
 
       let parsed: ReturnType<typeof parseForm4Xml>;
       try {
@@ -501,16 +665,33 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
       }
 
       // The submissions feed also lists Form 4s this company filed as a reporting
-      // owner of another issuer — that issuer's insider activity, not this one's (#157).
-      if (parsed.issuer_cik && !sameCik(parsed.issuer_cik, match.cik)) {
+      // owner of another issuer — that issuer's insider activity, not this one's (#157),
+      // and under `reporting_owner` the very filings the call reads (#260).
+      if (!ownerRole && parsed.issuer_cik && !sameCik(parsed.issuer_cik, match.cik)) {
         filingsOtherIssuer++;
         continue;
       }
 
-      // Build a single primary owner label from the first reporting owner
-      const primaryOwner = parsed.reporting_owners[0];
+      // The row's person is the first reporting owner listed — under `reporting_owner`,
+      // the one carrying this filer's CIK, since a joint filing lists several (#260).
+      const primaryOwner = ownerRole
+        ? parsed.reporting_owners.find((owner) => sameCik(owner.cik, match.cik))
+        : parsed.reporting_owners[0];
+      if (ownerRole && !primaryOwner) {
+        ctx.log.warning('Form 4 lists no reporting owner with the resolved CIK', {
+          accessionNumber: filing.accessionNumber,
+        });
+        continue;
+      }
       const personName = primaryOwner?.name ?? 'Unknown';
       const relationship = primaryOwner ? ownerRelationship(primaryOwner) : 'Unknown';
+      const rowIssuer = ownerRole
+        ? {
+            ...(parsed.issuer_cik && { issuer_cik: parsed.issuer_cik.padStart(10, '0') }),
+            ...(parsed.issuer_name && { issuer_name: parsed.issuer_name }),
+            ...(parsed.issuer_ticker && { issuer_ticker: parsed.issuer_ticker }),
+          }
+        : {};
 
       // Collect every matching transaction — the full set backs the canvas; the
       // inline response is sliced to `limit` after the scan completes.
@@ -529,6 +710,7 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
           accession_number: filing.accessionNumber,
           reporting_person: personName,
           relationship,
+          ...rowIssuer,
           security_title: tx.security_title,
           transaction_date: tx.transaction_date,
           transaction_code: tx.transaction_code,
@@ -544,46 +726,71 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
       }
     }
 
+    // Form 4 filings past those read, and the filed_before that reaches them (#261). The
+    // scan read whole filing dates, so the day before the oldest one resumes it without a
+    // gap or a repeat; a date it could not finish, or an archive walk the page cap cut
+    // short, resumes on that date instead, and the rows read from it come back again.
+    let continuation: string | undefined;
+    if (scannedThrough) {
+      const through = scannedThrough;
+      if (overCapDate) {
+        continuation =
+          scanCap < INSIDER_FILING_SCAN_CAP
+            ? `${through} holds more Form 4 filings than the ${scanCap} this call read; pass filed_before=${through}${bridge ? '' : ` with limit=${INSIDER_FILING_SCAN_CAP / FILINGS_PER_TRANSACTION}`} to read up to ${INSIDER_FILING_SCAN_CAP} of them. The rows already read from ${through} repeat, so dedupe on accession_number.`
+            : `${through} holds more than ${INSIDER_FILING_SCAN_CAP} Form 4 filings, more than one call reads; pass filed_before=${dayBefore(through)} to read the older ones.`;
+      } else if (reached < filingBatch.length) {
+        continuation = dateWindow
+          ? `More Form 4 filings in this window predate ${through}; narrow it with filed_before=${dayBefore(through)} to read them.`
+          : `Older Form 4 filings exist before ${through}; pass filed_before=${dayBefore(through)} to read them.`;
+      } else if (walk?.truncated) {
+        continuation = `${archiveCapNote(walk)} Any rows already read from ${walk.scannedThrough} repeat, so dedupe on accession_number.`;
+      } else if (!dateWindow && submissions.filings.files.length > 0) {
+        // Every recent Form 4 is read, and older ones can sit on the archive pages.
+        continuation = `Older Form 4 filings may exist before ${through}; pass filed_before=${dayBefore(through)} to read them.`;
+      }
+    }
+
     const windowText = dateWindow && describeWindow(filedAfter, filedBefore);
     // The notices are authored Markdown, so the caller's company text is escaped.
     const companyText = escapeMarkdownInline(input.company);
+    // `ctx.enrich.notice` is last-wins, so the continuation closes whichever notice is set.
+    const continuationTail = continuation ? ` ${continuation}` : '';
     if (windowText && filingBatch.length === 0) {
       // The walk runs newest first, so only an earlier upper bound reaches older filings.
-      const walkNote = walk?.truncated
-        ? ` The archive scan stopped after ${walk.pagesRead} pages, at filings from ${walk.scannedThrough}; narrow the window with filed_before=${walk.scannedThrough} to reach older ones.`
-        : '';
+      const walkNote = walk?.truncated ? ` ${archiveCapNote(walk)}` : '';
       const eraNote =
         filedBefore && filedBefore < STRUCTURED_FORM4_START
           ? ' Structured Form 4 filings begin in mid-2003, so an earlier window finds none.'
           : '';
-      ctx.enrich.notice(
-        `No Form 4 filings filed ${windowText} for '${companyText}'.${walkNote}${eraNote}`,
-      );
+      const lead =
+        issuerRows > 0
+          ? `No Form 4 of '${companyText}' filed ${windowText} names it as a reporting owner; ${issuerFilingsNote(issuerRows)}`
+          : `No Form 4 filings filed ${windowText} for '${companyText}'.`;
+      ctx.enrich.notice(`${lead}${walkNote}${eraNote}`);
     } else if (transactions.length === 0) {
       const filterNote =
         input.transaction_type !== 'all'
           ? ` with transaction_type="${input.transaction_type}"`
           : '';
       const filings = `Form 4 filing${filingsScanned === 1 ? '' : 's'}`;
+      const ownerNote = ownerRole ? ' naming it as a reporting owner' : '';
       const scope = windowText
-        ? `the ${filingsScanned} ${filings} filed ${windowText}`
-        : `the ${filingsScanned} most recent ${filings}`;
+        ? `the ${filingsScanned} ${filings} filed ${windowText}${ownerNote}`
+        : `the ${filingsScanned} most recent ${filings}${ownerNote}`;
       const lead = `No insider transactions found for '${companyText}'${filterNote} in ${scope}`;
+      // Filings naming another issuer are this filer's own trades, which the other role reads (#260).
       if (filingsOtherIssuer > 0 && filingsOtherIssuer === filingsScanned) {
         // Every filing read is another issuer's insider activity, so no filter or
         // broader form search surfaces this company's rows from them (#157).
         const single = filingsScanned === 1;
         ctx.enrich.notice(
-          `${lead}: ${single ? 'it names' : 'each names'} a different issuer — a Form 4 this company filed as a reporting owner of another company — so ${single ? "it reports that company's" : "they report those companies'"} insider activity, not this one's.`,
+          `${lead}: ${single ? 'it names' : 'each names'} a different issuer — a Form 4 this company filed as a reporting owner of another company — so ${single ? "it reports that company's" : "they report those companies'"} insider activity, not this one's. ${ROLE_LEVER}${continuationTail}`,
         );
       } else {
         const otherIssuerNote =
-          filingsOtherIssuer > 0
-            ? ` ${filingsOtherIssuer} of them ${filingsOtherIssuer === 1 ? 'names' : 'name'} a different issuer — a Form 4 this company filed as a reporting owner of another company — and ${filingsOtherIssuer === 1 ? 'contributes' : 'contribute'} none.`
-            : '';
+          filingsOtherIssuer > 0 ? ` ${otherIssuerSentence(filingsOtherIssuer, 'them')}` : '';
         ctx.enrich.notice(
-          `${lead}.${otherIssuerNote} ` +
-            `Try transaction_type="all" or use secedgar_search_filings with forms=["4"] for broader coverage.`,
+          `${lead}. Try transaction_type="all" or use secedgar_search_filings with forms=["4"] for broader coverage.${otherIssuerNote}${continuationTail}`,
         );
       }
     }
@@ -594,19 +801,19 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
 
     // Register the full scanned transaction set to the canvas; the inline response
     // is a preview sliced to `limit`. Denormalize the issuer onto every row so the
-    // dataframe is self-contained for SQL aggregation and cross-issuer joins.
+    // dataframe is self-contained for SQL aggregation and cross-issuer joins: the
+    // resolved company, or under `reporting_owner` each filing's own issuer.
     let dataset:
       | { name: string; row_count: number; expires_at: string; truncated: boolean }
       | undefined;
     if (bridge && transactions.length > 0) {
-      // The scanned window is a recent sample — more Form 4 filings exist when the
-      // scan broke before exhausting its window, or the submissions window held
-      // more filings than the scan cap (the +1 sentinel fetch above) (#63).
-      const truncated = !scannedWholeWindow || moreBeyondWindow;
+      // Truncated exactly when the continuation names Form 4 filings past those read (#63, #261).
+      const truncated = continuation !== undefined;
       const registered = await bridge.registerDataframe(ctx, {
         rows: transactions.map((t) => ({
-          issuer_cik: match.cik,
-          issuer_ticker: issuerTicker ?? null,
+          issuer_cik: ownerRole ? (t.issuer_cik ?? null) : match.cik,
+          issuer_ticker: ownerRole ? (t.issuer_ticker ?? null) : (issuerTicker ?? null),
+          issuer_name: ownerRole ? (t.issuer_name ?? null) : companyName,
           reporting_person: t.reporting_person,
           relationship: t.relationship,
           security_title: t.security_title,
@@ -628,6 +835,7 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
         queryParams: {
           company: input.company,
           cik: match.cik,
+          role: input.role,
           transaction_type: input.transaction_type,
           filed_after: filedAfter,
           filed_before: filedBefore,
@@ -638,22 +846,52 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
     }
 
     const inlineTransactions = transactions.slice(0, limit);
-    if (transactions.length > limit) {
-      ctx.enrich.truncated({
-        shown: inlineTransactions.length,
-        cap: limit,
-        guidance: dataset
-          ? dataframeGuidance(dataset)
-          : limit < INLINE_TRANSACTION_CAP
-            ? `Raise limit (at most ${INLINE_TRANSACTION_CAP} inline), or narrow with filed_after, filed_before, or transaction_type.`
-            : 'Narrow with filed_after, filed_before, or transaction_type to reach the rest.',
-      });
-    } else if (dataset) {
-      ctx.enrich.notice(dataframeGuidance(dataset));
+    // With no dataset to hold them, the rows `limit` cut are reached only by reading their
+    // filing date again, so the way on resumes there in place of the one past the scan (#261).
+    const wayOn =
+      !dataset && transactions.length > limit
+        ? cutContinuation({
+            dates: transactions.map((t) => t.filing_date),
+            limit,
+            overCapScan: overCapDate ? scanCap : undefined,
+            scanFillLimit: bridge ? 0 : INSIDER_FILING_SCAN_CAP / FILINGS_PER_TRANSACTION,
+            olderBefore: (date) =>
+              filingBatch.some((filing) => filing.filingDate < date) ||
+              Boolean(walk?.truncated) ||
+              (!dateWindow && submissions.filings.files.length > 0),
+          })
+        : continuation;
+    if (transactions.length > 0) {
+      // Filings naming another issuer are this filer's own trades, which the other role reads (#260).
+      const closing = [
+        filingsOtherIssuer > 0 &&
+          otherIssuerSentence(filingsOtherIssuer, `the ${filingsScanned} Form 4 filings scanned`),
+        wayOn,
+      ];
+      const sentences = (...parts: Array<string | false | undefined>) =>
+        parts.filter(Boolean).join(' ');
+      if (transactions.length > limit) {
+        ctx.enrich.truncated({
+          shown: inlineTransactions.length,
+          cap: limit,
+          guidance: sentences(
+            dataset
+              ? dataframeGuidance(dataset)
+              : limit < INLINE_TRANSACTION_CAP
+                ? `Raise limit (at most ${INLINE_TRANSACTION_CAP} inline), or narrow with filed_after, filed_before, or transaction_type.`
+                : 'Narrow with filed_after, filed_before, or transaction_type to reach the rest.',
+            ...closing,
+          ),
+        });
+      } else {
+        const notice = sentences(dataset && dataframeGuidance(dataset), ...closing);
+        if (notice) ctx.enrich.notice(notice);
+      }
     }
 
     ctx.log.info('Insider transactions retrieved', {
       cik: match.cik,
+      role: input.role,
       filingsScanned,
       filingsOtherIssuer,
       transactionCount: transactions.length,
@@ -663,13 +901,14 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
     });
 
     return {
-      issuer_name: match.name ?? input.company,
+      issuer_name: companyName,
       issuer_cik: match.cik,
       issuer_ticker: issuerTicker,
+      ...(ownerRole && { role: 'reporting_owner' as const }),
       transactions: inlineTransactions,
       filings_scanned: filingsScanned,
       filings_other_issuer: filingsOtherIssuer,
-      ...(dateWindow && { history_scanned_through: oldestParsed }),
+      ...(scannedThrough && { history_scanned_through: scannedThrough }),
       dataset,
     };
   },
@@ -680,10 +919,11 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
       otherIssuer > 0
         ? `; ${otherIssuer} ${otherIssuer === 1 ? 'names another issuer and contributes' : 'name another issuer and contribute'} none`
         : '';
+    const owner = result.role === 'reporting_owner';
     // Names and titles are SEC or filer text, escaped to read back as written.
     const lines: string[] = [
-      `**Insider Transactions** — ${escapeMarkdownInline(result.issuer_name)} (CIK ${result.issuer_cik}${result.issuer_ticker ? `, ${result.issuer_ticker}` : ''})`,
-      `${result.transactions.length} transaction(s) from ${result.filings_scanned} Form 4 filing(s) scanned${otherIssuerNote}`,
+      `**Insider Transactions** — ${escapeMarkdownInline(result.issuer_name)} (CIK ${result.issuer_cik}${result.issuer_ticker ? `, ${result.issuer_ticker}` : ''})${owner ? ' as reporting owner' : ''}`,
+      `${result.transactions.length} transaction(s) from ${result.filings_scanned} Form 4 filing(s) scanned${otherIssuerNote}${owner ? ' (role: reporting_owner)' : ''}`,
     ];
 
     // One legend rather than a per-row tag: every row spells the direction out
@@ -715,7 +955,7 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
           : '';
 
       lines.push(
-        `**${escapeMarkdownInline(tx.reporting_person)}** (${escapeMarkdownInline(tx.relationship)}) — ${tx.transaction_type}${derivStr}`,
+        `**${escapeMarkdownInline(tx.reporting_person)}** (${escapeMarkdownInline(tx.relationship)})${issuerClause(tx)} — ${tx.transaction_type}${derivStr}`,
       );
       const txDate = tx.transaction_date ?? tx.filing_date;
       const periodStr = tx.period_of_report ? ` | report period: ${tx.period_of_report}` : '';
@@ -733,7 +973,7 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
 
     if (result.dataset) {
       const truncatedNote = result.dataset.truncated
-        ? ' (truncated — more Form 4 filings exist beyond those scanned)'
+        ? ' (truncated — more Form 4 filings may exist beyond those scanned)'
         : '';
       lines.push(
         `\nDataset: ${result.dataset.name} (${result.dataset.row_count} rows, expires ${result.dataset.expires_at})${truncatedNote} — query with secedgar_dataframe_query.`,

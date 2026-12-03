@@ -193,6 +193,16 @@ describe('resolveConcept — IFRS tag variants', () => {
     ]);
   });
 
+  it('net_income prefers the parent-attributable line, mirroring its us-gaap ordering', () => {
+    // NetIncomeLoss is attributable to the parent; IFRS ProfitLoss includes
+    // noncontrolling interests (BHP CY2025: 11,143M against 9,019M attributable to
+    // owners), so it is the fallback for filers that tag only the total.
+    expect(resolveConcept('net_income')?.ifrsTags).toEqual([
+      'ProfitLossAttributableToOwnersOfParent',
+      'ProfitLoss',
+    ]);
+  });
+
   it('interest_expense prefers the exact tag over the broader IFRS caption (#99)', () => {
     // FinanceCosts also carries discount unwinding and other financing charges,
     // so it is a fallback for filers with no separate interest line — never the
@@ -414,6 +424,17 @@ describe('resolveConcept — alternate-definition relatedTags (#36)', () => {
   it('same-meaning multi-tag concepts have no relatedTags (revenue, assets)', () => {
     expect(resolveConcept('revenue')?.relatedTags).toBeUndefined();
     expect(resolveConcept('assets')?.relatedTags).toBeUndefined();
+  });
+
+  it('net_income names ProfitLoss, the total including noncontrolling interests, as related only (#258)', () => {
+    const netIncome = resolveConcept('net_income');
+    expect(netIncome?.tags).toEqual(['NetIncomeLoss']);
+    expect(netIncome?.relatedTags).toEqual([
+      {
+        tag: 'ProfitLoss',
+        note: 'Net income including the portion attributable to noncontrolling interests; the primary line for filers that tag only the consolidated total.',
+      },
+    ]);
   });
 
   it('reverse-lookup: searching an alternate tag finds its base concept', () => {

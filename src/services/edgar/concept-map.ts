@@ -67,8 +67,24 @@ const CONCEPT_MAP: Record<string, ConceptMapping> = {
   net_income: {
     group: 'income_statement',
     tags: ['NetIncomeLoss'],
-    // IFRS tag verified against Spotify (SPOT, 20-F IFRS filer).
-    ifrsTags: ['ProfitLoss'],
+    /**
+     * `ProfitLoss` adds the noncontrolling interests' share, so it stays out of
+     * `tags` (#36), but some filers tag only it (Illinois Tool Works, PNC, Truist)
+     * and others moved their net income to it (Broadcom, Ford) (#258).
+     */
+    relatedTags: [
+      {
+        tag: 'ProfitLoss',
+        note: 'Net income including the portion attributable to noncontrolling interests; the primary line for filers that tag only the consolidated total.',
+      },
+    ],
+    /**
+     * Mirrors equity's IFRS split: `ProfitLossAttributableToOwnersOfParent` is the
+     * counterpart of `NetIncomeLoss` (parent-attributable) and leads, with
+     * `ProfitLoss`, which includes noncontrolling interests, as the fallback for
+     * filers that tag only the total. Both verified in BHP's and Spotify's 20-F facts.
+     */
+    ifrsTags: ['ProfitLossAttributableToOwnersOfParent', 'ProfitLoss'],
     taxonomy: 'us-gaap',
     unit: 'USD',
     label: 'Net Income (Loss)',

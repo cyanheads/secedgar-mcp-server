@@ -472,13 +472,13 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
       .string()
       .min(1)
       .describe(
-        'The institutional filer whose 13F to fetch — a 10-digit CIK (e.g. "0000102909" for VANGUARD GROUP INC, the most reliable form), a ticker, or an entity name. A name is matched against the registrants in EDGAR\'s ticker file first (current and former names) and, when none match, resolved through EDGAR entity search, which covers institutional managers absent from that file; a name matching several filers (some legal names are shared across entities) returns those candidates so you can retry with the exact CIK. This is NOT the portfolio company — passing an issuer ticker like "AAPL" finds that operating company\'s own filings (it files no 13F), not who holds it; use secedgar_find_holders for that direction.',
+        'The 13F filer, never the portfolio company: a 10-digit CIK (most reliable; "0000102909" is VANGUARD GROUP INC), ticker, or name. A name shared by several filers returns the candidates. An operating company files no 13F: secedgar_find_holders lists who holds one.',
       ),
     quarter: z
       .string()
       .optional()
       .describe(
-        'Reporting quarter to target, in "YYYY-QN" format (e.g., "2025-Q4"), matched exactly against each 13F-HR\'s period of report. When omitted, returns the most recent 13F-HR in the submissions feed\'s recent window (the last year or 1,000 filings, whichever holds more). Quarters map to the filing window: Q4 2025 = filings submitted roughly Jan–Mar 2026. A quarter older than the recent window is looked up in the archive, reading forward from the quarter end up to 10 archive pages. A quarter the manager covered with a 13F-NT notice (holdings reported by other managers) fails naming that notice.',
+        'Quarter, "YYYY-QN" (e.g. "2025-Q4"), matched against each 13F-HR\'s period of report; Q4 2025 is filed about Jan–Mar 2026. Omit for the newest 13F-HR in the recent submissions window; an older quarter is read from the archive. A quarter covered by a 13F-NT notice fails, naming it.',
       ),
     limit: holdingsLimit.schema(true),
     offset: z
@@ -493,7 +493,7 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
       .boolean()
       .default(true)
       .describe(
-        'When true (default), info-table sub-lines for the same security (CUSIP + class + put/call) are summed into one position and results are sorted by market value descending, so `limit` returns the largest distinct holdings. Set false to return raw information-table rows in filing order (one per investment-discretion/manager sub-line), preserving investment_discretion.',
+        'True (default): sub-lines of one security (CUSIP + class + put/call) are summed and sorted by market value, so `limit` returns the largest distinct holdings. False: raw information-table rows in filing order, one per discretion/manager sub-line, with investment_discretion.',
       ),
   }),
   // Other tools' spellings of the company parameter, and this tool's former one (#115).
@@ -671,8 +671,8 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
     // filer/transmitter CIK (e.g. an accession-number prefix), not a registrant.
     const isBareCikFallback = !match.name && !match.ticker;
 
-    // Fetch submissions directly (not getRecentFilingsByForm) so the same response feeds
-    // both the bare-CIK 404 recovery (#76) and operating-company classification (#86).
+    // One submissions read feeds both the bare-CIK 404 recovery (#76) and
+    // operating-company classification (#86).
     let submissions: Awaited<ReturnType<typeof api.getSubmissions>>;
     try {
       submissions = await api.getSubmissions(match.cik, callScope);

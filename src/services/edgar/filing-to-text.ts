@@ -4,7 +4,13 @@
  * @module services/edgar/filing-to-text
  */
 
-import type { HtmlToTextOptions } from 'html-to-text';
+import type {
+  DomNode,
+  FormatCallback,
+  FormatOptions,
+  HtmlToTextOptions,
+  RecursiveCallback,
+} from 'html-to-text';
 import { convert } from 'html-to-text';
 import { CURRENT_EIGHT_K_ITEMS } from './eight-k-items.js';
 
@@ -25,13 +31,17 @@ import { CURRENT_EIGHT_K_ITEMS } from './eight-k-items.js';
  * parser ignores CSS, so that div takes the `pre` formatter, which keeps the
  * text's whitespace as the stylesheet shows it, with a plain div's single line
  * break before and after.
+ *
+ * A table prints one row per line, its cells tab-separated
+ * ({@link formatTableRows}, #257).
  */
 const CONVERT_OPTIONS: HtmlToTextOptions = {
   wordwrap: false,
+  formatters: { tableRows: formatTableRows },
   selectors: [
     { selector: 'a', options: { ignoreHref: true } },
     { selector: 'img', format: 'skip' },
-    { selector: 'table', options: { uppercaseHeaderCells: false } },
+    { selector: 'table', format: 'tableRows' },
     {
       selector: 'div.largetext',
       format: 'pre',
@@ -606,6 +616,302 @@ function stripSentinels(converted: string, markers: number): { offsets: Int32Arr
   return { offsets, text: parts.join('') };
 }
 
+/** One marker as {@link markInDocumentLinks} writes it. Global: a scanner over a field. */
+const SENTINEL_RE = new RegExp(`${SENTINEL_OPEN}\\d+${SENTINEL_CLOSE}`, 'g');
+
+/** The text builder a formatter writes to. */
+type TextBuilder = Parameters<FormatCallback>[2];
+
+/**
+ * The widest field run a cell's `colspan` opens. Workiva tables in a 14-filing
+ * sample reach 51; HTML's own cap is 1,000, and a run that wide would print ~45
+ * tabs per input character, so a crafted table could inflate the text far past
+ * its input.
+ */
+const MAX_TABLE_COLSPAN = 100;
+/**
+ * How many wrapper levels between the table and its rows (or a row and its
+ * cells) {@link formatTableRows} reads through: `thead`/`tbody`/`tfoot`, and the
+ * `font` or `form` an older filing wraps rows in. Deeper markup is printed as a
+ * field of its own, its text kept.
+ */
+const MAX_TABLE_WRAPPER_DEPTH = 8;
+/** The `colspan` {@link formatTableRows} gives content outside any cell, marking it for the printer. */
+const LOOSE_FIELD = 0;
+
+/**
+ * What a node is to {@link formatTableRows}: a row, a cell, a wrapper holding
+ * either, nothing to print (a comment, or text the parser reads as whitespace),
+ * or content to print as a field of its own.
+ */
+function tableNodeKind(
+  node: DomNode,
+  depth: number,
+): 'blank' | 'cell' | 'other' | 'row' | 'wrapper' {
+  if (node.type === 'comment') return 'blank';
+  if (node.type === 'text') {
+    const data = node.data ?? '';
+    for (let at = 0; at < data.length; at++) {
+      if (!isConvertWhitespace(data.charCodeAt(at))) return 'other';
+    }
+    return 'blank';
+  }
+  if (node.type !== 'tag') return 'other';
+  if (node.name === 'tr') return 'row';
+  if (node.name === 'td' || node.name === 'th') return 'cell';
+  if (node.name === 'table') return 'other';
+  return holdsTableStructure(node, MAX_TABLE_WRAPPER_DEPTH - depth) ? 'wrapper' : 'other';
+}
+
+/** Whether a row or cell sits within `levels` levels below `node`, no nested table crossed. */
+function holdsTableStructure(node: DomNode, levels: number): boolean {
+  if (levels <= 0) return false;
+  return node.children.some(
+    (child) =>
+      child.type === 'tag' &&
+      child.name !== 'table' &&
+      (child.name === 'tr' ||
+        child.name === 'td' ||
+        child.name === 'th' ||
+        holdsTableStructure(child, levels - 1)),
+  );
+}
+
+/** A cell's `colspan` as HTML reads it (leading digits), 1 when absent or invalid, at most {@link MAX_TABLE_COLSPAN}. */
+function colspanOf(cell: DomNode): number {
+  const colspan = Number.parseInt(String(cell.attribs?.colspan ?? ''), 10);
+  return colspan >= 1 ? Math.min(colspan, MAX_TABLE_COLSPAN) : 1;
+}
+
+/**
+ * The `table` formatter (#257): each row prints as one line, each cell as one
+ * field, fields joined by a tab. html-to-text's own `table` format prints a
+ * table as a plain block unless the table is listed in its deprecated `tables`
+ * option, so rows and cells got no breaks: an inline-XBRL statement whose cells
+ * hold spans came back as one line with labels run into their figures, and a
+ * table whose cells hold `<p>` lost its rows. Its `dataTable` format pads
+ * columns to a width and wraps cells, which interleaves a cell's second line
+ * with its neighbours' first (814 multi-word cell texts no longer contiguous over
+ * 14 filings) and counts the #239 link sentinels into column widths, so the text
+ * changes once they are stripped.
+ *
+ * Rows are the table's `tr` elements, read through `thead`/`tbody`/`tfoot` and
+ * any other wrapper holding rows (up to {@link MAX_TABLE_WRAPPER_DEPTH} levels);
+ * cells outside any row print as a row of their own. Every other node — a
+ * caption, stray text, content between a row's cells — prints in its place as a
+ * field, so no text the block format printed is lost. Rowspan is ignored. Line
+ * breaks before and after the table are a block's, as the `table` format had.
+ */
+function formatTableRows(
+  elem: DomNode,
+  walk: RecursiveCallback,
+  builder: TextBuilder,
+  formatOptions: FormatOptions,
+): void {
+  const field = (nodes: DomNode[], colspan: number) => {
+    builder.openTableCell();
+    walk(nodes, builder);
+    builder.closeTableCell({ colspan, rowspan: 1 });
+  };
+  const cells = (nodes: DomNode[], depth: number) => {
+    let loose: DomNode[] = [];
+    for (const node of nodes) {
+      const kind = tableNodeKind(node, depth);
+      if (kind === 'blank') continue;
+      if (kind === 'other') {
+        loose.push(node);
+        continue;
+      }
+      if (loose.length > 0) field(loose, LOOSE_FIELD);
+      loose = [];
+      if (kind === 'cell') field(node.children, colspanOf(node));
+      else cells(node.children, depth + 1);
+    }
+    if (loose.length > 0) field(loose, LOOSE_FIELD);
+  };
+  const rows = (nodes: DomNode[], depth: number) => {
+    let outsideRows: DomNode[] = [];
+    const flush = () => {
+      if (outsideRows.length === 0) return;
+      builder.openTableRow();
+      cells(outsideRows, depth);
+      builder.closeTableRow();
+      outsideRows = [];
+    };
+    for (const node of nodes) {
+      const kind = tableNodeKind(node, depth);
+      if (kind === 'blank') continue;
+      if (kind === 'row') {
+        flush();
+        builder.openTableRow();
+        cells(node.children, depth + 1);
+        builder.closeTableRow();
+      } else if (kind === 'wrapper') {
+        flush();
+        rows(node.children, depth + 1);
+      } else {
+        outsideRows.push(node);
+      }
+    }
+    flush();
+  };
+  builder.openTable();
+  rows(elem.children, 0);
+  builder.closeTable({
+    tableToString: printTableRows,
+    leadingLineBreaks: formatOptions.leadingLineBreaks ?? 1,
+    trailingLineBreaks: formatOptions.trailingLineBreaks ?? 1,
+  });
+}
+
+/** A sentinel starting at `lastIndex`. Sticky: a test at one position. */
+const SENTINEL_AT_RE = new RegExp(`${SENTINEL_OPEN}\\d+${SENTINEL_CLOSE}`, 'y');
+
+/**
+ * The index just past a sentinel starting at `at`, or -1 when none does — a
+ * noncharacter the document itself holds (its conversion is never marked) is
+ * text.
+ */
+function sentinelEnd(text: string, at: number): number {
+  SENTINEL_AT_RE.lastIndex = at;
+  return SENTINEL_AT_RE.test(text) ? SENTINEL_AT_RE.lastIndex : -1;
+}
+
+/** The index of a sentinel ending just before `end`, or -1 when none does. */
+function sentinelStart(text: string, end: number): number {
+  const open = text.lastIndexOf(SENTINEL_OPEN, end - 1);
+  return open !== -1 && sentinelEnd(text, open) === end ? open : -1;
+}
+
+/** Whether a character is whitespace as `String.prototype.trim` reads it, NBSP included. */
+const isTrimSpace = (char: string) => /\s/.test(char);
+
+/** Whether a character is one of html-to-text's whitespace characters ({@link isConvertWhitespace}); NBSP is not. */
+const isConvertSpace = (char: string) => isConvertWhitespace(char.charCodeAt(0));
+
+/** The #239 sentinels in `text`, in order. */
+function sentinelsIn(text: string): string {
+  return text.match(SENTINEL_RE)?.join('') ?? '';
+}
+
+/**
+ * `text` with its ends trimmed of `space` — by default whitespace as
+ * `String.prototype.trim` reads it, NBSP included — while every #239 sentinel at
+ * either end is kept, so a marked field trims to the unmarked field plus its
+ * sentinels. Two passes over the ends, each sentinel read once.
+ */
+function trimField(text: string, isSpace: (char: string) => boolean = isTrimSpace): string {
+  let start = 0;
+  for (let next = 0; start < text.length; start = next) {
+    next = text.charAt(start) === SENTINEL_OPEN ? sentinelEnd(text, start) : -1;
+    if (next === -1 && isSpace(text.charAt(start))) next = start + 1;
+    if (next === -1) break;
+  }
+  let end = text.length;
+  for (let previous = 0; end > start; end = previous) {
+    previous = text.charAt(end - 1) === SENTINEL_CLOSE ? sentinelStart(text, end) : -1;
+    if (previous === -1 && isSpace(text.charAt(end - 1))) previous = end - 1;
+    if (previous === -1) break;
+  }
+  return sentinelsIn(text.slice(0, start)) + text.slice(start, end) + sentinelsIn(text.slice(end));
+}
+
+/** `line` with its trailing tabs removed, any sentinel among them kept at the line's end. */
+function trimTrailingTabs(line: string): string {
+  let end = line.length;
+  for (let previous = 0; end > 0; end = previous) {
+    previous = line.charAt(end - 1) === SENTINEL_CLOSE ? sentinelStart(line, end) : -1;
+    if (previous === -1 && line.charAt(end - 1) === '\t') previous = end - 1;
+    if (previous === -1) break;
+  }
+  return line.slice(0, end) + line.slice(end).replaceAll('\t', '');
+}
+
+/** A table cell as html-to-text hands it to {@link printTableRows}. */
+type TableField = { colspan: number; text: string };
+
+/** Whether a trimmed field holds text beyond the #239 sentinels. */
+function holdsText(field: TableField): boolean {
+  return field.text.replace(SENTINEL_RE, '') !== '';
+}
+
+/**
+ * Print {@link formatTableRows}' rows, one line each, by how many of a row's
+ * fields hold text:
+ *
+ * - Two or more: a data row. Each field's own line breaks and tabs (a nested
+ *   table's) fold to one space, since a break inside a cell would split the
+ *   row; a `colspan` of N is followed by N−1 empty fields, so a period's figures
+ *   stay under its header's span; fields are joined by a tab, trailing tabs
+ *   trimmed.
+ * - One: a layout row — a spacer cell beside a paragraph, a caption cell, a
+ *   one-cell wrapper around a nested table. It prints its text as the block
+ *   layout did: line breaks and a nested table's rows kept, no empty fields, and
+ *   only html-to-text's whitespace trimmed, so an NBSP-indented caption stays
+ *   indented and out of the outline as before (Goldman Sachs' committee table
+ *   "  COMPENSATION"). SEC's 13D rendering sets the filer's Item paragraphs in
+ *   such a row (#216).
+ * - None: nothing.
+ *
+ * A data row's fields are trimmed of all whitespace, NBSP included. No padding,
+ * no wrapping. Every trim and emptiness test passes over the #239 sentinels, so
+ * the marked conversion strips to the unmarked one byte for byte: a sentinel at a
+ * field's end stays at the trimmed end, a layout row keeps its empty fields'
+ * sentinels in document order around its text, and the sentinels of a field or
+ * row that prints nothing move to the start of the next field or row that does
+ * (to the end of the last row when none follows). A table printing no row drops
+ * its sentinels, so a target in it records no link, as a target with no text
+ * after it does.
+ */
+function printTableRows(rows: TableField[][]): string {
+  const lines: string[] = [];
+  let carried = '';
+  for (const row of rows) {
+    const fields = row.map((cell) => ({
+      colspan: cell.colspan,
+      raw: cell.text,
+      text: trimField(cell.text),
+    }));
+    const textFields = fields.filter(holdsText).length;
+    if (textFields === 0) {
+      // A field without text trims to its sentinels alone.
+      carried += fields.map((field) => field.text).join('');
+      continue;
+    }
+    const line =
+      textFields === 1
+        ? fields
+            .map((field) => (holdsText(field) ? trimField(field.raw, isConvertSpace) : field.text))
+            .join('')
+        : printDataRow(fields);
+    lines.push(carried + line);
+    carried = '';
+  }
+  if (carried !== '' && lines.length > 0) lines[lines.length - 1] += carried;
+  return lines.join('\n');
+}
+
+/**
+ * One data row of {@link printTableRows}: trimmed fields folded and tab-joined,
+ * content outside a cell with no text dropped, its sentinels handed on.
+ */
+function printDataRow(fields: TableField[]): string {
+  const printed: string[] = [];
+  let pending = '';
+  for (const field of fields) {
+    if (field.colspan === LOOSE_FIELD && !holdsText(field)) {
+      pending += field.text;
+      continue;
+    }
+    printed.push(
+      pending + field.text.replace(/[ \t\n]+/g, (run) => (/[\t\n]/.test(run) ? ' ' : run)),
+    );
+    pending = '';
+    for (let k = 1; k < field.colspan; k++) printed.push('');
+  }
+  return trimTrailingTabs(printed.join('\t')) + pending;
+}
+
 /**
  * Extract full plain text from a filing document — HTML, or an SGML submission,
  * every readable document in order with plain-text `<TEXT>` bodies keeping their
@@ -655,6 +961,11 @@ export function getExtractCache(cacheKey: string): CachedExtract | undefined {
 /** Store an extraction in the cache (used by handler after a successful fetch). */
 export function setExtractCache(cacheKey: string, entry: CachedExtract): void {
   cacheSet(cacheKey, entry);
+}
+
+/** Drop one extraction, so the next read of its key resolves the filing again. */
+export function deleteExtractCache(cacheKey: string): void {
+  extractCache.delete(cacheKey);
 }
 
 /** Exposed for tests: evict all entries from the extraction cache. */
@@ -794,11 +1105,53 @@ const UNPUNCTUATED_ITEM_RE = new RegExp(
  */
 const MID_SENTENCE_END_RE = /[,;]$/;
 
-/** Whether the line before the one starting at `lineStart` ends mid-sentence. */
+/**
+ * Whether the line before the one starting at `lineStart` ends mid-sentence. A
+ * table row ({@link formatTableRows}, a line holding a tab) is no sentence: its
+ * last cell ends on a comma in a date header ("June 30,") as often as not.
+ */
 function followsMidSentence(text: string, lineStart: number): boolean {
   if (lineStart === 0) return false;
   const previousLine = text.slice(text.lastIndexOf('\n', lineStart - 2) + 1, lineStart - 1);
-  return MID_SENTENCE_END_RE.test(previousLine.trimEnd());
+  return !previousLine.includes('\t') && MID_SENTENCE_END_RE.test(previousLine.trimEnd());
+}
+
+/**
+ * The title of an all-caps table-of-contents row — one title field and one page
+ * cell ({@link TOC_PAGE_TAIL_RE}), "RISK FACTORS→27" — or undefined for any other
+ * table row (#257). Every other row of capitals is cells ("AC→→→CC→→→NCGC",
+ * "FWGR 1→—→—"), never a heading. A TOC row stays one: Anthropic's S-1/A prints
+ * its contents in capitals and its section headings in mixed case, which
+ * detection does not list, so its TOC rows are what `section` lands on and
+ * follows through their links (#239).
+ */
+function tocRowTitle(line: string): string | undefined {
+  const title = stripPageNumberTail(line);
+  return title !== line && !title.includes('\t') ? title.trimEnd() : undefined;
+}
+
+/**
+ * An Item or Part heading printed on a table row ({@link formatTableRows}, #257):
+ * its marker field and, when that field is a bare marker, the next field with
+ * text — its title — joined by one space. Later fields are dropped as a TOC page
+ * cell is: a cross-reference index row "Item 1A.→→→Risk Factors→→→Pages 37-51"
+ * reads "Item 1A. Risk Factors", and "ITEM 3.→KEY INFORMATION→6" "ITEM 3. KEY
+ * INFORMATION". A page number in the title's place leaves the bare marker. Like a
+ * marker joined to a title on a later line, the heading is not the line's bytes;
+ * {@link isTitledAt} compares it folded.
+ */
+function tableRowHeading(line: string): string {
+  const fields = line.split('\t');
+  let kept = 1;
+  if (BARE_MARKER_HEADING_RE.test((fields[0] ?? '').trim())) {
+    while (kept < fields.length && (fields[kept] ?? '').trim() === '') kept++;
+    kept++;
+  }
+  return stripPageNumberTail(fields.slice(0, kept).join('\t'))
+    .split('\t')
+    .map((field) => field.trim())
+    .filter((field) => field !== '')
+    .join(' ');
 }
 
 /** A whitespace-delimited token holding a digit must be a section number: `10`, `14A`, `2.`. */
@@ -943,20 +1296,34 @@ const SEPARATED_TITLE_RE = /\n[^\S\n]*\n(?:[^\S\n]*\n)*[^\S\n]*(\S[^\n]*)/y;
 const TIGHT_TITLE_RE = /\n[^\S\n]*(\S[^\n]*)\n?([^\n]*)/y;
 /** A whole line holding nothing but a page number — the TOC-cell tell. */
 const PAGE_NUMBER_LINE_RE = /^[^\S\n]*\d{1,4}[^\S\n]*$/;
+/** A TOC page number: up to four digits, or a lettered financial-statement page ("F-3"). */
+const PAGE_NUMBER = String.raw`(?:\d{1,4}|[A-Z]-\d{1,3})`;
+/** A page or a range of pages ("29-32"). */
+const PAGE_SPAN = `${PAGE_NUMBER}(?:[-–]${PAGE_NUMBER})?`;
+/**
+ * A page cell opening on a `Page` or `Pages` word, which may go on to list pages
+ * and ranges: "Page 1", "Pages 29-32", "Pages 56-108, 110-115".
+ */
+const PAGE_WORD_CELL = String.raw`(?:Pages?|PAGES?)[^\S\n]+${PAGE_SPAN}(?:,[^\S\n]*${PAGE_SPAN})*`;
 /**
  * A TOC row's page cell at the end of its line, set off by a tab or two or more
- * spaces ("Key Information      3", "Consolidated Balance Sheets    F-3"), its
- * number optionally after a `Page` word ("Item 8.01 Other Events      Page 1",
- * the cell First Bancorp's 8-K TOC prints, which otherwise kept the row from
- * deduping against its body Item and took `item 8`). One space is not enough: a
- * heading can end in its own number ("PROPOSAL NO. 1", "ARTICLE 5", "…Exchange
- * Act of 1934", "…as of June 30, 2026"), which a single-space rule stripped or
- * read as a TOC row (#172, #166). The lookbehind starts a try only where a
- * whitespace run begins; a try from inside the run rescanned the rest of it,
- * quadratic on a long run.
+ * spaces ("Key Information      3", "Consolidated Balance Sheets    F-3"): a page
+ * number, or a `Page` word's cell ({@link PAGE_WORD_CELL}). The word form reads
+ * "Item 8.01 Other Events      Page 1", the cell First Bancorp's 8-K TOC prints,
+ * which otherwise kept the row from deduping against its body Item and took
+ * `item 8`; and the page lists of Intel's 10-K cross-reference index
+ * (0000050863-26-000011), "Liquidity and capital resources→→Pages 29-32" under
+ * its Item 7 row, which otherwise read as a body heading and took `management's
+ * discussion` from the body (#257). A range with no `Page` word before it
+ * ("37-51") stays text. One space is not enough: a heading can end in its own
+ * number ("PROPOSAL NO. 1", "ARTICLE 5", "…Exchange Act of 1934", "…as of June
+ * 30, 2026"), which a single-space rule stripped or read as a TOC row (#172,
+ * #166). The lookbehind starts a try only where a whitespace run begins; a try
+ * from inside the run rescanned the rest of it, quadratic on a long run.
  */
-const TOC_PAGE_TAIL_RE =
-  /(?<![^\S\n])(?:[^\S\n]{2,}|\t)(?:(?:Page|PAGE)[^\S\n]+)?(?:\d{1,4}|[A-Z]-\d{1,3})[^\S\n]*$/;
+const TOC_PAGE_TAIL_RE = new RegExp(
+  String.raw`(?<![^\S\n])(?:[^\S\n]{2,}|\t)(?:${PAGE_WORD_CELL}|${PAGE_NUMBER})[^\S\n]*$`,
+);
 /**
  * The title bound for an Item marker's title, a titled Part's title, and an
  * all-caps heading line — past it the line reads as body prose. The same-line
@@ -1163,10 +1530,11 @@ function titleAfterMarkerLine(
 /**
  * A candidate title line reduced to heading text, or undefined when it is not a
  * title at all — empty, a bare page number, the next marker, or longer than
- * `maxChars`, where it reads as body prose.
+ * `maxChars`, where it reads as body prose. On a table row the title is the
+ * first field with text (#257).
  */
 function usableTitle(raw: string, maxChars: number): string | undefined {
-  const title = stripPageNumberTail(raw).trim();
+  const title = (stripPageNumberTail(raw).trim().split('\t', 1)[0] ?? '').trim();
   if (title.length === 0 || title.length > maxChars) return;
   if (/^\d+$/.test(title)) return;
   if (MARKER_OPENER_RE.test(title)) return;
@@ -1208,15 +1576,17 @@ export function detectHeadings(text: string): FilingHeading[] {
     match !== null;
     match = ALL_CAPS_HEADING_RE.exec(text)
   ) {
-    const [, heading, capsLine] = match;
-    if (heading === undefined || isWrappedProse(text, match.index, heading)) continue;
+    const [, line, capsLine] = match;
+    if (line === undefined || isWrappedProse(text, match.index, line)) continue;
     if (capsLine === undefined) {
-      if (isRunTogetherToc(heading)) continue;
+      if (isRunTogetherToc(line)) continue;
     } else {
-      if (!isAllCapsHeadingText(capsLine)) continue;
-      const partTitle = TITLED_PART_HEADING_RE.exec(capsLine)?.[2];
+      const title = capsLine.includes('\t') ? tocRowTitle(capsLine) : capsLine;
+      if (title === undefined || !isAllCapsHeadingText(title)) continue;
+      const partTitle = TITLED_PART_HEADING_RE.exec(title)?.[2];
       if (partTitle !== undefined && isPartCrossReference(text, match.index, partTitle)) continue;
     }
+    const heading = line.includes('\t') ? tableRowHeading(line) : line;
     const offset = itemEntryOffset(text, match.index, heading);
     if (offset !== undefined) add(heading, offset);
   }
@@ -1227,11 +1597,13 @@ export function detectHeadings(text: string): FilingHeading[] {
     match !== null;
     match = ITEM_PART_HEADING_RE.exec(text)
   ) {
-    const [, heading, itemCode, itemTitle = '', partTitle] = match;
-    if (heading === undefined || isWrappedProse(text, match.index, heading)) continue;
+    const [, line, itemCode, itemTitle = '', partTitle] = match;
+    if (line === undefined || isWrappedProse(text, match.index, line)) continue;
+    // On a table row the title is one field; the bound counts it alone (#257).
+    const titleField = itemTitle.split('\t', 1)[0] ?? '';
     if (
       itemCode !== undefined &&
-      (!sameLineTitleFits(itemCode, itemTitle) || isRunTogetherToc(heading))
+      (!sameLineTitleFits(itemCode, titleField) || isRunTogetherToc(line))
     ) {
       continue;
     }
@@ -1241,6 +1613,7 @@ export function detectHeadings(text: string): FilingHeading[] {
     ) {
       continue;
     }
+    const heading = line.includes('\t') ? tableRowHeading(line) : line;
     const offset = itemEntryOffset(text, match.index, heading);
     if (offset !== undefined) add(heading, offset);
   }
@@ -1470,12 +1843,14 @@ export function findPhrase(
 /**
  * A TOC page cell on a line of its own: a page number, a lettered
  * financial-statement page ("F-3"), or a lowercase roman front-matter page
- * ("ii"), any of them optionally after a `Page` word ("Page 3"). Roman cells
+ * ("ii"), any of them optionally after a `Page` word ("Page 3", "Page ii"), which
+ * may list pages and ranges ({@link PAGE_WORD_CELL}: "Pages 29-32"). Roman cells
  * count only on their own line — at the end of a line set off by spaces,
  * "Part    iv" would read as a page cell.
  */
-const PAGE_CELL_LINE_RE =
-  /^[^\S\n]*(?:(?:Page|PAGE)[^\S\n]+)?(?:\d{1,4}|[A-Z]-\d{1,3}|[ivxlc]{1,7})[^\S\n]*$/;
+const PAGE_CELL_LINE_RE = new RegExp(
+  String.raw`^[^\S\n]*(?:${PAGE_WORD_CELL}|(?:(?:Page|PAGE)[^\S\n]+)?[ivxlc]{1,7}|${PAGE_NUMBER})[^\S\n]*$`,
+);
 /**
  * A line opening on an Item or Part marker, bare, titled, or run straight into
  * its title ({@link TITLE_RUN_IN}, #180: "Item 1Financial Statements"). Non-global:
@@ -1512,24 +1887,85 @@ function nextContentLine(text: string, from: number): ContentLine | undefined {
 }
 
 /**
+ * The last line before the one starting at `lineStart` that holds anything but
+ * whitespace, or undefined when none does: {@link nextContentLine} read backward.
+ */
+function previousContentLine(text: string, lineStart: number): string | undefined {
+  for (let end = lineStart - 1; end > 0; ) {
+    const start = text.lastIndexOf('\n', end - 1) + 1;
+    const line = text.slice(start, end);
+    if (/\S/.test(line)) return line;
+    end = start - 1;
+  }
+  return;
+}
+
+/**
+ * Whether `line` is an entry row of a table of contents: it holds a tab, ends in
+ * a page cell ({@link TOC_PAGE_TAIL_RE}), and has a field with text before the
+ * cell, every such field holding a letter ("Operating Segment Results→→21"). A
+ * figure row that ends in a short number has a field holding none
+ * ("Revenue→→$→9,350→→$→812").
+ */
+function isTocEntryRow(line: string): boolean {
+  if (!line.includes('\t') || !TOC_PAGE_TAIL_RE.test(line)) return false;
+  const fields = stripPageNumberTail(line)
+    .split('\t')
+    .filter((field) => /\S/.test(field));
+  return fields.length > 0 && fields.every((field) => /\p{L}/u.test(field));
+}
+
+/**
+ * Whether a table row (#257) holds a figure cell ahead of its last cell: a field
+ * after its first, before the page cell {@link TOC_PAGE_TAIL_RE} reads, with no
+ * letter. A figure row whose last figure is short ends like a TOC row ("Net
+ * income→→$→295→→$→63", Apple's 10-Q 0001104659-05-003520), and as one it was
+ * skipped as a section line; a TOC row's fields before its page cell are titles,
+ * its first field a title, a marker, or a number ("1.→Business→4"). A line with
+ * no tab holds no cells.
+ */
+function holdsFigureCells(line: string): boolean {
+  if (!line.includes('\t')) return false;
+  let first = true;
+  for (const field of stripPageNumberTail(line).split('\t')) {
+    if (!/\S/.test(field)) continue;
+    if (!first && !/\p{L}/u.test(field)) return true;
+    first = false;
+  }
+  return false;
+}
+
+/**
  * Whether `line`, whose newline ends just before `after`, is a TOC row. Its page
  * cell sits at its end ({@link TOC_PAGE_TAIL_RE}) or on the next line with
- * content ({@link PAGE_CELL_LINE_RE}), spacer lines passed over. A line that is
- * not itself a marker, followed directly by an Item/Part marker, is a title cell
- * of a TOC with no page column ("Business Overview" above the next row's "Item
- * 1A."). A marker line (a Part over its first Item) is a TOC row when that Item
- * row is: the Item line ends in a page cell, or the line below it holds one or
- * ends in one (a title cell, or a wrapped title: "Item 5. Market for…Issuer
+ * content ({@link PAGE_CELL_LINE_RE}), spacer lines passed over. A line holding
+ * no tab between two entry rows ({@link isTocEntryRow}) is a group label of the
+ * table (#257): Intel's 10-K (0000050863-26-000011) sets "Management's
+ * Discussion and Analysis" over "Operating Segment Results→→21" and under "Our
+ * Business→→6", and as a prefix line it took `management's discussion` from the
+ * body. Both neighbours are required, and entry rows rather than any line ending
+ * in a page cell: figure rows, year headers, and page footers end in a short
+ * number too, and a caption or heading sits by them. A line that
+ * is not itself a marker, followed directly by an Item/Part marker, is a title
+ * cell of a TOC with no page column ("Business Overview" above the next row's
+ * "Item 1A."). A marker line (a Part over its first Item) is a TOC row when that
+ * Item row is: the Item line ends in a page cell, or the line below it holds one
+ * or ends in one (a title cell, or a wrapped title: "Item 5. Market for…Issuer
  * Purchases / of Equity Securities.......  12"), or — a bare marker — the line
  * below its title holds one ("PART IV / Item 15. / Exhibit and Financial
  * Statement Schedules / 93"). A body Part sits over its Item too, but prose, not
- * a page cell, follows.
+ * a page cell, follows. A table row ending in a short figure reads as a page
+ * cell only when it holds no figure cells before it ({@link holdsFigureCells}).
  */
 function isTocRow(text: string, line: string, after: number): boolean {
-  if (TOC_PAGE_TAIL_RE.test(line)) return true;
+  if (TOC_PAGE_TAIL_RE.test(line) && !holdsFigureCells(line)) return true;
   const item = nextContentLine(text, after);
   if (item === undefined) return false;
   if (PAGE_CELL_LINE_RE.test(item.line)) return true;
+  if (!line.includes('\t') && isTocEntryRow(item.line)) {
+    const before = previousContentLine(text, after - 1 - line.length);
+    if (before !== undefined && isTocEntryRow(before)) return true;
+  }
   if (!MARKER_LINE_RE.test(item.line.trim())) return false;
   if (!MARKER_LINE_RE.test(line.trim())) return true;
   if (TOC_PAGE_TAIL_RE.test(item.line)) return true;
@@ -1603,11 +2039,18 @@ export function isTocHeading(text: string, heading: FilingHeading): boolean {
 /**
  * Whether a heading's text is printed at its offset — not a bare marker, nor a
  * marker joined to a title printed on a later line ({@link titleAfterMarkerLine}).
+ * The line is compared folded ({@link foldForHeadingMatch}), since a heading on
+ * a table row joins its marker and title fields with one space where the row
+ * has tabs ({@link tableRowHeading}).
  */
 function isTitledAt(text: string, heading: FilingHeading): boolean {
+  if (BARE_MARKER_HEADING_RE.test(heading.heading)) return false;
+  if (text.startsWith(heading.heading, heading.offset)) return true;
+  const newline = text.indexOf('\n', heading.offset);
+  const line = text.slice(heading.offset, newline === -1 ? text.length : newline);
   return (
-    !BARE_MARKER_HEADING_RE.test(heading.heading) &&
-    text.startsWith(heading.heading, heading.offset)
+    line.includes('\t') &&
+    foldForHeadingMatch(line).startsWith(foldForHeadingMatch(heading.heading))
   );
 }
 
@@ -1703,6 +2146,8 @@ function startsWithTitle(line: string, key: string, needle: string): boolean {
 
 /** The longest row label: a figure row's own, or one {@link labelsTableRow} reads past. */
 const MAX_ROW_LABEL_CHARS = 60;
+/** A lone currency or nil cell, or a table row of them (#257). */
+const NIL_CELLS_RE = /^[$€£\-–—](?:\t+[$€£\-–—])*$/;
 
 /**
  * Whether a line is a table row's figure cells: a lone currency or nil cell
@@ -1715,14 +2160,31 @@ const MAX_ROW_LABEL_CHARS = 60;
  * table set on one line (AMC Robotics' S-1 MD&A "Revenue" over "Three months
  * ended June 30,  2026  2025  $ Change …"), which a heading may sit over. A nil
  * cell is the only figure some rows print (Worthington Steel's "Goodwill" over
- * "-"). One backward pass to the last letter.
+ * "-"). A table row ({@link formatTableRows}, #257) sets its figures off by a
+ * tab and may print only nil cells, alone ("—→—") or behind its label
+ * ("Goodwill→—→—"), and its fields after the label are figures when none holds
+ * a letter and one a digit, whatever ends the label ("Basic (A/B)→$→18.00"). A
+ * field with a letter keeps a row of years a column header ("Three months ended
+ * June 30,→2026→2025→$ Change"), which a heading sits over. One backward pass to
+ * the last letter.
  */
 function isFigureRow(line: string): boolean {
   const content = line.trim();
-  if (/^[$€£\-–—]$/.test(content)) return true;
+  if (NIL_CELLS_RE.test(content)) return true;
+  const [label = '', ...cells] = content.split('\t');
+  if (
+    label.length <= MAX_ROW_LABEL_CHARS &&
+    cells.some((cell) => /\d/.test(cell)) &&
+    cells.every((cell) => !/\p{L}/u.test(cell))
+  ) {
+    return true;
+  }
   let lastLetter = content.length - 1;
   while (lastLetter >= 0 && !/\p{L}/u.test(content.charAt(lastLetter))) lastLetter--;
   const tail = content.slice(lastLetter + 1);
+  if (lastLetter < MAX_ROW_LABEL_CHARS && tail.startsWith('\t') && NIL_CELLS_RE.test(tail.trim())) {
+    return true;
+  }
   if (!/\d/.test(tail)) return false;
   if (lastLetter === -1) return true;
   return lastLetter < MAX_ROW_LABEL_CHARS && /^(?:\.{2,}|[^\S\n]{2,}|\t)/.test(tail);
@@ -1753,12 +2215,88 @@ function labelsTableRow(text: string, after: number): boolean {
   return below !== undefined && isFigureRow(below.line);
 }
 
+/**
+ * Whether a line whose label equals a `section` value labels a table row: its
+ * own later fields are figures, read with a tab as the cell separator
+ * (`content` a table row whose first tab is at `tab`, #257: "Revenue→→$→9,350"),
+ * or {@link labelsTableRow} reads figures on the lines below it.
+ */
+function labelsRow(text: string, content: string, tab: number, after: number): boolean {
+  return (tab !== -1 && isFigureRow(content.slice(tab))) || labelsTableRow(text, after);
+}
+
+/**
+ * Whether the fields after a table row's label (`later`, from its first tab)
+ * are column headers (#257): two or more fields with text, each a header cell
+ * ({@link isColumnHeaderCell}). JPMorgan Chase's DEF 14A (0000019617-26-000096)
+ * prints its voting table's header as "Proposal→Voting options→Vote
+ * requirement→Effect of abstentions1→…", and as an equal line its first cell
+ * took `proposal` from the proposal lines before it. A row with one later field
+ * keeps its equal-line reading: a side heading beside its text ("Competition→We
+ * face intense competition…") or a two-column row ("Proposal→Recommendation of
+ * the Board", Apple's DEF 14A). One pass over the row's fields.
+ */
+function isColumnHeaderRow(later: string): boolean {
+  let cells = 0;
+  for (const field of later.split('\t')) {
+    const cell = field.trim();
+    if (cell.length === 0) continue;
+    if (!isColumnHeaderCell(cell)) return false;
+    cells++;
+  }
+  return cells >= 2;
+}
+
+/**
+ * Whether a trimmed table cell reads as a column header: at most
+ * {@link MAX_ROW_LABEL_CHARS} characters, ending on no period (closing quotes
+ * and brackets passed over), holding a letter and no digit before its last
+ * letter — a footnote mark after it is passed ("Effect of abstentions1"). A
+ * sentence, a longer cell, or a figure with its unit ("$193.5 billion (1)",
+ * NVIDIA's DEF 14A 0001045810-26-000036) is not one.
+ */
+function isColumnHeaderCell(cell: string): boolean {
+  if (cell.length > MAX_ROW_LABEL_CHARS || /\.["'”’)\]]*$/.test(cell)) return false;
+  let lastLetter = cell.length - 1;
+  while (lastLetter >= 0 && !/\p{L}/u.test(cell.charAt(lastLetter))) lastLetter--;
+  return lastLetter !== -1 && !/\d/.test(cell.slice(0, lastLetter));
+}
+
+/**
+ * Whether a later field of a table row (`later`, from its first tab) opens on
+ * `needle` with a figure after it, so the row ranks as a line starting with the
+ * value (#257). JPMorgan Chase's DEF 14A (0000019617-26-000096) prints its
+ * highlights as label-and-figure cells, "Revenue $182.4B Reported→…→Net income
+ * $57.0B→…" over "$185.6B Managed1,2→…→Earnings per share (“EPS”) $20.02→…":
+ * read by its first field alone, `net income` passed the firm-wide row for a
+ * segment's and `earnings per share` landed nowhere. A field opening lowercase
+ * is prose, a field equal to the value is a label cell, and a field with no
+ * digit past the value is a label, not a figure ("Human capital management" in
+ * a skills matrix). One pass over the row's fields.
+ */
+function laterFieldLabelsFigure(later: string, needle: string): boolean {
+  for (const field of later.split('\t')) {
+    const cell = field.trim();
+    if (/^\p{Ll}/u.test(cell)) continue;
+    const key = headingKey(cell);
+    if (
+      key !== needle &&
+      startsWithTitle(cell, key, needle) &&
+      /\d/.test(key.slice(needle.length))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** A document line `section` names: where it starts, and the tier it ranks in. */
 export interface SectionLine {
   /**
-   * True for a line equal to the needle that labels no table row; false for a
-   * table-row label equal to the needle, or a line that only starts with it —
-   * the two `section` ranks after every heading containing the value (#184).
+   * True for a line equal to the needle that labels no table row and heads no
+   * table's columns; false for a table-row label or column-header row equal to
+   * the needle, or a line that only starts with it — the three `section` ranks
+   * after every heading containing the value (#184, #257).
    */
   equal: boolean;
   offset: number;
@@ -1767,8 +2305,9 @@ export interface SectionLine {
 /**
  * The document line `section` names — a mixed-case subheading ("Liquidity and
  * Capital Resources") that {@link detectHeadings} never lists (#166). Lines
- * compare by {@link headingKey} on both sides, in three tiers:
- * 1. A line equal to the needle that labels no table row.
+ * compare by {@link headingKey} on both sides, in four tiers:
+ * 1. A line equal to the needle that labels no table row and heads no table's
+ *    columns.
  * 2. Only when tier 1 finds none: an equal line that labels a table row
  *    ({@link labelsTableRow}, #184). Every line equal to `revenue` in
  *    Microsoft's 2004 10-K labels one (the selected-data row, a segment table's
@@ -1781,12 +2320,20 @@ export interface SectionLine {
  *    2026") — unless it runs on into a longer title
  *    ({@link continuesIntoLongerTitle}). Equality goes first because the prefix
  *    tier alone would take a bullet such as "Competition among vendors…" ahead
- *    of the "Competition" heading.
+ *    of the "Competition" heading. A table row whose later field opens on the
+ *    needle and a figure ranks here too, landing at the row's start
+ *    ({@link laterFieldLabelsFigure}, #257).
+ * 4. Only when none of those finds one: an equal line that heads a table's
+ *    columns and labels no row ({@link isColumnHeaderRow}, #257). JPMorgan
+ *    Chase's DEF 14A voting-table header "Proposal→Voting options→…" took
+ *    `proposal` from its "PROPOSAL 1:" lines; a figure-row label ranks ahead of
+ *    a prefix line (#184), so the header goes after it. Demoted rather than
+ *    skipped, a header that is the value's only line still lands.
  *
  * The result says which tier hit, because `section` ranks them apart (#177): a
  * tier-1 line (`equal: true`) ahead of a heading that only contains the value,
- * a row label or prefix line (`equal: false`) after every heading. One pass
- * yields all three, so a caller needing each pays for one scan.
+ * a row label, prefix line, or column header (`equal: false`) after every
+ * heading. One pass yields all four, so a caller needing each pays for one scan.
  *
  * Every tier also compares the line's key with a leading 20-F sub-item label
  * removed ({@link withoutSubItemLabel}, #175), so `risk factors` reaches "3D.
@@ -1811,6 +2358,7 @@ export function matchSectionLine(text: string, section: string): SectionLine | u
   if (needle.length === 0) return;
   let labelHit: number | undefined;
   let prefixHit: number | undefined;
+  let headerHit: number | undefined;
   for (let start = 0; start <= text.length; ) {
     const newline = text.indexOf('\n', start);
     const end = newline === -1 ? text.length : newline;
@@ -1819,30 +2367,35 @@ export function matchSectionLine(text: string, section: string): SectionLine | u
     start = end + 1;
     // The key of a line whose marker runs into its title gains a space (#180).
     if (line.length + 1 < needle.length) continue;
-    const key = headingKey(line);
+    const content = line.trimStart();
+    // A table row (#257) is compared by its first field with text, its label.
+    const tab = content.indexOf('\t');
+    const label = tab === -1 ? line : content.slice(0, tab);
+    const key = headingKey(label);
     const unlabelled = withoutSubItemLabel(key);
     const equal = key === needle || unlabelled === needle;
     if (
       !equal &&
       (prefixHit !== undefined ||
         !(
-          startsWithTitle(line, key, needle) ||
+          startsWithTitle(label, key, needle) ||
           (unlabelled !== undefined &&
-            startsWithTitle(line.trimStart().replace(/^\S+\s+/, ''), unlabelled, needle))
+            startsWithTitle(label.trimStart().replace(/^\S+\s+/, ''), unlabelled, needle)) ||
+          (tab !== -1 && laterFieldLabelsFigure(content.slice(tab), needle))
         ))
     ) {
       continue;
     }
-    const content = line.trimStart();
     if (/^\p{Ll}/u.test(content)) continue;
     if (followsMidSentence(text, lineStart) || isWrappedProse(text, lineStart, content)) continue;
     if (isTocRow(text, line, start)) continue;
     const offset = lineStart + line.length - content.length;
     if (!equal) prefixHit = offset;
-    else if (!labelsTableRow(text, start)) return { equal, offset };
-    else labelHit ??= offset;
+    else if (labelsRow(text, content, tab, start)) labelHit ??= offset;
+    else if (tab !== -1 && isColumnHeaderRow(content.slice(tab))) headerHit ??= offset;
+    else return { equal, offset };
   }
-  const fallback = labelHit ?? prefixHit;
+  const fallback = labelHit ?? prefixHit ?? headerHit;
   return fallback === undefined ? undefined : { equal: false, offset: fallback };
 }
 

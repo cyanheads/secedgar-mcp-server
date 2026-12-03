@@ -5,6 +5,7 @@
  */
 
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { getSnapshotTool } from '@/mcp-server/tools/definitions/get-snapshot.tool.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
@@ -411,6 +412,89 @@ describe('getSnapshotTool', () => {
       const result = await getSnapshotTool.handler(input, ctx);
 
       expect(result.caveats).toEqual([]);
+    });
+  });
+
+  describe('related-tag pointer from the payload in hand (#258)', () => {
+    const NCI_EQUITY = 'StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest';
+    /** Illinois Tool Works' shape: net income only as ProfitLoss, equity's own tag last in 2009. */
+    const itwFacts: CompanyFactsResponse = {
+      facts: {
+        'us-gaap': {
+          ProfitLoss: {
+            label: 'Net Income (Loss), Including Portion Attributable to Noncontrolling Interest',
+            units: {
+              USD: [
+                fact({ frame: 'CY2024', start: '2024-01-01', end: '2024-12-31', val: 3_488 }),
+                fact({
+                  frame: 'CY2026Q3',
+                  start: '2026-07-01',
+                  end: '2026-09-30',
+                  form: '10-Q',
+                  fp: 'Q3',
+                  val: 905,
+                }),
+              ],
+            },
+          },
+          StockholdersEquity: {
+            label: "Stockholders' Equity Attributable to Parent",
+            units: { USD: [fact({ frame: 'CY2009Q3I', end: '2009-09-30', val: 8_240 })] },
+          },
+          [NCI_EQUITY]: {
+            label:
+              "Stockholders' Equity, Including Portion Attributable to Noncontrolling Interest",
+            units: { USD: [fact({ frame: 'CY2026Q3I', end: '2026-09-30', val: 3_200 })] },
+          },
+        },
+      },
+    };
+
+    it('points the net_income gap and the stopped equity line at their related tags, one caveat each, on both surfaces', async () => {
+      mockApi.resolveCik.mockResolvedValue({ cik: '0000049826', name: 'ILLINOIS TOOL WORKS INC' });
+      mockApi.tryGetCompanyFacts.mockResolvedValue(itwFacts);
+
+      const result = await runToolContract(getSnapshotTool, { company: 'ITW' });
+      const structured = result.structuredContent as {
+        caveats: string[];
+        gaps: Array<{ concept: string }>;
+        lines: Array<{ concept: string; instant?: { period: string; value: number } }>;
+      };
+
+      const netIncome =
+        'net_income: None of this concept’s tags carries a standard-period value for this filer, but it reports ProfitLoss through CY2026Q3 (period ending 2026-09-30). ProfitLoss has a different definition and is never substituted for this concept: Net income including the portion attributable to noncontrolling interests; the primary line for filers that tag only the consolidated total. Pass "ProfitLoss" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, to read it (period_type "quarterly" reaches CY2026Q3).';
+      const equity = `equity: This series ends at CY2009Q3I (period ending 2009-09-30), but this filer reports ${NCI_EQUITY} through CY2026Q3I (period ending 2026-09-30). ${NCI_EQUITY} has a different definition and is never substituted for this concept: Total equity including noncontrolling interests; the primary line for filers with material minority interests. Pass "${NCI_EQUITY}" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, to read it.`;
+      // Catalog order: the balance sheet precedes the income statement.
+      expect(structured.caveats.filter((c) => /^(net_income|equity): /.test(c))).toEqual([
+        equity,
+        netIncome,
+      ]);
+      expect(structured.gaps.map((g) => g.concept)).toContain('net_income');
+      expect(structured.lines.find((l) => l.concept === 'equity')?.instant).toMatchObject({
+        period: 'CY2009Q3I',
+        value: 8_240,
+      });
+      const text = allText(result);
+      expect(text).toContain(`\nCaveat: ${escapeMarkdownInline(netIncome)}`);
+      expect(text).toContain(`\nCaveat: ${escapeMarkdownInline(equity)}`);
+      // From the one companyfacts payload: the mocked service offers no other read.
+      expect(mockApi.tryGetCompanyFacts).toHaveBeenCalledTimes(1);
+    });
+
+    it('reads as before under ifrs-full, which names no us-gaap related tag', async () => {
+      mockApi.tryGetCompanyFacts.mockResolvedValue({
+        facts: { ...itwFacts.facts, 'ifrs-full': {} },
+      } satisfies CompanyFactsResponse);
+
+      const result = await runToolContract(getSnapshotTool, {
+        company: 'ITW',
+        taxonomy: 'ifrs-full',
+      });
+
+      expect(allText(result)).not.toContain('ProfitLoss through');
+      expect((result.structuredContent as { caveats: string[] }).caveats).not.toContainEqual(
+        expect.stringContaining('different definition'),
+      );
     });
   });
 

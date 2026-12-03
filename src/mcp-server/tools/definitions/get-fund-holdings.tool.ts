@@ -237,7 +237,7 @@ const positionsLimit = limitClamp({
   bound: 1000,
   shape: (n) => n.default(20),
   description:
-    'Number of positions to return inline, largest first by percent of net assets. Default 20. A broad index fund reports thousands of positions, so the inline list is a preview — read the whole portfolio from the dataframe, or page it with offset.',
+    'Positions returned inline, largest first by percent of net assets. Default 20. A broad index fund holds thousands, so this is a preview: read the whole portfolio from the dataframe, or page with offset.',
 });
 
 export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
@@ -281,7 +281,7 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
       .trim()
       .min(1, 'Fund cannot be blank')
       .describe(
-        'The fund whose portfolio you want — a fund ticker ("VOO", "SCHD"), an SEC fund series ID ("S000002839"), or a 10-digit CIK. A ticker names one share class of one series and routes directly; a CIK names the registrant, which files a separate report per series and needs series_id when it runs more than one fund. Fund trusts are indexed by ticker and series, not by name, so a trust name only resolves for a fund that trades under its own name ("SPDR S&P 500 ETF Trust") — pass the CIK otherwise.',
+        'Fund ticker ("VOO"), series ID ("S000002839"), or 10-digit CIK. A ticker routes to its series; a CIK names the registrant, which needs series_id when it runs several funds. Trusts index by ticker and series, so a name resolves only for a fund trading under it ("SPDR S&P 500 ETF Trust").',
       ),
     series_id: z
       .string()
@@ -296,7 +296,7 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
       .regex(/^\d{4}-\d{2}-\d{2}$/, 'Report date must be YYYY-MM-DD')
       .optional()
       .describe(
-        'Target a specific reporting period by its last day (YYYY-MM-DD), e.g. "2025-12-31". Omit for the most recent report. Period ends follow the fund\'s own fiscal quarters, which are not always calendar quarters — Direxion funds report to February, May, August, and November. available_report_periods in the response lists the ones this call identified; a period missing from that list is still worth requesting directly, since a report the submissions window no longer dates is dated by reading it.',
+        'Period end to target (YYYY-MM-DD, e.g. "2025-12-31"); omit for the newest. Ends follow the fund\'s fiscal quarters (Direxion: Feb, May, Aug, Nov). A date absent from available_report_periods is still worth requesting: a report the submissions window no longer dates is dated by reading it.',
       ),
     limit: positionsLimit.schema(true),
     offset: z

@@ -47,7 +47,7 @@ vi.mock('@/services/canvas-bridge/canvas-bridge.js', async (importOriginal) => (
   }),
 }));
 
-import { getCanvasBridge } from '@/services/canvas-bridge/canvas-bridge.js';
+import { dataframeGuidance, getCanvasBridge } from '@/services/canvas-bridge/canvas-bridge.js';
 import {
   allText,
   bag,
@@ -65,7 +65,12 @@ function stubBridge() {
     registerDataframe: vi.fn(
       async (
         _ctx: unknown,
-        opts: { rows: Array<Record<string, unknown>>; sourceTool: string; truncated?: boolean },
+        opts: {
+          rows: Array<Record<string, unknown>>;
+          sourceTool: string;
+          queryParams?: Record<string, unknown>;
+          truncated?: boolean;
+        },
       ) => ({
         tableName: 'df_TEST0_TEST1',
         rowCount: opts.rows.length,
@@ -163,7 +168,6 @@ const PURCHASE_XML = `<?xml version="1.0"?>
 
 const mockApi = {
   resolveCik: vi.fn(),
-  getRecentFilingsByForm: vi.fn(),
   tryGetFilingDocument: vi.fn(),
   getSubmissions: vi.fn(),
   fetchArchivePage: vi.fn(),
@@ -174,18 +178,12 @@ beforeEach(() => {
   // Default to no canvas — individual tests opt in by returning a stub bridge.
   vi.mocked(getCanvasBridge).mockReturnValue(undefined as never);
   vi.mocked(getEdgarApiService).mockReturnValue(mockApi as any);
-  // Window-less calls read only the recent Form 4 list; a submissions or archive
-  // read nobody arranged fails loudly.
-  mockApi.getSubmissions.mockRejectedValue(new Error('unexpected submissions read'));
+  // One recent Form 4 and no archive page; an archive read nobody arranged fails loudly.
+  mockApi.getSubmissions.mockResolvedValue(
+    submissionsWith([{ accession: '0001214128-24-000010', date: '2024-03-16', doc: 'form4.xml' }]),
+  );
   mockApi.fetchArchivePage.mockRejectedValue(new Error('unexpected archive page read'));
   mockApi.resolveCik.mockResolvedValue({ cik: '0000320193', name: 'Apple Inc.', ticker: 'AAPL' });
-  mockApi.getRecentFilingsByForm.mockResolvedValue([
-    {
-      accessionNumber: '0001214128-24-000010',
-      filingDate: '2024-03-16',
-      primaryDocument: 'form4.xml',
-    },
-  ]);
   mockApi.tryGetFilingDocument.mockResolvedValue(SALE_XML);
 });
 
@@ -276,12 +274,14 @@ describe('getInsiderTransactionsTool', () => {
   });
 
   it('respects limit parameter', async () => {
-    // Two filings, each with one transaction
-    mockApi.getRecentFilingsByForm.mockResolvedValue([
-      { accessionNumber: 'A-1', filingDate: '2024-03-16', primaryDocument: 'form4.xml' },
-      { accessionNumber: 'A-2', filingDate: '2024-03-17', primaryDocument: 'form4.xml' },
-      { accessionNumber: 'A-3', filingDate: '2024-03-18', primaryDocument: 'form4.xml' },
-    ]);
+    // Three filings, each with one transaction
+    mockApi.getSubmissions.mockResolvedValue(
+      submissionsWith([
+        { accession: 'A-1', date: '2024-03-18', doc: 'form4.xml' },
+        { accession: 'A-2', date: '2024-03-17', doc: 'form4.xml' },
+        { accession: 'A-3', date: '2024-03-16', doc: 'form4.xml' },
+      ]),
+    );
     mockApi.tryGetFilingDocument.mockResolvedValue(SALE_XML);
 
     const ctx = createMockContext({ errors: getInsiderTransactionsTool.errors });
@@ -292,9 +292,9 @@ describe('getInsiderTransactionsTool', () => {
   });
 
   it('skips filings where XML document is unavailable', async () => {
-    mockApi.getRecentFilingsByForm.mockResolvedValue([
-      { accessionNumber: 'A-NULL', filingDate: '2024-03-16', primaryDocument: 'form4.xml' },
-    ]);
+    mockApi.getSubmissions.mockResolvedValue(
+      submissionsWith([{ accession: 'A-NULL', date: '2024-03-16', doc: 'form4.xml' }]),
+    );
     mockApi.tryGetFilingDocument.mockResolvedValue(null);
 
     const ctx = createMockContext({ errors: getInsiderTransactionsTool.errors });
@@ -306,13 +306,11 @@ describe('getInsiderTransactionsTool', () => {
   });
 
   it('strips xslF345X06/ prefix from primaryDocument before fetching', async () => {
-    mockApi.getRecentFilingsByForm.mockResolvedValue([
-      {
-        accessionNumber: '0001214128-24-000010',
-        filingDate: '2024-03-16',
-        primaryDocument: 'xslF345X06/form4.xml',
-      },
-    ]);
+    mockApi.getSubmissions.mockResolvedValue(
+      submissionsWith([
+        { accession: '0001214128-24-000010', date: '2024-03-16', doc: 'xslF345X06/form4.xml' },
+      ]),
+    );
 
     const ctx = createMockContext({ errors: getInsiderTransactionsTool.errors });
     const input = getInsiderTransactionsTool.input.parse({ company: 'AAPL' });
@@ -338,7 +336,9 @@ describe('getInsiderTransactionsTool', () => {
   });
 
   it('throws no_filings_found when no Form 4 filings exist', async () => {
-    mockApi.getRecentFilingsByForm.mockResolvedValue([]);
+    mockApi.getSubmissions.mockResolvedValue(
+      submissionsWith([{ accession: '10k', date: '2024-03-16', form: '10-K', doc: 'a10k.htm' }]),
+    );
     const ctx = createMockContext({ errors: getInsiderTransactionsTool.errors });
     const input = getInsiderTransactionsTool.input.parse({ company: 'AAPL' });
 
@@ -348,10 +348,12 @@ describe('getInsiderTransactionsTool', () => {
   });
 
   it('skips malformed XML gracefully and continues scanning', async () => {
-    mockApi.getRecentFilingsByForm.mockResolvedValue([
-      { accessionNumber: 'A-BAD', filingDate: '2024-03-16', primaryDocument: 'form4.xml' },
-      { accessionNumber: 'A-GOOD', filingDate: '2024-03-17', primaryDocument: 'form4.xml' },
-    ]);
+    mockApi.getSubmissions.mockResolvedValue(
+      submissionsWith([
+        { accession: 'A-BAD', date: '2024-03-17', doc: 'form4.xml' },
+        { accession: 'A-GOOD', date: '2024-03-16', doc: 'form4.xml' },
+      ]),
+    );
     // First returns malformed XML (not parseable as ownershipDocument), second is valid
     mockApi.tryGetFilingDocument
       .mockResolvedValueOnce('<<< invalid xml >>>')
@@ -613,13 +615,8 @@ describe('getInsiderTransactionsTool', () => {
 // ---------------------------------------------------------------------------
 
 describe('getInsiderTransactionsTool — canvas registration (#39)', () => {
-  /** N recent Form 4 filings, each resolving to SALE_XML (one transaction). */
-  const filings = (n: number) =>
-    Array.from({ length: n }, (_, i) => ({
-      accessionNumber: `000000000${i}-24-000001`,
-      filingDate: '2024-03-16',
-      primaryDocument: 'form4.xml',
-    }));
+  /** A submissions document of N recent Form 4 filings, one a day, each resolving to SALE_XML (one transaction). */
+  const filings = (n: number) => submissionsWith(dailyRows(n, '2024-03-16', 'f'));
 
   it('omits dataset when the canvas is unavailable', async () => {
     const ctx = createMockContext({ errors: getInsiderTransactionsTool.errors });
@@ -641,13 +638,15 @@ describe('getInsiderTransactionsTool — canvas registration (#39)', () => {
     await getInsiderTransactionsTool.handler(input, ctx);
 
     expect(getEnrichment(ctx).truncated).toBe(true);
+    // Every row shown is from the one filing date read, so the way on names the limit
+    // that reads its third row (#261).
     expect(getEnrichment(ctx).notice).toBe(
-      'Raise limit (at most 100 inline), or narrow with filed_after, filed_before, or transaction_type.',
+      "Raise limit (at most 100 inline), or narrow with filed_after, filed_before, or transaction_type. This call read 3 transactions filed on 2024-03-16 and shows 2 of them; pass filed_before=2024-03-16 with limit=3 to read them all. The 2 rows shown from 2024-03-16 repeat there; that call's rows for 2024-03-16 replace them, since a filing's rows can straddle the cut.",
     );
   });
 
   it('registers the full scanned set, caps the inline list, and denormalizes the issuer', async () => {
-    mockApi.getRecentFilingsByForm.mockResolvedValue(filings(5));
+    mockApi.getSubmissions.mockResolvedValue(filings(5));
     const bridge = stubBridge();
     vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
 
@@ -679,7 +678,7 @@ describe('getInsiderTransactionsTool — canvas registration (#39)', () => {
   });
 
   it('names both dataframe tools when the whole scanned set fit inline (#104)', async () => {
-    mockApi.getRecentFilingsByForm.mockResolvedValue(filings(2));
+    mockApi.getSubmissions.mockResolvedValue(filings(2));
     vi.mocked(getCanvasBridge).mockReturnValue(stubBridge() as never);
 
     const ctx = createMockContext({ errors: getInsiderTransactionsTool.errors });
@@ -692,7 +691,7 @@ describe('getInsiderTransactionsTool — canvas registration (#39)', () => {
   });
 
   it('promises no pointer when no transaction parsed, so nothing was staged (#104)', async () => {
-    mockApi.getRecentFilingsByForm.mockResolvedValue(filings(2));
+    mockApi.getSubmissions.mockResolvedValue(filings(2));
     // Every document fetch misses → no transactions, no registration.
     mockApi.tryGetFilingDocument.mockResolvedValue(undefined);
     const bridge = stubBridge();
@@ -708,13 +707,6 @@ describe('getInsiderTransactionsTool — canvas registration (#39)', () => {
   });
 
   it('disposal row: positive magnitude + direction:dispose in both inline and dataframe (#46)', async () => {
-    mockApi.getRecentFilingsByForm.mockResolvedValue([
-      {
-        accessionNumber: '0001214128-24-000010',
-        filingDate: '2024-03-16',
-        primaryDocument: 'form4.xml',
-      },
-    ]);
     mockApi.tryGetFilingDocument.mockResolvedValue(SALE_XML);
     const bridge = stubBridge();
     vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
@@ -737,7 +729,7 @@ describe('getInsiderTransactionsTool — canvas registration (#39)', () => {
 
   it('marks the dataframe truncated when the scan cap stops before the batch is exhausted', async () => {
     // More filings than INSIDER_CANVAS_FILING_SCAN (40) → the scan stops early.
-    mockApi.getRecentFilingsByForm.mockResolvedValue(filings(45));
+    mockApi.getSubmissions.mockResolvedValue(filings(45));
     const bridge = stubBridge();
     vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
 
@@ -752,14 +744,11 @@ describe('getInsiderTransactionsTool — canvas registration (#39)', () => {
     expect(result.filings_scanned).toBe(40);
   });
 
-  // #63 — a small inline limit must not under-scan the canvas window: the
-  // submissions fetch honors the scan floor independently of `limit`, and
-  // dataset.truncated reflects Form 4 filings beyond the scanned window.
+  // #63 — a small inline limit must not under-scan the canvas window: the scan
+  // honors the floor independently of `limit`, and dataset.truncated reflects
+  // Form 4 filings beyond the scanned window.
   it('small inline limit still fetches and scans the canvas floor (#63)', async () => {
-    // Mock honors the requested fetch limit so the floor + sentinel are observable.
-    mockApi.getRecentFilingsByForm.mockImplementation(
-      async (_cik: string, _forms: string[], limit: number) => filings(45).slice(0, limit),
-    );
+    mockApi.getSubmissions.mockResolvedValue(filings(45));
     const bridge = stubBridge();
     vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
 
@@ -767,14 +756,8 @@ describe('getInsiderTransactionsTool — canvas registration (#39)', () => {
     const input = getInsiderTransactionsTool.input.parse({ company: 'AAPL', limit: 1 });
     const result = await getInsiderTransactionsTool.handler(input, ctx);
 
-    // Fetch requested the 40-filing scan floor plus the +1 sentinel, not limit*5=5.
-    expect(mockApi.getRecentFilingsByForm).toHaveBeenCalledWith(
-      '0000320193',
-      ['4', '4/A'],
-      41,
-      expect.any(CallScope),
-    );
-    // The whole 40-filing window was scanned despite limit=1; inline stays capped.
+    // The 40-filing scan floor, not limit*5=5, despite limit=1; inline stays capped.
+    expect(mockApi.tryGetFilingDocument).toHaveBeenCalledTimes(40);
     expect(result.filings_scanned).toBe(40);
     expect(result.transactions).toHaveLength(1);
     const opts = bridge.registerDataframe.mock.calls[0]![1];
@@ -785,11 +768,9 @@ describe('getInsiderTransactionsTool — canvas registration (#39)', () => {
   });
 
   it('dataset.truncated stays false when the submissions window is exhausted (#63)', async () => {
-    // Only 10 Form 4 filings exist — fewer than the 41 requested. All get scanned,
+    // Only 10 Form 4 filings exist — fewer than the 40-filing floor. All get scanned,
     // no sentinel row, so the dataframe genuinely holds the full recent history.
-    mockApi.getRecentFilingsByForm.mockImplementation(
-      async (_cik: string, _forms: string[], limit: number) => filings(10).slice(0, limit),
-    );
+    mockApi.getSubmissions.mockResolvedValue(filings(10));
     const bridge = stubBridge();
     vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
 
@@ -805,12 +786,10 @@ describe('getInsiderTransactionsTool — canvas registration (#39)', () => {
   });
 
   it('dataset.truncated is true when the scan breaks before exhausting the window (#63)', async () => {
-    // 60 filings inside the fetch window (no sentinel: 60 < the 101 requested for
-    // limit=20). The scan floor (40 scanned, 20+ transactions collected) stops the
-    // loop with 20 unscanned filings left in the window → truncated.
-    mockApi.getRecentFilingsByForm.mockImplementation(
-      async (_cik: string, _forms: string[], limit: number) => filings(60).slice(0, limit),
-    );
+    // 60 filings in the recent window (no sentinel: 60 < the 101 a limit of 20 reaches
+    // for). The scan floor (40 scanned, 20+ transactions collected) stops the loop with
+    // 20 unscanned filings left in the window → truncated.
+    mockApi.getSubmissions.mockResolvedValue(filings(60));
     const bridge = stubBridge();
     vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
 
@@ -827,7 +806,7 @@ describe('getInsiderTransactionsTool — canvas registration (#39)', () => {
   it('stops at the inline limit when no canvas is present (no extra fetches)', async () => {
     // No canvas → scanning stops as soon as the inline limit is met, even with
     // many filings available. Guards the "no extra latency without canvas" path.
-    mockApi.getRecentFilingsByForm.mockResolvedValue(filings(45));
+    mockApi.getSubmissions.mockResolvedValue(filings(45));
 
     const ctx = createMockContext({ errors: getInsiderTransactionsTool.errors });
     const input = getInsiderTransactionsTool.input.parse({ company: 'AAPL', limit: 2 });
@@ -842,9 +821,9 @@ describe('getInsiderTransactionsTool — canvas registration (#39)', () => {
 
   it('converts a bare-CIK 404 to company_not_found with the SEC URL stripped (#91)', async () => {
     // A numeric CIK absent from the ticker cache resolves to a bare { cik }; the
-    // submissions feed behind getRecentFilingsByForm 404s (a filing-agent CIK).
+    // submissions feed 404s (a filing-agent CIK).
     mockApi.resolveCik.mockResolvedValue({ cik: '0001193125' });
-    mockApi.getRecentFilingsByForm.mockRejectedValue(
+    mockApi.getSubmissions.mockRejectedValue(
       notFound(
         'SEC EDGAR API returned 404 for https://data.sec.gov/submissions/CIK0001193125.json',
         { url: 'https://data.sec.gov/submissions/CIK0001193125.json', status: 404 },
@@ -857,6 +836,8 @@ describe('getInsiderTransactionsTool — canvas registration (#39)', () => {
     expect(err.code).toBe(JsonRpcErrorCode.NotFound);
     expect(err.data.reason).toBe('company_not_found');
     expect(err.message).toMatch(/accession-number prefix/i);
+    // Role-neutral: under role reporting_owner the CIK names a filer, not an issuer.
+    expect(err.message).toMatch(/^No EDGAR filer found for CIK 0001193125\./);
     expect(recoveryHint(err)).toContain('secedgar_company_search');
     // No raw SEC URL on the message or the structured data.
     expect(err.message).not.toContain('data.sec.gov');
@@ -867,7 +848,7 @@ describe('getInsiderTransactionsTool — canvas registration (#39)', () => {
   it('propagates a 404 unchanged when the match came from the ticker cache (#91)', async () => {
     // Default resolveCik returns a name/ticker-bearing match. A 404 there is an
     // EDGAR-side anomaly, not a bad query — never reclassify it.
-    mockApi.getRecentFilingsByForm.mockRejectedValue(
+    mockApi.getSubmissions.mockRejectedValue(
       notFound(
         'SEC EDGAR API returned 404 for https://data.sec.gov/submissions/CIK0000320193.json',
         { url: 'https://data.sec.gov/submissions/CIK0000320193.json', status: 404 },
@@ -928,12 +909,15 @@ interface Form4Spec {
   accession: string;
   date: string;
   doc?: string;
+  /** The feed's file number: the issuer's, on a row in a reporting owner's feed (#260). */
+  fileNumber?: string;
   form?: string;
 }
 
 function form4Block(rows: Form4Spec[]): FilingsRecent {
   return {
     accessionNumber: rows.map((r) => r.accession),
+    fileNumber: rows.map((r) => r.fileNumber ?? ''),
     filingDate: rows.map((r) => r.date),
     form: rows.map((r) => r.form ?? '4'),
     primaryDocDescription: rows.map(() => ''),
@@ -1012,7 +996,6 @@ describe('getInsiderTransactionsTool — filed_after / filed_before window (#127
     });
 
     expect(result.isError).toBeFalsy();
-    expect(mockApi.getRecentFilingsByForm).not.toHaveBeenCalled();
     expect(mockApi.fetchArchivePage).not.toHaveBeenCalled();
     expect(mockApi.tryGetFilingDocument).toHaveBeenCalledTimes(30);
     expect(mockApi.tryGetFilingDocument).toHaveBeenCalledWith(
@@ -1255,17 +1238,13 @@ describe('getInsiderTransactionsTool — filed_after / filed_before window (#127
     expect(err.message).not.toContain('data.sec.gov');
   });
 
-  it('leaves a window-less call on the recent Form 4 list, with no scan-depth field', async () => {
+  it('reads a window-less call from the recent window and names the oldest Form 4 read (#261)', async () => {
     const result = await call({ company: 'AAPL' });
 
-    expect(mockApi.getRecentFilingsByForm).toHaveBeenCalledWith(
-      '0000320193',
-      ['4', '4/A'],
-      101,
-      expect.any(CallScope),
-    );
-    expect(mockApi.getSubmissions).not.toHaveBeenCalled();
-    expect(result.structuredContent).not.toHaveProperty('history_scanned_through');
+    expect(mockApi.getSubmissions).toHaveBeenCalledTimes(1);
+    expect(mockApi.fetchArchivePage).not.toHaveBeenCalled();
+    expect(result.structuredContent).toMatchObject({ history_scanned_through: '2024-03-16' });
+    expect(blockText(result.content)).toContain('History scanned through: 2024-03-16');
   });
 });
 
@@ -1310,12 +1289,14 @@ describe('getInsiderTransactionsTool — Form 4s naming another issuer (#157)', 
 
   /** Recent Form 4 rows, newest first, each served the document named in `docs`. */
   function serveFilings(docs: Record<string, string>) {
-    mockApi.getRecentFilingsByForm.mockResolvedValue(
-      Object.keys(docs).map((accessionNumber, i) => ({
-        accessionNumber,
-        filingDate: `2024-03-${String(20 - i).padStart(2, '0')}`,
-        primaryDocument: 'form4.xml',
-      })),
+    mockApi.getSubmissions.mockResolvedValue(
+      submissionsWith(
+        Object.keys(docs).map((accession, i) => ({
+          accession,
+          date: `2024-03-${String(20 - i).padStart(2, '0')}`,
+          doc: 'form4.xml',
+        })),
+      ),
     );
     mockApi.tryGetFilingDocument.mockImplementation(
       async (_cik: string, accession: string) => docs[accession] ?? null,
@@ -1407,10 +1388,11 @@ describe('getInsiderTransactionsTool — Form 4s naming another issuer (#157)', 
       filings_scanned: 1,
       filings_other_issuer: 1,
     });
-    // transaction_type is already "all", and no filter would surface another issuer's rows.
+    // transaction_type is already "all", and no filter would surface another issuer's rows;
+    // role reporting_owner reads them as this filer's own (#260).
     const notice = String((result.structuredContent as { notice?: string }).notice);
     expect(notice).toBe(
-      "No insider transactions found for 'AAPL' in the 1 most recent Form 4 filing: it names a different issuer — a Form 4 this company filed as a reporting owner of another company — so it reports that company's insider activity, not this one's.",
+      "No insider transactions found for 'AAPL' in the 1 most recent Form 4 filing: it names a different issuer — a Form 4 this company filed as a reporting owner of another company — so it reports that company's insider activity, not this one's. Pass role: \"reporting_owner\" to read them as this filer's own trades.",
     );
     const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
     expect(text).toContain(notice);
@@ -1434,7 +1416,7 @@ describe('getInsiderTransactionsTool — Form 4s naming another issuer (#157)', 
 
     expect(result.structuredContent).toMatchObject({ filings_scanned: 2, filings_other_issuer: 2 });
     expect(String((result.structuredContent as { notice?: string }).notice)).toBe(
-      "No insider transactions found for 'AAPL' with transaction_type=\"sale\" in the 2 Form 4 filings filed between 2024-03-01 and 2024-03-31: each names a different issuer — a Form 4 this company filed as a reporting owner of another company — so they report those companies' insider activity, not this one's.",
+      "No insider transactions found for 'AAPL' with transaction_type=\"sale\" in the 2 Form 4 filings filed between 2024-03-01 and 2024-03-31: each names a different issuer — a Form 4 this company filed as a reporting owner of another company — so they report those companies' insider activity, not this one's. Pass role: \"reporting_owner\" to read them as this filer's own trades.",
     );
   });
 
@@ -1453,6 +1435,9 @@ describe('getInsiderTransactionsTool — Form 4s naming another issuer (#157)', 
       '1 of them names a different issuer — a Form 4 this company filed as a reporting owner of another company — and contributes none.',
     );
     expect(notice).toContain('Try transaction_type="all"');
+    expect(notice).toMatch(
+      / Pass role: "reporting_owner" to read them as this filer's own trades\.$/,
+    );
   });
 
   it('excludes a windowed filing naming another issuer while its date still bounds the scan', async () => {
@@ -1625,26 +1610,18 @@ describe('getInsiderTransactionsTool — limit above the 100 cap (#197)', () => 
     );
 
   beforeEach(() => {
-    // 100 Form 4s plus the sentinel row the scan asks for.
-    mockApi.getRecentFilingsByForm.mockResolvedValue(
-      Array.from({ length: 101 }, (_, i) => ({
-        accessionNumber: `0001214128-24-${String(i).padStart(6, '0')}`,
-        filingDate: '2024-03-16',
-        primaryDocument: 'form4.xml',
-      })),
-    );
+    // 100 Form 4s, one a day, plus the sentinel row past the scan cap.
+    mockApi.getSubmissions.mockResolvedValue(submissionsWith(dailyRows(101, '2024-03-16', 'f')));
     mockApi.tryGetFilingDocument.mockResolvedValue(salesXml(2));
   });
 
-  /** The calls at 100 and at 101: both surfaces, and the SEC reads each made. */
+  /** The calls at 100 and at 101: both surfaces, and the Form 4 documents each read. */
   const atCapAndAbove = async () => {
     const run = async (limit: number) => {
-      mockApi.getRecentFilingsByForm.mockClear();
       mockApi.tryGetFilingDocument.mockClear();
       const result = await runToolContract(getInsiderTransactionsTool, { company: 'AAPL', limit });
       return {
         result,
-        listed: mockApi.getRecentFilingsByForm.mock.calls.map(([, forms, count]) => [forms, count]),
         parsed: mockApi.tryGetFilingDocument.mock.calls.map(([, accession]) => accession),
       };
     };
@@ -1688,8 +1665,10 @@ describe('getInsiderTransactionsTool — limit above the 100 cap (#197)', () => 
       truncated: true,
       shown: 100,
       cap: 100,
-      // At the cap, raising limit reaches nothing more.
-      notice: 'Narrow with filed_after, filed_before, or transaction_type to reach the rest.',
+      // At the cap, raising limit reaches nothing more; the 34th filing's two cut rows
+      // follow from its own date, which the next call reads again (#261).
+      notice:
+        "Narrow with filed_after, filed_before, or transaction_type to reach the rest. The transactions past the 100 shown start on 2024-02-12; pass filed_before=2024-02-12 to read on. The row shown from 2024-02-12 repeats there; that call's rows for 2024-02-12 replace it, since a filing's rows can straddle the cut.",
     });
   });
 
@@ -1753,7 +1732,6 @@ describe('getInsiderTransactionsTool — a company input matching several compan
       expect(readCommonMark(allText(result))).toContain(
         '0001632790 ENERGIZER HOLDINGS, INC. (ENR), 0001096752 energizer holdings inc.',
       );
-      expect(mockApi.getRecentFilingsByForm).not.toHaveBeenCalled();
       expect(mockApi.getSubmissions).not.toHaveBeenCalled();
       expect(mockApi.tryGetFilingDocument).not.toHaveBeenCalled();
     },
@@ -1881,7 +1859,7 @@ describe('getInsiderTransactionsTool — ticker readings (#235)', () => {
       recovery: { hint: 'Use secedgar_company_search to find the correct ticker or CIK.' },
     });
     expect(readCommonMark(blockText(result.content))).toContain(NON_US);
-    expect(mockApi.getRecentFilingsByForm).not.toHaveBeenCalled();
+    expect(mockApi.getSubmissions).not.toHaveBeenCalled();
   });
 
   it('keeps the message unchanged for any other miss', async () => {
@@ -1944,5 +1922,1377 @@ describe('getInsiderTransactionsTool — format() values read back under CommonM
       '2024-03-15 | Common [Pref](y) *A* | 10,000 shares disposed @ $175.50 | owns 500,000 after (indirect: By `Trust` _2_) | report period: 2024-03-15',
     );
     expect(text).not.toMatch(/⟨(em|code_inline|a )/);
+  });
+});
+
+// --- A reporting owner's own Form 4s across issuers (#260) ---
+
+/**
+ * The success schema 0.20.0 advertised (`output.extend(enrichment)`), descriptions
+ * stripped: generated with `z.toJSONSchema` from that release's tool source. Every
+ * object is closed, so a key the default path starts emitting fails the parse.
+ */
+const OUTPUT_SCHEMA_0_20_0 = {
+  type: 'object',
+  properties: {
+    issuer_name: { type: 'string' },
+    issuer_cik: { type: 'string' },
+    issuer_ticker: { type: 'string' },
+    transactions: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          filing_date: { type: 'string' },
+          period_of_report: { type: 'string' },
+          accession_number: { type: 'string' },
+          reporting_person: { type: 'string' },
+          relationship: { type: 'string' },
+          security_title: { type: 'string' },
+          transaction_date: { type: 'string' },
+          transaction_code: { type: 'string' },
+          transaction_type: { type: 'string' },
+          is_derivative: { type: 'boolean' },
+          shares_traded: { type: 'number' },
+          direction: { type: 'string', enum: ['acquire', 'dispose'] },
+          price_per_share: { type: 'number' },
+          shares_owned_after: { type: 'number' },
+          ownership_type: { type: 'string', enum: ['direct', 'indirect'] },
+          ownership_nature: { type: 'string' },
+        },
+        required: [
+          'filing_date',
+          'accession_number',
+          'reporting_person',
+          'relationship',
+          'security_title',
+          'transaction_code',
+          'transaction_type',
+          'is_derivative',
+        ],
+        additionalProperties: false,
+      },
+    },
+    filings_scanned: { type: 'number' },
+    filings_other_issuer: { type: 'number' },
+    history_scanned_through: { type: 'string' },
+    dataset: {
+      type: 'object',
+      properties: {
+        name: { type: 'string' },
+        row_count: { type: 'number' },
+        expires_at: { type: 'string' },
+        truncated: { type: 'boolean' },
+      },
+      required: ['name', 'row_count', 'expires_at', 'truncated'],
+      additionalProperties: false,
+    },
+    notice: { type: 'string' },
+    truncated: { type: 'boolean' },
+    shown: { type: 'number' },
+    cap: { type: 'number' },
+    resolvedAs: { type: 'string' },
+  },
+  required: [
+    'issuer_name',
+    'issuer_cik',
+    'transactions',
+    'filings_scanned',
+    'filings_other_issuer',
+  ],
+  additionalProperties: false,
+} as const;
+
+interface FilerSpec {
+  cik: string;
+  name: string;
+  ticker?: string;
+}
+
+/** A reporting owner as its Form 4 lists it; `relationship` is the raw relationship XML. */
+interface OwnerSpec extends FilerSpec {
+  relationship: string;
+}
+
+const TEN_PERCENT = '<isTenPercentOwner>1</isTenPercentOwner>';
+const MUSK: FilerSpec = { cik: '0001494730', name: 'Musk Elon' };
+const TESLA: FilerSpec = { cik: '0001318605', name: 'Tesla, Inc.', ticker: 'TSLA' };
+// SpaceX's issuer CIK written without zero-padding, as some filers do.
+const SPACEX: FilerSpec = {
+  cik: '1181412',
+  name: 'Space Exploration Technologies Corp.',
+  ticker: 'SPCX',
+};
+const MHD: FilerSpec = {
+  cik: '0001034665',
+  name: 'BlackRock MuniHoldings Fund, Inc.',
+  ticker: 'MHD',
+};
+const JPM: FilerSpec = { cik: '0000019617', name: 'JPMORGAN CHASE & CO', ticker: 'JPM' };
+const DNT: FilerSpec = { cik: '0002005954', name: 'DNT Asset Trust' };
+
+/** A Form 4 of `issuer` filed by `owners`, in the order given, carrying one open-market sale. */
+function ownerForm4Xml(issuer: FilerSpec, owners: OwnerSpec[]): string {
+  const xmlText = (s: string) => s.replace(/&/g, '&amp;');
+  return `<?xml version="1.0"?>
+<ownershipDocument>
+  <periodOfReport>2026-06-15</periodOfReport>
+  <issuer>
+    <issuerCik>${issuer.cik}</issuerCik>
+    <issuerName>${xmlText(issuer.name)}</issuerName>${issuer.ticker ? `\n    <issuerTradingSymbol>${xmlText(issuer.ticker)}</issuerTradingSymbol>` : ''}
+  </issuer>${owners
+    .map(
+      (owner) => `
+  <reportingOwner>
+    <reportingOwnerId>
+      <rptOwnerCik>${owner.cik}</rptOwnerCik>
+      <rptOwnerName>${xmlText(owner.name)}</rptOwnerName>
+    </reportingOwnerId>
+    <reportingOwnerRelationship>${owner.relationship}</reportingOwnerRelationship>
+  </reportingOwner>`,
+    )
+    .join('')}
+  <nonDerivativeTable>
+    <nonDerivativeTransaction>
+      <securityTitle><value>Common Stock</value></securityTitle>
+      <transactionDate><value>2026-06-15</value></transactionDate>
+      <transactionCoding><transactionCode>S</transactionCode></transactionCoding>
+      <transactionAmounts>
+        <transactionShares><value>1000</value></transactionShares>
+        <transactionPricePerShare><value>300</value></transactionPricePerShare>
+        <transactionAcquiredDisposedCode><value>D</value></transactionAcquiredDisposedCode>
+      </transactionAmounts>
+      <ownershipNature><directOrIndirectOwnership><value>D</value></directOrIndirectOwnership></ownershipNature>
+    </nonDerivativeTransaction>
+  </nonDerivativeTable>
+</ownershipDocument>`;
+}
+
+const SPACEX_FILING = '0001628280-26-044069';
+const TESLA_FILING = '0001104659-26-075213';
+const MHD_FILING = '0001193125-26-258526';
+
+const MUSK_DOCS: Record<string, string> = {
+  [SPACEX_FILING]: ownerForm4Xml(SPACEX, [
+    { ...MUSK, relationship: `<isDirector>1</isDirector>${TEN_PERCENT}` },
+  ]),
+  [TESLA_FILING]: ownerForm4Xml(TESLA, [
+    {
+      ...MUSK,
+      relationship: `<isDirector>1</isDirector><isOfficer>1</isOfficer><officerTitle>CEO</officerTitle>${TEN_PERCENT}`,
+    },
+  ]),
+};
+
+/** Musk's feed: each Form 4 carries its issuer's file number, beside a schedule that is no Form 4. */
+const MUSK_FEED: Form4Spec[] = [
+  { accession: SPACEX_FILING, date: '2026-06-17', fileNumber: '001-43344' },
+  { accession: TESLA_FILING, date: '2026-06-17', fileNumber: '001-34756' },
+  {
+    accession: 'musk-13d',
+    date: '2026-05-01',
+    form: 'SC 13D/A',
+    fileNumber: '005-86716',
+    doc: 'sc13da.htm',
+  },
+];
+
+/** The BlackRock fund's Form 4 listing JPMorgan, then DNT Asset Trust, as 10% owners. */
+const MHD_XML = ownerForm4Xml(MHD, [
+  { ...JPM, relationship: TEN_PERCENT },
+  { ...DNT, relationship: `${TEN_PERCENT}<isOther>1</isOther>` },
+]);
+
+/** A submissions document for `filer` holding `rows` in its recent window. */
+function feedOf(
+  filer: FilerSpec,
+  rows: Form4Spec[],
+  files: SubmissionsResponse['filings']['files'] = [],
+): SubmissionsResponse {
+  return {
+    ...submissionsWith(rows, files),
+    cik: filer.cik,
+    name: filer.name,
+    tickers: filer.ticker ? [filer.ticker] : [],
+  };
+}
+
+/** Serve each accession's document from `docs`; any other read misses. */
+function serveDocs(docs: Record<string, string>) {
+  mockApi.tryGetFilingDocument.mockImplementation(
+    async (_cik: string, accession: string) => docs[accession] ?? null,
+  );
+}
+
+const fetchedAccessions = () =>
+  mockApi.tryGetFilingDocument.mock.calls.map(([, accession]) => accession);
+
+describe('getInsiderTransactionsTool — role reporting_owner (#260)', () => {
+  const call = (args: Record<string, unknown>) =>
+    runToolContract(getInsiderTransactionsTool, args as never);
+  const asIssued = z.fromJSONSchema(OUTPUT_SCHEMA_0_20_0 as never);
+
+  /** A transaction row as structuredContent carries it. */
+  const rowsOf = (result: { structuredContent?: unknown }) =>
+    (result.structuredContent as { transactions: Array<Record<string, unknown>> }).transactions;
+
+  it.each([
+    [
+      'undated, staged, and capped at limit',
+      () => {
+        mockApi.getSubmissions.mockResolvedValue(
+          submissionsWith(dailyRows(5, '2024-03-16', 'own')),
+        );
+        vi.mocked(getCanvasBridge).mockReturnValue(stubBridge() as never);
+        return { company: 'AAPL', limit: 2 };
+      },
+    ],
+    [
+      'dated, with a filing naming another issuer',
+      () => {
+        mockApi.getSubmissions.mockResolvedValue(
+          submissionsWith([
+            { accession: 'own-a', date: '2024-03-20' },
+            { accession: 'other-issuer', date: '2024-03-12' },
+          ]),
+        );
+        serveDocs({ 'own-a': SALE_XML, 'other-issuer': OTHER_ISSUER_XML });
+        return { company: 'AAPL', filed_after: '2024-03-01', filed_before: '2024-03-31' };
+      },
+    ],
+    [
+      'every filing naming another issuer',
+      () => {
+        mockApi.tryGetFilingDocument.mockResolvedValue(OTHER_ISSUER_XML);
+        return { company: 'AAPL' };
+      },
+    ],
+    [
+      'a bare CIK the ticker file lacks',
+      () => {
+        mockApi.resolveCik.mockResolvedValue({ cik: MUSK.cik });
+        mockApi.getSubmissions.mockResolvedValue(feedOf(MUSK, MUSK_FEED));
+        serveDocs(MUSK_DOCS);
+        return { company: '1494730' };
+      },
+    ],
+  ])(
+    'with role omitted, validates against the 0.20.0 output schema: %s',
+    async (_label, arrange) => {
+      const result = await call(arrange());
+
+      expect(result.isError).toBeFalsy();
+      expect(() => asIssued.parse(result.structuredContent)).not.toThrow();
+      expect(result.structuredContent).not.toHaveProperty('role');
+      for (const row of rowsOf(result)) {
+        expect(Object.keys(row).filter((key) => key.startsWith('issuer_'))).toEqual([]);
+      }
+    },
+  );
+
+  it('reads a person’s Form 4s across issuers, each row naming its issuer, under the owner’s header', async () => {
+    mockApi.resolveCik.mockResolvedValue({ cik: MUSK.cik });
+    mockApi.getSubmissions.mockResolvedValue(feedOf(MUSK, MUSK_FEED));
+    serveDocs(MUSK_DOCS);
+
+    const result = await call({ company: '1494730', role: 'reporting_owner' });
+
+    expect(result.isError).toBeFalsy();
+    expect(fetchedAccessions()).toEqual([SPACEX_FILING, TESLA_FILING]);
+    expect(result.structuredContent).toMatchObject({
+      issuer_name: 'Musk Elon',
+      issuer_cik: MUSK.cik,
+      role: 'reporting_owner',
+      filings_scanned: 2,
+      filings_other_issuer: 0,
+    });
+    expect(bag(result.structuredContent).issuer_ticker).toBeUndefined();
+    expect(rowsOf(result)).toMatchObject([
+      {
+        accession_number: SPACEX_FILING,
+        reporting_person: 'Musk Elon',
+        relationship: 'Director, 10% Owner',
+        issuer_cik: '0001181412',
+        issuer_name: 'Space Exploration Technologies Corp.',
+        issuer_ticker: 'SPCX',
+      },
+      {
+        accession_number: TESLA_FILING,
+        reporting_person: 'Musk Elon',
+        relationship: 'Director, Officer (CEO), 10% Owner',
+        issuer_cik: TESLA.cik,
+        issuer_name: 'Tesla, Inc.',
+        issuer_ticker: 'TSLA',
+      },
+    ]);
+    const lines = blockText(result.content).split('\n');
+    expect(lines.slice(0, 2)).toEqual([
+      '**Insider Transactions** — Musk Elon (CIK 0001494730) as reporting owner',
+      '2 transaction(s) from 2 Form 4 filing(s) scanned (role: reporting_owner)',
+    ]);
+    expect(lines).toContain(
+      '**Musk Elon** (Director, 10% Owner) at Space Exploration Technologies Corp. (SPCX, CIK 0001181412) — sale',
+    );
+    expect(lines).toContain(
+      '**Musk Elon** (Director, Officer (CEO), 10% Owner) at Tesla, Inc. (TSLA, CIK 0001318605) — sale',
+    );
+  });
+
+  it('fetches no Form 4 the feed lists without a file number, and names the owner matching the CIK', async () => {
+    mockApi.resolveCik.mockResolvedValue(JPM);
+    mockApi.getSubmissions.mockResolvedValue(
+      feedOf(JPM, [
+        { accession: 'jpm-insider-a', date: '2026-11-13' },
+        { accession: 'jpm-insider-b', date: '2026-10-15' },
+        { accession: MHD_FILING, date: '2026-06-05', fileNumber: '811-08081' },
+        { accession: 'jpm-insider-c', date: '2026-05-01' },
+      ]),
+    );
+    serveDocs({ [MHD_FILING]: MHD_XML });
+
+    const result = await call({ company: 'JPM', role: 'reporting_owner' });
+
+    expect(fetchedAccessions()).toEqual([MHD_FILING]);
+    expect(result.structuredContent).toMatchObject({
+      issuer_name: 'JPMORGAN CHASE & CO',
+      issuer_cik: JPM.cik,
+      issuer_ticker: 'JPM',
+      role: 'reporting_owner',
+      filings_scanned: 1,
+      filings_other_issuer: 0,
+    });
+    expect(rowsOf(result)).toMatchObject([
+      {
+        accession_number: MHD_FILING,
+        reporting_person: 'JPMORGAN CHASE & CO',
+        relationship: '10% Owner',
+        issuer_cik: MHD.cik,
+        issuer_name: MHD.name,
+        issuer_ticker: 'MHD',
+      },
+    ]);
+    expect(blockText(result.content).split('\n')[0]).toBe(
+      '**Insider Transactions** — JPMORGAN CHASE & CO (CIK 0000019617, JPM) as reporting owner',
+    );
+  });
+
+  it('names the second reporting owner listed when the CIK is theirs', async () => {
+    mockApi.resolveCik.mockResolvedValue({ cik: DNT.cik });
+    mockApi.getSubmissions.mockResolvedValue(
+      feedOf(DNT, [{ accession: MHD_FILING, date: '2026-06-05', fileNumber: '811-08081' }]),
+    );
+    serveDocs({ [MHD_FILING]: MHD_XML });
+
+    const result = await call({ company: '2005954', role: 'reporting_owner' });
+
+    expect(result.structuredContent).toMatchObject({ issuer_name: 'DNT Asset Trust' });
+    expect(rowsOf(result)).toMatchObject([
+      {
+        reporting_person: 'DNT Asset Trust',
+        relationship: '10% Owner, Other',
+        issuer_cik: MHD.cik,
+      },
+    ]);
+    expect(blockText(result.content)).toContain(
+      '**DNT Asset Trust** (10% Owner, Other) at BlackRock MuniHoldings Fund, Inc. (MHD, CIK 0001034665) — sale',
+    );
+  });
+
+  it('adds no rows from a filing whose reporting owners omit the CIK, logging it like unparseable XML', async () => {
+    mockApi.resolveCik.mockResolvedValue({ cik: DNT.cik });
+    mockApi.getSubmissions.mockResolvedValue(
+      feedOf(DNT, [
+        { accession: 'not-listed', date: '2026-06-09', fileNumber: '811-08081' },
+        { accession: MHD_FILING, date: '2026-06-05', fileNumber: '811-08081' },
+      ]),
+    );
+    serveDocs({
+      'not-listed': ownerForm4Xml(MHD, [{ ...JPM, relationship: TEN_PERCENT }]),
+      [MHD_FILING]: MHD_XML,
+    });
+    const ctx = createMockContext({ errors: getInsiderTransactionsTool.errors });
+    const warning = vi.spyOn(ctx.log, 'warning');
+    const input = getInsiderTransactionsTool.input.parse({
+      company: '2005954',
+      role: 'reporting_owner',
+    });
+
+    const result = await getInsiderTransactionsTool.handler(input, ctx);
+
+    expect(warning).toHaveBeenCalledWith('Form 4 lists no reporting owner with the resolved CIK', {
+      accessionNumber: 'not-listed',
+    });
+    expect(result.filings_scanned).toBe(2);
+    expect(result.transactions.map((t) => t.accession_number)).toEqual([MHD_FILING]);
+  });
+
+  it.each([
+    [
+      3,
+      "No Form 4 in the recent filings of 'JPM' names it as a reporting owner; 3 name it as the issuer, which omitting role reads.",
+    ],
+    [
+      1,
+      "No Form 4 in the recent filings of 'JPM' names it as a reporting owner; 1 names it as the issuer, which omitting role reads.",
+    ],
+    [0, "No Form 4 filings found for 'JPM'."],
+  ])(
+    'fails no_filings_found undated when no recent Form 4 names it as owner (%i as issuer)',
+    async (count, message) => {
+      mockApi.resolveCik.mockResolvedValue(JPM);
+      mockApi.getSubmissions.mockResolvedValue(
+        feedOf(JPM, [
+          ...dailyRows(count, '2026-11-13', 'jpm-insider'),
+          { accession: 'jpm-10k', date: '2026-02-12', form: '10-K', doc: 'jpm-10k.htm' },
+        ]),
+      );
+
+      const result = await call({ company: 'JPM', role: 'reporting_owner' });
+
+      const error = wireError(result);
+      expect(error.code).toBe(JsonRpcErrorCode.NotFound);
+      expect(error.message).toBe(message);
+      expect(error.data).toMatchObject({ reason: 'no_filings_found' });
+      expect(blockText(result.content)).toContain(message);
+      expect(mockApi.tryGetFilingDocument).not.toHaveBeenCalled();
+    },
+  );
+
+  it('answers a dated call no owner filing falls in with a notice counting the issuer filings', async () => {
+    mockApi.resolveCik.mockResolvedValue(JPM);
+    mockApi.getSubmissions.mockResolvedValue(
+      feedOf(JPM, [
+        { accession: 'jpm-insider-a', date: '2026-11-13' },
+        { accession: 'jpm-insider-b', date: '2026-10-15' },
+        { accession: 'jpm-insider-c', date: '2026-09-01' },
+        { accession: MHD_FILING, date: '2026-06-05', fileNumber: '811-08081' },
+      ]),
+    );
+
+    const result = await call({
+      company: 'JPM',
+      role: 'reporting_owner',
+      filed_after: '2026-10-01',
+      filed_before: '2026-11-30',
+    });
+
+    const notice =
+      "No Form 4 of 'JPM' filed between 2026-10-01 and 2026-11-30 names it as a reporting owner; 2 name it as the issuer, which omitting role reads.";
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      transactions: [],
+      filings_scanned: 0,
+      notice,
+    });
+    expect(allText(result)).toContain(notice);
+    expect(mockApi.tryGetFilingDocument).not.toHaveBeenCalled();
+  });
+
+  it('reads only owner rows from an archive page a dated window reaches', async () => {
+    mockApi.resolveCik.mockResolvedValue(JPM);
+    mockApi.getSubmissions.mockResolvedValue(
+      feedOf(
+        JPM,
+        [{ accession: 'jpm-insider-new', date: '2026-10-01' }],
+        [page('CIK0000019617-submissions-001.json', '2026-01-02', '2026-09-30')],
+      ),
+    );
+    servePages({
+      'CIK0000019617-submissions-001.json': [
+        { accession: 'jpm-insider-old', date: '2026-03-20' },
+        { accession: 'mhd-old', date: '2026-03-02', fileNumber: '811-06660' },
+        { accession: 'jpm-insider-older', date: '2026-02-20' },
+      ],
+    });
+    serveDocs({ 'mhd-old': MHD_XML });
+
+    const result = await call({
+      company: 'JPM',
+      role: 'reporting_owner',
+      filed_after: '2026-01-01',
+      filed_before: '2026-12-31',
+    });
+
+    expect(mockApi.fetchArchivePage).toHaveBeenCalledTimes(1);
+    expect(fetchedAccessions()).toEqual(['mhd-old']);
+    expect(rowsOf(result)).toMatchObject([
+      {
+        accession_number: 'mhd-old',
+        reporting_person: 'JPMORGAN CHASE & CO',
+        issuer_ticker: 'MHD',
+      },
+    ]);
+    expect(result.structuredContent).toMatchObject({ history_scanned_through: '2026-03-02' });
+  });
+
+  it('keeps the no-canvas stop at limit across owner rows, at the end of a filing date (#261)', async () => {
+    mockApi.resolveCik.mockResolvedValue({ cik: MUSK.cik });
+    mockApi.getSubmissions.mockResolvedValue(feedOf(MUSK, MUSK_FEED));
+    serveDocs(MUSK_DOCS);
+
+    const result = await call({ company: '1494730', role: 'reporting_owner', limit: 1 });
+
+    // Both owner Form 4s are filed 2026-06-17, so the scan finishes that date.
+    expect(fetchedAccessions()).toEqual([SPACEX_FILING, TESLA_FILING]);
+    expect(result.structuredContent).toMatchObject({
+      filings_scanned: 2,
+      history_scanned_through: '2026-06-17',
+    });
+    expect(rowsOf(result)).toHaveLength(1);
+  });
+
+  it('says the owner filings hold nothing the filter keeps, naming the role', async () => {
+    mockApi.resolveCik.mockResolvedValue({ cik: MUSK.cik });
+    mockApi.getSubmissions.mockResolvedValue(feedOf(MUSK, MUSK_FEED));
+    serveDocs(MUSK_DOCS);
+
+    const result = await call({
+      company: '1494730',
+      role: 'reporting_owner',
+      transaction_type: 'purchase',
+    });
+
+    expect(result.structuredContent).toMatchObject({
+      transactions: [],
+      notice:
+        'No insider transactions found for \'1494730\' with transaction_type="purchase" in the 2 most recent Form 4 filings naming it as a reporting owner. Try transaction_type="all" or use secedgar_search_filings with forms=["4"] for broader coverage.',
+    });
+  });
+
+  it('stages each row’s issuer under reporting_owner and the issuer name under both roles', async () => {
+    const bridge = stubBridge();
+    vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+    mockApi.resolveCik.mockResolvedValue({ cik: MUSK.cik });
+    mockApi.getSubmissions.mockResolvedValue(feedOf(MUSK, MUSK_FEED));
+    serveDocs(MUSK_DOCS);
+
+    await call({ company: '1494730', role: 'reporting_owner' });
+
+    const issuerColumns = (call: number) => {
+      const staged = bridge.registerDataframe.mock.calls[call]?.[1];
+      return {
+        columns: staged?.rows.map((row) => [row.issuer_cik, row.issuer_ticker, row.issuer_name]),
+        queryParams: staged?.queryParams,
+      };
+    };
+    expect(issuerColumns(0)).toEqual({
+      columns: [
+        ['0001181412', 'SPCX', 'Space Exploration Technologies Corp.'],
+        [TESLA.cik, 'TSLA', 'Tesla, Inc.'],
+      ],
+      queryParams: expect.objectContaining({ cik: MUSK.cik, role: 'reporting_owner' }),
+    });
+
+    mockApi.resolveCik.mockResolvedValue({ cik: '0000320193', name: 'Apple Inc.', ticker: 'AAPL' });
+    mockApi.getSubmissions.mockResolvedValue(
+      submissionsWith([{ accession: '0001214128-24-000010', date: '2024-03-16' }]),
+    );
+    mockApi.tryGetFilingDocument.mockResolvedValue(SALE_XML);
+    await call({ company: 'AAPL' });
+
+    expect(issuerColumns(1)).toEqual({
+      columns: [['0000320193', 'AAPL', 'Apple Inc.']],
+      queryParams: expect.objectContaining({ role: 'issuer' }),
+    });
+  });
+
+  it('defaults role to issuer and rejects any other value at the schema', async () => {
+    expect(getInsiderTransactionsTool.input.parse({ company: 'AAPL' }).role).toBe('issuer');
+
+    const result = await call({ company: 'AAPL', role: 'owner' });
+
+    expect(result.isError).toBe(true);
+    expect(wireError(result).code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(mockApi.resolveCik).not.toHaveBeenCalled();
+  });
+
+  it('renders an owner row missing its issuer name by CIK alone', () => {
+    const text = blockText(
+      getInsiderTransactionsTool.format!({
+        issuer_name: 'Musk Elon',
+        issuer_cik: MUSK.cik,
+        role: 'reporting_owner',
+        transactions: [
+          {
+            filing_date: '2026-06-17',
+            accession_number: TESLA_FILING,
+            reporting_person: 'Musk Elon',
+            relationship: 'Director',
+            issuer_cik: TESLA.cik,
+            security_title: 'Common Stock',
+            transaction_code: 'S',
+            transaction_type: 'sale',
+            is_derivative: false,
+          },
+        ],
+        filings_scanned: 1,
+        filings_other_issuer: 0,
+      } as never),
+    );
+
+    expect(text.split('\n')).toContain('**Musk Elon** (Director) at CIK 0001318605 — sale');
+  });
+
+  it('reads an owner row’s issuer back under CommonMark as filed', async () => {
+    const issuer = { cik: '0001181412', name: 'A_B *C* [D](E) `F` Co', ticker: 'X_Y' };
+    mockApi.resolveCik.mockResolvedValue({ cik: MUSK.cik });
+    mockApi.getSubmissions.mockResolvedValue(
+      feedOf(MUSK, [{ accession: SPACEX_FILING, date: '2026-06-17', fileNumber: '001-43344' }]),
+    );
+    serveDocs({ [SPACEX_FILING]: ownerForm4Xml(issuer, [{ ...MUSK, relationship: TEN_PERCENT }]) });
+
+    const result = await call({ company: '1494730', role: 'reporting_owner' });
+
+    expect(rowsOf(result)).toMatchObject([{ issuer_name: issuer.name, issuer_ticker: 'X_Y' }]);
+    const text = readCommonMark(blockText(result.content));
+    expect(text).toContain(
+      `⟨strong⟩Musk Elon⟨/strong⟩ (10% Owner) at ${issuer.name} (X_Y, CIK 0001181412) — sale`,
+    );
+    expect(text).not.toMatch(/⟨(em|code_inline|a )/);
+  });
+});
+
+/**
+ * The name of a filer the ticker file lacks comes from its submissions document, which the
+ * Form 4 read already fetched: through the real service over a stubbed `fetch`, one
+ * submissions request per call under either role (#260).
+ */
+describe('getInsiderTransactionsTool — a filer the ticker file lacks (#260)', () => {
+  const muskFeedJson = () => ({
+    ...feedOf(MUSK, MUSK_FEED),
+    filings: { recent: form4Block(MUSK_FEED), files: [] },
+  });
+
+  /** SEC's answer for each route the call reads; `undefined` for any other URL. */
+  function route(url: URL): Response | undefined {
+    if (url.hostname === 'www.sec.gov' && url.pathname === '/files/company_tickers.json') {
+      return Response.json({ 0: { cik_str: 320193, ticker: 'AAPL', title: 'Apple Inc.' } });
+    }
+    if (url.hostname === 'www.sec.gov' && url.pathname === '/files/company_tickers_mf.json') {
+      return Response.json({ fields: ['cik', 'seriesId', 'classId', 'symbol'], data: [] });
+    }
+    if (url.hostname === 'data.sec.gov' && url.pathname === `/submissions/CIK${MUSK.cik}.json`) {
+      return Response.json(muskFeedJson());
+    }
+    const archive = /^\/Archives\/edgar\/data\/1494730\/(\d{18})\//.exec(url.pathname);
+    if (url.hostname === 'www.sec.gov' && archive) {
+      const accession = Object.keys(MUSK_DOCS).find((a) => a.replace(/-/g, '') === archive[1]);
+      return accession
+        ? new Response(MUSK_DOCS[accession])
+        : new Response('not found', { status: 404 });
+    }
+    return;
+  }
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    const actual = await vi.importActual<typeof import('@/services/edgar/edgar-api-service.js')>(
+      '@/services/edgar/edgar-api-service.js',
+    );
+    actual.initEdgarApiService();
+    vi.mocked(getEdgarApiService).mockReturnValue(actual.getEdgarApiService());
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ['omitted', {}],
+    ['reporting_owner', { role: 'reporting_owner' }],
+  ])(
+    'names Musk Elon with role %s, reading the submissions document once',
+    async (_label, role) => {
+      const sent: string[] = [];
+      vi.stubGlobal('fetch', (input: string) => {
+        sent.push(input);
+        const response = route(new URL(input));
+        return response
+          ? Promise.resolve(response)
+          : Promise.reject(new Error(`unrouted: ${input}`));
+      });
+
+      const pending = runToolContract(getInsiderTransactionsTool, {
+        company: '1494730',
+        ...role,
+      } as never);
+      await vi.advanceTimersByTimeAsync(60_000);
+      const result = await pending;
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        issuer_name: 'Musk Elon',
+        issuer_cik: MUSK.cik,
+      });
+      expect(blockText(result.content).split('\n')[0]).toMatch(
+        /^\*\*Insider Transactions\*\* — Musk Elon \(CIK 0001494730\)( as reporting owner)?$/,
+      );
+      expect(sent.filter((url) => url.includes('/submissions/'))).toEqual([
+        `https://data.sec.gov/submissions/CIK${MUSK.cik}.json`,
+      ]);
+      expect(sent.filter((url) => url.includes('/Archives/'))).toHaveLength(2);
+    },
+  );
+});
+
+// --- The oldest filing read and a filed_before continuation (#261) ---
+
+/** Form 4 rows newest first: `count` filings on each date, accessions `<date>#<i>`. */
+function rowsByDate(days: Array<[date: string, count: number]>): Form4Spec[] {
+  return days.flatMap(([date, count]) =>
+    Array.from({ length: count }, (_, i) => ({ accession: `${date}#${i}`, date })),
+  );
+}
+
+/** The filed_before a notice names first, and the limit named beside it. */
+function namedContinuation(notice: string | undefined) {
+  const match = /filed_before=(\d{4}-\d{2}-\d{2})(?: with limit=(\d+))?/.exec(notice ?? '');
+  return match
+    ? { filed_before: match[1], limit: match[2] ? Number(match[2]) : undefined }
+    : undefined;
+}
+
+/** Apple's Form 4 carrying `count` sales of 1, 2, … shares, so each of its rows is told apart. */
+function numberedSalesXml(count: number): string {
+  return SALE_XML.replace(/<nonDerivativeTransaction>[\s\S]*<\/nonDerivativeTransaction>/, (tx) =>
+    Array.from({ length: count }, (_, i) =>
+      tx.replace('<value>10000</value>', `<value>${i + 1}</value>`),
+    ).join(''),
+  );
+}
+
+/** A transaction's key: its accession and its share count, unique under `numberedSalesXml`. */
+const rowKey = (tx: { accession_number: string; shares_traded?: number | undefined }) =>
+  `${tx.accession_number}/${tx.shares_traded}`;
+
+/**
+ * Serves recent Form 4s newest first, the i-th filing of each date (accession `<date>#<i>`)
+ * carrying `counts[i]` sales, and returns every transaction's key, newest first.
+ */
+function serveSalesByDate(days: Array<[date: string, counts: number[]]>): string[] {
+  const filings = days.flatMap(([date, counts]) =>
+    counts.map((count, i) => ({ accession: `${date}#${i}`, date, count })),
+  );
+  mockApi.getSubmissions.mockResolvedValue(submissionsWith(filings));
+  serveDocs(Object.fromEntries(filings.map((f) => [f.accession, numberedSalesXml(f.count)])));
+  return filings.flatMap((f) =>
+    Array.from({ length: f.count }, (_, i) => `${f.accession}/${i + 1}`),
+  );
+}
+
+describe('getInsiderTransactionsTool — the oldest filing read and a filed_before continuation (#261)', () => {
+  const call = (args: Record<string, unknown>) =>
+    runToolContract(getInsiderTransactionsTool, args as never);
+  const noticeOf = (result: { structuredContent?: unknown }) =>
+    (result.structuredContent as { notice?: string }).notice;
+  /** The dataframe pointer the staged-set stub's table carries. */
+  const staged = (rowCount: number, truncated: boolean) =>
+    dataframeGuidance({ name: 'df_TEST0_TEST1', row_count: rowCount, truncated });
+  const RAISE_LIMIT =
+    'Raise limit (at most 100 inline), or narrow with filed_after, filed_before, or transaction_type.';
+
+  /**
+   * Calls from an undated `limit` call, following each named continuation until a call
+   * names none: per call, its arguments, the documents it read, the rows it staged, the
+   * rows it showed, its notice and text, and its oldest filing read. A notice names what
+   * the next call changes; every other argument carries over.
+   */
+  async function followContinuations(limit: number, bridge?: ReturnType<typeof stubBridge>) {
+    const calls: Array<{
+      args: Record<string, unknown>;
+      read: string[];
+      staged: string[];
+      rows: Array<{ key: string; date: string }>;
+      notice: string | undefined;
+      text: string;
+      through: unknown;
+      truncated: unknown;
+    }> = [];
+    let args: Record<string, unknown> = { company: 'AAPL', limit };
+    for (let i = 0; i < 20; i++) {
+      mockApi.tryGetFilingDocument.mockClear();
+      bridge?.registerDataframe.mockClear();
+      const result = await call(args);
+      expect(result.isError).toBeFalsy();
+      const content = result.structuredContent as {
+        transactions: Array<{
+          accession_number: string;
+          filing_date: string;
+          shares_traded?: number;
+        }>;
+        history_scanned_through?: string;
+        dataset?: { truncated: boolean };
+      };
+      calls.push({
+        args,
+        read: fetchedAccessions(),
+        staged: (bridge?.registerDataframe.mock.calls[0]?.[1].rows ?? []).map((row) =>
+          String(row.accession_number),
+        ),
+        rows: content.transactions.map((tx) => ({ key: rowKey(tx), date: tx.filing_date })),
+        notice: noticeOf(result),
+        text: allText(result),
+        through: content.history_scanned_through,
+        truncated: content.dataset?.truncated,
+      });
+      const next = namedContinuation(noticeOf(result));
+      if (!next) return calls;
+      args = {
+        ...args,
+        filed_before: next.filed_before,
+        ...(next.limit !== undefined && { limit: next.limit }),
+      };
+    }
+    throw new Error('the continuation never ended');
+  }
+
+  type Paged = Awaited<ReturnType<typeof followContinuations>>;
+
+  /** Accessions repeated in `seen`, in the order of their second sighting. */
+  const repeats = (seen: string[]) => seen.filter((accession, i) => seen.indexOf(accession) !== i);
+
+  /** The rows a caller holds after paging, each call's rows for a filing date replacing those held for it. */
+  function assembled(calls: Paged): string[] {
+    const held = new Map<string, string[]>();
+    for (const { rows } of calls) {
+      const fresh = new Map<string, string[]>();
+      for (const { key, date } of rows) fresh.set(date, [...(fresh.get(date) ?? []), key]);
+      for (const [date, keys] of fresh) held.set(date, keys);
+    }
+    return [...held.values()].flat();
+  }
+
+  /**
+   * Per call, the rows an earlier call already showed, beside the rows the notice before it
+   * said repeat: the rows that call showed from the date its notice names.
+   */
+  function repeatsAndAnnouncements(calls: Paged) {
+    return calls.map((call, i) => {
+      const earlier = new Set(calls.slice(0, i).flatMap((c) => c.rows.map((row) => row.key)));
+      const announced = /The (?:\d+ rows|row) shown from (\d{4}-\d{2}-\d{2}) repeats? there/.exec(
+        calls[i - 1]?.notice ?? '',
+      )?.[1];
+      return {
+        repeated: call.rows.filter((row) => earlier.has(row.key)).map((row) => row.key),
+        announced: (announced ? (calls[i - 1]?.rows ?? []) : [])
+          .filter((row) => row.date === announced)
+          .map((row) => row.key),
+        newRows: call.rows.some((row) => !earlier.has(row.key)),
+      };
+    });
+  }
+
+  /** Every notice reads the same in content[] as in structuredContent. */
+  function expectNoticesOnBothSurfaces(calls: Paged) {
+    for (const { notice, text } of calls) if (notice) expect(text).toContain(notice);
+  }
+
+  /** Every repeat is the rows the notice before it announced, and every call shows a new row. */
+  function expectAnnouncedRepeats(calls: Paged) {
+    const checks = repeatsAndAnnouncements(calls);
+    expect(checks.map((c) => c.repeated)).toEqual(checks.map((c) => c.announced));
+    expect(checks.every((c) => c.newRows)).toBe(true);
+  }
+
+  it.each([
+    [
+      'with a canvas',
+      true,
+      '2026-10-15',
+      `${staged(40, true)} Older Form 4 filings exist before 2026-10-15; pass filed_before=2026-10-14 to read them.`,
+    ],
+    [
+      'without a canvas',
+      false,
+      '2026-11-21',
+      'Older Form 4 filings exist before 2026-11-21; pass filed_before=2026-11-20 to read them.',
+    ],
+  ])(
+    'names the oldest Form 4 read and the way on when an undated scan stops short, %s',
+    async (_label, canvas, through, notice) => {
+      mockApi.getSubmissions.mockResolvedValue(submissionsWith(dailyRows(45, '2026-11-23', 'n')));
+      if (canvas) vi.mocked(getCanvasBridge).mockReturnValue(stubBridge() as never);
+
+      const result = await call({ company: 'AAPL', transaction_type: 'sale', limit: 3 });
+
+      expect(result.structuredContent).toMatchObject({ history_scanned_through: through, notice });
+      if (canvas) expect(result.structuredContent).toMatchObject({ dataset: { truncated: true } });
+      const text = allText(result);
+      expect(text).toContain(`History scanned through: ${through}`);
+      expect(text).toContain(notice);
+    },
+  );
+
+  it('pages an undated no-canvas scan through the named filed_before and limit values until every transaction is shown', async () => {
+    const every = serveSalesByDate([
+      ['2026-11-23', [1]],
+      ['2026-11-20', [3]], // one filing with more sales than limit, cut inside it
+      ['2026-11-18', Array(16).fill(1)], // more Form 4s than the 15 a limit of 3 reads
+      ['2026-11-10', [2, 3, 1]], // a limit of 20 cuts inside its second filing
+      ['2026-11-05', [1]],
+      ['2026-10-30', [2]],
+    ]);
+
+    const calls = await followContinuations(2);
+
+    expect(calls.map(({ args }) => args)).toEqual([
+      { company: 'AAPL', limit: 2 },
+      { company: 'AAPL', limit: 2, filed_before: '2026-11-20' },
+      { company: 'AAPL', limit: 3, filed_before: '2026-11-20' },
+      { company: 'AAPL', limit: 3, filed_before: '2026-11-19' },
+      { company: 'AAPL', limit: 20, filed_before: '2026-11-18' },
+      { company: 'AAPL', limit: 20, filed_before: '2026-11-10' },
+    ]);
+    expect(calls.map(({ through }) => through)).toEqual([
+      '2026-11-20',
+      '2026-11-20',
+      '2026-11-20',
+      '2026-11-18',
+      '2026-11-10',
+      '2026-10-30',
+    ]);
+    expect(calls.map(({ notice }) => notice)).toEqual([
+      `${RAISE_LIMIT} The transactions past the 2 shown start on 2026-11-20; pass filed_before=2026-11-20 to read on. The row shown from 2026-11-20 repeats there; that call's rows for 2026-11-20 replace it, since a filing's rows can straddle the cut.`,
+      `${RAISE_LIMIT} This call read 3 transactions filed on 2026-11-20 and shows 2 of them; pass filed_before=2026-11-20 with limit=3 to read them all. The 2 rows shown from 2026-11-20 repeat there; that call's rows for 2026-11-20 replace them, since a filing's rows can straddle the cut.`,
+      'More Form 4 filings in this window predate 2026-11-20; narrow it with filed_before=2026-11-19 to read them.',
+      `${RAISE_LIMIT} 2026-11-18 holds more Form 4 filings than the 15 this call read; pass filed_before=2026-11-18 with limit=20 to read up to 100 of them. The 3 rows shown from 2026-11-18 repeat there; that call's rows for 2026-11-18 replace them, since a filing's rows can straddle the cut.`,
+      `${RAISE_LIMIT} The transactions past the 20 shown start on 2026-11-10; pass filed_before=2026-11-10 to read on. The 4 rows shown from 2026-11-10 repeat there; that call's rows for 2026-11-10 replace them, since a filing's rows can straddle the cut.`,
+      undefined,
+    ]);
+    expectNoticesOnBothSurfaces(calls);
+    // Each date's rows taken from the last call showing it, every transaction is held once.
+    expect(assembled(calls)).toEqual(every);
+    expectAnnouncedRepeats(calls);
+  });
+
+  it('pages an undated canvas scan, staging each filing’s rows once outside a date past the cap', async () => {
+    const rows = rowsByDate([
+      ['2026-11-23', 41], // past the 40 an undated call reads at limit 2
+      ['2026-11-20', 59], // ends exactly at the 100 a dated call reads
+      ['2026-11-18', 100], // exactly that cap
+      ['2026-11-10', 3],
+    ]);
+    mockApi.getSubmissions.mockResolvedValue(submissionsWith(rows));
+    const bridge = stubBridge();
+    vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+
+    const calls = await followContinuations(2, bridge);
+
+    expect(calls.map(({ args }) => args.filed_before)).toEqual([
+      undefined,
+      '2026-11-23',
+      '2026-11-19',
+      '2026-11-17',
+    ]);
+    expect(calls.map(({ truncated }) => truncated)).toEqual([true, true, true, false]);
+    expect(calls.map(({ notice }) => notice)).toEqual([
+      `${staged(40, true)} 2026-11-23 holds more Form 4 filings than the 40 this call read; pass filed_before=2026-11-23 to read up to 100 of them. The rows already read from 2026-11-23 repeat, so dedupe on accession_number.`,
+      `${staged(100, true)} More Form 4 filings in this window predate 2026-11-20; narrow it with filed_before=2026-11-19 to read them.`,
+      `${staged(100, true)} More Form 4 filings in this window predate 2026-11-18; narrow it with filed_before=2026-11-17 to read them.`,
+      staged(3, false),
+    ]);
+    const stagedRows = calls.flatMap((c) => c.staged);
+    expect(new Set(stagedRows)).toEqual(new Set(rows.map((r) => r.accession)));
+    expect(repeats(stagedRows)).toEqual(rowsByDate([['2026-11-23', 40]]).map((r) => r.accession));
+  });
+
+  it('steps past a date holding more Form 4s than the 100 any call reads', async () => {
+    mockApi.getSubmissions.mockResolvedValue(
+      submissionsWith(
+        rowsByDate([
+          ['2026-11-23', 101],
+          ['2026-11-20', 2],
+        ]),
+      ),
+    );
+    vi.mocked(getCanvasBridge).mockReturnValue(stubBridge() as never);
+
+    const result = await call({ company: 'AAPL', filed_before: '2026-11-30' });
+
+    expect(mockApi.tryGetFilingDocument).toHaveBeenCalledTimes(100);
+    expect(result.structuredContent).toMatchObject({
+      history_scanned_through: '2026-11-23',
+      dataset: { truncated: true },
+      notice: `${staged(100, true)} 2026-11-23 holds more than 100 Form 4 filings, more than one call reads; pass filed_before=2026-11-22 to read the older ones.`,
+    });
+  });
+
+  it('finishes a filing date past limit without a canvas', async () => {
+    mockApi.getSubmissions.mockResolvedValue(
+      submissionsWith(
+        rowsByDate([
+          ['2024-03-16', 3],
+          ['2024-03-15', 1],
+        ]),
+      ),
+    );
+
+    const result = await call({ company: 'AAPL', limit: 1 });
+
+    expect(fetchedAccessions()).toEqual(['2024-03-16#0', '2024-03-16#1', '2024-03-16#2']);
+    expect(result.structuredContent).toMatchObject({
+      filings_scanned: 3,
+      history_scanned_through: '2024-03-16',
+      // The date's two rows past limit are held nowhere, so the way on reads it again.
+      notice: `${RAISE_LIMIT} This call read 3 transactions filed on 2024-03-16 and shows 1 of them; pass filed_before=2024-03-16 with limit=3 to read them all. The row shown from 2024-03-16 repeats there; that call's rows for 2024-03-16 replace it, since a filing's rows can straddle the cut.`,
+    });
+    expect((result.structuredContent as { transactions: unknown[] }).transactions).toHaveLength(1);
+  });
+
+  it('finishes the filing date the canvas scan floor falls in', async () => {
+    mockApi.getSubmissions.mockResolvedValue(
+      submissionsWith([
+        ...dailyRows(38, '2024-06-30', 'a'), // back to 2024-05-24
+        ...rowsByDate([['2024-05-20', 5]]),
+        ...dailyRows(20, '2024-05-19', 'b'),
+      ]),
+    );
+    vi.mocked(getCanvasBridge).mockReturnValue(stubBridge() as never);
+
+    // limit 10 reaches for 50 filings; the 40-filing floor lands inside 2024-05-20.
+    const result = await call({ company: 'AAPL', limit: 10 });
+
+    expect(result.structuredContent).toMatchObject({
+      filings_scanned: 43,
+      history_scanned_through: '2024-05-20',
+      dataset: { truncated: true },
+    });
+    expect(noticeOf(result)).toBe(
+      `${staged(43, true)} Older Form 4 filings exist before 2024-05-20; pass filed_before=2024-05-19 to read them.`,
+    );
+  });
+
+  it('says older Form 4s may exist when the recent window is read whole and archive pages remain', async () => {
+    mockApi.getSubmissions.mockResolvedValue(
+      submissionsWith(dailyRows(2, '2024-03-16', 'r'), [
+        page('CIK0000320193-submissions-001.json', '2019-01-02', '2023-12-29'),
+      ]),
+    );
+    vi.mocked(getCanvasBridge).mockReturnValue(stubBridge() as never);
+
+    const result = await call({ company: 'AAPL' });
+
+    expect(mockApi.fetchArchivePage).not.toHaveBeenCalled();
+    const notice = `${staged(2, true)} Older Form 4 filings may exist before 2024-03-15; pass filed_before=2024-03-14 to read them.`;
+    expect(result.structuredContent).toMatchObject({
+      history_scanned_through: '2024-03-15',
+      dataset: { truncated: true },
+      notice,
+    });
+    const text = allText(result);
+    expect(text).toContain(notice);
+    expect(text).toContain('(truncated — more Form 4 filings may exist beyond those scanned)');
+  });
+
+  it('names no continuation when every Form 4 in hand was read and no archive page remains', async () => {
+    mockApi.getSubmissions.mockResolvedValue(submissionsWith(dailyRows(2, '2024-03-16', 'r')));
+    vi.mocked(getCanvasBridge).mockReturnValue(stubBridge() as never);
+
+    const result = await call({ company: 'AAPL' });
+
+    expect(result.structuredContent).toMatchObject({
+      history_scanned_through: '2024-03-15',
+      dataset: { truncated: false },
+      notice: staged(2, false),
+    });
+  });
+
+  it('names the dated continuation on a no-canvas window stopped at limit, on both surfaces', async () => {
+    mockApi.getSubmissions.mockResolvedValue(submissionsWith(dailyRows(10, '2024-03-20', 'd')));
+
+    const result = await call({ company: 'AAPL', filed_before: '2024-03-18', limit: 2 });
+
+    const notice =
+      'More Form 4 filings in this window predate 2024-03-17; narrow it with filed_before=2024-03-16 to read them.';
+    expect(noticeOf(result)).toBe(notice);
+    expect(allText(result)).toContain(notice);
+  });
+
+  it('names the page-cap bound, rows repeating, when the archive cap ends a window read whole', async () => {
+    const files = Array.from({ length: 14 }, (_, i) =>
+      page(`p${String(i + 1).padStart(3, '0')}`, `${2014 - i}-01-01`, `${2014 - i}-12-31`),
+    );
+    mockApi.getSubmissions.mockResolvedValue(
+      submissionsWith(dailyRows(3, '2026-01-10', 'recent'), files),
+    );
+    servePages(
+      Object.fromEntries(files.map((f, i) => [f.name, dailyRows(1, `${2014 - i}-06-30`, f.name)])),
+    );
+    vi.mocked(getCanvasBridge).mockReturnValue(stubBridge() as never);
+
+    const result = await call({
+      company: 'AAPL',
+      filed_after: '1990-01-01',
+      filed_before: '2015-12-31',
+    });
+
+    expect(noticeOf(result)).toBe(
+      `${staged(10, true)} The archive scan stopped after 10 pages, at filings from 2005-01-01; narrow the window with filed_before=2005-01-01 to reach older ones. Any rows already read from 2005-01-01 repeat, so dedupe on accession_number.`,
+    );
+  });
+
+  it('ends a no-transaction notice with the continuation', async () => {
+    mockApi.getSubmissions.mockResolvedValue(submissionsWith(dailyRows(30, '2024-03-20', 'd')));
+
+    const result = await call({ company: 'AAPL', transaction_type: 'purchase', limit: 2 });
+
+    expect(noticeOf(result)).toBe(
+      'No insider transactions found for \'AAPL\' with transaction_type="purchase" in the 10 most recent Form 4 filings. Try transaction_type="all" or use secedgar_search_filings with forms=["4"] for broader coverage. Older Form 4 filings exist before 2024-03-11; pass filed_before=2024-03-10 to read them.',
+    );
+  });
+
+  it.each([
+    ['', []],
+    [
+      ' Older Form 4 filings may exist before 2024-03-18; pass filed_before=2024-03-17 to read them.',
+      [page('CIK0000320193-submissions-001.json', '2019-01-02', '2023-12-29')],
+    ],
+  ])(
+    'names the role lever when transactions were found beside filings naming another issuer%s',
+    async (continuation, files) => {
+      mockApi.getSubmissions.mockResolvedValue(
+        submissionsWith(
+          [
+            { accession: 'own-a', date: '2024-03-20' },
+            { accession: 'other-issuer', date: '2024-03-19' },
+            { accession: 'own-b', date: '2024-03-18' },
+          ],
+          files,
+        ),
+      );
+      serveDocs({ 'own-a': SALE_XML, 'other-issuer': OTHER_ISSUER_XML, 'own-b': PURCHASE_XML });
+
+      const result = await call({ company: 'AAPL' });
+
+      const notice = `1 of the 3 Form 4 filings scanned names a different issuer — a Form 4 this company filed as a reporting owner of another company — and contributes none. Pass role: "reporting_owner" to read them as this filer's own trades.${continuation}`;
+      expect(result.structuredContent).toMatchObject({
+        filings_other_issuer: 1,
+        transactions: [{ accession_number: 'own-a' }, { accession_number: 'own-b' }],
+        notice,
+      });
+      expect(allText(result)).toContain(notice);
+    },
+  );
+
+  it('applies the same rules to the filings role reporting_owner reads', async () => {
+    mockApi.resolveCik.mockResolvedValue({ cik: MUSK.cik });
+    mockApi.getSubmissions.mockResolvedValue(
+      feedOf(MUSK, MUSK_FEED, [
+        page('CIK0001494730-submissions-001.json', '2020-01-02', '2025-12-30'),
+      ]),
+    );
+    serveDocs(MUSK_DOCS);
+
+    const result = await call({ company: '1494730', role: 'reporting_owner' });
+
+    expect(result.structuredContent).toMatchObject({
+      history_scanned_through: '2026-06-17',
+      notice:
+        'Older Form 4 filings may exist before 2026-06-17; pass filed_before=2026-06-16 to read them.',
+    });
+  });
+
+  // --- Rows the inline limit cut, with no dataset to hold them ---
+
+  it.each([
+    [
+      'without a canvas, resuming on the date of the first row cut',
+      false,
+      `${RAISE_LIMIT} The transactions past the 2 shown start on 2024-03-16; pass filed_before=2024-03-16 to read on. The row shown from 2024-03-16 repeats there; that call's rows for 2024-03-16 replace it, since a filing's rows can straddle the cut.`,
+    ],
+    ['with a canvas, unchanged: the dataset holds every row read', true, staged(5, false)],
+  ])(
+    'names the way on when rows shown run from a newer date into a filing cut inside, %s',
+    async (_label, canvas, notice) => {
+      serveSalesByDate([
+        ['2024-03-18', [1]],
+        ['2024-03-16', [3]],
+        ['2024-03-15', [1]],
+      ]);
+      if (canvas) vi.mocked(getCanvasBridge).mockReturnValue(stubBridge() as never);
+
+      const result = await call({ company: 'AAPL', limit: 2 });
+
+      expect(result.structuredContent).toMatchObject({
+        truncated: true,
+        shown: 2,
+        transactions: [
+          { accession_number: '2024-03-18#0', shares_traded: 1 },
+          { accession_number: '2024-03-16#0', shares_traded: 1 },
+        ],
+        history_scanned_through: canvas ? '2024-03-15' : '2024-03-16',
+      });
+      expect(noticeOf(result)).toBe(notice);
+      expect(allText(result)).toContain(notice);
+    },
+  );
+
+  it('names the limit reading past the rows shown when every one is from the date cut', async () => {
+    serveSalesByDate([
+      ['2024-03-16', [2, 2]],
+      ['2024-03-15', [1]],
+    ]);
+
+    const calls = await followContinuations(3);
+
+    expect(calls.map(({ args }) => args)).toEqual([
+      { company: 'AAPL', limit: 3 },
+      { company: 'AAPL', limit: 4, filed_before: '2024-03-16' },
+      { company: 'AAPL', limit: 4, filed_before: '2024-03-15' },
+    ]);
+    expect(calls.map(({ notice }) => notice)).toEqual([
+      `${RAISE_LIMIT} This call read 4 transactions filed on 2024-03-16 and shows 3 of them; pass filed_before=2024-03-16 with limit=4 to read them all. The 3 rows shown from 2024-03-16 repeat there; that call's rows for 2024-03-16 replace them, since a filing's rows can straddle the cut.`,
+      'More Form 4 filings in this window predate 2024-03-16; narrow it with filed_before=2024-03-15 to read them.',
+      undefined,
+    ]);
+    expectNoticesOnBothSurfaces(calls);
+    expect(assembled(calls)).toEqual([
+      '2024-03-16#0/1',
+      '2024-03-16#0/2',
+      '2024-03-16#1/1',
+      '2024-03-16#1/2',
+      '2024-03-15#0/1',
+    ]);
+    expectAnnouncedRepeats(calls);
+  });
+
+  const PAST_100 =
+    'Narrow with filed_after, filed_before, or transaction_type to reach the rest. 2024-03-16 holds more than 100 transactions, more than one call returns';
+  const READ_100 = `${RAISE_LIMIT} 2024-03-16 holds more than 100 transactions, more than one call returns; pass filed_before=2024-03-16 with limit=100 to read 100 of them. The 2 rows shown from 2024-03-16 repeat there; that call's rows for 2024-03-16 replace them, since a filing's rows can straddle the cut.`;
+
+  it.each([
+    [
+      'reads a date holding more than 100 transactions at limit=100, then steps past it to the older filings',
+      2,
+      [['2024-03-15', [1]]] as Array<[string, number[]]>,
+      [
+        { company: 'AAPL', limit: 2 },
+        { company: 'AAPL', limit: 100, filed_before: '2024-03-16' },
+        { company: 'AAPL', limit: 100, filed_before: '2024-03-15' },
+      ],
+      [READ_100, `${PAST_100}; pass filed_before=2024-03-15 to read the older ones.`, undefined],
+    ],
+    [
+      'reads a date holding more than 100 transactions at limit=100, then names no way on when nothing older exists',
+      2,
+      [],
+      [
+        { company: 'AAPL', limit: 2 },
+        { company: 'AAPL', limit: 100, filed_before: '2024-03-16' },
+      ],
+      [READ_100, `${PAST_100}.`],
+    ],
+    [
+      'steps past a date holding more than 100 transactions at the 100 cap',
+      100,
+      [['2024-03-15', [1]]] as Array<[string, number[]]>,
+      [
+        { company: 'AAPL', limit: 100 },
+        { company: 'AAPL', limit: 100, filed_before: '2024-03-15' },
+      ],
+      [`${PAST_100}; pass filed_before=2024-03-15 to read the older ones.`, undefined],
+    ],
+  ])('%s', async (_label, limit, older, args, notices) => {
+    serveSalesByDate([['2024-03-16', [101]], ...older]);
+
+    const calls = await followContinuations(limit);
+
+    expect(calls.map(({ args }) => args)).toEqual(args);
+    expect(calls.map(({ notice }) => notice)).toEqual(notices);
+    expect(calls[0]?.rows).toHaveLength(limit);
+    expectNoticesOnBothSurfaces(calls);
+    expectAnnouncedRepeats(calls);
+  });
+
+  it.each([
+    [
+      'below the 100 cap, raising the scan to it with limit=20',
+      2,
+      11,
+      [
+        { company: 'AAPL', limit: 2 },
+        { company: 'AAPL', limit: 20, filed_before: '2024-03-16' },
+      ],
+      [
+        `${RAISE_LIMIT} 2024-03-16 holds more Form 4 filings than the 10 this call read; pass filed_before=2024-03-16 with limit=20 to read up to 100 of them. The 2 rows shown from 2024-03-16 repeat there; that call's rows for 2024-03-16 replace them, since a filing's rows can straddle the cut.`,
+        undefined,
+      ],
+      11,
+    ],
+    [
+      'at the 100 cap, showing the rows read before stepping past the date',
+      20,
+      101,
+      [
+        { company: 'AAPL', limit: 20 },
+        { company: 'AAPL', limit: 100, filed_before: '2024-03-16' },
+        { company: 'AAPL', limit: 100, filed_before: '2024-03-15' },
+      ],
+      [
+        `${RAISE_LIMIT} This call read 100 transactions filed on 2024-03-16 and shows 20 of them; pass filed_before=2024-03-16 with limit=100 to read them all. The 20 rows shown from 2024-03-16 repeat there; that call's rows for 2024-03-16 replace them, since a filing's rows can straddle the cut.`,
+        '2024-03-16 holds more than 100 Form 4 filings, more than one call reads; pass filed_before=2024-03-15 to read the older ones.',
+        undefined,
+      ],
+      100, // the 101st Form 4 of 2024-03-16 is past what one call reads, as the second notice says
+    ],
+  ])(
+    'converges when the inline cut falls on a date holding more Form 4s than the scan read, %s',
+    async (_label, limit, filingsOnDate, args, notices, shownFromDate) => {
+      const every = serveSalesByDate([
+        ['2024-03-16', Array(filingsOnDate).fill(1)],
+        ['2024-03-15', [1]],
+      ]);
+
+      const calls = await followContinuations(limit);
+
+      expect(calls.map((c) => c.args)).toEqual(args);
+      expect(calls.map((c) => c.notice)).toEqual(notices);
+      expectNoticesOnBothSurfaces(calls);
+      expect(assembled(calls)).toEqual([...every.slice(0, shownFromDate), '2024-03-15#0/1']);
+      expectAnnouncedRepeats(calls);
+    },
+  );
+
+  it('resumes on the date of the first row cut when a canvas fails to stage the rows', async () => {
+    mockApi.getSubmissions.mockResolvedValue(submissionsWith(dailyRows(45, '2026-11-23', 'n')));
+    vi.mocked(getCanvasBridge).mockReturnValue({
+      registerDataframe: vi.fn(async () => undefined),
+    } as never);
+
+    const result = await call({ company: 'AAPL', limit: 2 });
+
+    // The canvas scan read 40 filings; the 38 rows past the first two are held nowhere.
+    expect(mockApi.tryGetFilingDocument).toHaveBeenCalledTimes(40);
+    expect((result.structuredContent as { dataset?: unknown }).dataset).toBeUndefined();
+    const notice = `${RAISE_LIMIT} The transactions past the 2 shown start on 2026-11-21; pass filed_before=2026-11-21 to read on.`;
+    expect(result.structuredContent).toMatchObject({
+      history_scanned_through: '2026-10-15',
+      notice,
+    });
+    expect(allText(result)).toContain(notice);
+  });
+
+  it('names the rows read as the limit on a date over the scan cap when a canvas fails to stage them', async () => {
+    // 41 Form 4s on one date, the first five carrying a sale: a dated canvas call reads
+    // 100 filings at any limit, so the limit named is the five sales alone, not 20.
+    const rows = rowsByDate([['2024-03-16', 41]]);
+    mockApi.getSubmissions.mockResolvedValue(submissionsWith(rows));
+    serveDocs(
+      Object.fromEntries(rows.map((r, i) => [r.accession, i < 5 ? SALE_XML : PURCHASE_XML])),
+    );
+    vi.mocked(getCanvasBridge).mockReturnValue({
+      registerDataframe: vi.fn(async () => undefined),
+    } as never);
+
+    const result = await call({ company: 'AAPL', transaction_type: 'sale', limit: 2 });
+
+    expect(mockApi.tryGetFilingDocument).toHaveBeenCalledTimes(40);
+    const notice = `${RAISE_LIMIT} 2024-03-16 holds more Form 4 filings than the 40 this call read; pass filed_before=2024-03-16 with limit=5 to read up to 100 of them. The 2 rows shown from 2024-03-16 repeat there; that call's rows for 2024-03-16 replace them, since a filing's rows can straddle the cut.`;
+    expect(result.structuredContent).toMatchObject({
+      history_scanned_through: '2024-03-16',
+      notice,
+    });
+    expect(allText(result)).toContain(notice);
   });
 });

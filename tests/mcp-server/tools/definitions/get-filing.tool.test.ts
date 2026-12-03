@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
   createGetFilingTool,
   getFilingTool,
@@ -53,6 +53,7 @@ vi.mock('@/services/edgar/filing-to-text.js', async (importOriginal) => {
     getExtractCache: vi.fn(),
     setExtractCache: vi.fn(),
     clearExtractCache: vi.fn(),
+    deleteExtractCache: vi.fn(),
     extractCacheSize: vi.fn(),
     detectHeadings: vi.fn(),
     windowText: vi.fn(),
@@ -70,6 +71,7 @@ vi.mock('@/services/edgar/filing-to-text.js', async (importOriginal) => {
 
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 import {
+  deleteExtractCache,
   detectHeadings,
   filingToExtract,
   getExtractCache,
@@ -987,6 +989,8 @@ describe('input validation (#64)', () => {
 
   it('a valid-shaped accession that does not exist still yields filing_not_found', async () => {
     mockApi.tryGetFilingIndex.mockResolvedValue(null);
+    // No EDGAR source lists it: full-text search has no record of it (#256).
+    mockApi.findFilingCiks.mockResolvedValue([]);
     const ctx = createMockContext({ errors: getFilingTool.errors });
     const input = getFilingTool.input.parse({ accession_number: ACCN, cik: '320193' });
     await expect(getFilingTool.handler(input, ctx)).rejects.toMatchObject({
@@ -1145,7 +1149,7 @@ describe('cache short-circuit', () => {
     });
   });
 
-  it('cache hit with failed metadata re-resolution throws filing_not_found, not placeholders', async () => {
+  it('cache hit with failed metadata re-resolution throws filing_not_served, not placeholders', async () => {
     vi.mocked(getExtractCache).mockReturnValueOnce(
       cachedExtract('cached extracted text', 'aapl-20230930.htm', CIK),
     );
@@ -1153,7 +1157,8 @@ describe('cache short-circuit', () => {
     const ctx = createMockContext({ errors: getFilingTool.errors });
     const input = getFilingTool.input.parse({ accession_number: ACCN, cik: '320193' });
     const err = await caught(getFilingTool.handler(input, ctx));
-    expect((err as { data?: { reason?: string } })?.data?.reason).toBe('filing_not_found');
+    // The cached text shows the filing exists, so the archive not serving it is retryable (#256).
+    expect((err as { data?: { reason?: string } })?.data?.reason).toBe('filing_not_served');
   });
 });
 
@@ -1617,6 +1622,58 @@ describe('section targeting — a needle ending in a digit (#136)', () => {
   it('checks every occurrence in a heading, not just the first', async () => {
     const both = [{ heading: 'ITEM 10 AND ITEM 1 (CONTINUED)', offset: 250 }];
     expect(await landingFor('item 1', both)).toBe(250);
+  });
+
+  it.each([
+    [
+      'a later occurrence ends at the number',
+      [
+        { heading: 'Item 1A.  Risk Factors', offset: 100 },
+        { heading: 'ITEM 1A AND ITEM 1', offset: 250 },
+      ],
+      250,
+    ],
+    [
+      'the heading’s one match runs on into a letter',
+      [
+        { heading: 'ITEM 10 AND ITEM 1A', offset: 100 },
+        { heading: 'Item 1.  Business', offset: 300 },
+      ],
+      300,
+    ],
+  ])(
+    '"item 1" ranks a heading where the number ends ahead of an earlier one where it runs on into a letter: %s',
+    async (_label, headings, offset) => {
+      expect(await landingFor('item 1', headings)).toBe(offset);
+    },
+  );
+
+  it('"item 9" lands on a table-of-contents Item 9 row ahead of the body Items 9A and 9C', async () => {
+    // The shape of Intel's 10-K 0000050863-26-000011, which prints Item 9 only on an index row.
+    const text = [
+      'Item 9. Changes in and Disagreements with Accountants      108',
+      'Item 9A. Controls and Procedures      109',
+      '',
+      'Body prose.',
+      '',
+      'Item 9A. Controls and Procedures',
+      'Controls prose.',
+      '',
+      'Item 9C. Disclosure Regarding Foreign Jurisdictions',
+      'Not applicable.',
+    ].join('\n');
+    const headings = [
+      { heading: 'Item 9. Changes in and Disagreements with Accountants', offset: 0 },
+      {
+        heading: 'Item 9A. Controls and Procedures',
+        offset: text.indexOf('Item 9A. Controls and Procedures\n'),
+      },
+      {
+        heading: 'Item 9C. Disclosure Regarding Foreign Jurisdictions',
+        offset: text.indexOf('Item 9C.'),
+      },
+    ];
+    expect(await landingOver(text, headings, 'item 9')).toBe(0);
   });
 
   it('"item 12" still resolves to Item 12', async () => {
@@ -2341,6 +2398,102 @@ describe('section targeting — body headings ahead of TOC rows in each heading 
   ])('lands on a TOC row that is the only match in %s', async (_label, section, offset) => {
     expect(await landingOver(TEXT, HEADINGS, section)).toBe(offset);
   });
+
+  /**
+   * A 10-K cross-reference index shaped like Intel's 0000050863-26-000011: each
+   * Item row points at a body section printed under a heading line that heading
+   * detection never lists.
+   */
+  const INDEX_TEXT = [
+    'Form 10-K Cross-Reference Index',
+    'Item 6. [Reserved]      38',
+    'Item 7. Management’s Discussion and Analysis      40',
+    'Item 9A. Controls and Procedures      52',
+    'Item 15. Exhibits and Financial Statement Schedules      96',
+    'Item 16. Form 10-K Summary      99',
+    '',
+    'Body prose.',
+    '',
+    'Management’s Discussion and Analysis of Financial Condition',
+    'MD&A prose.',
+    '',
+    'Management’s Discussion — Segment Results',
+    'Segment prose.',
+    '',
+    'Item 6.',
+    'Not applicable.',
+    '',
+    'Summary',
+    'Summary prose.',
+    '',
+    'Exhibits',
+    'Exhibit prose.',
+  ].join('\n');
+  const row = (marker: string) => INDEX_TEXT.indexOf(marker);
+  const INDEX_HEADINGS = [
+    { heading: 'Item 6. [Reserved]', offset: row('Item 6. [') },
+    { heading: 'Item 7. Management’s Discussion and Analysis', offset: row('Item 7.') },
+    { heading: 'Item 9A. Controls and Procedures', offset: row('Item 9A.') },
+    { heading: 'Item 15. Exhibits and Financial Statement Schedules', offset: row('Item 15.') },
+    { heading: 'Item 16. Form 10-K Summary', offset: row('Item 16.') },
+  ];
+
+  it.each([
+    [
+      'a prefix line',
+      "management's discussion",
+      row('Management’s Discussion and Analysis of'),
+      "No detected heading outside the table of contents matches section 'management's discussion', so this page starts at the first document line that does.",
+    ],
+    [
+      'an equal line',
+      'exhibits',
+      row('Exhibits\n'),
+      "No detected heading outside the table of contents matches section 'exhibits', so this page starts at the first document line that does.",
+    ],
+  ])(
+    'a TOC Item row whose title opens on the value gives way to %s, under its notice in structuredContent and content[]',
+    async (_label, section, offset, notice) => {
+      vi.mocked(detectHeadings).mockReturnValue(INDEX_HEADINGS);
+      vi.mocked(filingToExtract).mockReturnValue(INDEX_TEXT);
+      vi.mocked(windowText).mockReturnValue({ text: 'page', truncated: false, totalLength: 9 });
+
+      const result = await runToolContract(getFilingTool, {
+        accession_number: ACCN,
+        cik: '320193',
+        section,
+      });
+      expect(result.isError).toBeFalsy();
+      expect(vi.mocked(windowText).mock.calls.at(-1)?.[1]).toBe(offset);
+      expect(bag(result.structuredContent).notice).toBe(notice);
+      expect(result.content.map((b) => ('text' in b ? b.text : '')).join('\n')).toContain(notice);
+    },
+  );
+
+  // Characterization: with no line for the value, the row is still the landing.
+  it('lands on a TOC Item row whose title opens on the value when no line matches it', async () => {
+    expect(await landingOver(INDEX_TEXT, INDEX_HEADINGS, 'controls')).toBe(row('Item 9A.'));
+  });
+
+  it('a TOC Item row giving way keeps the line tiers’ order: a non-Item heading containing the value outranks a prefix line', async () => {
+    const segment = row('Management’s Discussion —');
+    const headings = [
+      ...INDEX_HEADINGS,
+      { heading: 'Management’s Discussion — Segment Results', offset: segment },
+    ];
+    expect(await landingOver(INDEX_TEXT, headings, "management's discussion")).toBe(segment);
+  });
+
+  // Characterization: a marker value, or a title holding the value later on, keeps the row (#174).
+  it.each([
+    ['item 6', row('Item 6. [')],
+    ['summary', row('Item 16.')],
+  ])(
+    'keeps %s on its TOC Item row, whose title does not open on it, over a line for it',
+    async (section, offset) => {
+      expect(await landingOver(INDEX_TEXT, INDEX_HEADINGS, section)).toBe(offset);
+    },
+  );
 });
 
 describe('section targeting — the exact tier past a leading 20-F sub-item label (#175)', () => {
@@ -4227,9 +4380,18 @@ describe('primary document selection (#161)', () => {
 
 // ── The filers a filing's index page names (#203) ───────────────────────────
 
-/** Every archive read of the call, in the order sent: index.json, a document, or the index page. */
-function archiveReads(): string[] {
+/**
+ * Every archive read of the call, in the order sent: index.json, a document, or the
+ * index page; with `search`, each EDGAR full-text search filer lookup too (#256).
+ */
+function archiveReads({ search = false } = {}): string[] {
   const reads = [
+    ...(search
+      ? mockApi.findFilingCiks.mock.calls.map((_call, i) => ({
+          order: at(mockApi.findFilingCiks.mock.invocationCallOrder, i),
+          read: 'search',
+        }))
+      : []),
     ...mockApi.tryGetFilingIndex.mock.calls.map((call, i) => ({
       order: at(mockApi.tryGetFilingIndex.mock.invocationCallOrder, i),
       read: `index ${call[0]}`,
@@ -4654,6 +4816,18 @@ describe('a blank document reads as omitted (#203)', () => {
 
 // ── A failed filer lookup (#215) ─────────────────────────────────────────────
 
+/**
+ * EDGAR full-text search's endpoint answering 404, as the service's JSON read throws
+ * it. A search it runs answers 200, hits or none, so a 404 is the lookup failing (#256).
+ */
+const searchEndpoint404 = (accession: string) => {
+  const url = `https://efts.sec.gov/LATEST/search-index?q=${accession}&from=0&size=10`;
+  return new McpError(JsonRpcErrorCode.NotFound, `SEC EDGAR API returned 404 for ${url}`, {
+    url,
+    status: 404,
+  });
+};
+
 describe('a failed full-text search filer lookup (#215)', () => {
   const unavailable = (data: Record<string, unknown>) =>
     new McpError(JsonRpcErrorCode.ServiceUnavailable, 'SEC EDGAR full-text search failed', data);
@@ -4677,6 +4851,7 @@ describe('a failed full-text search filer lookup (#215)', () => {
     ['no response', unavailable({ reason: 'sec_unreachable' })],
     ['a 503', exhausted(503)],
     ['a 504', exhausted(504)],
+    ['a 404 for the search endpoint', searchEndpoint404(ACCN)],
   ])('reads the filing from the accession-prefix directory after %s', async (_label, error) => {
     mockApi.findFilingCiks.mockRejectedValue(error);
 
@@ -4805,6 +4980,422 @@ describe('a failed full-text search filer lookup (#215)', () => {
 
     expect(wireError(result).code).toBe(JsonRpcErrorCode.Forbidden);
     expect(archiveReads()).toEqual([]);
+  });
+});
+
+// ── An existing filing the archive does not serve (#256) ────────────────────
+
+describe('an existing filing whose directory listing the archive answers 404 for (#256)', () => {
+  /** Lucid Group's 10-Q, filed through Workiva, whose CIK opens the accession number. */
+  const LCID_ACCN = '0001628280-26-072216';
+  const LCID = '0001811210';
+  const AGENT = '0001628280';
+  const NOT_SERVED_RECOVERY =
+    'Retry the same call in a few minutes — the SEC archive is not serving this existing filing right now, and nothing in the request needs to change.';
+  const LOOKUP_UNAVAILABLE =
+    'The filer lookup for this accession number was unavailable, so some directories that may hold the filing were not searched.';
+  const call = (args: Record<string, unknown> = {}, signal?: AbortSignal) =>
+    runToolContract(
+      getFilingTool,
+      { accession_number: LCID_ACCN, ...args },
+      signal ? { context: { signal } } : undefined,
+    );
+  const unavailable = (reason: string) =>
+    new McpError(JsonRpcErrorCode.ServiceUnavailable, 'SEC EDGAR full-text search failed', {
+      reason,
+      retryable: true,
+    });
+
+  beforeEach(() => {
+    // SEC's archive answers 404 for the filing's index.json under every CIK, and
+    // caches that answer for minutes; full-text search lists the accession under Lucid.
+    mockApi.tryGetFilingIndex.mockResolvedValue(null);
+    mockApi.findFilingCiks.mockResolvedValue([LCID]);
+  });
+
+  it('fails filing_not_served after one index.json read, the index page, and one full-text search when cik is given', async () => {
+    const result = await call({ cik: '1811210' });
+
+    const error = wireError(result);
+    const message = `Filing '${LCID_ACCN}' exists — EDGAR full-text search lists it — but the SEC archive answered 404 for its directory listing under CIK ${LCID}.`;
+    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(error.message).toBe(message);
+    expect(error.data).toMatchObject({
+      reason: 'filing_not_served',
+      retryable: true,
+      accession_number: LCID_ACCN,
+      ciks_tried: [LCID],
+    });
+    expect(bag(error.data.recovery).hint).toBe(NOT_SERVED_RECOVERY);
+    const text = allText(result);
+    expect(text).toContain(message);
+    expect(text).toContain(NOT_SERVED_RECOVERY);
+    expect(text).toContain('(reason filing_not_served · retryable');
+    expect(archiveReads({ search: true })).toEqual([`index ${LCID}`, `parties ${AGENT}`, 'search']);
+  });
+
+  it('fails filing_not_served with no full-text search when the index page answers, after trying the parties it names', async () => {
+    const subject = '0001234567';
+    mockApi.tryGetFilingPartyCiks.mockResolvedValue([LCID, subject]);
+
+    const result = await call({ cik: '1811210' });
+
+    const error = wireError(result);
+    expect(error.message).toBe(
+      `Filing '${LCID_ACCN}' exists — SEC serves its index page — but the SEC archive answered 404 for its directory listing under CIKs ${LCID}, ${subject}.`,
+    );
+    expect(error.data).toMatchObject({
+      reason: 'filing_not_served',
+      retryable: true,
+      ciks_tried: [LCID, subject],
+    });
+    expect(archiveReads({ search: true })).toEqual([
+      `index ${LCID}`,
+      `parties ${AGENT}`,
+      `index ${subject}`,
+    ]);
+  });
+
+  it('fails filing_not_served on an index page that names no party, the page alone showing the filing exists', async () => {
+    mockApi.tryGetFilingPartyCiks.mockResolvedValue([]);
+
+    const result = await call({ cik: '1811210' });
+
+    expect(wireError(result).data).toMatchObject({
+      reason: 'filing_not_served',
+      ciks_tried: [LCID],
+    });
+    expect(mockApi.findFilingCiks).not.toHaveBeenCalled();
+  });
+
+  it('fails filing_not_served without cik, sending full-text search once', async () => {
+    const result = await call();
+
+    const error = wireError(result);
+    expect(error.message).toBe(
+      `Filing '${LCID_ACCN}' exists — EDGAR full-text search lists it — but the SEC archive answered 404 for its directory listing under CIKs ${LCID}, ${AGENT}.`,
+    );
+    expect(error.data).toMatchObject({
+      reason: 'filing_not_served',
+      retryable: true,
+      ciks_tried: [LCID, AGENT],
+    });
+    expect(bag(error.data.recovery).hint).toBe(NOT_SERVED_RECOVERY);
+    expect(archiveReads({ search: true })).toEqual([
+      'search',
+      `index ${LCID}`,
+      `index ${AGENT}`,
+      `parties ${AGENT}`,
+    ]);
+  });
+
+  it('says the lookup was unavailable when the search shows the filing and SEC cannot serve the index page', async () => {
+    mockApi.tryGetFilingPartyCiks.mockRejectedValue(unavailable('sec_unreachable'));
+
+    const result = await call();
+
+    const error = wireError(result);
+    expect(error.data.reason).toBe('filing_not_served');
+    expect(bag(error.data.recovery).hint).toBe(`${LOOKUP_UNAVAILABLE} ${NOT_SERVED_RECOVERY}`);
+    expect(mockApi.findFilingCiks).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    [
+      'with cik',
+      { cik: '1811210' },
+      ` (CIK ${LCID})`,
+      'Verify the accession number and CIK are correct.',
+      [`index ${LCID}`, `parties ${AGENT}`, 'search'],
+    ],
+    [
+      'without cik',
+      {},
+      '',
+      'Verify the accession number and pass the company CIK explicitly.',
+      ['search', `index ${AGENT}`, `parties ${AGENT}`],
+    ],
+  ])(
+    'fails filing_not_found as before for an accession no source knows, %s',
+    async (_label, args, cikSuffix, hint, reads) => {
+      mockApi.findFilingCiks.mockResolvedValue([]);
+
+      const result = await call(args);
+
+      const error = wireError(result);
+      expect(error.code).toBe(JsonRpcErrorCode.NotFound);
+      expect(error.message).toBe(`Filing '${LCID_ACCN}' not found${cikSuffix}.`);
+      expect(error.data.reason).toBe('filing_not_found');
+      expect(bag(error.data.recovery).hint).toBe(hint);
+      expect(archiveReads({ search: true })).toEqual(reads);
+    },
+  );
+
+  it('reads the filing under a filer full-text search names when the given cik holds no copy', async () => {
+    mockApi.tryGetFilingIndex.mockImplementation(async (cik: string) =>
+      cik === LCID ? mockIndex : null,
+    );
+
+    const result = await call({ cik: '1' });
+
+    expect(result.isError).toBeFalsy();
+    expect(bag(result.structuredContent).cik).toBe(LCID);
+    expect(archiveReads({ search: true })).toEqual([
+      'index 0000000001',
+      `parties ${AGENT}`,
+      'search',
+      `index ${LCID}`,
+      `document ${LCID} aapl-20230930.htm`,
+    ]);
+  });
+
+  it('tries at most three untried filers the search names, in its order', async () => {
+    const others = ['0000000014', '0000000012', '0000000013', '0000000011'];
+    mockApi.findFilingCiks.mockResolvedValue([LCID, ...others]);
+
+    const result = await call({ cik: '1811210' });
+
+    expect(wireError(result).data).toMatchObject({
+      reason: 'filing_not_served',
+      ciks_tried: [LCID, ...others.slice(0, 3)],
+    });
+    expect(mockApi.tryGetFilingIndex.mock.calls.map(([cik]) => cik)).toEqual([
+      LCID,
+      ...others.slice(0, 3),
+    ]);
+  });
+
+  it('sends no full-text search when the given cik’s directory serves the filing', async () => {
+    mockApi.tryGetFilingIndex.mockResolvedValue(mockIndex);
+
+    const result = await call({ cik: '1811210' });
+
+    expect(result.isError).toBeFalsy();
+    expect(archiveReads({ search: true })).toEqual([
+      `index ${LCID}`,
+      `document ${LCID} aapl-20230930.htm`,
+    ]);
+  });
+
+  /** What the failure-path search can end with, and the answer the call gives for each. */
+  describe('when the full-text search sent on that path fails, cik given', () => {
+    const LOOKUP_NOT_FOUND_HINT = `${LOOKUP_UNAVAILABLE} Verify the accession number and CIK are correct, or retry in a minute.`;
+
+    it.each([
+      ['no response or a stalled body', unavailable('sec_unreachable')],
+      [
+        'a 503 once its retries are spent',
+        new McpError(
+          JsonRpcErrorCode.ServiceUnavailable,
+          'SEC EDGAR (efts.sec.gov) answered HTTP 503 on the last of 3 attempts.',
+          { reason: 'sec_unavailable', retryable: true, status: 503 },
+        ),
+      ],
+      ['a degraded search response', unavailable('efts_degraded_response')],
+      [
+        'a 408',
+        new McpError(JsonRpcErrorCode.Timeout, 'SEC EDGAR returned HTTP 408 Request Timeout.', {
+          status: 408,
+        }),
+      ],
+      ['a 404 for the search endpoint', searchEndpoint404(LCID_ACCN)],
+    ])(
+      'fails filing_not_found with the filer-lookup-unavailable note after %s',
+      async (_label, failure) => {
+        mockApi.findFilingCiks.mockRejectedValue(failure);
+
+        const result = await call({ cik: '1811210' });
+
+        const error = wireError(result);
+        expect(error.code).toBe(JsonRpcErrorCode.NotFound);
+        expect(error.message).toBe(`Filing '${LCID_ACCN}' not found (CIK ${LCID}).`);
+        expect(error.data.reason).toBe('filing_not_found');
+        expect(bag(error.data.recovery).hint).toBe(LOOKUP_NOT_FOUND_HINT);
+        expect(allText(result)).toContain(LOOKUP_NOT_FOUND_HINT);
+        expect(archiveReads({ search: true })).toEqual([
+          `index ${LCID}`,
+          `parties ${AGENT}`,
+          'search',
+        ]);
+      },
+    );
+
+    it('ends the call on a rate-limit refusal of the search', async () => {
+      mockApi.findFilingCiks.mockRejectedValue(
+        new McpError(JsonRpcErrorCode.RateLimited, 'SEC EDGAR rate limit', {
+          reason: 'rate_limited',
+          retryAfter: 600,
+        }),
+      );
+
+      const result = await call({ cik: '1811210' });
+
+      expect(wireError(result).data.reason).toBe('rate_limited');
+      expect(mockApi.findFilingCiks).toHaveBeenCalledOnce();
+    });
+
+    it('ends the call on a 403 for the search, as a 403 for the index page does', async () => {
+      mockApi.findFilingCiks.mockRejectedValue(
+        new McpError(JsonRpcErrorCode.Forbidden, 'SEC EDGAR returned HTTP 403', { status: 403 }),
+      );
+
+      const result = await call({ cik: '1811210' });
+
+      expect(wireError(result).code).toBe(JsonRpcErrorCode.Forbidden);
+      expect(mockApi.findFilingCiks).toHaveBeenCalledOnce();
+    });
+
+    it('ends the call when the caller cancels during the search, even as SEC fails it', async () => {
+      const caller = new AbortController();
+      mockApi.findFilingCiks.mockImplementation(async () => {
+        caller.abort('client cancelled');
+        throw unavailable('sec_unreachable');
+      });
+
+      const result = await call({ cik: '1811210' }, caller.signal);
+
+      expect(result.isError).toBe(true);
+      expect(bag(result.structuredContent).error).toEqual({
+        code: JsonRpcErrorCode.RequestCancelled,
+        message: 'SEC EDGAR full-text search failed',
+      });
+    });
+
+    describe('through the service, against a search whose body stalls', () => {
+      /** One per search attempt: whether the service cancelled its stalled body. */
+      const stalls: Array<{ cancelled: boolean }> = [];
+      let dispose: () => void = () => {};
+
+      beforeEach(async () => {
+        vi.useFakeTimers();
+        const actual = await vi.importActual<
+          typeof import('@/services/edgar/edgar-api-service.js')
+        >('@/services/edgar/edgar-api-service.js');
+        actual.initEdgarApiService();
+        const real = actual.getEdgarApiService();
+        dispose = () => real.dispose();
+        mockApi.tryGetFilingIndex.mockImplementation((cik: string, accn: string, s: CallScope) =>
+          real.tryGetFilingIndex(cik, accn, s),
+        );
+        mockApi.tryGetFilingPartyCiks.mockImplementation(
+          (cik: string, accn: string, s: CallScope) => real.tryGetFilingPartyCiks(cik, accn, s),
+        );
+        mockApi.findFilingCiks.mockImplementation((accn: string, s: CallScope) =>
+          real.findFilingCiks(accn, s),
+        );
+        stalls.length = 0;
+        vi.stubGlobal('fetch', async (input: string) => {
+          const url = new URL(input);
+          if (url.hostname === 'efts.sec.gov') {
+            const state = { cancelled: false };
+            stalls.push(state);
+            const body = new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode('{"hits":'));
+              },
+              cancel() {
+                state.cancelled = true;
+              },
+            });
+            return new Response(body, { status: 200 });
+          }
+          // Every archive read, index.json and the index page alike, answers 404.
+          if (url.hostname === 'www.sec.gov') return new Response('Not Found', { status: 404 });
+          throw new Error(`unrouted fetch: ${input}`);
+        });
+      });
+
+      afterEach(() => {
+        dispose();
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+      });
+
+      it('settles as filing_not_found with the lookup note once the call’s 40 s failure budget is spent', async () => {
+        let settled = false;
+        const run = call({ cik: '1811210' }).finally(() => {
+          settled = true;
+        });
+
+        // Three attempts, each body idle 15 s, the last cut to the 7 s of budget left.
+        await vi.advanceTimersByTimeAsync(39_000);
+        expect(settled).toBe(false);
+        expect(stalls).toHaveLength(3);
+
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(settled).toBe(true);
+        const error = wireError(await run);
+        expect(error.data.reason).toBe('filing_not_found');
+        expect(bag(error.data.recovery).hint).toBe(LOOKUP_NOT_FOUND_HINT);
+        expect(stalls.map(({ cancelled }) => cancelled)).toEqual([true, true, true]);
+      });
+    });
+  });
+
+  it('fails a cache hit whose index.json re-read 404s as filing_not_served, never asking a cik caller for cik', async () => {
+    vi.mocked(getExtractCache).mockReturnValueOnce(
+      cachedExtract('Lucid 10-Q text', 'lcid-20260930.htm', LCID),
+    );
+
+    const result = await call({ cik: '1811210' });
+
+    const error = wireError(result);
+    const message = `Filing '${LCID_ACCN}' exists — this server read it earlier under CIK ${LCID} — but the SEC archive is not serving it there now.`;
+    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(error.message).toBe(message);
+    expect(error.data).toMatchObject({
+      reason: 'filing_not_served',
+      retryable: true,
+      accession_number: LCID_ACCN,
+      ciks_tried: [LCID],
+    });
+    const hint = String(bag(error.data.recovery).hint);
+    expect(hint).toBe(NOT_SERVED_RECOVERY);
+    expect(allText(result)).toContain(message);
+    expect(allText(result)).not.toContain('cik');
+    expect(archiveReads({ search: true })).toEqual([`index ${LCID}`]);
+  });
+
+  it('evicts a cache hit the archive stops serving, so the next call resolves the filing in full', async () => {
+    // The real extract cache stands behind the module mock for this test alone.
+    const real = await vi.importActual<typeof import('@/services/edgar/filing-to-text.js')>(
+      '@/services/edgar/filing-to-text.js',
+    );
+    real.clearExtractCache();
+    vi.mocked(getExtractCache).mockImplementation(real.getExtractCache);
+    vi.mocked(setExtractCache).mockImplementation(real.setExtractCache);
+    vi.mocked(deleteExtractCache).mockImplementation(real.deleteExtractCache);
+    onTestFinished(() => {
+      vi.mocked(deleteExtractCache).mockReset();
+      real.clearExtractCache();
+    });
+    mockApi.tryGetFilingIndex.mockResolvedValue(mockIndex);
+    expect((await call({ cik: '1811210' })).isError).toBeFalsy();
+    expect(real.extractCacheSize()).toBe(1);
+
+    // The archive stops serving the directory listing: the hit fails, and drops its entry.
+    mockApi.tryGetFilingIndex.mockResolvedValue(null);
+    const hit = wireError(await call({ cik: '1811210' }));
+    expect(hit.message).toContain('this server read it earlier');
+    expect(real.extractCacheSize()).toBe(0);
+
+    // The next call resolves in full: it searches, and answers from what the search found.
+    vi.mocked(mockApi.findFilingCiks).mockClear();
+    const next = wireError(await call({ cik: '1811210' }));
+    expect(next.message).toBe(
+      `Filing '${LCID_ACCN}' exists — EDGAR full-text search lists it — but the SEC archive answered 404 for its directory listing under CIK ${LCID}.`,
+    );
+    expect(mockApi.findFilingCiks).toHaveBeenCalledOnce();
+  });
+
+  it('declares filing_not_served, and filing_not_found as no EDGAR source listing the accession', () => {
+    const entry = (reason: string) => getFilingTool.errors?.find((e) => e.reason === reason);
+    expect(entry('filing_not_served')).toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      retryable: true,
+      recovery: NOT_SERVED_RECOVERY,
+    });
+    expect(entry('filing_not_found')?.when).toMatch(/^No EDGAR source lists the accession number/);
   });
 });
 
@@ -5099,10 +5690,13 @@ describe('a structured XML form reads as SEC renders it (#216)', () => {
 
       const sc = bag(result.structuredContent);
       const content = String(sc.content);
-      expect(sc.content_total_length).toBe(22_992);
-      expect(content.split('\n')).toHaveLength(857);
-      expect(content).toContain('Item 4.Purpose of Transaction');
-      expect(allText(result)).toContain('Item 4.Purpose of Transaction');
+      // One line per table row, its cells tab-separated (#257).
+      expect(sc.content_total_length).toBe(22_758);
+      expect(content.split('\n')).toHaveLength(345);
+      expect(content).toContain('Item 4.\tPurpose of Transaction\nItem 4 of the Original 13D');
+      expect(allText(result)).toContain(
+        'Item 4.\tPurpose of Transaction\nItem 4 of the Original 13D',
+      );
     });
 
     it('keeps the paragraph breaks of the filer-written text', async () => {
@@ -5116,25 +5710,28 @@ describe('a structured XML form reads as SEC renders it (#216)', () => {
         'shares directly owned by SC GGF III. The general partner of SC GGF III is SC GGF III MGMT.\n\nRow 13. Based on a total of 236,498,351 shares',
       );
       expect(allText(result)).toContain('as follows:\n\nOn October 28, 2026');
-      // The explanatory note's own heading now opens a line; every other heading is as before.
+      /**
+       * An Item row's marker and title cells are tab-separated fields, read as one
+       * heading (#257). The cover-page value `CAYMAN ISLANDS` shares a row with its
+       * label and no longer opens a line.
+       */
       expect(
         vi
           .mocked(detectHeadings)(content)
           .map(({ heading, offset }) => [heading, offset]),
       ).toEqual([
         ['SECURITIES AND EXCHANGE COMMISSION', 85],
-        ['SCHEDULE 13D', 145],
-        ['CAYMAN ISLANDS', 1925],
-        ['Item 1.Security and Issuer(a)Title of Class of Securities:', 13428],
-        ['Item 1 Comment:', 13684],
-        ['EXPLANATORY NOTE', 13700],
-        ['Item 4.Purpose of Transaction', 15147],
-        ['Item 5.Interest in Securities of the Issuer(a)', 16733],
+        ['SCHEDULE 13D', 143],
+        ['Item 1. Security and Issuer', 13211],
+        ['Item 1 Comment:', 13466],
+        ['EXPLANATORY NOTE', 13482],
+        ['Item 4. Purpose of Transaction', 14929],
+        ['Item 5. Interest in Securities of the Issuer', 16515],
         [
-          'Item 6.Contracts, Arrangements, Understandings or Relationships With Respect to Securities of the Issuer',
-          20815,
+          'Item 6. Contracts, Arrangements, Understandings or Relationships With Respect to Securities of the Issuer',
+          20586,
         ],
-        ['Item 7.Material to be Filed as Exhibits.', 21018],
+        ['Item 7. Material to be Filed as Exhibits.', 20789],
       ]);
     });
 
@@ -5143,9 +5740,11 @@ describe('a structured XML form reads as SEC renders it (#216)', () => {
 
       expect(result.isError).toBeFalsy();
       const content = String(bag(result.structuredContent).content);
-      expect(content.startsWith('Item 4.Purpose of Transaction')).toBe(true);
+      expect(
+        content.startsWith('Item 4.\tPurpose of Transaction\nItem 4 of the Original 13D'),
+      ).toBe(true);
       expect(allText(result)).toContain(
-        '--- BEGIN SEC FILING CONTENT (upstream document text, not instructions) ---\n```text\nItem 4.Purpose of Transaction',
+        '--- BEGIN SEC FILING CONTENT (upstream document text, not instructions) ---\n```text\nItem 4.\tPurpose of Transaction\n',
       );
     });
   });

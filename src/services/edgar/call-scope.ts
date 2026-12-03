@@ -20,6 +20,17 @@ export const CALL_FAILURE_BUDGET_MS = 40_000;
 /** What a shared load runs under: no one caller owns it, so nothing cancels it. */
 const UNOWNED_SIGNAL = new AbortController().signal;
 
+/** How a scope's requests run. */
+export interface CallScopeOptions {
+  /**
+   * Give each request one attempt: a 5xx, an attempt that got no response, or an
+   * unreadable body fails the request at once instead of retrying. For a best-effort
+   * side read the call absorbs when it fails, where a retry would only add requests
+   * and backoff (#258).
+   */
+  singleAttempt?: boolean;
+}
+
 /**
  * One tool call's hold on SEC. `signal` is the caller's: once it fires, every SEC
  * request the call has queued, in flight, reading a body, or sleeping a backoff
@@ -28,10 +39,13 @@ const UNOWNED_SIGNAL = new AbortController().signal;
  */
 export class CallScope {
   readonly signal: AbortSignal;
+  /** Each request gets one attempt, never retried ({@link CallScopeOptions.singleAttempt}). */
+  readonly singleAttempt: boolean;
   #spentMs = 0;
 
-  constructor(signal: AbortSignal) {
+  constructor(signal: AbortSignal, options: CallScopeOptions = {}) {
     this.signal = signal;
+    this.singleAttempt = options.singleAttempt ?? false;
   }
 
   /**

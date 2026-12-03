@@ -108,6 +108,26 @@ describe('searchConceptsTool', () => {
     expect(revenue?.related_tags).toBeUndefined();
   });
 
+  it('lists no related tag under ifrs-full, where none applies (#258)', async () => {
+    const search = async (taxonomy: 'us-gaap' | 'ifrs-full') => {
+      const input = searchConceptsTool.input.parse({ search: 'net_income', taxonomy });
+      return searchConceptsTool.handler(input, createMockContext());
+    };
+
+    const usGaap = await search('us-gaap');
+    expect(usGaap.concepts.find((c) => c.name === 'net_income')?.related_tags).toEqual([
+      {
+        tag: 'ProfitLoss',
+        note: 'Net income including the portion attributable to noncontrolling interests; the primary line for filers that tag only the consolidated total.',
+      },
+    ]);
+
+    const ifrs = await search('ifrs-full');
+    expect(ifrs.concepts.map((c) => c.name)).toContain('net_income');
+    expect(ifrs.concepts.filter((c) => c.related_tags !== undefined)).toEqual([]);
+    expect(blockText(searchConceptsTool.format!(ifrs))).not.toContain('ProfitLoss` (');
+  });
+
   it('renders the related (alternate definition) line in format text (#36)', async () => {
     const ctx = createMockContext();
     const input = searchConceptsTool.input.parse({ search: 'cash' });

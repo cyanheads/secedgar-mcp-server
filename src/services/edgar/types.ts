@@ -318,12 +318,15 @@ export interface ConceptMapping {
   ifrsTags?: string[];
   label: string;
   /**
-   * Alternate-semantics XBRL tags a meaningful share of filers use as their primary
-   * line for this metric, surfaced as a hint by `secedgar_fetch_frames`. NOT pure
-   * synonyms of `tags` (those differ historically but mean the same thing) — these
-   * carry a different definition (e.g. cash incl. restricted cash, equity incl.
-   * noncontrolling interest), so they are deliberately kept OUT of `tags` to avoid
-   * conflating them into `secedgar_get_financials`' first-non-null fallback chain.
+   * Alternate-semantics us-gaap tags a meaningful share of filers use as their
+   * primary line for this metric. NOT pure synonyms of `tags` (those differ
+   * historically but mean the same thing) — these carry a different definition
+   * (e.g. cash incl. restricted cash, equity incl. noncontrolling interest), so they
+   * are deliberately kept OUT of `tags` to avoid conflating them into
+   * `secedgar_get_financials`' first-non-null fallback chain. Never read in the
+   * concept's place: `secedgar_fetch_frames` and `secedgar_search_concepts` list
+   * them, and `get_financials`, `get_snapshot`, and `compare_companies` name one in
+   * a caveat when the filer reports it past where the concept's own tags stop (#258).
    */
   relatedTags?: RelatedTag[];
   tags: string[];

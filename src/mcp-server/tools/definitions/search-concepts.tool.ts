@@ -9,6 +9,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { searchConcepts } from '@/services/edgar/concept-map.js';
+import { relatedTagsFor } from '@/services/edgar/concept-series.js';
 import type { ConceptGroup, ConceptTaxonomy } from '@/services/edgar/types.js';
 
 const GROUP_VALUES = [
@@ -41,7 +42,7 @@ export const searchConceptsTool = tool('secedgar_search_concepts', {
       .enum(GROUP_VALUES)
       .optional()
       .describe(
-        'Filter to a single financial statement group. income_statement covers P&L items; balance_sheet covers position items (use instant periods in secedgar_fetch_frames); cash_flow covers CF statement items; per_share covers EPS and the diluted share count it divides by; entity_info covers DEI items like shares outstanding.',
+        'One statement group: income_statement (P&L), balance_sheet (positions; use instant periods in secedgar_fetch_frames), cash_flow, per_share (EPS and the diluted share count it divides by), or entity_info (DEI items such as shares outstanding).',
       ),
     taxonomy: z
       .enum(TAXONOMY_VALUES)
@@ -160,16 +161,20 @@ export const searchConceptsTool = tool('secedgar_search_concepts', {
 
     return {
       total: results.length,
-      concepts: results.map((c) => ({
-        name: c.name,
-        label: c.label,
-        tags: c.tags,
-        ...(c.ifrsTags?.length ? { ifrs_tags: c.ifrsTags } : {}),
-        ...(c.relatedTags?.length ? { related_tags: c.relatedTags } : {}),
-        taxonomy: c.taxonomy,
-        unit: c.unit,
-        group: c.group,
-      })),
+      concepts: results.map((c) => {
+        // us-gaap elements: none is listed under an ifrs-full filter (#258).
+        const related = relatedTagsFor(c.name, input.taxonomy ?? 'us-gaap');
+        return {
+          name: c.name,
+          label: c.label,
+          tags: c.tags,
+          ...(c.ifrsTags?.length ? { ifrs_tags: c.ifrsTags } : {}),
+          ...(related.length ? { related_tags: [...related] } : {}),
+          taxonomy: c.taxonomy,
+          unit: c.unit,
+          group: c.group,
+        };
+      }),
     };
   },
 

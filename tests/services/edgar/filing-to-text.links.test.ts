@@ -55,7 +55,7 @@ describe('filingToExtract — in-document links keep the extraction byte-identic
       page(
         '<table><tr><td><a href="#t"> </a></td><td>&#8203;</td><td>Item 1. Business</td><td>4</td></tr></table><p>Cover</p><div id="t">Business body</div>',
       ),
-      'Item 1. Business4\n\nCover\n\nBusiness body',
+      '\t\tItem 1. Business\t4\n\nCover\n\nBusiness body',
       [['Item 1.', 'Business body']],
     ],
     [
@@ -443,6 +443,20 @@ describe('linkedSectionStart — a table-of-contents row that links forward (#23
     expect(linkedSectionStart(JOINED, exhibits, links)).toBe(JOINED.indexOf('Exhibit Index'));
   });
 
+  it('carries an all-caps TOC table row, its title and page cell tab-separated, to the section it links (#257)', () => {
+    const html = page(
+      '<table><tr><td><a href="#rf">RISK FACTORS</a></td><td>27</td></tr><tr><td><a href="#up">USE OF PROCEEDS</a></td><td>81</td></tr></table>' +
+        '<p>We are offering shares of our stock to the public.</p><p id="rf">Risk Factors</p><p>Investing in our stock involves risk.</p>' +
+        '<p id="up">Use of Proceeds</p><p>We will use the proceeds.</p>',
+    );
+    const { links, text } = extractWithLinks(html);
+    const risk = headingNamed(text, 'RISK FACTORS');
+
+    expect(text.startsWith('RISK FACTORS\t27\nUSE OF PROCEEDS\t81\n')).toBe(true);
+    expect(isTocHeading(text, risk)).toBe(true);
+    expect(linkedSectionStart(text, risk, links)).toBe(text.indexOf('Risk Factors'));
+  });
+
   it('does not count the next row’s link, past the page cell', () => {
     const risk = headingNamed(TITLED, 'RISK FACTORS');
     const exhibits = headingNamed(JOINED, 'Item 6. Exhibits');
@@ -532,5 +546,79 @@ describe('linkedSectionStart — a table-of-contents row that links forward (#23
     expect(linkedSectionStart(text, headingNamed(text, 'USE OF PROCEEDS'), links)).toBe(
       text.indexOf('81\nUse of Proceeds'),
     );
+  });
+});
+
+/**
+ * A table prints one row per line, its cells tab-separated (#257), and every trim
+ * and empty-row test in that layout passes over the link sentinels, so the marked
+ * conversion strips to the unmarked one byte for byte. A field or row that prints
+ * nothing hands its sentinels to the next one that does.
+ */
+describe('filingToExtract — the table layout keeps the marked extraction byte-identical (#257)', () => {
+  it.each<[string, string, string, Array<{ offset: number; target: number }>]>([
+    [
+      'a row holding only a link target, dropped, its target on the next row',
+      page(
+        '<p><a href="#t">Go</a></p><table><tr><td id="t">&#160;</td><td></td></tr><tr><td>Revenue</td><td>100</td></tr></table>',
+      ),
+      'Go\n\nRevenue\t100',
+      [{ offset: 0, target: 4 }],
+    ],
+    [
+      'a link cell led by an NBSP run',
+      page(
+        '<table><tr><td><a href="#t">&#160;&#160;&#160;Proposal 1</a></td><td>12</td></tr></table><div id="t">Proposal 1 body</div>',
+      ),
+      'Proposal 1\t12\n\nProposal 1 body',
+      [{ offset: 0, target: 15 }],
+    ],
+    [
+      'a target in an empty cell before trailing empty cells, kept at the trimmed end',
+      page(
+        '<p><a href="#t">Go</a></p><table><tr><td>Revenue</td><td id="t">&#160;</td><td></td></tr><tr><td>Cost</td><td>40</td></tr></table>',
+      ),
+      'Go\n\nRevenue\nCost\t40',
+      [{ offset: 0, target: 11 }],
+    ],
+    [
+      'a target outside any cell, with no text of its own',
+      page(
+        '<p><a href="#t">Go</a></p><table><tr><td>a</td></tr><a name="t">&#160;</a><tr><td>b</td></tr></table>',
+      ),
+      'Go\n\na\nb',
+      [{ offset: 0, target: 6 }],
+    ],
+    [
+      'a target on the last row, which prints nothing, at the end of the row before',
+      page(
+        '<p><a href="#t">Go</a></p><table><tr><td>a</td></tr><tr><td id="t">&#160;</td></tr></table><p>After</p>',
+      ),
+      'Go\n\na\n\nAfter',
+      [{ offset: 0, target: 5 }],
+    ],
+    [
+      'targets in the empty cells around a one-text-cell row, at its text start and end, its line breaks kept',
+      page(
+        '<p><a href="#s">Go</a> <a href="#e">End</a></p><table><tr><td id="s">&#160;</td><td><p>as follows:</p><p>On October 28</p></td><td id="e">&#160;</td></tr><tr><td>x</td><td>y</td></tr></table>',
+      ),
+      'Go End\n\nas follows:\n\nOn October 28\nx\ty',
+      [
+        { offset: 0, target: 8 },
+        { offset: 3, target: 34 },
+      ],
+    ],
+    [
+      'a target in a table that prints no row, which records no link',
+      page('<p><a href="#t">Go</a></p><table><tr><td id="t">&#160;</td></tr></table><p>After</p>'),
+      'Go\n\nAfter',
+      [],
+    ],
+  ])('%s', (_label, html, literal, expected) => {
+    const { links, text } = extractWithLinks(html);
+
+    expect(text).toBe(literal);
+    expect(filingToExtract(html)).toBe(literal);
+    expect(links).toEqual(expected);
   });
 });

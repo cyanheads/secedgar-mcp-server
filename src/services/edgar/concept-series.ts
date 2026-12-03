@@ -12,11 +12,13 @@
  * @module services/edgar/concept-series
  */
 
-import { listConcepts, resolveConceptTarget } from './concept-map.js';
+import { listConcepts, resolveConcept, resolveConceptTarget } from './concept-map.js';
+import { DURATION_QUARTER_FRAME } from './fiscal-periods.js';
 import type {
   CompanyConceptUnit,
   CompanyFactsResponse,
   ConceptTaxonomy,
+  RelatedTag,
   TagSelection,
 } from './types.js';
 
@@ -626,6 +628,93 @@ export function seriesStalenessCaveats(
   return [
     `This series ends at ${newest.frame}, period ending ${newest.end} — ${(gapDays / 365.25).toFixed(1)} years before ${behind}. ${tag} is a current tag, so nothing in the payload marks the gap: a filer that migrates to a different XBRL element, or stops disclosing the line, leaves a series that looks complete and simply stops. ${next}`,
   ];
+}
+
+/**
+ * The related tags (#36) a concept may point to under the taxonomy it resolves to:
+ * the catalog's `relatedTags` when that is us-gaap, else none. They are us-gaap
+ * elements, so an ifrs-full or dei read never reads or names one, and a raw tag has
+ * none (#258).
+ */
+export function relatedTagsFor(concept: string, taxonomy: ConceptTaxonomy): readonly RelatedTag[] {
+  if (resolveConceptTarget(concept, taxonomy).taxonomy !== 'us-gaap') return [];
+  return resolveConcept(concept)?.relatedTags ?? [];
+}
+
+/** A related tag with the newest standard-period value this filer reports under it. */
+export interface RelatedTagReading extends RelatedTag {
+  newest: FramedUnit;
+}
+
+/**
+ * Each related tag's newest standard-period value in a payload already in hand — a
+ * companyfacts read, or companyconcept reads gathered under `facts['us-gaap']` —
+ * resolved by the rules every series follows ({@link seriesFromCompanyFacts}), so a
+ * proxy-held or trailing-twelve-month frame never stands in for the filer's own
+ * period. A tag the filer does not report, or reports with no framed value, is left
+ * out.
+ */
+export function relatedTagReadings(
+  facts: CompanyFactsResponse,
+  related: readonly RelatedTag[],
+): RelatedTagReading[] {
+  return related.flatMap((relatedTag) => {
+    const newest = seriesFromCompanyFacts(facts, 'us-gaap', [relatedTag.tag])?.series[0];
+    return newest ? [{ ...relatedTag, newest }] : [];
+  });
+}
+
+/**
+ * Pointer to a related tag the filer reports past a concept's own series (#258), or
+ * `undefined`. It fires when the concept's own tags hold no standard-period value
+ * (`newest` undefined), or when their newest value ends before a related tag's
+ * newest one — a filer that moved its figure to the related tag (Broadcom's and
+ * Ford's net income to `ProfitLoss`) or tags only it (Illinois Tool Works). It names
+ * the related tag reaching furthest, its note, its newest period, and the call that
+ * reads it. That call's `period_type` defaults to annual, so a newest period that is
+ * a duration quarter is named with the period type that reaches it, unless the
+ * concept's own series is already a quarterly one.
+ */
+function relatedTagCaveat(
+  newest: FramedUnit | undefined,
+  related: readonly RelatedTagReading[],
+): string | undefined {
+  let ahead: RelatedTagReading | undefined;
+  for (const reading of related) {
+    if (newest && reading.newest.end <= newest.end) continue;
+    if (!ahead || reading.newest.end > ahead.newest.end) ahead = reading;
+  }
+  if (!ahead) return;
+  const { tag, note } = ahead;
+  const reach = `${ahead.newest.frame} (period ending ${ahead.newest.end})`;
+  const lead = newest
+    ? `This series ends at ${newest.frame} (period ending ${newest.end}), but this filer reports ${tag} through ${reach}.`
+    : `None of this concept’s tags carries a standard-period value for this filer, but it reports ${tag} through ${reach}.`;
+  const quarterly =
+    DURATION_QUARTER_FRAME.test(ahead.newest.frame) &&
+    !(newest && DURATION_QUARTER_FRAME.test(newest.frame))
+      ? ` (period_type "quarterly" reaches ${ahead.newest.frame})`
+      : '';
+  return `${lead} ${tag} has a different definition and is never substituted for this concept: ${note} Pass "${tag}" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, to read it${quarterly}.`;
+}
+
+/**
+ * The caveat a concept line keeps about where its series stands (#258): the
+ * related-tag pointer ({@link relatedTagCaveat}) when it fires, in place of the
+ * `staleness` caveats the caller computed ({@link seriesStalenessCaveats}) — both
+ * explain a series that stops short, and the pointer names where the filer's figure
+ * is — else those caveats unchanged. `newest` is the concept's own newest value,
+ * undefined when its tags hold none; `related` comes from {@link relatedTagReadings}.
+ * A filer whose own tags reach every related tag's newest period reads exactly as
+ * without it.
+ */
+export function conceptLineCaveats(
+  newest: FramedUnit | undefined,
+  related: readonly RelatedTagReading[],
+  staleness: readonly string[] = [],
+): string[] {
+  const pointer = relatedTagCaveat(newest, related);
+  return pointer ? [pointer] : [...staleness];
 }
 
 /**

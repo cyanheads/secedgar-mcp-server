@@ -39,6 +39,28 @@ function escapeTableCell(text: string): string {
     .join('<br>');
 }
 
+/**
+ * The rendered table's columns, in projection order, then each key a row holds
+ * that none of them names, in first-appearance order. DuckDB keys the k-th
+ * repeat of a projection name `a:k` in the row while `columns` repeats `a`, so
+ * each repeat is read by that key where it was projected: every row value lands
+ * in `content[]` once. Rows are read by these names, not their own key order,
+ * which lists integer-like keys (a `"2023"` column) first.
+ */
+function tableColumns(columns: readonly string[], rows: readonly Record<string, unknown>[]) {
+  const repeats = new Map<string, number>();
+  const names = new Set<string>();
+  for (const name of columns) {
+    const k = repeats.get(name) ?? 0;
+    repeats.set(name, k + 1);
+    names.add(k === 0 ? name : `${name}:${k}`);
+  }
+  for (const row of rows) {
+    for (const key of Object.keys(row)) names.add(key);
+  }
+  return [...names];
+}
+
 /** Most rows one query returns; `preview` and `row_limit` above it are served at it (#197). */
 const MAX_ROWS = 10000;
 
@@ -61,7 +83,7 @@ const rowLimit = limitClamp({
   bound: 100000,
   shape: (n) => n.default(1000),
   description:
-    'Hard cap on rows materialized in the response. Default 1000. A query matching more rows than this stops at the cap and `row_count_capped` comes back true; the full result lives on-canvas under register_as when provided, so do not raise this to keep large results. One case is not detectable: a SQL LIMIT exactly equal to this cap reads identically to a result that genuinely holds that many rows, and is reported as exact.',
+    'Most rows the query materializes. Default 1000. More matching rows stop at the cap with `row_count_capped` true; register_as keeps the full result, so do not raise this to keep it. A SQL LIMIT equal to the cap reads as exact.',
 });
 
 export const dataframeQueryTool = tool('secedgar_dataframe_query', {
@@ -177,7 +199,7 @@ export const dataframeQueryTool = tool('secedgar_dataframe_query', {
       .string()
       .min(1)
       .describe(
-        'Single-statement SELECT against df_<id> tables on the shared canvas. Standard DuckDB SQL — joins, aggregates, window functions, CTEs all supported. Reference dataframes by the df_<id> name a data tool returned in its `dataset` field, or a register_as name. BIGINT columns (e.g., XBRL `value`, COUNT/SUM results) serialize as JSON strings to preserve precision past 2^53 — CAST(col AS DOUBLE) in projections for inline arithmetic.',
+        "One SELECT in DuckDB SQL (joins, aggregates, window functions, CTEs) against df_<id> tables: the name in a data tool's `dataset` field, or a register_as name. BIGINT columns (XBRL `value`, COUNT/SUM) come back as JSON strings, exact past 2^53; CAST(col AS DOUBLE) for inline math.",
       ),
     register_as: z
       .string()
@@ -335,11 +357,12 @@ export const dataframeQueryTool = tool('secedgar_dataframe_query', {
       return [{ type: 'text', text: lines.join('\n') }];
     }
 
-    const header = `| ${result.columns.map(escapeTableCell).join(' | ')} |`;
-    const sep = `| ${result.columns.map(() => '---').join(' | ')} |`;
+    const columns = tableColumns(result.columns, result.rows);
+    const header = `| ${columns.map(escapeTableCell).join(' | ')} |`;
+    const sep = `| ${columns.map(() => '---').join(' | ')} |`;
     lines.push(header, sep);
     for (const row of result.rows) {
-      const cells = result.columns.map((c) => {
+      const cells = columns.map((c) => {
         const v = row[c];
         if (v === null || v === undefined) return '';
         if (typeof v === 'string') return escapeTableCell(v);

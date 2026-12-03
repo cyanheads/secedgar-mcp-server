@@ -433,6 +433,26 @@ describe('fetchFramesTool', () => {
     expect(result.related_tags[0]!.note).toBeTruthy();
   });
 
+  it('lists ProfitLoss as net_income’s related tag under us-gaap, and nothing under dei (#258)', async () => {
+    const read = async (taxonomy: 'us-gaap' | 'dei') => {
+      const ctx = createMockContext({ errors: fetchFramesTool.errors });
+      const input = fetchFramesTool.input.parse({
+        concept: 'net_income',
+        period: 'CY2024',
+        taxonomy,
+      });
+      return fetchFramesTool.handler(input, ctx);
+    };
+
+    expect((await read('us-gaap')).related_tags).toEqual([
+      {
+        tag: 'ProfitLoss',
+        note: 'Net income including the portion attributable to noncontrolling interests; the primary line for filers that tag only the consolidated total.',
+      },
+    ]);
+    expect((await read('dei')).related_tags).toEqual([]);
+  });
+
   it('returns empty related_tags for multi-tag concepts without alternates (revenue) (#36)', async () => {
     const ctx = createMockContext({ errors: fetchFramesTool.errors });
     const input = fetchFramesTool.input.parse({ concept: 'revenue', period: 'CY2023' });

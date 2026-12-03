@@ -2,14 +2,16 @@
  * @fileoverview How `secedgar_get_financials` reads a concept's tags: every tag's
  * companyconcept request goes out before any answer is awaited, the series is built in
  * tag order whatever order SEC answers in, and a failed read fails the call with the
- * first failure in tag order once every read has settled. Driven through
+ * first failure in tag order once every read has settled. A concept's related tags
+ * (#258) are read beside its own, one best-effort attempt each. Driven through
  * `runToolContract` over the real `EdgarApiService`, with fake timers and
  * `globalThis.fetch` stubbed.
  * @module tests/mcp-server/tools/definitions/get-financials.concept-reads
  */
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@/config/server-config.js', () => ({
@@ -29,8 +31,12 @@ vi.mock('@/services/canvas-bridge/canvas-bridge.js', async (importOriginal) => (
 
 import { getFinancialsTool } from '@/mcp-server/tools/definitions/get-financials.tool.js';
 import { initEdgarApiService } from '@/services/edgar/edgar-api-service.js';
-import type { CompanyConceptResponse } from '@/services/edgar/types.js';
-import { wireError } from '../../../support/assertions.js';
+import type {
+  CompanyConceptResponse,
+  CompanyConceptUnit,
+  CompanyFactsResponse,
+} from '@/services/edgar/types.js';
+import { bag, blockText, wireError } from '../../../support/assertions.js';
 
 /** The `revenue` concept's us-gaap tags, in the catalog's priority order. */
 const TAGS = [
@@ -206,5 +212,335 @@ describe('getFinancialsTool — companyconcept reads', () => {
       'call settled',
     ]);
     expect(sec.pending()).toBe(0);
+  });
+});
+
+/** One fact: its frame (empty for none), start (absent for an instant), end, value, and form. */
+type Fact = [frame: string, start: string | undefined, end: string, val: number, form: string];
+
+function served([frame, start, end, val, form]: Fact): CompanyConceptUnit {
+  return {
+    accn: `${CIK}-${frame || end}`,
+    ...(start ? { start } : {}),
+    end,
+    filed: end,
+    form,
+    fp: form === '10-K' ? 'FY' : 'Q3',
+    fy: Number(end.slice(0, 4)),
+    ...(frame ? { frame } : {}),
+    val,
+  };
+}
+
+/** How SEC answers one read: facts, an HTTP status, or never — until the request is aborted. */
+type Answer = Fact[] | number | 'stall';
+
+/**
+ * Stub SEC for one filer: each `taxonomy/tag` companyconcept read answers per
+ * `concepts` (404 when absent), and companyfacts with `facts` (404 when absent).
+ * Records every companyconcept and companyfacts request in `sent`, in order.
+ */
+function stubFiler(concepts: Record<string, Answer>, facts?: CompanyFactsResponse) {
+  const sent: string[] = [];
+  vi.stubGlobal('fetch', (input: string, init?: RequestInit) => {
+    const url = new URL(input);
+    if (url.pathname === '/files/company_tickers.json') {
+      return Promise.resolve(Response.json({ 0: { cik_str: 1, ticker: 'AAA', title: 'AAA INC' } }));
+    }
+    if (url.pathname === '/files/company_tickers_mf.json') {
+      return Promise.resolve(
+        Response.json({ fields: ['cik', 'seriesId', 'classId', 'symbol'], data: [] }),
+      );
+    }
+    if (url.pathname === `/api/xbrl/companyfacts/CIK${CIK}.json`) {
+      sent.push('companyfacts');
+      return Promise.resolve(facts ? Response.json(facts) : new Response('', { status: 404 }));
+    }
+    const read = /^\/api\/xbrl\/companyconcept\/CIK\d+\/([\w-]+)\/(\w+)\.json$/.exec(url.pathname);
+    if (!read) return Promise.reject(new Error(`unrouted fetch: ${input}`));
+    const [, taxonomy, tag] = read as unknown as [string, string, string];
+    const key = `${taxonomy}/${tag}`;
+    sent.push(key);
+    const answer = concepts[key] ?? 404;
+    if (answer === 'stall') {
+      return new Promise<Response>((_, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+      });
+    }
+    if (typeof answer === 'number') {
+      return Promise.resolve(new Response(`status ${answer}`, { status: answer }));
+    }
+    return Promise.resolve(
+      Response.json({
+        cik: 1,
+        entityName: 'AAA INC',
+        label: tag,
+        tag,
+        taxonomy,
+        units: { USD: answer.map(served) },
+      } satisfies CompanyConceptResponse),
+    );
+  });
+  return { sent };
+}
+
+describe('getFinancialsTool — related-tag reads (#258)', () => {
+  /** The pointer's close, naming the period type that reaches the quarter it names. */
+  const profitLossTail = (quarter: string) =>
+    `ProfitLoss has a different definition and is never substituted for this concept: Net income including the portion attributable to noncontrolling interests; the primary line for filers that tag only the consolidated total. Pass "ProfitLoss" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, to read it (period_type "quarterly" reaches ${quarter}).`;
+
+  /** Broadcom's shape: net income under NetIncomeLoss through FY2024, under ProfitLoss since. */
+  const AVGO_NET_INCOME: Fact[] = [
+    ['CY2024', '2023-10-30', '2024-11-03', 5_895, '10-K'],
+    ['CY2023', '2022-10-31', '2023-10-29', 14_082, '10-K'],
+  ];
+  const AVGO_PROFIT_LOSS: Fact[] = [
+    ['CY2026Q2', '2026-02-02', '2026-05-03', 4_965, '10-Q'],
+    ['CY2025', '2024-11-04', '2025-11-02', 23_126, '10-K'],
+    ...AVGO_NET_INCOME,
+  ];
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-03T12:00:00Z'));
+    initEdgarApiService();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  /** Run one call to completion, the clock advanced past every stubbed answer and deadline. */
+  async function run(concept: string, taxonomy?: 'us-gaap' | 'ifrs-full' | 'dei') {
+    const call = runToolContract(getFinancialsTool, {
+      company: 'AAA',
+      concept,
+      ...(taxonomy ? { taxonomy } : {}),
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    return call;
+  }
+
+  /** The same filer read through the raw tag, which has no related tag: the answer before #258. */
+  async function baseline(concept: string, concepts: Record<string, Answer>) {
+    const { sent } = stubFiler(concepts);
+    const result = await run(concept);
+    expect(sent).toEqual([`us-gaap/${concept}`]);
+    return result;
+  }
+
+  it('names ProfitLoss in place of the staleness caveat when net income stops before it', async () => {
+    const before = await baseline('NetIncomeLoss', { 'us-gaap/NetIncomeLoss': AVGO_NET_INCOME });
+    const beforeCaveats = (before.structuredContent as { caveats: string[] }).caveats;
+    expect(beforeCaveats).toHaveLength(1);
+    expect(beforeCaveats[0]).toContain('secedgar_search_concepts');
+
+    const { sent } = stubFiler({
+      'us-gaap/NetIncomeLoss': AVGO_NET_INCOME,
+      'us-gaap/ProfitLoss': AVGO_PROFIT_LOSS,
+    });
+    const result = await run('net_income');
+
+    const pointer = `This series ends at CY2024 (period ending 2024-11-03), but this filer reports ProfitLoss through CY2026Q2 (period ending 2026-05-03). ${profitLossTail('CY2026Q2')}`;
+    expect(sent).toEqual(['us-gaap/NetIncomeLoss', 'us-gaap/ProfitLoss']);
+    expect(result.structuredContent).toEqual({
+      ...(before.structuredContent as object),
+      caveats: [pointer],
+    });
+    expect(blockText(result.content)).toBe(
+      blockText(before.content).replace(
+        `\nCaveat: ${escapeMarkdownInline(beforeCaveats[0] ?? '')}`,
+        `\nCaveat: ${escapeMarkdownInline(pointer)}`,
+      ),
+    );
+  });
+
+  it.each([
+    ['never answers', 'stall'],
+    ['answers 404', 404],
+    ['answers 503', 503],
+  ] as const)(
+    'leaves the answer as before when the ProfitLoss read %s, sending it once',
+    async (_, answer) => {
+      const before = await baseline('NetIncomeLoss', { 'us-gaap/NetIncomeLoss': AVGO_NET_INCOME });
+
+      const { sent } = stubFiler({
+        'us-gaap/NetIncomeLoss': AVGO_NET_INCOME,
+        'us-gaap/ProfitLoss': answer,
+      });
+      const result = await run('net_income');
+
+      expect(sent).toEqual(['us-gaap/NetIncomeLoss', 'us-gaap/ProfitLoss']);
+      expect(result.structuredContent).toEqual(before.structuredContent);
+      expect(result.content).toEqual(before.content);
+    },
+  );
+
+  it('stops waiting on a ProfitLoss read that never answers at its 3 s deadline, not the 15 s header timeout', async () => {
+    const before = await baseline('NetIncomeLoss', { 'us-gaap/NetIncomeLoss': AVGO_NET_INCOME });
+    stubFiler({ 'us-gaap/NetIncomeLoss': AVGO_NET_INCOME, 'us-gaap/ProfitLoss': 'stall' });
+
+    let settled = false;
+    const call = runToolContract(getFinancialsTool, { company: 'AAA', concept: 'net_income' });
+    void call.finally(() => {
+      settled = true;
+    });
+    // The deadline starts with the read, so nothing settles before 3 s of clock.
+    await vi.advanceTimersByTimeAsync(2_900);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(settled).toBe(true);
+    expect((await call).structuredContent).toEqual(before.structuredContent);
+  });
+
+  it('rejects with the caller’s cancel when it lands while the ProfitLoss read is still out', async () => {
+    // The handler itself, not runToolContract, which settles any call on a fired signal
+    // as RequestCancelled whether the handler rejects or returns.
+    const { sent } = stubFiler({
+      'us-gaap/NetIncomeLoss': AVGO_NET_INCOME,
+      'us-gaap/ProfitLoss': 'stall',
+    });
+    const controller = new AbortController();
+    const ctx = createMockContext({ signal: controller.signal, errors: getFinancialsTool.errors });
+    const input = getFinancialsTool.input.parse({ company: 'AAA', concept: 'net_income' });
+    const settled = Promise.resolve(getFinancialsTool.handler(input, ctx)).then(
+      () => 'returned',
+      (reason: unknown) => reason,
+    );
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(sent).toEqual(['us-gaap/NetIncomeLoss', 'us-gaap/ProfitLoss']);
+    controller.abort('client cancelled');
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    expect(await settled).toBe('client cancelled');
+  });
+
+  it('reads a filer whose own tag reaches ProfitLoss’s newest period exactly as before', async () => {
+    // Conagra's shape: both tags through the same quarter.
+    const current: Fact[] = [
+      ['CY2026Q3', '2026-06-01', '2026-08-31', 160, '10-Q'],
+      ['CY2025', '2024-05-27', '2025-05-25', 1_150, '10-K'],
+    ];
+    const before = await baseline('NetIncomeLoss', { 'us-gaap/NetIncomeLoss': current });
+
+    stubFiler({ 'us-gaap/NetIncomeLoss': current, 'us-gaap/ProfitLoss': current });
+    const result = await run('net_income');
+
+    expect(result.structuredContent).toEqual(before.structuredContent);
+    expect(result.content).toEqual(before.content);
+  });
+
+  it('names the NCI-inclusive equity tag beside a StockholdersEquity series that stopped', async () => {
+    // Illinois Tool Works' shape: StockholdersEquity last tagged in 2009.
+    const parentOnly: Fact[] = [['CY2009Q3I', undefined, '2009-09-30', 8_240, '10-Q']];
+    const withNci: Fact[] = [['CY2026Q3I', undefined, '2026-09-30', 3_200, '10-Q'], ...parentOnly];
+    const tag = 'StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest';
+    const before = await baseline('StockholdersEquity', {
+      'us-gaap/StockholdersEquity': parentOnly,
+    });
+
+    stubFiler({ 'us-gaap/StockholdersEquity': parentOnly, [`us-gaap/${tag}`]: withNci });
+    const result = await run('equity');
+
+    const structured = result.structuredContent as { caveats: string[]; data: unknown };
+    expect(structured.data).toEqual((before.structuredContent as { data: unknown }).data);
+    expect(structured.caveats).toEqual([
+      `This series ends at CY2009Q3I (period ending 2009-09-30), but this filer reports ${tag} through CY2026Q3I (period ending 2026-09-30). ${tag} has a different definition and is never substituted for this concept: Total equity including noncontrolling interests; the primary line for filers with material minority interests. Pass "${tag}" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, to read it.`,
+    ]);
+  });
+
+  describe('no_concept_data (Illinois Tool Works’ shape: ProfitLoss only)', () => {
+    const ITW_PROFIT_LOSS: Fact[] = [
+      ['CY2026Q3', '2026-07-01', '2026-09-30', 905, '10-Q'],
+      ['CY2024', '2024-01-01', '2024-12-31', 3_488, '10-K'],
+    ];
+    const factsWith = (
+      namespaces: Record<string, Record<string, Fact[]>>,
+    ): CompanyFactsResponse => ({
+      facts: Object.fromEntries(
+        Object.entries(namespaces).map(([ns, tags]) => [
+          ns,
+          Object.fromEntries(
+            Object.entries(tags).map(([tag, facts]) => [
+              tag,
+              { label: tag, units: { USD: facts.map(served) } },
+            ]),
+          ),
+        ]),
+      ),
+    });
+    const POINTER = `None of this concept’s tags carries a standard-period value for this filer, but it reports ProfitLoss through CY2026Q3 (period ending 2026-09-30). ${profitLossTail('CY2026Q3')}`;
+
+    const hintOf = (result: Awaited<ReturnType<typeof run>>) => {
+      const error = wireError(result);
+      expect(error.data.reason).toBe('no_concept_data');
+      return String(bag(error.data.recovery).hint);
+    };
+
+    it('names ProfitLoss and its newest period in the hint, on both surfaces', async () => {
+      stubFiler(
+        { 'us-gaap/ProfitLoss': ITW_PROFIT_LOSS },
+        factsWith({ 'us-gaap': { ProfitLoss: ITW_PROFIT_LOSS } }),
+      );
+      const result = await run('net_income');
+
+      const hint = hintOf(result);
+      expect(hint).toBe(
+        `${POINTER} This filer reports under: us-gaap (1 tags). Try a raw XBRL tag from one of these namespaces, or switch taxonomy to match.`,
+      );
+      expect(blockText(result.content)).toContain(escapeMarkdownInline(POINTER));
+    });
+
+    it('words the pointer from companyfacts when the ProfitLoss read failed', async () => {
+      stubFiler(
+        { 'us-gaap/ProfitLoss': 503 },
+        factsWith({ 'us-gaap': { ProfitLoss: ITW_PROFIT_LOSS } }),
+      );
+
+      expect(hintOf(await run('net_income')).startsWith(POINTER)).toBe(true);
+    });
+
+    it('leads with a taxonomy retry, then the pointer', async () => {
+      stubFiler(
+        { 'us-gaap/ProfitLoss': ITW_PROFIT_LOSS },
+        factsWith({
+          'us-gaap': { ProfitLoss: ITW_PROFIT_LOSS },
+          'ifrs-full': { ProfitLoss: ITW_PROFIT_LOSS },
+        }),
+      );
+
+      expect(hintOf(await run('net_income'))).toBe(
+        `Retry with taxonomy: "ifrs-full" — net_income resolves there to ProfitLoss. ${POINTER} This filer reports under: us-gaap (1 tags); ifrs-full (1 tags). Try a raw XBRL tag from one of these namespaces, or switch taxonomy to match.`,
+      );
+    });
+
+    it.each(['ifrs-full', 'dei'] as const)(
+      'under %s reads and names no related tag',
+      async (taxonomy) => {
+        const { sent } = stubFiler({}, factsWith({ 'us-gaap': { ProfitLoss: ITW_PROFIT_LOSS } }));
+
+        const hint = hintOf(await run('net_income', taxonomy));
+
+        expect(sent).not.toContain('us-gaap/ProfitLoss');
+        expect(hint).toBe(
+          'This filer reports under: us-gaap (1 tags). Try a raw XBRL tag from one of these namespaces, or switch taxonomy to match.',
+        );
+      },
+    );
+  });
+
+  it('names ProfitLoss as the no_frame_data recovery when net income carries no framed value', async () => {
+    stubFiler({
+      'us-gaap/NetIncomeLoss': [['', '2023-10-30', '2024-11-03', 5_895, '10-K']],
+      'us-gaap/ProfitLoss': AVGO_PROFIT_LOSS,
+    });
+
+    const error = wireError(await run('net_income'));
+
+    expect(error.data.reason).toBe('no_frame_data');
+    expect(bag(error.data.recovery).hint).toBe(
+      `None of this concept’s tags carries a standard-period value for this filer, but it reports ProfitLoss through CY2026Q2 (period ending 2026-05-03). ${profitLossTail('CY2026Q2')}`,
+    );
   });
 });

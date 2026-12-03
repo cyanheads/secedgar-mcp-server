@@ -156,7 +156,7 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
       .enum(['all', '13D', '13G'])
       .default('all')
       .describe(
-        'Which schedule to return. "13D" is the activist form, filed by a holder that may seek to influence control and carrying a stated purpose of transaction. "13G" is the passive form, available to institutions and holders under 20% that certify no control intent. "all" (default) returns both, newest first.',
+        '"13D": the activist form, from a holder that may seek to influence control, with a stated purpose. "13G": the passive form, for institutions and holders under 20% certifying no control intent. "all" (default): both, newest first.',
       ),
     include_amendments: z
       .boolean()

@@ -42,6 +42,7 @@ vi.mock('@/services/canvas-bridge/canvas-bridge.js', async (importOriginal) => (
 import { getCanvasBridge } from '@/services/canvas-bridge/canvas-bridge.js';
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 import {
+  allText,
   at,
   bag,
   blockAt,
@@ -2457,16 +2458,39 @@ describe('searchFilingsTool — one row per filing (#124)', () => {
       ),
     );
 
+    // Offset 100 plus limit 1 stops short of the 102 documents, so a page follows.
+    const result = await call({ query: 'impairment', sort: 'relevance', offset: 100, limit: 1 });
+    const out = result.structuredContent as SearchContent;
+
+    expect(out.total).toBe(2);
+    expect(out.total_is_exact).toBe(false);
+    // The page fetched two documents, not a 100-document page.
+    expect(out.notice).toBe(
+      'total counts the filings among the 2 documents fetched from offset 100 of 102 matching documents — page on with offset 101, which counts documents under sort=relevance, so a filing can recur on the next page.',
+    );
+    expect(out.notice).not.toContain('100-document page');
+  });
+
+  it('closes a relevance page past offset 0 that reaches the document total, still a lower bound (#259)', async () => {
+    mockApi.searchFilings.mockResolvedValue(
+      eftsWindow(
+        [
+          documentHit('0000000001-25-000001:a.htm', '10-K', '10-K', '10-K', '2025-02-01'),
+          documentHit('0000000002-25-000001:b.htm', '10-K', '10-K', '10-K', '2025-02-02'),
+        ],
+        102,
+      ),
+    );
+
+    // Offset 100 plus the default limit of 20 passes the 102 documents: the last page.
     const result = await call({ query: 'impairment', sort: 'relevance', offset: 100 });
     const out = result.structuredContent as SearchContent;
 
     expect(out.total).toBe(2);
     expect(out.total_is_exact).toBe(false);
-    // The last page held two documents, not a 100-document page.
-    expect(out.notice).toContain(
-      'total counts the filings among the 2 documents fetched from offset 100 of 102 matching documents',
-    );
-    expect(out.notice).not.toContain('100-document page');
+    expect(out.next_offset).toBeUndefined();
+    expect(out.truncated).toBeUndefined();
+    expect(out.notice).toBeUndefined();
   });
 
   it('tells an offset past a window that held every match to lower it, without a 100-document window', async () => {
@@ -2550,14 +2574,39 @@ describe('searchFilingsTool — one row per filing (#124)', () => {
     });
 
     it('counts a browse page past offset 0 under sort=relevance exactly too', async () => {
-      mockApi.searchFilings.mockResolvedValue(eftsWindow(s1Filings(2, '8-K'), 150));
+      // The S-1 browse for January 2025: 264 filings, the page at 240 holding the last 24.
+      mockApi.searchFilings.mockResolvedValue(eftsWindow(s1Filings(24), 264));
+      const browse = { forms: ['S-1'], filed_after: '2025-01-01', filed_before: '2025-01-31' };
 
-      const result = await call({ forms: ['8-K'], sort: 'relevance', offset: 100 });
+      const result = await call({ ...browse, sort: 'relevance', offset: 240, limit: 20 });
       const out = result.structuredContent as SearchContent;
 
-      expect(out.total).toBe(150);
+      expect(out.total).toBe(264);
       expect(out.total_is_exact).toBe(true);
-      expect(out.notice).toContain('page on with offset');
+      expect(out.next_offset).toBe(260);
+      expect(out.notice).toBe(
+        'The rows fetched are the 24 filings from offset 240 of 264 matching filings — page on with offset 260.',
+      );
+    });
+
+    it('closes the browse at the page whose offset plus limit reaches its filing count (#259)', async () => {
+      mockApi.searchFilings.mockResolvedValue(eftsWindow(s1Filings(14), 264));
+
+      const result = await call({
+        forms: ['S-1'],
+        filed_after: '2025-01-01',
+        filed_before: '2025-01-31',
+        sort: 'relevance',
+        offset: 250,
+        limit: 20,
+      });
+      const out = result.structuredContent as SearchContent;
+
+      expect(out.results).toHaveLength(14);
+      expect(out.total).toBe(264);
+      expect(out.next_offset).toBeUndefined();
+      expect(out.truncated).toBeUndefined();
+      expect(out.notice).toBeUndefined();
     });
 
     it('falls back to the window lower bound when the window shows two documents of one filing', async () => {
@@ -3728,6 +3777,24 @@ describe('searchFilingsTool — limit above the 100 cap (#197)', () => {
     expect(at101).toEqual(at100);
   });
 
+  it.each([
+    ['a date-sorted page', {}],
+    ['a relevance page', { sort: 'relevance' }],
+  ])('steps next_offset by the applied 100 on %s asked for 250 (#259)', async (_label, args) => {
+    mockApi.searchFilings.mockResolvedValue(window(150));
+
+    const result = await runToolContract(searchFilingsTool, {
+      query: '"going concern"',
+      ...args,
+      limit: 250,
+    } as never);
+
+    expect((result.structuredContent as SearchContent).next_offset).toBe(100);
+    expect(blockText(result.content)).toContain(
+      'Next offset: 100 — pass as offset to read the next page.',
+    );
+  });
+
   it('advertises 1000 as the maximum with the switch on and 100 with it off, which rejects 101', async () => {
     const maximum = (clampOversizedLimits: boolean) => {
       const def = buildToolDefinitions({ dropEnabled: false, clampOversizedLimits }).find(
@@ -3921,6 +3988,260 @@ describe('searchFilingsTool — relevance offsets past what EDGAR serves (#214)'
     expect(error.data.reason).toBe('invalid_arguments');
     expect(blockText(result.content)).toContain('offset: Too big: expected number to be <=9999');
     expect(mockApi.searchFilings).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * `truncated` and a paging notice appear only when filings lie past the page: either
+ * `next_offset` reaches them, or no offset does and the notice says to narrow. The
+ * relevance pages live in search-filings.relevance-pages.test.ts; these cover the
+ * paths that page the rows a call assembled (#259).
+ */
+describe('searchFilingsTool — the last page and next_offset (#259)', () => {
+  const call = (args: Record<string, unknown>) => runToolContract(searchFilingsTool, args as never);
+  const tsla = { cik: '0001318605', name: 'Tesla, Inc.', ticker: 'TSLA' };
+  const out = (result: Awaited<ReturnType<typeof call>>) =>
+    result.structuredContent as SearchContent;
+  const staging = (tableName: string, rowCount: number) => {
+    const registerDataframe = vi.fn().mockResolvedValue({
+      tableName,
+      rowCount,
+      expiresAt: '2026-12-04T00:00:00.000Z',
+      columnSchema: [],
+    });
+    vi.mocked(getCanvasBridge).mockReturnValue({ registerDataframe } as any);
+  };
+
+  describe('a date sort or entity scope pages the one window it fetched', () => {
+    beforeEach(() => {
+      mockApi.resolveCik.mockResolvedValue(tsla);
+      mockApi.searchFilings.mockResolvedValue(eftsWindow(tslaHits()));
+    });
+
+    it('names next_offset on a page short of the window that held every match', async () => {
+      const result = await call({ query: '"going concern" ticker:TSLA', limit: 10 });
+
+      expect(out(result).results).toHaveLength(10);
+      expect(out(result).next_offset).toBe(10);
+      expect(out(result).truncated).toBe(true);
+      expect(out(result).notice).toBe('Page on with offset 10.');
+      expect(blockText(result.content)).toContain(
+        'Next offset: 10 — pass as offset to read the next page.',
+      );
+    });
+
+    it('closes the window on its last page: no next_offset, truncated, or notice', async () => {
+      const result = await call({ query: '"going concern" ticker:TSLA', limit: 10, offset: 10 });
+
+      expect(out(result).results).toHaveLength(4);
+      expect(out(result).total).toBe(14);
+      expect(out(result).total_is_exact).toBe(true);
+      expect(out(result).next_offset).toBeUndefined();
+      expect(out(result).truncated).toBeUndefined();
+      expect(out(result).notice).toBeUndefined();
+      expect(allText(result)).not.toMatch(/Next offset|page on/i);
+    });
+
+    it('points a last page at its staged dataframe without paging on', async () => {
+      staging('df_TSLA_GC', 14);
+
+      const result = await call({ query: '"going concern" ticker:TSLA', limit: 10, offset: 10 });
+
+      expect(out(result).truncated).toBeUndefined();
+      expect(out(result).next_offset).toBeUndefined();
+      expect(out(result).notice).toBe(
+        'Full set staged as df_TSLA_GC (14 rows) — use secedgar_dataframe_describe to inspect its columns, then secedgar_dataframe_query to analyze it with SQL.',
+      );
+    });
+  });
+
+  describe('a window short of the match set keeps truncated with no offset to page', () => {
+    /** 30 one-document filings, the first window of 200 matching documents. */
+    const shortWindow = () =>
+      eftsWindow(
+        Array.from({ length: 30 }, (_, i) =>
+          documentHit(
+            `0000000001-25-${String(i).padStart(6, '0')}:d.htm`,
+            '8-K',
+            '8-K',
+            null,
+            new Date(Date.UTC(2025, 3, 30 - i)).toISOString().slice(0, 10),
+          ),
+        ),
+        200,
+      );
+
+    it('says to switch sort or narrow on the page that ends the window', async () => {
+      mockApi.searchFilings.mockResolvedValue(shortWindow());
+
+      const result = await call({ query: '"going concern"', limit: 10, offset: 20 });
+
+      expect(out(result).results).toHaveLength(10);
+      expect(out(result).next_offset).toBeUndefined();
+      expect(out(result).truncated).toBe(true);
+      expect(out(result).notice).toBe(
+        'total counts the filings among the first 30 of 200 matching documents — switch to sort=relevance to page deeper, or narrow with forms, dates, or entity targeting to reach the rest.',
+      );
+    });
+
+    it('marks a document count EDGAR reports as a floor with +', async () => {
+      const window = shortWindow();
+      mockApi.searchFilings.mockResolvedValue({
+        ...window,
+        hits: { ...window.hits, total: { value: 10_000, relation: 'gte' } },
+      });
+
+      const result = await call({ query: '"going concern"', limit: 10, offset: 20 });
+
+      expect(out(result).notice).toBe(
+        'total counts the filings among the first 30 of 10000+ matching documents — switch to sort=relevance to page deeper, or narrow with forms, dates, or entity targeting to reach the rest.',
+      );
+    });
+
+    it('marks that floor with + when an offset passes the window too', async () => {
+      const window = shortWindow();
+      mockApi.searchFilings.mockResolvedValue({
+        ...window,
+        hits: { ...window.hits, total: { value: 10_000, relation: 'gte' } },
+      });
+
+      const result = await call({ query: '"going concern"', limit: 10, offset: 40 });
+
+      expect(out(result).results).toEqual([]);
+      expect(out(result).next_offset).toBeUndefined();
+      expect(out(result).notice).toBe(
+        'Offset (40) exceeds the 30 filings in the fetched window (the first 30 of 10000+ matching documents — date sorts and entity targeting fetch a single window): switch to sort=relevance for EDGAR-side pagination up to 10,000 matching documents, or narrow the search with forms, dates, or entity targeting.',
+      );
+    });
+
+    it('names next_offset beside the window guidance on an earlier page', async () => {
+      mockApi.searchFilings.mockResolvedValue(shortWindow());
+
+      const result = await call({ query: '"going concern"', limit: 10, offset: 10 });
+
+      expect(out(result).next_offset).toBe(20);
+      expect(out(result).notice).toBe(
+        'Page on with offset 20. total counts the filings among the first 30 of 200 matching documents — switch to sort=relevance to page deeper, or narrow with forms, dates, or entity targeting to reach the rest.',
+      );
+    });
+  });
+
+  describe('a pre-2001 archive range pages the rows it assembled', () => {
+    /** Apple's seven 10-Ks filed 1994–2000, newest first. */
+    const appleTenKs = () =>
+      mockApi.getSubmissions.mockResolvedValue(
+        submissionsWith(
+          Array.from({ length: 7 }, (_, i) => ({
+            accession: `0000320193-${String(i + 94).slice(-2)}-000001`,
+            date: `${1994 + i}-12-01`,
+          })),
+        ),
+      );
+    const appleArgs = {
+      query: 'cik:320193',
+      forms: ['10-K'],
+      filed_after: '1994-01-01',
+      filed_before: '2000-12-31',
+      limit: 2,
+    };
+    const coverage =
+      'Served from the entity submissions history — full-text search covers 2001-present only.';
+
+    it('names next_offset 6 at offset 4, on both surfaces', async () => {
+      appleTenKs();
+
+      const result = await call({ ...appleArgs, offset: 4 });
+
+      expect(out(result).total).toBe(7);
+      expect(out(result).next_offset).toBe(6);
+      expect(out(result).truncated).toBe(true);
+      expect(out(result).notice).toBe(`${coverage} Page on with offset 6.`);
+      expect(blockText(result.content)).toContain(
+        'Next offset: 6 — pass as offset to read the next page.',
+      );
+      expect(allText(result)).toContain(String(out(result).notice));
+    });
+
+    it.each([
+      ['without a canvas', false, undefined],
+      [
+        'with one',
+        true,
+        `${coverage} Full set staged as df_AAPL_10K (7 rows) — use secedgar_dataframe_describe to inspect its columns, then secedgar_dataframe_query to analyze it with SQL.`,
+      ],
+    ])(
+      'closes the range at offset 6, %s, with no notice to page further',
+      async (_label, canvas, notice) => {
+        appleTenKs();
+        if (canvas) staging('df_AAPL_10K', 7);
+
+        const result = await call({ ...appleArgs, offset: 6 });
+
+        expect(out(result).results.map((r) => r.accession_number)).toEqual([
+          '0000320193-94-000001',
+        ]);
+        expect(out(result).next_offset).toBeUndefined();
+        expect(out(result).truncated).toBeUndefined();
+        expect(out(result).notice).toBe(notice);
+        expect(allText(result)).not.toMatch(/page (on|further)|Next offset/i);
+      },
+    );
+
+    it('keeps truncated and says to narrow on the last page of a capped full-index browse', async () => {
+      mockApi.fetchFullIndexQuarter.mockImplementation(async (year: number, quarter: number) => [
+        {
+          cik: '0000320193',
+          companyName: 'APPLE COMPUTER INC',
+          form: '10-K',
+          filingDate: `${year}-${String(quarter * 3 - 1).padStart(2, '0')}-15`,
+          accessionNumber: `IDX-${year}Q${quarter}`,
+        },
+      ]);
+      const capped =
+        'Served from the quarterly EDGAR full-index — full-text search covers 2001-present only. The full-index browse read the newest 8 of the 28 quarters in range, 1998Q1–1999Q4; end the range at 1997-12-31 to read the older ones.';
+
+      const first = await call({ forms: ['10-K'], filed_before: '1999-12-31', limit: 5 });
+      const last = await call({ forms: ['10-K'], filed_before: '1999-12-31', limit: 5, offset: 5 });
+
+      expect(out(first).next_offset).toBe(5);
+      expect(out(first).notice).toBe(
+        `${capped} Page on with offset 5. More matches exist beyond the rows fetched — narrow the range.`,
+      );
+      expect(out(last).results).toHaveLength(3);
+      expect(out(last).total_is_exact).toBe(false);
+      expect(out(last).next_offset).toBeUndefined();
+      expect(out(last).truncated).toBe(true);
+      expect(out(last).notice).toBe(
+        `${capped} More matches exist beyond the rows fetched — narrow the range.`,
+      );
+    });
+  });
+
+  it('renders next_offset under the count line in format()', () => {
+    const [block] = searchFilingsTool.format!({
+      total: 7,
+      total_is_exact: true,
+      next_offset: 6,
+      results: [
+        {
+          accession_number: '0000320193-98-000001',
+          form: '10-K',
+          filing_date: '1998-12-01',
+          company_name: 'APPLE COMPUTER INC',
+          cik: '0000320193',
+          source: 'submissions',
+        },
+      ],
+    });
+
+    expect(block).toEqual({
+      type: 'text',
+      text: [
+        'Found 7 filings (exact)',
+        'Next offset: 6 — pass as offset to read the next page.',
+        '- 10-K 1998-12-01 — APPLE COMPUTER INC (CIK 0000320193) | source: submissions [0000320193-98-000001]',
+      ].join('\n'),
+    });
   });
 });
 

@@ -16,8 +16,12 @@ import { SEC_UPSTREAM_ERRORS } from '@/mcp-server/tools/sec-upstream-errors.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
 import { listConcepts, resolveConceptTarget } from '@/services/edgar/concept-map.js';
 import {
+  conceptLineCaveats,
   type FramedUnit,
   newestReportedPeriod,
+  type RelatedTagReading,
+  relatedTagReadings,
+  relatedTagsFor,
   seriesFromCompanyFacts,
   seriesStalenessCaveats,
 } from '@/services/edgar/concept-series.js';
@@ -104,7 +108,7 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
       .enum(['us-gaap', 'ifrs-full'])
       .default('us-gaap')
       .describe(
-        'XBRL taxonomy to resolve concepts under. Every concept is looked up in this one taxonomy, so ifrs-full covers only the concepts with confirmed IFRS tag variants and the rest — including the dei entity-info concepts — come back under gaps. Leave at us-gaap for domestic filers, where each concept uses its own preferred taxonomy.',
+        'XBRL taxonomy every concept resolves under. ifrs-full covers only concepts with confirmed IFRS tags, and the rest, the dei entity-info concepts included, come back under gaps. Leave us-gaap for domestic filers, where each concept uses its own preferred taxonomy.',
       ),
     period_type: z
       .enum(['annual', 'quarterly', 'both'])
@@ -119,10 +123,10 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
   output: z.object({
     company: z.string().describe('Resolved entity name (SEC-conformed).'),
     cik: z.string().describe('Resolved CIK, zero-padded to 10 digits.'),
-    taxonomy: z.string().describe('Taxonomy the concepts were resolved under, echoed from input.'),
+    taxonomy: z.string().describe('Taxonomy the concepts resolved under, echoed from input.'),
     period_type: z.string().describe('Duration periods reported, echoed from input.'),
     concepts_resolved: z.number().describe('Concepts that produced at least one value.'),
-    concepts_total: z.number().describe('Concepts in the supported catalog that were attempted.'),
+    concepts_total: z.number().describe('Concepts in the catalog that were attempted.'),
     lines: z
       .array(
         z
@@ -167,7 +171,7 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
     caveats: z
       .array(z.string())
       .describe(
-        "Completeness warnings, else empty: quarters missing every recent year (fiscal Q4 appears only in the 10-K) and, prefixed with the concept name, lines stopping 2+ years behind the filer's newest period.",
+        "Completeness warnings, else empty: quarters missing every recent year (fiscal Q4 is only in the 10-K) and, prefixed with the concept name, lines 2+ years behind the filer's newest period or a related tag it reports.",
       ),
   }),
 
@@ -218,16 +222,17 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
     const gaps: Array<{ concept: string; label: string; group: string; tags_tried: string[] }> = [];
     const quarterFrames: string[] = [];
     /**
-     * One entry per resolved line, held until every concept is read: a line's
+     * One entry per concept, held until every concept is read: a resolved line's
      * staleness is measured against the newest period this filer reports
      * anywhere in the same payload, which is only known once the loop ends
-     * (#102).
+     * (#102). A gap has no series to call stale and keeps only the related-tag
+     * pointer, read from the same payload (#258).
      */
-    const resolvedLines: Array<{
+    const checkedLines: Array<{
       concept: string;
-      tag: string;
-      label: string;
-      newest: FramedUnit;
+      newest: FramedUnit | undefined;
+      related: RelatedTagReading[];
+      resolved?: { tag: string; label: string };
     }> = [];
 
     for (const entry of listConcepts()) {
@@ -238,6 +243,12 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
         target.tags,
         target.tagSelection,
       );
+      // series[] is sorted newest-first by period end.
+      const checked = {
+        concept: entry.name,
+        newest: series?.series[0],
+        related: relatedTagReadings(facts, relatedTagsFor(entry.name, input.taxonomy)),
+      };
 
       if (!series) {
         gaps.push({
@@ -246,6 +257,7 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
           group: entry.group,
           tags_tried: target.tags,
         });
+        checkedLines.push(checked);
         continue;
       }
 
@@ -259,22 +271,14 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
           group: entry.group,
           tags_tried: series.tagsTried,
         });
+        checkedLines.push(checked);
         continue;
       }
 
       for (const unit of series.series) {
         if (QUARTER.test(unit.frame)) quarterFrames.push(unit.frame);
       }
-      // series[] is sorted newest-first by period end.
-      const newest = series.series[0];
-      if (newest) {
-        resolvedLines.push({
-          concept: entry.name,
-          tag: series.tag,
-          label: series.label,
-          newest,
-        });
-      }
+      checkedLines.push({ ...checked, resolved: { tag: series.tag, label: series.label } });
 
       lines.push({
         concept: entry.name,
@@ -299,11 +303,17 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
 
     const caveats = [
       ...(wantQuarterly ? missingQuarterCaveats(quarterFrames) : []),
-      ...resolvedLines.flatMap((line) =>
-        seriesStalenessCaveats(line.tag, line.label, line.newest, {
-          date: reference,
-          kind: 'reported-period',
-        }).map((caveat) => `${line.concept}: ${caveat}`),
+      ...checkedLines.flatMap(({ concept, newest, related, resolved }) =>
+        conceptLineCaveats(
+          newest,
+          related,
+          resolved
+            ? seriesStalenessCaveats(resolved.tag, resolved.label, newest, {
+                date: reference,
+                kind: 'reported-period',
+              })
+            : [],
+        ).map((caveat) => `${concept}: ${caveat}`),
       ),
     ];
 

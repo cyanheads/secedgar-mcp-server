@@ -35,9 +35,13 @@ import {
   unknownConceptHint,
 } from '@/services/edgar/concept-map.js';
 import {
+  conceptLineCaveats,
   type FramedUnit,
   filerFiscalYearEndsWithComparatives,
   newestReportedPeriod,
+  type RelatedTagReading,
+  relatedTagReadings,
+  relatedTagsFor,
   seriesFromCompanyFacts,
   seriesStalenessCaveats,
 } from '@/services/edgar/concept-series.js';
@@ -99,8 +103,8 @@ const conceptsBatch = batchClamp({
   cap: MAX_CONCEPTS,
   bound: LIST_BOUND,
   description:
-    'Concepts to compare — friendly names like "revenue" or "net_income", in any spelling secedgar_get_financials accepts (discover them with secedgar_search_concepts), or raw XBRL tags.',
-  overCap: `The first ${MAX_CONCEPTS} distinct concepts are compared, spellings of one concept counting once and an unrecognized name not at all; a longer list, up to ${LIST_BOUND}, returns each input naming a further concept unread in deferred_concepts.`,
+    'Concepts to compare: friendly names ("revenue") in any spelling secedgar_get_financials accepts, or raw XBRL tags; list them with secedgar_search_concepts.',
+  overCap: `The first ${MAX_CONCEPTS} distinct concepts are read; a longer list, up to ${LIST_BOUND}, returns the inputs naming further ones in deferred_concepts.`,
 });
 
 /** The inputs a call left past its caps, each list present only when non-empty (#201). */
@@ -167,7 +171,7 @@ const periodsLimit = limitClamp({
   bound: 1000,
   shape: (n) => n.default(4),
   description:
-    'Upper bound on how many recent periods the inline matrix covers, newest first — not a guarantee. The matrix is companies x concepts x periods cells, and the inline window drops further older periods when that product is too large to return in one response. The full aligned series is always registered to the dataframe, so dropped periods stay queryable via secedgar_dataframe_query.',
+    'Most recent periods the inline matrix covers, newest first; an upper bound, since older periods drop when companies x concepts x periods is too large to return. The dataframe holds the full series.',
 });
 
 /**
@@ -327,7 +331,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
 
   output: z.object({
     period_type: z.string().describe('Period alignment used, echoed from input.'),
-    taxonomy: z.string().describe('Taxonomy the concepts were resolved under, echoed from input.'),
+    taxonomy: z.string().describe('Taxonomy the concepts resolved under, echoed from input.'),
     periods: z
       .array(z.string())
       .describe(
@@ -344,7 +348,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
           })
           .describe('One company that contributed to the matrix.'),
       )
-      .describe('Companies included in the comparison.'),
+      .describe('Companies in the comparison.'),
     failed_companies: z
       .array(
         z
@@ -460,7 +464,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
     caveats: z
       .array(z.string())
       .describe(
-        "Comparability warnings (company ones prefixed with the name): missing quarters; a concept 2+ years behind the company's other lines; an annual instant with no fiscal-year-end value; differing period ends or units; values only before the inline window; merged inputs; how a ticker was read.",
+        "Comparability warnings, company ones prefixed by name: missing quarters; a concept 2+ years behind the company's other lines or a related tag it reports; an annual instant with no year-end value; differing period ends or units; values only before the inline window; merged inputs; ticker readings.",
       ),
     dataset: datasetSchema
       .optional()
@@ -598,6 +602,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
     const targets = knownConcepts.map(({ concept }) => ({
       concept,
       target: resolveConceptTarget(concept, input.taxonomy),
+      related: relatedTagsFor(concept, input.taxonomy),
     }));
 
     const cells: Cell[] = [];
@@ -665,20 +670,30 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
         yearKeys ??= fiscalYearKeys(facts);
         return yearKeys;
       };
-      /** Held until this company's concepts are all read — see the reference below. */
-      const resolvedLines: Array<{
+      /**
+       * Every company-concept pair, held until this company's concepts are all read —
+       * see the reference below. A gap has no series to call stale and keeps only the
+       * related-tag pointer, read from the same payload (#258).
+       */
+      const checkedLines: Array<{
         concept: string;
-        tag: string;
-        label: string;
-        newest: FramedUnit;
+        newest: FramedUnit | undefined;
+        related: RelatedTagReading[];
+        resolved?: { tag: string; label: string };
       }> = [];
-      for (const { concept, target } of targets) {
+      for (const { concept, target, related } of targets) {
         const series = seriesFromCompanyFacts(
           facts,
           target.taxonomy,
           target.tags,
           target.tagSelection,
         );
+        // series[] is sorted newest-first by period end.
+        const checked = {
+          concept,
+          newest: series?.series[0],
+          related: relatedTagReadings(facts, related),
+        };
         if (!series || series.series.length === 0) {
           gaps.push({
             cik: company.cik,
@@ -686,6 +701,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
             concept,
             tags_tried: series?.tagsTried ?? target.tags,
           });
+          checkedLines.push(checked);
           continue;
         }
 
@@ -738,13 +754,11 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
             );
             offYearEndPairs.push(`${name} / ${concept} (newest ${offYearEnd.end})`);
           }
+          checkedLines.push(checked);
           continue;
         }
         unitsByConcept.set(concept, units);
-
-        // series[] is sorted newest-first by period end.
-        const newest = series.series[0];
-        if (newest) resolvedLines.push({ concept, tag: series.tag, label: series.label, newest });
+        checkedLines.push({ ...checked, resolved: { tag: series.tag, label: series.label } });
       }
 
       /**
@@ -753,15 +767,19 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
        * business fact unless the gap is named — whether the cause is a retired tag
        * (#98) or a current one the filer stopped tagging (#102). Measured against
        * this company's own newest reported period, so a filer that is simply
-       * behind on everything is not flagged concept by concept.
+       * behind on everything is not flagged concept by concept. A related tag the
+       * company reports past the concept's own series is named in its place (#258).
        */
       const reference = newestReportedPeriod(facts, input.taxonomy);
-      for (const line of resolvedLines) {
-        for (const caveat of seriesStalenessCaveats(line.tag, line.label, line.newest, {
-          date: reference,
-          kind: 'reported-period',
-        })) {
-          caveatSet.add(`${name} / ${line.concept}: ${caveat}`);
+      for (const { concept, newest, related, resolved } of checkedLines) {
+        const staleness = resolved
+          ? seriesStalenessCaveats(resolved.tag, resolved.label, newest, {
+              date: reference,
+              kind: 'reported-period',
+            })
+          : [];
+        for (const caveat of conceptLineCaveats(newest, related, staleness)) {
+          caveatSet.add(`${name} / ${concept}: ${caveat}`);
         }
       }
 

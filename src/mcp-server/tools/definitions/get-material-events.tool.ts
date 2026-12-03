@@ -122,7 +122,7 @@ export const getMaterialEventsTool = tool('secedgar_get_material_events', {
       .max(20)
       .optional()
       .describe(
-        'Item codes to filter to; a filing matches when it reports any of them. Omit to return every 8-K. Current-regime codes are dotted ("2.02"), pre-2004-08-23 codes are bare integers ("12"), and the two vocabularies do not overlap — filtering on "2.02" alone returns nothing from a pre-2004 window, so pair them ("2.02", "12") when the window spans the changeover. Full decode table: the secedgar://filing-types resource.',
+        'Item codes; a filing matches when it reports any. Omit for every 8-K. Codes are dotted ("2.02") from 2004-08-23 and bare integers ("12") before, with no overlap, so pair them ("2.02", "12") for a window spanning the change. Decode table: the secedgar://filing-types resource.',
       ),
     filed_after: z
       .union([

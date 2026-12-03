@@ -176,6 +176,7 @@ type SearchFilingsResult = {
   total: number;
   total_is_exact: boolean;
   total_documents?: number | undefined;
+  next_offset?: number | undefined;
   results: Array<{
     accession_number: string;
     form?: string | undefined;
@@ -566,7 +567,8 @@ function sortRows(
  * `total` is the assembled filing count. When `totalIsExact` is false the sources
  * held more than was read (an archive cap, a scan cap, or a full-text window short
  * of its document total), so the dataframe is flagged truncated and the truncation
- * notice fires even when every assembled row is shown.
+ * notice says to narrow even on the last page, since no offset reaches those rows.
+ * `next_offset` names the next page while assembled rows lie past this one (#259).
  */
 async function finishAssembledResult(
   ctx: Context,
@@ -588,8 +590,9 @@ async function finishAssembledResult(
   const sorted = sortRows(args.matched, args.sort);
   const total = sorted.length;
   const truncated = !args.totalIsExact;
-  const sliced = sorted.slice(args.offset, args.offset + args.limit);
-  const results = sliced.map(toInlineResult);
+  const pageEnd = args.offset + args.limit;
+  const nextOffset = pageEnd < total ? pageEnd : undefined;
+  const results = sorted.slice(args.offset, pageEnd).map(toInlineResult);
 
   const formDistribution = buildFormDistribution(sorted.map((row) => row.form));
 
@@ -619,26 +622,29 @@ async function finishAssembledResult(
     if (truncated) notice.push(args.coverageNote, MORE_MATCHES_BEYOND_ROWS);
     if (dataset) notice.push(dataframeGuidance(dataset));
     ctx.enrich.notice(notice.join(' '));
-  } else if (total > results.length || !args.totalIsExact) {
+  } else if (nextOffset !== undefined || truncated) {
     // `notice` is last-wins across notice/truncated, so every applicable clause —
-    // coverage, the fetch boundary, the staged-dataframe pointer — is composed
-    // into this one guidance string rather than emitted as competing notices (#104).
+    // coverage, the next page, the fetch boundary, the staged-dataframe pointer — is
+    // composed into this one guidance string rather than emitted as competing notices (#104).
     const guidance = [args.coverageNote];
+    if (nextOffset !== undefined) guidance.push(`Page on with offset ${nextOffset}.`);
     if (truncated) guidance.push(MORE_MATCHES_BEYOND_ROWS);
     if (dataset) guidance.push(dataframeGuidance(dataset));
-    else if (!truncated) guidance.push('Page further with offset.');
 
     ctx.enrich.truncated({
       shown: results.length,
       cap: args.limit,
       guidance: guidance.join(' '),
     });
+  } else if (dataset) {
+    ctx.enrich.notice(`${args.coverageNote} ${dataframeGuidance(dataset)}`);
   }
 
   return {
     total,
     total_is_exact: args.totalIsExact,
     total_documents: args.totalDocuments,
+    next_offset: nextOffset,
     results,
     form_distribution: formDistribution,
     scan: args.scan,
@@ -923,16 +929,16 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
       .string()
       .optional()
       .describe(
-        'Why nothing matched, what lies past a truncated list and how to reach it, or that offset passed the filings available.',
+        'Why nothing matched, how to reach filings past this page, or that offset passed the filings available.',
       ),
     truncated: z
       .boolean()
       .optional()
       .describe(
-        'True when more filings match than are shown: limit capped the list, or total is a lower bound.',
+        'True when filings lie past this page: next_offset reaches them, or only narrowing does.',
       ),
-    shown: z.number().optional().describe('Number of results shown inline.'),
-    cap: z.number().optional().describe('The limit cap applied.'),
+    shown: z.number().optional().describe('Results shown inline.'),
+    cap: z.number().optional().describe('The limit applied.'),
   },
 
   errors: [
@@ -1015,13 +1021,13 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
       ])
       .optional()
       .describe(
-        'Full-text search query. Optional — omit (or pass "") to browse by form type and/or entity instead, e.g. every S-1 in a date window, or a company\'s filings via ticker:/cik:. A date range alone is not a valid search; pair it with forms or entity targeting. The EFTS index that serves free text starts at 2001-01-01; a date range reaching earlier needs ticker:/cik: entity scope, which lets the tool read that entity\'s filings and match the terms locally (bounded to 50 documents, a few seconds at SEC\'s request rate), or drop the text terms and browse by form type (forms) and date. When present, supports exact phrases ("material weakness"), boolean operators (revenue OR income), exclusion (-preliminary), wildcard suffix (account*), and entity targeting (ticker:AAPL or cik:320193 in the query); terms are AND\'d by default. Entity targeting takes one ticker: or cik: term, never led by - or NOT: it scopes the search to one company and cannot exclude one. A multi-class share ticker resolves in either form — ticker:BRK-B and ticker:BRK.B scope to the same issuer — and an uppercase ticker also resolves as market-data feeds write it: venue-coded (UEC.N), a preferred class run together (CFGPH), or a class root (GLOP); a former ticker scopes to the company that last held it (ticker:AMRK, Gold.com). The pre-2001 local scan honors the same phrase / OR / exclusion / wildcard syntax.',
+        'Full-text search terms. Omit or pass "" to browse by forms and/or ticker:/cik: scope instead; a date range alone is not a search. Full text covers 2001 onward: an earlier range needs ticker:/cik: scope, or no text terms and a forms filter. ticker: reads tickers as secedgar_company_search does.',
       ),
     forms: z
       .array(z.string())
       .optional()
       .describe(
-        'Filter to specific form types (e.g., ["10-K", "10-Q", "8-K"]). Without this, searches all form types. Note: "10-K" also matches amendments filed as 10-K/A. SEC renamed the blockholder schedules on 2024-12-18 — filings before that date are "SC 13D"/"SC 13G", filings after are "SCHEDULE 13D"/"SCHEDULE 13G" — so a filter spanning that boundary must list both spellings. Ownership forms (3, 4, 5) are indexed by the reporting person (e.g., "LEVINSON ARTHUR D"), not the issuer — rows carry no transaction code, share count, or price. Use secedgar_get_insider_transactions to retrieve parsed ownership XML with person, relationship, transaction code, shares, and price.',
+        'Form types to filter to (e.g. ["10-K", "8-K"]); omit for all. "10-K" also matches 10-K/A. "SC 13D"/"SC 13G" became "SCHEDULE 13D"/"SCHEDULE 13G" on 2024-12-18; list both across that date. Forms 3, 4, 5 index by reporting person, with no trades; secedgar_get_insider_transactions parses Form 4.',
       ),
     filed_after: z
       .union([
@@ -1055,13 +1061,13 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
       .max(9999)
       .default(0)
       .describe(
-        `Pagination offset. For sort=relevance on a 2001-onward search, EDGAR pages server-side, and the offset counts matching documents, not filings — EDGAR indexes each document of a filing separately — so a page lists the filings among its limit documents, which can be fewer than limit, and a filing whose matching documents straddle a page edge can recur on the next page; stepping by limit never skips one. EDGAR serves offsets up to ${MAX_RELEVANCE_OFFSET} there, where a page of limit 100 reaches its 10,000-document cap, and a deeper offset is rejected. Everywhere else the offset indexes the filings this call assembled and sorted: the filings of a single 100-document window for date sorts and entity targeting, the full matched set on a pre-2001 archive path, or both together on a range that crosses 2001-01-01. Offsets at or past those rows return nothing even when more filings match (a total above the rows fetched, or total_is_exact false) — switch to sort=relevance for deep pagination on a 2001-onward search, narrow the search (forms, dates, entity targeting), or query the dataframe. On a crossing range the two sides are assembled unevenly — the archive side contributes every row it matched, the full-text side the filings of one document window — so once the window runs out the rows jump to the pre-2001 era with the remaining full-text matches absent from the middle; search the 2001-onward era on its own to page through those.`,
+        `Where the page starts; pass next_offset to page on. Under sort=relevance on a 2001-onward search it counts documents (a filing can recur); EDGAR serves offsets up to ${MAX_RELEVANCE_OFFSET} there, and a deeper offset is rejected. Elsewhere it indexes this call's rows; the notice says when only narrowing reaches more.`,
       ),
     sort: z
       .enum(['filing_date_desc', 'filing_date_asc', 'relevance'])
       .default('filing_date_desc')
       .describe(
-        'Result ordering. "filing_date_desc" (default) returns most recent first. "filing_date_asc" returns oldest first. "relevance" returns SEC\'s native search-score order, which weights term match strength over recency. Date sorts re-order the top 100 hits returned by the search index — for broad queries with more than 100 matches and no entity targeting, date-newest filings may sit outside that window. Entity targeting (ticker:/cik:) or a narrower query keeps matches inside the window when absolute recency matters. On the no-query browse path (forms/entity only), EFTS has no relevance signal — every hit scores null — and returns filings in natural date-descending order, so all sort modes effectively yield newest-first. Pre-2001 archive results carry no relevance score either, so relevance collapses to date-descending there.',
+        '"filing_date_desc" (default, newest first), "filing_date_asc", or "relevance" (SEC\'s search score). Date sorts reorder the top 100 hits, so a broad search without ticker:/cik: scope can miss newer filings past them. A no-query browse and pre-2001 rows have no score; there relevance is newest first.',
       ),
   }),
   // This tool's former date spellings, and other spellings in use across tools (#115):
@@ -1092,6 +1098,12 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
       .describe(
         "EDGAR's count of matching full-text documents, capped at 10,000; a search counts a filing once per matching document, a browse one document per filing. Absent on pure pre-2001 archive paths.",
       ),
+    next_offset: z
+      .number()
+      .optional()
+      .describe(
+        "The next page's offset (documents under sort=relevance). Absent on the last page or when only narrowing reaches more.",
+      ),
     results: z
       .array(
         z
@@ -1100,9 +1112,7 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
             form: z
               .string()
               .optional()
-              .describe(
-                'Form type (e.g. "10-K"). Absent for hits where the index lacks a form tag.',
-              ),
+              .describe('Form type (e.g. "10-K"). Absent when the index has none.'),
             filing_date: z.string().describe('Date the filing was submitted (YYYY-MM-DD).'),
             period_ending: z
               .string()
@@ -1146,7 +1156,7 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
               )
               .optional()
               .describe(
-                'Documents of this filing that matched, in rank order; the dataframe holds their filenames as a comma-separated column.',
+                'Documents of this filing that matched, in rank order; a comma-separated filename column in the dataframe.',
               ),
             sic: z
               .string()
@@ -1160,7 +1170,7 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
               .enum(['efts', 'submissions', 'full-index'])
               .optional()
               .describe(
-                '"efts" (2001+ full-text), "submissions" (pre-2001 entity history), or "full-index" (pre-2001 quarterly index). A range crossing 2001-01-01 mixes sources; total sums its archive rows and the filings of one 100-document full-text window. Also a dataframe column.',
+                '"efts" (2001+ full-text), "submissions" (pre-2001 entity history), or "full-index" (pre-2001 quarterly index). A range crossing 2001-01-01 mixes sources; total sums its archive rows and the filings of one 100-document full-text window.',
               ),
           })
           .describe(
@@ -1187,7 +1197,7 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
       })
       .optional()
       .describe(
-        "Pre-2001 entity-scoped free-text path only. Each candidate's whole accession .txt is read, so a match may sit in an exhibit, not the requested form's body.",
+        "Pre-2001 entity-scoped free-text path only; each candidate's whole accession .txt is read, so a match may sit in an exhibit.",
       ),
     dataset: datasetSchema
       .extend({
@@ -1432,6 +1442,25 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
       : rows.slice(0, collapseEftsHits(response.hits.hits.slice(0, limit)).length);
     const results = pageRows.map(toInlineResult);
 
+    // The next page in this path's `offset` unit, named only when that offset returns rows
+    // (#259). Under sort=relevance it is a document offset EDGAR serves, short of a total it
+    // calls exact — never offset plus the documents fetched, since EDGAR answers up to 100
+    // from `from` whatever `size` asks; elsewhere a row of the one window this call sorted.
+    // `unreachable` marks matches no offset reaches: past that one window, or past the
+    // deepest relevance page EDGAR serves.
+    const pageEnd = input.offset + limit;
+    const documentsPastPage = response.hits.total.relation !== 'eq' || pageEnd < totalDocuments;
+    const nextOffset = wideFetch
+      ? pageEnd < rows.length
+        ? pageEnd
+        : undefined
+      : documentsPastPage && pageEnd <= MAX_RELEVANCE_OFFSET
+        ? pageEnd
+        : undefined;
+    const unreachable = wideFetch
+      ? !windowComplete
+      : documentsPastPage && pageEnd > MAX_RELEVANCE_OFFSET;
+
     // The filings in hand — the rows the dataframe holds. EFTS's own form_filter
     // aggregation counts documents by root form (amendments folded in), so it
     // describes neither these rows nor `total` (#6, #124).
@@ -1479,6 +1508,8 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
       ? `${searched} (filed ${dates.startDate} to ${dates.endDate})`
       : searched;
     ctx.enrich.echo(effectiveQuery);
+    // EDGAR caps its count at 10,000 and calls it `gte` there: a floor, not the count.
+    const documentCount = `${totalDocuments}${response.hits.total.relation === 'eq' ? '' : '+'}`;
     if (totalDocuments === 0) {
       // Genuine no-match — EFTS returned zero hits. Echo all active criteria; on the
       // browse path (no query text) lead with the form/entity criteria instead of an
@@ -1512,40 +1543,54 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
       ctx.enrich.notice(
         (windowComplete
           ? `Offset (${input.offset}) exceeds the ${rows.length} matching filings — lower the offset.`
-          : `Offset (${input.offset}) exceeds the ${rows.length} filings in the fetched window (the first ${fetchedDocuments} of ${totalDocuments} matching ${countsFilings ? 'filings' : 'documents'} — date sorts and entity targeting fetch a single window): ${deeperPaging}.`) +
+          : `Offset (${input.offset}) exceeds the ${rows.length} filings in the fetched window (the first ${fetchedDocuments} of ${documentCount} matching ${countsFilings ? 'filings' : 'documents'} — date sorts and entity targeting fetch a single window): ${deeperPaging}.`) +
           (dataset ? ` ${dataframeGuidance(dataset)}` : ''),
       );
-    } else if (total > results.length || !totalIsExact) {
-      // `notice` is last-wins across notice/truncated, so the window boundary and the
-      // dataframe pointer compose into one guidance string (#104).
+    } else if (nextOffset !== undefined || unreachable) {
+      // `notice` is last-wins across notice/truncated, so the next page, the window
+      // boundary, and the dataframe pointer compose into one guidance string (#104).
       const guidance: string[] = [];
-      if (!windowComplete) {
-        const reach = entityCik
-          ? 'narrow with forms or dates'
-          : 'switch to sort=relevance to page deeper, or narrow with forms, dates, or entity targeting';
-        const ofTotal = `${total}${totalIsExact ? '' : '+'} matching filings`;
-        guidance.push(
-          countsFilings
-            ? wideFetch
+      const ofTotal = `${total}${totalIsExact ? '' : '+'} matching filings`;
+      const ofDocuments = `${documentCount} matching documents`;
+      if (wideFetch) {
+        if (nextOffset !== undefined) guidance.push(`Page on with offset ${nextOffset}.`);
+        if (unreachable) {
+          const reach = entityCik
+            ? 'narrow with forms or dates'
+            : 'switch to sort=relevance to page deeper, or narrow with forms, dates, or entity targeting';
+          guidance.push(
+            countsFilings
               ? `The rows fetched are the first ${rows.length} of ${ofTotal} — ${reach} to reach the rest.`
-              : `The rows fetched are the ${rows.length} filings from offset ${input.offset} of ${ofTotal} — page on with offset.`
-            : wideFetch
-              ? `total counts the filings among the first ${fetchedDocuments} of ${totalDocuments} matching documents — ${reach} to reach the rest.`
-              : `total counts the filings among the ${fetchedDocuments} documents fetched from offset ${input.offset} of ${totalDocuments} matching documents — page on with offset, which counts documents under sort=relevance, so a filing can recur on the next page.`,
+              : `total counts the filings among the first ${fetchedDocuments} of ${ofDocuments} — ${reach} to reach the rest.`,
+          );
+        }
+      } else {
+        const fetched = countsFilings
+          ? `The rows fetched are the ${rows.length} filings from offset ${input.offset} of ${ofTotal}`
+          : `total counts the filings among the ${fetchedDocuments} documents fetched from offset ${input.offset} of ${ofDocuments}`;
+        const recur = countsFilings
+          ? ''
+          : ', which counts documents under sort=relevance, so a filing can recur on the next page';
+        // A page from 0 whose window held every match has nothing to qualify about total.
+        guidance.push(
+          nextOffset === undefined
+            ? `${fetched} — EDGAR serves no sort=relevance page past offset ${MAX_RELEVANCE_OFFSET}, so narrow the search with a shorter filed_after/filed_before window, a forms filter, or more specific terms to reach the rest.`
+            : windowComplete
+              ? `Page on with offset ${nextOffset}${recur}.`
+              : `${fetched} — page on with offset ${nextOffset}${recur}.`,
         );
       }
       if (dataset) guidance.push(dataframeGuidance(dataset));
-      ctx.enrich.truncated({
-        shown: results.length,
-        cap: limit,
-        ...(guidance.length > 0 && { guidance: guidance.join(' ') }),
-      });
+      ctx.enrich.truncated({ shown: results.length, cap: limit, guidance: guidance.join(' ') });
+    } else if (dataset) {
+      ctx.enrich.notice(dataframeGuidance(dataset));
     }
 
     return {
       total,
       total_is_exact: totalIsExact,
       total_documents: totalDocuments,
+      next_offset: nextOffset,
       results,
       form_distribution: formDistribution,
       dataset,
@@ -1564,6 +1609,9 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
         ? ''
         : ` — ${result.total_documents}${result.total_documents >= 10_000 ? '+' : ''} matching documents in the full-text index`;
     const lines = [`Found ${result.total} filings (${exactness})${documents}`];
+    if (result.next_offset !== undefined) {
+      lines.push(`Next offset: ${result.next_offset} — pass as offset to read the next page.`);
+    }
     // Names, descriptions, filenames, and locations are SEC text, escaped to read back as written.
     for (const r of result.results) {
       const period = r.period_ending ? ` (period: ${r.period_ending})` : '';
