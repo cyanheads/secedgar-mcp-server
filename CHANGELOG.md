@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.20.1](changelog/0.20.x/0.20.1.md) — 2026-12-03
+
+secedgar_get_insider_transactions reads an insider's own Form 4 trades across issuers (role: reporting_owner) and names a filed_before continuation; secedgar_get_filing keeps HTML table rows apart and fails a missing archive listing as retryable; secedgar_search_filings returns next_offset. Opt-in usage reports.
+
 ## [0.20.0](changelog/0.20.x/0.20.0.md) — 2026-11-17 · ⚠️ Breaking · 🛡️ Security
 
 The mirror's ticker sync drops symbols that left SEC's ticker files, secedgar_dataframe_query leaves SQL parsing to DuckDB alone, and company_search and get_material_events report whether older filings went unread. Breaking: secedgar_fetch_frames stages its filer column as company_name.
