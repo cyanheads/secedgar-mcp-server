@@ -158,11 +158,12 @@ describe('searchConceptsTool', () => {
     expect(result.concepts.find((c) => c.name === 'notes_payable')?.ifrs_tags).toBeUndefined();
   });
 
-  it('lists the per-share group with EPS and the diluted share count (#130)', async () => {
+  it('lists the per-share group with EPS, the diluted share count, and dividends per share (#130, #278)', async () => {
     const result = await runToolContract(searchConceptsTool, { group: 'per_share' });
     expect(result.isError).toBeFalsy();
     const output = searchConceptsTool.output.parse(result.structuredContent);
     expect(output.concepts.map((c) => c.name)).toEqual([
+      'dividends_per_share',
       'eps_basic',
       'eps_diluted',
       'shares_diluted',
@@ -186,6 +187,46 @@ describe('searchConceptsTool', () => {
       ctx,
     );
     expect(pretax.concepts.map((c) => c.name)).toContain('pretax_income');
+  });
+
+  it('finds dividends_per_share beside dividends_paid searching dividend, on both surfaces (#278)', async () => {
+    const result = await runToolContract(searchConceptsTool, { search: 'dividend' });
+    const output = searchConceptsTool.output.parse(result.structuredContent);
+    expect(output.concepts.map((c) => c.name)).toEqual(['dividends_paid', 'dividends_per_share']);
+    expect(output.concepts.find((c) => c.name === 'dividends_per_share')).toEqual({
+      name: 'dividends_per_share',
+      label: 'Dividends Per Share',
+      tags: ['CommonStockDividendsPerShareDeclared', 'CommonStockDividendsPerShareCashPaid'],
+      ifrs_tags: [
+        'DividendsRecognisedAsDistributionsToOwnersPerShare',
+        'DividendsPaidOrdinarySharesPerShare',
+      ],
+      taxonomy: 'us-gaap',
+      unit: 'USD/shares',
+      group: 'per_share',
+    });
+    const text = blockText(result.content);
+    expect(text).toContain(
+      '- `dividends_per_share` — Dividends Per Share (us-gaap, USD/shares) → `CommonStockDividendsPerShareDeclared`, `CommonStockDividendsPerShareCashPaid`',
+    );
+    expect(text).toContain(
+      'ifrs-full: `DividendsRecognisedAsDistributionsToOwnersPerShare`, `DividendsPaidOrdinarySharesPerShare`',
+    );
+  });
+
+  it('reverse-maps LongTermDebt to debt, its related tag, and to notes_payable (#270)', async () => {
+    const note =
+      'Long-term debt including current maturities; the primary line for filers with an unclassified balance sheet (banks) and others that tag only the total.';
+    const result = await runToolContract(searchConceptsTool, { search: 'LongTermDebt' });
+    const output = searchConceptsTool.output.parse(result.structuredContent);
+    expect(output.concepts.map((c) => c.name)).toEqual(['debt', 'notes_payable']);
+    const debt = output.concepts.find((c) => c.name === 'debt');
+    expect(debt?.label).toBe('Long-Term Debt (Excluding Current Maturities)');
+    expect(debt?.tags).toEqual(['LongTermDebtNoncurrent']);
+    expect(debt?.related_tags).toEqual([{ tag: 'LongTermDebt', note }]);
+    expect(blockText(result.content)).toContain(
+      `related (alternate definition): \`LongTermDebt\` (${note})`,
+    );
   });
 
   it('renders the ifrs-full line in format text (#99)', async () => {

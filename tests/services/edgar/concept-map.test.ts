@@ -177,6 +177,7 @@ describe('resolveConcept — IFRS tag variants', () => {
       // per share
       eps_basic: 'BasicEarningsLossPerShare',
       eps_diluted: 'DilutedEarningsLossPerShare',
+      dividends_per_share: 'DividendsRecognisedAsDistributionsToOwnersPerShare',
     };
     for (const [concept, tag] of Object.entries(expected)) {
       expect(resolveConcept(concept)?.ifrsTags?.[0], `${concept} ifrsTags[0]`).toBe(tag);
@@ -331,8 +332,118 @@ describe('ppe_net, pretax_income, and shares_diluted (#130)', () => {
     ]);
   });
 
-  it('brings the catalog to 36 concepts', () => {
-    expect(listConcepts()).toHaveLength(36);
+  it('brings the catalog to 37 concepts, with dividends_per_share (#278)', () => {
+    expect(listConcepts()).toHaveLength(37);
+  });
+});
+
+/** The ruled note on `debt`'s related tag (#270). */
+const DEBT_RELATED_NOTE =
+  'Long-term debt including current maturities; the primary line for filers with an unclassified balance sheet (banks) and others that tag only the total.';
+
+describe('debt reads the noncurrent line alone (#270)', () => {
+  it('maps debt to LongTermDebtNoncurrent, labeled as excluding current maturities', () => {
+    // LongTermDebt includes current maturities and disagrees with the noncurrent
+    // figure for most filers reporting both (CY2024Q4I: 935 of 1,215), so a ladder
+    // of the two read one quantity for one filer and the other for the next.
+    expect(resolveConcept('debt')).toMatchObject({
+      group: 'balance_sheet',
+      tags: ['LongTermDebtNoncurrent'],
+      taxonomy: 'us-gaap',
+      unit: 'USD',
+      label: 'Long-Term Debt (Excluding Current Maturities)',
+    });
+  });
+
+  it('names LongTermDebt as a related tag, never a tag it reads', () => {
+    expect(resolveConcept('debt')?.relatedTags).toEqual([
+      { tag: 'LongTermDebt', note: DEBT_RELATED_NOTE },
+    ]);
+    expect(resolveConceptTarget('debt', 'us-gaap').tags).toEqual(['LongTermDebtNoncurrent']);
+  });
+
+  it('keeps the long_term_debt alias on the same entry', () => {
+    expect(resolveConcept('long_term_debt')).toBe(resolveConcept('debt'));
+  });
+
+  it('keeps the IFRS long-term borrowings caption, which 20-F filers tag as the noncurrent line', () => {
+    expect(resolveConceptTarget('debt', 'ifrs-full').tags).toEqual(['LongtermBorrowings']);
+  });
+
+  it('accepts LongTermDebt as a raw tag, so the related-tag pointer is one call away', () => {
+    expect(findUnknownConcept('LongTermDebt')).toBeUndefined();
+    expect(resolveConceptTarget('LongTermDebt', 'us-gaap')).toEqual({
+      label: 'LongTermDebt',
+      tagSelection: 'priority',
+      tags: ['LongTermDebt'],
+      taxonomy: 'us-gaap',
+    });
+  });
+
+  it('still finds debt and notes_payable searching LongTermDebt', () => {
+    const names = searchConcepts('LongTermDebt').map((entry) => entry.name);
+    expect(names).toContain('debt');
+    expect(names).toContain('notes_payable');
+  });
+
+  it('no longer suggests debt for long_term_borrowings, which search still reaches', () => {
+    // The longer label scores 0.26 against it, under the 0.3 threshold; the IFRS
+    // tag LongtermBorrowings is in the search haystack.
+    expect(findUnknownConcept('long_term_borrowings')?.suggestions).toEqual([]);
+    expect(searchConcepts('borrowings').map((entry) => entry.name)).toEqual(['debt']);
+  });
+});
+
+describe('dividends_per_share (#278)', () => {
+  it('ladders the declared figure ahead of the cash-paid one, in the per-share unit', () => {
+    expect(resolveConcept('dividends_per_share')).toMatchObject({
+      group: 'per_share',
+      tags: ['CommonStockDividendsPerShareDeclared', 'CommonStockDividendsPerShareCashPaid'],
+      taxonomy: 'us-gaap',
+      unit: 'USD/shares',
+      label: 'Dividends Per Share',
+    });
+  });
+
+  it('carries no alias and no related tag', () => {
+    expect(resolveConcept('dividends_per_share')?.aliases).toBeUndefined();
+    expect(resolveConcept('dividends_per_share')?.relatedTags).toBeUndefined();
+  });
+
+  it('ladders the IFRS recognised distribution ahead of the paid one, on declared priority', () => {
+    expect(resolveConceptTarget('dividends_per_share', 'ifrs-full')).toEqual({
+      label: 'Dividends Per Share',
+      tagSelection: 'priority',
+      tags: [
+        'DividendsRecognisedAsDistributionsToOwnersPerShare',
+        'DividendsPaidOrdinarySharesPerShare',
+      ],
+      taxonomy: 'ifrs-full',
+      unit: 'USD/shares',
+    });
+  });
+
+  it.each(['Dividends Per Share', 'DIVIDENDS-PER-SHARE', 'dividendsPerShare'])(
+    'resolves the spelling %j',
+    (input) => {
+      expect(resolveConcept(input)).toBe(resolveConcept('dividends_per_share'));
+      expect(findUnknownConcept(input)).toBeUndefined();
+    },
+  );
+
+  it('is suggested for near spellings, beside dividends_paid for a bare "dividends"', () => {
+    expect(findUnknownConcept('dividend_per_share')?.suggestions[0]).toBe('dividends_per_share');
+    expect(findUnknownConcept('dividends')?.suggestions).toEqual([
+      'dividends_paid',
+      'dividends_per_share',
+    ]);
+  });
+
+  it('is found searching dividend, beside dividends_paid', () => {
+    expect(searchConcepts('dividend').map((entry) => entry.name)).toEqual([
+      'dividends_paid',
+      'dividends_per_share',
+    ]);
   });
 });
 
@@ -606,7 +717,6 @@ describe('findUnknownConcept (#128)', () => {
 
   it('suggests capex for capital_spending, reached through its label', () => {
     expect(findUnknownConcept('capital_spending')?.suggestions).toEqual(['capex']);
-    expect(findUnknownConcept('long_term_borrowings')?.suggestions).toEqual(['debt']);
   });
 
   it('suggests nothing below the threshold, and still names secedgar_search_concepts', () => {
@@ -889,9 +999,9 @@ describe('aliases (#240)', () => {
     }
   });
 
-  it('keeps the catalog at 36 concepts: an alias is a spelling, not an entry', () => {
-    expect(listConcepts()).toHaveLength(36);
-    expect(searchConcepts('')).toHaveLength(36);
+  it('keeps the catalog at 37 concepts: an alias is a spelling, not an entry', () => {
+    expect(listConcepts()).toHaveLength(37);
+    expect(searchConcepts('')).toHaveLength(37);
   });
 });
 

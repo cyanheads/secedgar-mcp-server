@@ -915,6 +915,58 @@ describe('fetchFramesTool', () => {
     ]);
   });
 
+  // ---- #270 / #278: catalog changes as fetch_frames sees them ----
+
+  it('reads debt from the noncurrent frame and lists LongTermDebt as related only (#270)', async () => {
+    const note =
+      'Long-term debt including current maturities; the primary line for filers with an unclassified balance sheet (banks) and others that tag only the total.';
+    const result = await runToolContract(fetchFramesTool, { concept: 'debt', period: 'CY2024Q4I' });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockApi.tryGetFrames).toHaveBeenCalledTimes(1);
+    expect(mockApi.tryGetFrames).toHaveBeenCalledWith(
+      'us-gaap',
+      'LongTermDebtNoncurrent',
+      'USD',
+      'CY2024Q4I',
+      expect.any(CallScope),
+    );
+    const output = fetchFramesTool.output.parse(result.structuredContent);
+    expect(output.concept).toBe('LongTermDebtNoncurrent');
+    expect(output.unqueried_tags).toEqual([]);
+    expect(output.related_tags).toEqual([{ tag: 'LongTermDebt', note }]);
+    const text = blockText(result.content);
+    expect(text).toContain('[XBRL: us-gaap:LongTermDebtNoncurrent]');
+    expect(text).toContain('Coverage: 1 of 1 XBRL tags queried');
+    expect(text).toContain(
+      `Related tags (alternate definitions — not in data/df; query separately, don't blindly union): LongTermDebt (${note})`,
+    );
+  });
+
+  it('reads dividends_per_share from the declared frame per share, CashPaid unqueried (#278)', async () => {
+    const result = await runToolContract(fetchFramesTool, {
+      concept: 'dividends_per_share',
+      period: 'CY2024',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockApi.tryGetFrames).toHaveBeenCalledWith(
+      'us-gaap',
+      'CommonStockDividendsPerShareDeclared',
+      'USD-per-shares',
+      'CY2024',
+      expect.any(CallScope),
+    );
+    const output = fetchFramesTool.output.parse(result.structuredContent);
+    expect(output.concept).toBe('CommonStockDividendsPerShareDeclared');
+    expect(output.unit).toBe('USD-per-shares');
+    expect(output.unqueried_tags).toEqual(['CommonStockDividendsPerShareCashPaid']);
+    expect(output.related_tags).toEqual([]);
+    expect(blockText(result.content)).toContain(
+      'Coverage: 1 of 2 XBRL tags queried — also: CommonStockDividendsPerShareCashPaid',
+    );
+  });
+
   // ---- #49: artifact caveat for high max/p95 ratio ----
 
   it('appends artifact caveat when max/p95 ratio > 50 for per-share unit (#49)', async () => {

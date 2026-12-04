@@ -62,6 +62,24 @@ describe('conceptsResource', () => {
     }
   });
 
+  it('lists debt on the noncurrent tag with LongTermDebt as its alternate (#270)', () => {
+    const text = conceptsResource.handler({}, createMockContext()) as string;
+    const row = text.split('\n').find((line) => line.startsWith('| `debt` |'));
+    expect(row).toBe(
+      '| `debt` | Long-Term Debt (Excluding Current Maturities) | `LongTermDebtNoncurrent`<br>_ifrs-full:_ `LongtermBorrowings`<br>_alt (different definition, query separately):_ `LongTermDebt` (Long-term debt including current maturities; the primary line for filers with an unclassified balance sheet (banks) and others that tag only the total.) | us-gaap | USD |',
+    );
+  });
+
+  it('lists dividends_per_share under Per Share (#278)', () => {
+    const text = conceptsResource.handler({}, createMockContext()) as string;
+    const start = text.indexOf('## Per Share');
+    const end = text.indexOf('\n## ', start);
+    const perShare = text.slice(start, end === -1 ? undefined : end);
+    expect(perShare).toContain(
+      '| `dividends_per_share` | Dividends Per Share | `CommonStockDividendsPerShareDeclared`, `CommonStockDividendsPerShareCashPaid`<br>_ifrs-full:_ `DividendsRecognisedAsDistributionsToOwnersPerShare`, `DividendsPaidOrdinarySharesPerShare` | us-gaap | USD/shares |',
+    );
+  });
+
   it('lists resources correctly', async () => {
     const listing = await listResources(conceptsResource.list!);
     expect(listing.resources).toHaveLength(1);

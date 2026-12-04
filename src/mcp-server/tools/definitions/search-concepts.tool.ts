@@ -42,7 +42,7 @@ export const searchConceptsTool = tool('secedgar_search_concepts', {
       .enum(GROUP_VALUES)
       .optional()
       .describe(
-        'One statement group: income_statement (P&L), balance_sheet (positions; use instant periods in secedgar_fetch_frames), cash_flow, per_share (EPS and the diluted share count it divides by), or entity_info (DEI items such as shares outstanding).',
+        'One statement group: income_statement (P&L), balance_sheet (positions; use instant periods in secedgar_fetch_frames), cash_flow, per_share (EPS, diluted share count, dividends per share), or entity_info (DEI items such as shares outstanding).',
       ),
     taxonomy: z
       .enum(TAXONOMY_VALUES)

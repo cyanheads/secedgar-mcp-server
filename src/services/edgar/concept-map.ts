@@ -22,7 +22,7 @@ import type { ConceptMapping, ConceptTaxonomy, TagSelection } from './types.js';
  * `aliases` are taken from the label, never invented: the label keyed like a
  * name (`&` as `and`), or that minus its sign qualifier (`(Benefit)`, `(Loss)`).
  * A spelling with a second reading stays out — `eps` (basic or diluted), `total_debt` (`debt` is
- * long-term only), `cost_of_revenue` (a `cogs` fallback tag that totals
+ * noncurrent long-term debt only), `cost_of_revenue` (a `cogs` fallback tag that totals
  * differently for service filers), `ppe` (gross or net) (#240).
  */
 const CONCEPT_MAP: Record<string, ConceptMapping> = {
@@ -135,6 +135,44 @@ const CONCEPT_MAP: Record<string, ConceptMapping> = {
     label: 'Weighted-Average Diluted Shares',
     aliases: ['weighted_average_diluted_shares'],
   },
+  dividends_per_share: {
+    group: 'per_share',
+    /**
+     * A ladder, declared first. Filers split between the two tags and some switch
+     * (P&G framed CashPaid through fiscal 2024 and Declared from fiscal 2023), and
+     * where both are reported they agree: of 1,589 CY2019–CY2025 annual filer-years,
+     * 1,220 to the half cent and 142 more within 5%, a dividend declared in one year
+     * and paid the next. So the ladder reads a switcher as one series, where
+     * `coverage` would keep only the tag with more periods and cut P&G at fiscal
+     * 2024. Declared leads on breadth (1,246 CY2024 filers against 575), and its
+     * frame is the one secedgar_fetch_frames reads (#278).
+     *
+     * A fill is the filer's own figure under the other tag, so a filer that tags one
+     * of the two at another scale carries that into the series (Permian Resources'
+     * CY2022 CashPaid is a dollar total), and so does a mis-scaled leader (LTC
+     * Properties' Declared is its monthly dividend, its CashPaid the year's). Of 494
+     * CY2019–CY2025 fills, 21 sit ten times or more from the filer's nearest Declared
+     * year, with the wrong side as often the leader as the fill, or neither (NVIDIA's
+     * split restatement). The payload shows two tags disagreeing, not which is right,
+     * so no fill is dropped; each value names its source tag.
+     */
+    tags: ['CommonStockDividendsPerShareDeclared', 'CommonStockDividendsPerShareCashPaid'],
+    /**
+     * The recognised distribution leads as Declared's counterpart (SAP, British
+     * American Tobacco, BHP, AstraZeneca), and the paid one answers the filers that
+     * tag only it (HSBC, Sanofi, GSK, Shell, BP, Novo Nordisk). Of twelve 20-F filers
+     * tagging either, one series takes a mis-scaled fill: British American Tobacco's
+     * CY2015–CY2017, paid figures tagged in pence as GBP. The element for a dividend
+     * proposed after the period is next year's final dividend, so it stays out.
+     */
+    ifrsTags: [
+      'DividendsRecognisedAsDistributionsToOwnersPerShare',
+      'DividendsPaidOrdinarySharesPerShare',
+    ],
+    taxonomy: 'us-gaap',
+    unit: 'USD/shares',
+    label: 'Dividends Per Share',
+  },
   assets: {
     group: 'balance_sheet',
     tags: ['Assets'],
@@ -192,16 +230,35 @@ const CONCEPT_MAP: Record<string, ConceptMapping> = {
   },
   debt: {
     group: 'balance_sheet',
-    tags: ['LongTermDebt', 'LongTermDebtNoncurrent'],
     /**
-     * `LongtermBorrowings` only — the IFRS `Borrowings` element is total borrowings
-     * including the current portion, a different quantity from the long-term line
-     * this concept means, so it is not used as a fallback.
+     * `LongTermDebt` includes current maturities and `LongTermDebtNoncurrent` does
+     * not; of the 1,215 CY2024Q4I filers framing both, 935 frame different values.
+     * A ladder of the two answered one quantity for one filer and the other for the
+     * next, and spliced a filer's series (Pfizer's lone 2020 `LongTermDebt` fact,
+     * 4.0B, took the year from its 37.1B noncurrent figure), so the total is a
+     * related tag (#36, #270). Filers that tag only it (banks, whose balance sheets
+     * are unclassified, AbbVie, Boeing) get the related-tag pointer rather than a
+     * value; AT&T and Home Depot, whose noncurrent figures stop in 2012 and 2010, a
+     * series ending there with the pointer. `long_term_debt` stays an alias: it
+     * resolved here.
+     */
+    tags: ['LongTermDebtNoncurrent'],
+    relatedTags: [
+      {
+        tag: 'LongTermDebt',
+        note: 'Long-term debt including current maturities; the primary line for filers with an unclassified balance sheet (banks) and others that tag only the total.',
+      },
+    ],
+    /**
+     * 20-F filers tag `LongtermBorrowings` as the noncurrent caption: for SAP, Shell,
+     * BP, British American Tobacco, Rio Tinto, and Novo Nordisk, CY2025Q4I
+     * `LongtermBorrowings` plus current borrowings equals `Borrowings` exactly.
+     * `Borrowings` includes the current portion, so it is no fallback.
      */
     ifrsTags: ['LongtermBorrowings'],
     taxonomy: 'us-gaap',
     unit: 'USD',
-    label: 'Long-Term Debt',
+    label: 'Long-Term Debt (Excluding Current Maturities)',
     aliases: ['long_term_debt'],
   },
   shares_outstanding: {
@@ -264,9 +321,9 @@ const CONCEPT_MAP: Record<string, ConceptMapping> = {
     label: 'Depreciation & Amortization',
     aliases: ['depreciation_and_amortization'],
   },
-  // Distinct from `debt` (which targets long-term debt directly). `notes_payable` prefers
-  // the notes-specific tags and only falls back to LongTermDebt for filers that report it
-  // there exclusively.
+  // Distinct from `debt`, which reads the noncurrent line alone. `notes_payable` prefers
+  // the notes-specific tags and only falls back to LongTermDebt (current maturities
+  // included) for filers that report it there exclusively.
   //
   // No `ifrsTags`: IFRS presents borrowings as one caption and has no balance-sheet
   // element for the notes/debt split this concept expresses. Left unmapped rather than
@@ -657,9 +714,10 @@ const XBRL_TAG_SHAPE = /^[A-Z][A-Za-z0-9]*$/;
  * answered with its formula rather than near-name suggestions, which for these
  * names are noise (`free_cash_flow` scores highest against the other two
  * cash-flow totals) or empty (`ebitda`). `total_debt` is deliberately absent:
- * `debt` is long-term debt only and the catalog has no current-portion concept,
- * so any formula would understate it. A catalog name is resolved before this
- * table is read, so a future catalog entry of the same name wins.
+ * `debt` excludes current maturities and the catalog has no current-portion or
+ * short-term borrowings concept, so any formula would understate it. A catalog
+ * name is resolved before this table is read, so a future catalog entry of the
+ * same name wins.
  */
 const DERIVATIONS: ReadonlyMap<string, string> = new Map([
   ['free_cash_flow', 'operating_cash_flow − capex'],
