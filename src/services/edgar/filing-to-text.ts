@@ -2290,13 +2290,26 @@ function laterFieldLabelsFigure(later: string, needle: string): boolean {
   return false;
 }
 
+/**
+ * A page reference alone on its line, parenthesized, in any case: "(page 34)",
+ * "(See page 126)", "(pages 34 and 35)", "(pages 34-36, 40)", "(page A-1)", a
+ * period after it optional. A merger proxy's summary prints one under each
+ * entry's title (#275). Each separator opens on a comma or `and`, so a
+ * whitespace run backtracks one character at a time; anchored, so linear.
+ */
+const PAGE_REFERENCE_LINE_RE = new RegExp(
+  String.raw`^[^\S\n]*\((?:see[^\S\n]+)?pages?[^\S\n]+${PAGE_SPAN}(?:[^\S\n]*(?:,[^\S\n]*(?:and[^\S\n]+)?|and[^\S\n]+)${PAGE_SPAN})*\)\.?[^\S\n]*$`,
+  'i',
+);
+
 /** A document line `section` names: where it starts, and the tier it ranks in. */
 export interface SectionLine {
   /**
    * True for a line equal to the needle that labels no table row and heads no
-   * table's columns; false for a table-row label or column-header row equal to
-   * the needle, or a line that only starts with it — the three `section` ranks
-   * after every heading containing the value (#184, #257).
+   * table's columns, a summary entry over its page reference included (#275);
+   * false for a table-row label or column-header row equal to the needle, or a
+   * line that only starts with it — the three `section` ranks after every
+   * heading containing the value (#184, #257).
    */
   equal: boolean;
   offset: number;
@@ -2307,7 +2320,13 @@ export interface SectionLine {
  * Capital Resources") that {@link detectHeadings} never lists (#166). Lines
  * compare by {@link headingKey} on both sides, in four tiers:
  * 1. A line equal to the needle that labels no table row and heads no table's
- *    columns.
+ *    columns. A summary entry — an equal line whose next line with content is a
+ *    page reference ({@link PAGE_REFERENCE_LINE_RE}) — lands only when no other
+ *    line of this tier does (#275): ADT's DEFM14A (0001628280-26-076564) prints
+ *    "Background of the Merger" over "(page 34)" and a one-sentence pointer, and
+ *    as the first equal line it took the value from the section at 145951. Its
+ *    link is not followed, since some filing agents link a page reference to the
+ *    top of the printed page rather than the section.
  * 2. Only when tier 1 finds none: an equal line that labels a table row
  *    ({@link labelsTableRow}, #184). Every line equal to `revenue` in
  *    Microsoft's 2004 10-K labels one (the selected-data row, a segment table's
@@ -2350,12 +2369,13 @@ export interface SectionLine {
  * on this Form 10-K…"), or is a TOC row ({@link isTocRow}). The first remaining
  * line of the best tier wins; its offset is the line's first non-blank
  * character. One forward pass over the text, the row-label test reading at most
- * two content lines past an equal line; a line too short to key as the needle is
- * never folded.
+ * two content lines past an equal line and the summary-entry test one; a line
+ * too short to key as the needle is never folded.
  */
 export function matchSectionLine(text: string, section: string): SectionLine | undefined {
   const needle = headingKey(section);
   if (needle.length === 0) return;
+  let summaryHit: number | undefined;
   let labelHit: number | undefined;
   let prefixHit: number | undefined;
   let headerHit: number | undefined;
@@ -2391,10 +2411,13 @@ export function matchSectionLine(text: string, section: string): SectionLine | u
     if (isTocRow(text, line, start)) continue;
     const offset = lineStart + line.length - content.length;
     if (!equal) prefixHit = offset;
-    else if (labelsRow(text, content, tab, start)) labelHit ??= offset;
+    else if (PAGE_REFERENCE_LINE_RE.test(nextContentLine(text, start)?.line ?? '')) {
+      summaryHit ??= offset;
+    } else if (labelsRow(text, content, tab, start)) labelHit ??= offset;
     else if (tab !== -1 && isColumnHeaderRow(content.slice(tab))) headerHit ??= offset;
     else return { equal, offset };
   }
+  if (summaryHit !== undefined) return { equal: true, offset: summaryHit };
   const fallback = labelHit ?? prefixHit ?? headerHit;
   return fallback === undefined ? undefined : { equal: false, offset: fallback };
 }

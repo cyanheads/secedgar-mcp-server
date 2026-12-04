@@ -785,6 +785,17 @@ describe('detectHeadings — heading scans stay linear on long lines (#136)', ()
 });
 
 /**
+ * The keys EDGAR's feed row carries for `form`: a registration statement its
+ * `333-` number and no period, every other form a period of report. With them
+ * the #268 later-filings check runs on the row and finds nothing to name.
+ */
+function feedRowKeys(form: string): { fileNumber: string[]; reportDate: string[] } {
+  return /^(S|F|SF)-\d/.test(form)
+    ? { fileNumber: ['333-292001'], reportDate: [''] }
+    : { fileNumber: ['001-37845'], reportDate: ['2026-03-31'] };
+}
+
+/**
  * Serve one plain-text SGML submission through the mocked EDGAR service, so a
  * `get_filing` round trip runs the real conversion, heading detection, and
  * `section` resolution over `text`.
@@ -814,7 +825,7 @@ function serveTextFiling(accession: string, form: string, text: string): void {
           form: [form],
           primaryDocument: [''],
           primaryDocDescription: [''],
-          reportDate: [''],
+          ...feedRowKeys(form),
         },
         files: [],
       },
@@ -2942,6 +2953,31 @@ describe('findSectionLine — the whole-document scan stays linear (#166)', () =
       'a cell opening on the value, then a long whitespace run',
       (n: number) => `Revenue\tCompetition${' '.repeat(n)}x\n`,
     ],
+    // The page-reference test reads the line after each equal line (#275).
+    [
+      'equal lines over page references throughout',
+      (n: number) => fill('Competition\n(page 34)\n', n),
+    ],
+    [
+      'equal lines over page references past spacer runs',
+      (n: number) => fill(`Competition\n${' \n'.repeat(20)}(see page 34)\n`, n),
+    ],
+    [
+      'an equal line over one long page list with no closing parenthesis',
+      (n: number) => `Competition\n(pages ${fill('1, ', n)}\n`,
+    ],
+    [
+      'an equal line over one long page list joined by and',
+      (n: number) => `Competition\n(pages ${fill('1 and ', n)}x)\n`,
+    ],
+    [
+      'an equal line over a page reference with a long whitespace run before a comma',
+      (n: number) => `Competition\n(pages 1${' '.repeat(n)}x, 2)\n`,
+    ],
+    [
+      'an equal line over a page reference with a long whitespace run before and',
+      (n: number) => `Competition\n(see page 1${' '.repeat(n)}and x)\n`,
+    ],
   ])(
     '%s',
     (_label, build) => {
@@ -4682,7 +4718,7 @@ function serveHtmlFiling(accession: string, form: string, html: string) {
           form: [form],
           primaryDocument: ['prospectus.htm'],
           primaryDocDescription: [''],
-          reportDate: [''],
+          ...feedRowKeys(form),
         },
         files: [],
       },
@@ -4872,5 +4908,186 @@ describe('get_filing section — a proxy voting table’s column-header row (#25
     const rendered = contentText(result);
     expect(rendered).toContain('PROPOSAL 1:\n\nElection of directors');
     expect(rendered).toContain(notice);
+  });
+});
+
+describe('matchSectionLine — a merger proxy summary entry over its page reference (#275)', () => {
+  const NBSP = ' ';
+  const POINTER =
+    'A description of the process we undertook that led to the proposed merger is included in this proxy statement under “The Merger—Background of the Merger”.';
+  /**
+   * The shape of ADT's DEFM14A (0001628280-26-076564): summary entries, each its
+   * section's title over a page reference and a pointer sentence, then the section.
+   */
+  const proxy = (...reference: string[]) =>
+    [
+      'SUMMARY',
+      'Background of the Merger',
+      ...reference,
+      POINTER,
+      'Recommendation of the Board',
+      '(page 43)',
+      'The Board has reviewed the merger agreement.',
+      'THE MERGER',
+      'Background of the Merger',
+      'The following chronology summarizes key meetings and events.',
+    ].join('\n');
+  const section = (text: string) => text.lastIndexOf('Background of the Merger');
+
+  it.each([
+    ['(page 34)'],
+    ['(Page 34)'],
+    ['(see page 126)'],
+    ['(See page 126)'],
+    ['(SEE PAGE 126)'],
+    ['(pages 34 and 35)'],
+    ['(pages 34-36, 40)'],
+    ['(pages 34, and 40)'],
+    ['(page 34).'],
+    ['  (page 34)  '],
+    ['(page A-1)'],
+  ])('passes over a summary entry over %s to the section', (reference) => {
+    const text = proxy(reference);
+    expect(matchSectionLine(text, 'background of the merger')).toEqual({
+      equal: true,
+      offset: section(text),
+    });
+  });
+
+  it('reads the reference past spacer lines (Greenbacker, 0001753926-26-001969)', () => {
+    const text = proxy('', NBSP, '', '(see page 138)');
+    expect(matchSectionLine(text, 'background of the merger')).toEqual({
+      equal: true,
+      offset: section(text),
+    });
+  });
+
+  it('lands on the summary entry when no other line equals the value', () => {
+    const text = proxy('(page 94)').replace(/THE MERGER\nBackground of the Merger\n/, '');
+    expect(matchSectionLine(text, 'background of the merger')).toEqual({
+      equal: true,
+      offset: text.indexOf('Background of the Merger'),
+    });
+  });
+
+  it('lands on the first of several summary entries when no other line equals the value', () => {
+    const text = [
+      'Background of the Merger',
+      '(page 34)',
+      POINTER,
+      'Background of the Merger',
+      '(see page 34)',
+      POINTER,
+    ].join('\n');
+    expect(matchSectionLine(text, 'background of the merger')).toEqual({ equal: true, offset: 0 });
+  });
+
+  it('ranks a summary entry ahead of a table-row label and a prefix line', () => {
+    const text = [
+      'Background of the Merger and Related Matters',
+      'Prose.',
+      'Background of the Merger',
+      '(page 34)',
+      POINTER,
+      'Background of the Merger\t$\t5,000',
+    ].join('\n');
+    expect(matchSectionLine(text, 'background of the merger')).toEqual({
+      equal: true,
+      offset: text.indexOf('Background of the Merger\n(page'),
+    });
+  });
+
+  // Characterization: what follows an equal line keeps it a plain equal line unless it is a page reference alone.
+  it.each([
+    ['(see below)'],
+    ['(page 34) of the annex describes it.'],
+    ['(Item 34)'],
+    ['page 34'],
+    ['(pages)'],
+  ])('keeps a summary entry over %s as an equal line', (next) => {
+    const text = proxy(next);
+    expect(matchSectionLine(text, 'background of the merger')).toEqual({
+      equal: true,
+      offset: text.indexOf('Background of the Merger'),
+    });
+  });
+
+  // Characterization: a same-line entry is a prefix line, already after every equal line.
+  it('passes over a same-line entry as before', () => {
+    const text = [
+      'Background of the Merger (page 34)',
+      POINTER,
+      'THE MERGER',
+      'Background of the Merger',
+      'The following chronology summarizes key meetings and events.',
+    ].join('\n');
+    expect(matchSectionLine(text, 'background of the merger')).toEqual({
+      equal: true,
+      offset: section(text),
+    });
+  });
+});
+
+/**
+ * ADT's DEFM14A (0001628280-26-076564) as markup: summary entries whose own-line
+ * page reference links forward to the section, then the section under its chapter.
+ */
+const MERGER_SUMMARY_PROXY = [
+  '<html><body>',
+  '<div>SUMMARY</div>',
+  '<div>Background of the Merger</div>',
+  '<div><a href="#bg">(page 34)</a></div>',
+  '<div>A description of the process we undertook that led to the proposed merger is included in this proxy statement under “The Merger—Background of the Merger”.</div>',
+  '<div>No Solicitation</div>',
+  '<div><a href="#ns">(page 94)</a></div>',
+  '<div>Following the go-shop period, the merger agreement generally restricts the Company’s ability to solicit takeover proposals.</div>',
+  '<div>THE MERGER</div>',
+  '<div id="bg">Background of the Merger</div>',
+  '<div>The following chronology summarizes key meetings and events that led to the signing of the merger agreement.</div>',
+  '<div id="ns">The merger agreement restricts solicitation.</div>',
+  '</body></html>',
+].join('\n');
+
+describe('get_filing section — a merger proxy summary entry over its page reference (#275)', () => {
+  const accession = '0001628280-26-076564';
+
+  it('lands on the section, not the summary entry, on both surfaces', async () => {
+    serveHtmlFiling(accession, 'DEFM14A', MERGER_SUMMARY_PROXY);
+    const full = filingToExtract(MERGER_SUMMARY_PROXY);
+    expect(full).toContain('Background of the Merger\n(page 34)\n');
+
+    const result = await runToolContract(getFilingTool, {
+      accession_number: accession,
+      cik: '1703056',
+      section: 'background of the merger',
+      content_limit: 1000,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const sc = result.structuredContent as { content: string; notice?: string };
+    expect(sc.content).toBe(full.slice(full.lastIndexOf('Background of the Merger')));
+    const notice =
+      "No detected heading matches section 'background of the merger', so this page starts at the first document line that does.";
+    expect(sc.notice).toBe(notice);
+    const rendered = contentText(result);
+    expect(rendered).toContain('Background of the Merger\nThe following chronology');
+    expect(rendered).toContain(notice);
+  });
+
+  // Characterization: a summary entry that is the value's only line still lands, link unfollowed.
+  it('lands on a summary entry that is the only line equal to the value', async () => {
+    serveHtmlFiling(accession, 'DEFM14A', MERGER_SUMMARY_PROXY);
+    const full = filingToExtract(MERGER_SUMMARY_PROXY);
+
+    const result = await runToolContract(getFilingTool, {
+      accession_number: accession,
+      cik: '1703056',
+      section: 'no solicitation',
+      content_limit: 1000,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const sc = result.structuredContent as { content: string };
+    expect(sc.content).toBe(full.slice(full.indexOf('No Solicitation\n(page 94)')));
   });
 });
