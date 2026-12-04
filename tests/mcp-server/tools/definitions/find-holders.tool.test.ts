@@ -590,6 +590,19 @@ describe('findHoldersTool', () => {
     expect(() => findHoldersTool.input.parse({ issuer: 'AAPL', limit: 1001 })).toThrow();
   });
 
+  // The quarter schema is advertised, so the spellings it takes stay exactly these (#272).
+  it.each([
+    ['2026-Q2', true],
+    ['', true],
+    ['2026-q2', false],
+    ['2026Q2', false],
+    ['Q2 2026', false],
+    ['2026-Q02', false],
+    [' 2026-Q2', false],
+  ])('takes quarter %j: %s', (quarter, accepted) => {
+    expect(findHoldersTool.input.safeParse({ issuer: 'AAPL', quarter }).success).toBe(accepted);
+  });
+
   it('renders the ordering-bearing counts and every holder into format()', () => {
     const text = findHoldersTool.format?.({
       issuer: 'AAPL',

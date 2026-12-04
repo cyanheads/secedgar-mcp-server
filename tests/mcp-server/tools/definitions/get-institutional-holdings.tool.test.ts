@@ -1129,6 +1129,52 @@ describe('quarter parameter handling', () => {
     await expect(getInstitutionalHoldingsTool.handler(input, ctx)).rejects.toThrow(/quarter/i);
     expect(mockApi.getSubmissions).not.toHaveBeenCalled();
   });
+
+  it('reads a lowercase quarter letter as the uppercase one', async () => {
+    const upper = await runToolContract(getInstitutionalHoldingsTool, {
+      company: '0000102909',
+      quarter: '2024-Q4',
+    });
+    const lower = await runToolContract(getInstitutionalHoldingsTool, {
+      company: '0000102909',
+      quarter: '2024-q4',
+    });
+
+    expect(upper.isError).toBeFalsy();
+    expect(upper.structuredContent).toMatchObject({ reporting_period: '2024-12-31' });
+    expect(lower.structuredContent).toEqual(upper.structuredContent);
+  });
+
+  it('reads a blank quarter as omitted', async () => {
+    const blank = await runToolContract(getInstitutionalHoldingsTool, {
+      company: '0000102909',
+      quarter: '',
+    });
+    const omitted = await runToolContract(getInstitutionalHoldingsTool, { company: '0000102909' });
+
+    expect(blank.isError).toBeFalsy();
+    expect(blank).toEqual(omitted);
+  });
+
+  it.each(['2026Q2', 'Q2 2026', '2026-Q5', '2026-q5', '2026-Q02', ' 2026-Q2', 'badformat'])(
+    'fails %j as invalid_quarter before resolving the company (#272)',
+    async (quarter) => {
+      // A name the ticker file misses would otherwise reach EDGAR entity search first.
+      const result = await runToolContract(getInstitutionalHoldingsTool, {
+        company: 'Some Asset Management',
+        quarter,
+      });
+
+      const error = wireError(result);
+      expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(error.data).toMatchObject({ reason: 'invalid_quarter', retryable: false });
+      expect(error.message).toContain(`Invalid quarter "${quarter}"`);
+      expect(String(bag(error.data.recovery).hint)).toContain('"2025-Q4"');
+      expect(blockText(result.content)).toContain(`Invalid quarter "${quarter}"`);
+      expect(mockApi.resolveCik).not.toHaveBeenCalled();
+      expect(mockApi.resolveEntityByName).not.toHaveBeenCalled();
+    },
+  );
 });
 
 // ---------------------------------------------------------------------------

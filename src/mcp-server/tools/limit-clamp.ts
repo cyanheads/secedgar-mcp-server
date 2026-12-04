@@ -173,9 +173,13 @@ export function withLimitClamps<D extends { name: string; input: z.ZodObject }>(
 ): D {
   if (clampOversizedLimits) return definition;
   const bounded = Object.fromEntries(clamps.map((clamp) => [clamp.field, clamp.schema(false)]));
-  // Only the clamped fields' maxima change, so the handler's input type is unchanged.
+  /**
+   * Only the clamped fields' maxima change, so the handler's input type is unchanged.
+   * `safeExtend` keeps an object check (the filing-date window, #272), where `extend`
+   * refuses to overwrite a key of a refined object.
+   */
   return tool(definition.name, {
     ...(definition as unknown as Parameters<typeof tool>[1]),
-    input: definition.input.extend(bounded),
+    input: definition.input.safeExtend(bounded),
   }) as unknown as D;
 }

@@ -314,4 +314,40 @@ describe('withLimitClamps', () => {
     expect(off.input.safeParse({ ids: elevenIds, limit: 1 }).success).toBe(false);
     expect(definition.input.safeParse({ ids: elevenIds, limit: 1 }).success).toBe(true);
   });
+
+  it('switched off, keeps an object refinement on the input and out of its JSON Schema (#272)', () => {
+    const limit = mod.limitClamp(spec);
+    const definition = tool('secedgar_example', {
+      description: 'Example tool whose input carries a cross-field check.',
+      input: z
+        .object({
+          from: z.string().optional().describe('Lower bound.'),
+          to: z.string().optional().describe('Upper bound.'),
+          limit: limit.schema(true),
+        })
+        .superRefine((value, ctx) => {
+          if (value.from && value.to && value.from > value.to) {
+            ctx.addIssue({ code: 'custom', path: ['from'], message: 'from is after to' });
+          }
+        }),
+      output: z.object({ applied: z.number().describe('Limit the handler read.') }),
+      handler: (input, ctx) => ({ applied: limit.apply(input.limit, ctx) }),
+    });
+    const off = mod.withLimitClamps(definition, [limit], { clampOversizedLimits: false });
+
+    const inverted = off.input.safeParse({ from: 'b', to: 'a', limit: 5 });
+    expect(inverted.success).toBe(false);
+    expect(inverted.error?.issues.map((issue) => issue.message)).toEqual(['from is after to']);
+    expect(off.input.safeParse({ from: 'a', to: 'b', limit: 101 }).success).toBe(false);
+    expect(off.input.safeParse({ from: 'a', to: 'b', limit: 100 }).success).toBe(true);
+    const { limit: offLimit, ...offRest } = (
+      advertised(off.input) as { properties: Record<string, unknown> }
+    ).properties;
+    const { limit: builtLimit, ...builtRest } = (
+      advertised(definition.input) as { properties: Record<string, unknown> }
+    ).properties;
+    expect(offRest).toEqual(builtRest);
+    expect(offLimit).toMatchObject({ maximum: 100 });
+    expect(builtLimit).toMatchObject({ maximum: 1000 });
+  });
 });

@@ -7,9 +7,10 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { internalError, JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdown } from '@cyanheads/mcp-ts-core/utils';
 import { ambiguousMatches } from '@/mcp-server/tools/ambiguous-matches.js';
+import { parseQuarter, QUARTER_ENDS } from '@/mcp-server/tools/calendar-quarter.js';
 import { datasetSchema } from '@/mcp-server/tools/dataset-schema.js';
 import { MAX_RELEVANCE_OFFSET } from '@/mcp-server/tools/definitions/search-filings.tool.js';
 import {
@@ -59,8 +60,6 @@ const INLINE_HOLDER_CAP = 100;
 
 /** Days after a quarter end by which a 13F-HR is due. */
 const FILING_DEADLINE_DAYS = 45;
-
-const QUARTER_END_SUFFIX = ['03-31', '06-30', '09-30', '12-31'] as const;
 
 /**
  * One trailing qualifier on an EDGAR-conformed name: a `\` or `/`, one to six letters,
@@ -116,19 +115,6 @@ function addDays(date: string, days: number): string {
   return d.toISOString().slice(0, 10);
 }
 
-/** Calendar quarter-end date (YYYY-MM-DD) for a `YYYY-QN` string. */
-function quarterEndDate(quarter: string): string {
-  const [year, q] = quarter.split('-Q');
-  return `${year}-${QUARTER_END_SUFFIX[Number(q) - 1]}`;
-}
-
-/** End date of the quarter after `quarter` — the close of its filing window. */
-function nextQuarterEndDate(quarter: string): string {
-  const [year, q] = quarter.split('-Q');
-  const n = Number(q);
-  return n === 4 ? `${Number(year) + 1}-03-31` : `${year}-${QUARTER_END_SUFFIX[n]}`;
-}
-
 /**
  * Newest reporting quarter whose 13F-HR deadline has already passed as of
  * `today` — the default target, so an unqualified call returns a quarter that
@@ -138,7 +124,7 @@ function latestClosedQuarter(today: string): string {
   const cutoff = addDays(today, -FILING_DEADLINE_DAYS);
   const year = Number(cutoff.slice(0, 4));
   // Suffixes ascend, so the last one at or before the cutoff is the newest closed quarter.
-  const quarter = QUARTER_END_SUFFIX.findLastIndex((suffix) => `${year}-${suffix}` <= cutoff) + 1;
+  const quarter = QUARTER_ENDS.findLastIndex((suffix) => `${year}-${suffix}` <= cutoff) + 1;
   return quarter > 0 ? `${year}-Q${quarter}` : `${year - 1}-Q4`;
 }
 
@@ -380,13 +366,16 @@ export const findHoldersTool = tool('secedgar_find_holders', {
     }
 
     const quarter = input.quarter || latestClosedQuarter(new Date().toISOString().slice(0, 10));
-    const quarterEnd = quarterEndDate(quarter);
+    const bounds = parseQuarter(quarter);
+    // The schema admits only "YYYY-QN", the form the default is built in too.
+    if (!bounds) throw internalError(`Quarter "${quarter}" passed the schema but does not parse.`);
+    const quarterEnd = bounds.end;
     // The window runs from the day after the reporting quarter to the end of the
     // next one. It covers the 45-day deadline with room for late filers, and stops
     // before the following quarter's originals start arriving — those report a
     // different period and would otherwise be counted as this quarter's holders.
     const filedFrom = addDays(quarterEnd, 1);
-    const filedTo = nextQuarterEndDate(quarter);
+    const filedTo = bounds.nextEnd;
 
     const searchKey = cusip ?? `"${phrase}"`;
     const searchMode = cusip ? ('cusip' as const) : ('name' as const);

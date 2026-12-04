@@ -14,6 +14,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { ambiguousMatches } from '@/mcp-server/tools/ambiguous-matches.js';
 import { datasetSchema } from '@/mcp-server/tools/dataset-schema.js';
+import { calendarDateString } from '@/mcp-server/tools/filing-dates.js';
 import { fixedPoint } from '@/mcp-server/tools/fixed-point.js';
 import { formatUsd, groupedDigits } from '@/mcp-server/tools/format-usd.js';
 import {
@@ -291,9 +292,7 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
       .describe(
         'SEC fund series identifier ("S000002839"), naming which fund of the registrant to report. Takes precedence over any series the fund input implies. Series IDs come back on fund results from secedgar_company_search and in the series list of a series_required error.',
       ),
-    report_date: z
-      .string()
-      .regex(/^\d{4}-\d{2}-\d{2}$/, 'Report date must be YYYY-MM-DD')
+    report_date: calendarDateString('Report date must be YYYY-MM-DD')
       .optional()
       .describe(
         'Period end to target (YYYY-MM-DD, e.g. "2025-12-31"); omit for the newest. Ends follow the fund\'s fiscal quarters (Direxion: Feb, May, Aug, Nov). A date absent from available_report_periods is still worth requesting: a report the submissions window no longer dates is dated by reading it.',

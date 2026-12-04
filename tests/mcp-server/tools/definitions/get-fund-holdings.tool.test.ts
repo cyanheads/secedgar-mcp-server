@@ -1290,3 +1290,40 @@ describe('getFundHoldingsTool — limit above the 100 cap (#197)', () => {
     expect(wireError(rejected).code).toBe(JsonRpcErrorCode.InvalidParams);
   });
 });
+
+// Wiring only, in both clamp modes: the calendar rule is tabled in
+// tests/mcp-server/tools/filing-dates.test.ts. A date no report can carry would otherwise
+// scan undated reports' headers for it before failing report_not_found (#272).
+describe('getFundHoldingsTool — an impossible report_date (#272)', () => {
+  it.each([
+    ['clamps on', getFundHoldingsTool],
+    ['clamps off', createGetFundHoldingsTool({ clampOversizedLimits: false })],
+  ] as const)('%s: fails before any request', async (_mode, definition) => {
+    const result = await runToolContract(definition, { fund: 'VOO', report_date: '2025-02-30' });
+
+    const error = wireError(result);
+    expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(error.data.reason).toBe('invalid_arguments');
+    expect(error.data.issues).toEqual([
+      expect.objectContaining({
+        path: ['report_date'],
+        message: '2025-02-30 is not a calendar date',
+      }),
+    ]);
+    expect(blockText(result.content)).toContain('report_date: 2025-02-30 is not a calendar date');
+    expect(mockApi.resolveCik).not.toHaveBeenCalled();
+    expect(mockApi.getSubmissions).not.toHaveBeenCalled();
+  });
+
+  it('keeps one pattern message for a malformed date', async () => {
+    const result = await runToolContract(getFundHoldingsTool, {
+      fund: 'VOO',
+      report_date: '2025-2-3',
+    });
+
+    expect(wireError(result).code).toBe(JsonRpcErrorCode.InvalidParams);
+    const text = blockText(result.content);
+    expect(text).toContain('Report date must be YYYY-MM-DD');
+    expect(text).not.toContain('not a calendar date');
+  });
+});

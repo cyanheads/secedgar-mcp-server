@@ -9,9 +9,10 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, McpError, validationError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { ambiguousMatches } from '@/mcp-server/tools/ambiguous-matches.js';
+import { parseQuarter, quarterOf } from '@/mcp-server/tools/calendar-quarter.js';
 import { datasetSchema } from '@/mcp-server/tools/dataset-schema.js';
 import { formatUsd } from '@/mcp-server/tools/format-usd.js';
 import {
@@ -42,29 +43,6 @@ import {
   SubmissionsArchiveWalk,
 } from '@/services/edgar/submissions-archive.js';
 import type { FilingsRecent } from '@/services/edgar/types.js';
-
-/** Calendar quarter ends (MM-DD), Q1 through Q4. */
-const QUARTER_ENDS: readonly string[] = ['03-31', '06-30', '09-30', '12-31'];
-
-/**
- * Map a quarter string like "2025-Q4" to its calendar quarter-end date (YYYY-MM-DD) — the
- * filing's reporting-period end (`reportDate`) in the SEC submissions API. Returns undefined
- * when the quarter string is absent or malformed.
- */
-function quarterEndDate(quarter: string | undefined): string | undefined {
-  if (!quarter) return;
-  const m = quarter.match(/^(\d{4})-Q([1-4])$/i);
-  if (!m) return;
-  return `${m[1]}-${QUARTER_ENDS[Number(m[2]) - 1]}`;
-}
-
-/** The `YYYY-QN` quarter a calendar quarter-end date closes, `quarterEndDate`'s inverse; undefined for any other date. */
-function quarterOf(periodEnd: string): string | undefined {
-  const index = QUARTER_ENDS.indexOf(periodEnd.slice(5));
-  return /^\d{4}-\d{2}-\d{2}$/.test(periodEnd) && index >= 0
-    ? `${periodEnd.slice(0, 4)}-Q${index + 1}`
-    : undefined;
-}
 
 /** One holdings row as returned to the caller (post unit-normalization / consolidation). */
 interface HoldingOut {
@@ -438,6 +416,14 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
 
   errors: [
     {
+      reason: 'invalid_quarter',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The quarter input is not "YYYY-QN" with N from 1 to 4',
+      recovery:
+        'Pass quarter as "YYYY-QN" with N from 1 to 4 (e.g. "2025-Q4"), or omit it for the newest 13F-HR.',
+      retryable: false,
+    },
+    {
       reason: 'company_not_found',
       code: JsonRpcErrorCode.NotFound,
       when: 'The company input does not resolve to a known company or institution',
@@ -605,6 +591,17 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
     const api = getEdgarApiService();
     const callScope = new CallScope(ctx.signal);
 
+    // The requested quarter's period end, checked before the company is resolved, since a
+    // name the ticker file misses reaches EDGAR entity search (#272). "" reads as omitted.
+    const quarter = input.quarter ? parseQuarter(input.quarter) : undefined;
+    if (input.quarter && !quarter) {
+      throw ctx.fail(
+        'invalid_quarter',
+        `Invalid quarter "${input.quarter}" — use "YYYY-QN" format, e.g. "2025-Q4".`,
+      );
+    }
+    const periodEnd = quarter?.end;
+
     // Resolve entity to CIK. Ticker/CIK/name go through the ticker cache first; on a
     // name miss, fall back to EFTS entity-autocomplete, which resolves any EDGAR filer —
     // institutional managers, trusts, individuals — that company_tickers.json can never
@@ -654,17 +651,6 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
       );
     }
     if (match.reading) ctx.enrich({ resolvedAs: match.reading });
-
-    // Validate the requested quarter's format before any lookup (fail fast on bad input).
-    let periodEnd: string | undefined;
-    if (input.quarter) {
-      periodEnd = quarterEndDate(input.quarter);
-      if (!periodEnd) {
-        throw validationError(
-          `Invalid quarter "${input.quarter}" — use "YYYY-QN" format, e.g. "2025-Q4".`,
-        );
-      }
-    }
 
     // Bare-CIK fallback: a numeric CIK absent from the ticker cache resolves to { cik }
     // with no name/ticker. getSubmissions 404s for a CIK with no submissions feed — a

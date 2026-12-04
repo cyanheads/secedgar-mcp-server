@@ -1041,6 +1041,71 @@ describe('companySearchTool parameter names (#115)', () => {
   });
 });
 
+// Wiring only, in both clamp modes: the calendar and window rules are tabled in
+// tests/mcp-server/tools/filing-dates.test.ts. The dates bound the filing list alone, so
+// an entity-only lookup answers whatever they hold (#272).
+describe('companySearchTool — impossible dates and inverted windows (#272)', () => {
+  const modes = [
+    ['clamps on', companySearchTool],
+    ['clamps off', createCompanySearchTool({ clampOversizedLimits: false })],
+  ] as const;
+
+  beforeEach(() => {
+    mockApi.resolveCik.mockResolvedValue({ cik: '0000320193', name: 'Apple Inc.', ticker: 'AAPL' });
+  });
+
+  it.each(modes)('%s: fails an impossible date before any request', async (_mode, definition) => {
+    const result = await runToolContract(definition, { query: 'AAPL', filed_after: '2026-13-45' });
+
+    const error = wireError(result);
+    expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(error.data.reason).toBe('invalid_arguments');
+    expect(blockText(result.content)).toContain('filed_after: 2026-13-45 is not a calendar date');
+    expect(mockApi.resolveCik).not.toHaveBeenCalled();
+  });
+
+  it.each(modes)(
+    '%s: fails an inverted window sent through end_date, with one issue naming both',
+    async (_mode, definition) => {
+      const result = await runToolContract(definition, {
+        query: 'AAPL',
+        include_filings: true,
+        filed_after: '2026-11-01',
+        end_date: '2026-10-01',
+      } as never);
+
+      const error = wireError(result);
+      expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(error.data.issues).toEqual([
+        expect.objectContaining({
+          path: ['filed_after'],
+          message: '2026-11-01 is after filed_before 2026-10-01; swap the bounds',
+        }),
+      ]);
+      expect(blockText(result.content)).toContain(
+        'filed_after: 2026-11-01 is after filed_before 2026-10-01',
+      );
+      expect(mockApi.resolveCik).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(modes)(
+    '%s: answers an entity-only lookup whatever its dates hold',
+    async (_mode, definition) => {
+      const result = await runToolContract(definition, {
+        query: 'AAPL',
+        include_filings: false,
+        filed_after: '2026-13-45',
+        filed_before: '2026-01-01',
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({ cik: '0000320193', name: 'Apple Inc.' });
+      expect(blockText(result.content)).toContain('**Apple Inc.** (AAPL)');
+    },
+  );
+});
+
 // Manifest page bounds can sit a day off the page's own rows; page selection
 // tolerates it and rows are still filtered by their own dates (#137).
 describe('companySearchTool — one-day manifest drift (#137)', () => {

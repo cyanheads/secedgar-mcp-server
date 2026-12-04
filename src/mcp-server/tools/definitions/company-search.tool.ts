@@ -9,6 +9,7 @@ import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdown } from '@cyanheads/mcp-ts-core/utils';
 import { ambiguousMatches, type MatchTotal } from '@/mcp-server/tools/ambiguous-matches.js';
 import { datasetSchema } from '@/mcp-server/tools/dataset-schema.js';
+import { checkFilingDates, filingDateField } from '@/mcp-server/tools/filing-dates.js';
 import { normalizeFormFilter } from '@/mcp-server/tools/form-filter.js';
 import {
   type LimitClampOptions,
@@ -277,52 +278,39 @@ export const companySearchTool = tool('secedgar_company_search', {
     EFTS_DEGRADED_ERROR,
   ],
 
-  input: z.object({
-    query: z
-      .string()
-      .trim()
-      .min(1, 'Query cannot be blank')
-      .describe(
-        'Company ticker ("AAPL"; equities, ETFs, and mutual funds), name ("Apple"), or CIK ("320193"). Tickers resolve in feed spellings ("BRK.B", "UEC.N") and former tickers. Names match current and former names; the corporate suffix can be left off, but one you include must match.',
-      ),
-    include_filings: z
-      .boolean()
-      .default(true)
-      .describe(
-        'Include recent filings in the response. Set to false for entity-info-only lookups.',
-      ),
-    forms: z
-      .array(z.string())
-      .optional()
-      .describe(
-        'Filter filings to specific form types (e.g., ["10-K", "10-Q", "8-K"]), matched exactly (case-insensitive) — list an amendment such as "10-K/A" to include it. Without this, returns all form types.',
-      ),
-    filing_limit: filingLimitClamp.schema(true),
-    filed_after: z
-      .union([
-        z.literal(''),
-        z
-          .string()
-          .regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected YYYY-MM-DD')
-          .describe('YYYY-MM-DD'),
-      ])
-      .optional()
-      .describe(
+  input: z
+    .object({
+      query: z
+        .string()
+        .trim()
+        .min(1, 'Query cannot be blank')
+        .describe(
+          'Company ticker ("AAPL"; equities, ETFs, and mutual funds), name ("Apple"), or CIK ("320193"). Tickers resolve in feed spellings ("BRK.B", "UEC.N") and former tickers. Names match current and former names; the corporate suffix can be left off, but one you include must match.',
+        ),
+      include_filings: z
+        .boolean()
+        .default(true)
+        .describe(
+          'Include recent filings in the response. Set to false for entity-info-only lookups.',
+        ),
+      forms: z
+        .array(z.string())
+        .optional()
+        .describe(
+          'Filter filings to specific form types (e.g., ["10-K", "10-Q", "8-K"]), matched exactly (case-insensitive) — list an amendment such as "10-K/A" to include it. Without this, returns all form types.',
+        ),
+      filing_limit: filingLimitClamp.schema(true),
+      filed_after: filingDateField(
         "Only include filings filed on or after this date (YYYY-MM-DD). A date filter routes the scan into the older submissions archive pages, so it reaches filings that predate the recent window — the last year or 1,000 filings, whichever holds more (e.g. a company's 2005 10-K).",
       ),
-    filed_before: z
-      .union([
-        z.literal(''),
-        z
-          .string()
-          .regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected YYYY-MM-DD')
-          .describe('YYYY-MM-DD'),
-      ])
-      .optional()
-      .describe(
+      filed_before: filingDateField(
         'Only include filings filed on or before this date (YYYY-MM-DD). Use alone or with filed_after; together they bound the archive-page scan.',
       ),
-  }),
+    })
+    .superRefine((input, ctx) => {
+      // An entity-only lookup ignores its dates and answers whatever they hold (#272).
+      if (input.include_filings) checkFilingDates(input, ctx);
+    }),
   // Other spellings of the form and filing-date parameters in use across tools (#115), and
   // the company-identifier keys other tools take — `query` is this tool's only company
   // input, so each maps one-to-one (#152).
