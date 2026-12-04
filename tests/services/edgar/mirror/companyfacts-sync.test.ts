@@ -1,12 +1,17 @@
 /**
  * @fileoverview Tests for the company-facts ingester: the pure `fileToRows`
- * expansion (including sparse SEC payloads) and the fflate streaming path that
- * turns a zip of `CIK*.json` entries into mirror rows, plus the refresh
- * short-circuit when the bulk archive is unchanged.
+ * expansion (including sparse SEC payloads, and the `cik` SEC serves as a number
+ * for some filers and a zero-padded string for others, #263) and the fflate
+ * streaming path that turns a zip of `CIK*.json` entries into mirror rows, plus
+ * the refresh short-circuit when the bulk archive is unchanged. The string-`cik`
+ * filer is also synced into a real store and read back through the frame assembly.
  * @module tests/services/edgar/mirror/companyfacts-sync
  */
 
-import type { MirrorRow, SyncContext, SyncPage } from '@cyanheads/mcp-ts-core/mirror';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { MirrorLogger, MirrorRow, SyncContext, SyncPage } from '@cyanheads/mcp-ts-core/mirror';
 import { strToU8, zipSync } from 'fflate';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -14,10 +19,21 @@ import {
   fileToRows,
   makeCompanyFactsSync,
 } from '@/services/edgar/mirror/companyfacts-sync.js';
+import { EdgarMirror } from '@/services/edgar/mirror/index.js';
 import type { CompanyFactsConcept } from '@/services/edgar/types.js';
 
 const LM = 'Sat, 31 May 2026 03:00:00 GMT';
 const LM_ISO = new Date(LM).toISOString();
+
+/** The raw bytes of a companyfacts fixture: SEC's payload for the filer, trimmed to a few concepts. */
+const fixtureText = (cik: string) =>
+  readFileSync(new URL(`../../../fixtures/companyfacts/CIK${cik}.json`, import.meta.url), 'utf8');
+const fixture = (cik: string) => JSON.parse(fixtureText(cik)) as CompanyFactsFile;
+
+/** Veradermics: SEC serves its `cik` as the zero-padded string `"0001827635"`. */
+const VERADERMICS = '0001827635';
+/** Apple: SEC serves its `cik` as the number `320193`. */
+const APPLE = '0000320193';
 
 describe('fileToRows', () => {
   it('expands one company into per-(taxonomy, tag) rows with a units blob', () => {
@@ -67,13 +83,77 @@ describe('fileToRows', () => {
     expect(rows[0]?.description).toBeNull();
   });
 
-  it('skips concepts without units, and companies without facts or a numeric cik', () => {
+  it('skips concepts without units, and companies without facts or a readable cik', () => {
     // A concept carrying no `units` cannot occur in a well-formed payload — the
     // cast feeds the ingester the malformed shape this assertion is about.
     const noUnits = {} as unknown as CompanyFactsConcept;
     expect(fileToRows({ cik: 1, facts: { 'us-gaap': { NoUnits: noUnits } } })).toHaveLength(0);
     expect(fileToRows({ entityName: 'no cik' })).toHaveLength(0);
     expect(fileToRows({ cik: 'x' as unknown as number, facts: {} })).toHaveLength(0);
+  });
+
+  it('keys a payload whose cik SEC serves as a number by the zero-padded cik', () => {
+    const apple = fixture(APPLE);
+    expect(apple.cik).toBe(320193);
+
+    const rows = fileToRows(apple);
+
+    expect(rows.map((r) => r.id)).toEqual([
+      '0000320193|dei|EntityCommonStockSharesOutstanding',
+      '0000320193|us-gaap|NetIncomeLoss',
+    ]);
+    expect(rows.every((r) => r.cik === APPLE && r.entity_name === 'Apple Inc.')).toBe(true);
+  });
+
+  it('keys a payload whose cik SEC serves as a zero-padded string the same way (#263)', () => {
+    const veradermics = fixture(VERADERMICS);
+    expect(veradermics.cik).toBe('0001827635');
+
+    const rows = fileToRows(veradermics);
+
+    expect(rows.map((r) => r.id)).toEqual([
+      '0001827635|dei|EntityCommonStockSharesOutstanding',
+      '0001827635|us-gaap|NetIncomeLoss',
+    ]);
+    expect(rows.every((r) => r.cik === VERADERMICS && r.entity_name === 'Veradermics, Inc')).toBe(
+      true,
+    );
+    const netIncome = rows.find((r) => r.tag === 'NetIncomeLoss');
+    expect(netIncome?.label).toBe('Net Income (Loss) Attributable to Parent');
+    const units = JSON.parse(String(netIncome?.units_json)) as Record<string, { val: number }[]>;
+    expect(units.USD?.map((fact) => fact.val)).toEqual([-26488000]);
+  });
+
+  it.each([
+    ['the number', 1827635],
+    ['an unpadded digit string', '1827635'],
+  ])(
+    'reads %s naming the same filer into the same rows as the padded string (#263)',
+    (_form, cik) => {
+      const served = fileToRows(fixture(VERADERMICS));
+
+      expect(served).toHaveLength(2);
+      expect(fileToRows({ ...fixture(VERADERMICS), cik })).toEqual(served);
+    },
+  );
+
+  it.each([
+    ['missing', undefined],
+    ['empty', ''],
+    ['not digits', 'n/a'],
+    ['padded with a space', ' 1827635'],
+    ['signed', '-1827635'],
+    ['longer than ten digits', '18276350000'],
+    ['zero', '0000000000'],
+    ['a negative number', -1827635],
+    ['a fraction', 1827635.5],
+    ['a number longer than ten digits', 18276350000],
+    ['the number zero', 0],
+    ['null', null],
+  ])('returns no rows for a cik that names no filer: %s (#263)', (_form, cik) => {
+    const payload = { ...fixture(VERADERMICS), cik } as unknown as CompanyFactsFile;
+
+    expect(fileToRows(payload)).toEqual([]);
   });
 
   it('emits one row per tag across taxonomies', () => {
@@ -175,6 +255,49 @@ describe('makeCompanyFactsSync', () => {
     expect(last?.checkpoint).toBe(LM_ISO);
   });
 
+  it('stores a filer whose cik is a string beside one whose cik is a number, and counts each entry it skips (#263)', async () => {
+    const zip = zipSync({
+      [`CIK${APPLE}.json`]: strToU8(fixtureText(APPLE)),
+      [`CIK${VERADERMICS}.json`]: strToU8(fixtureText(VERADERMICS)),
+      'CIK0000000001.json': strToU8(JSON.stringify({ ...fixture(VERADERMICS), cik: 'n/a' })),
+      'CIK0000000002.json': strToU8('{"cik":'),
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) =>
+        init?.method === 'HEAD'
+          ? new Response(null, { status: 200, headers: { 'last-modified': LM } })
+          : chunkedResponse(zip, 64),
+      ),
+    );
+    const log = { info: vi.fn(), notice: vi.fn(), warning: vi.fn() } satisfies MirrorLogger;
+
+    const sync = makeCompanyFactsSync({ userAgent: 'test test@example.com', log });
+    const pages: SyncPage[] = [];
+    for await (const page of sync({ mode: 'init', signal: new AbortController().signal })) {
+      pages.push(page);
+    }
+
+    expect(
+      pages
+        .flatMap((p) => p.records)
+        .map((r) => r.id)
+        .sort(),
+    ).toEqual([
+      '0000320193|dei|EntityCommonStockSharesOutstanding',
+      '0000320193|us-gaap|NetIncomeLoss',
+      '0001827635|dei|EntityCommonStockSharesOutstanding',
+      '0001827635|us-gaap|NetIncomeLoss',
+    ]);
+    expect(log.warning.mock.calls).toEqual([
+      ['Skipping companyfacts entry whose cik names no filer', { name: 'CIK0000000001.json' }],
+      ['Skipping unparseable companyfacts entry', { name: 'CIK0000000002.json' }],
+    ]);
+    expect(log.notice.mock.calls).toEqual([
+      ['companyfacts sync complete with skips', { completedFiles: 4, skipped: 2 }],
+    ]);
+  });
+
   it('short-circuits a refresh (HEAD only, no GET) when the archive is unchanged', async () => {
     const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
       expect(init?.method).toBe('HEAD');
@@ -193,5 +316,49 @@ describe('makeCompanyFactsSync', () => {
 
     expect(pages).toHaveLength(0);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('a filer whose cik SEC serves as a string, synced into the store (#263)', () => {
+  let dir: string | undefined;
+  let mirror: EdgarMirror | undefined;
+
+  afterEach(async () => {
+    await mirror?.close();
+    vi.unstubAllGlobals();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('is held by the store and answers its closed-period frame beside a numeric-cik filer', async () => {
+    const zip = zipSync({
+      [`CIK${APPLE}.json`]: strToU8(fixtureText(APPLE)),
+      [`CIK${VERADERMICS}.json`]: strToU8(fixtureText(VERADERMICS)),
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) =>
+        init?.method === 'HEAD'
+          ? new Response(null, { status: 200, headers: { 'last-modified': LM } })
+          : new Response(zip, { headers: { 'last-modified': LM } }),
+      ),
+    );
+    dir = mkdtempSync(join(tmpdir(), 'companyfacts-sync-test-'));
+    mirror = new EdgarMirror({ dir, userAgent: 'test test@example.com' });
+
+    await mirror.companyFacts.runSync({ mode: 'init', signal: new AbortController().signal });
+
+    expect(await mirror.companyFactsComplete()).toBe(true);
+    const frame = await mirror.getFrames('us-gaap', 'NetIncomeLoss', 'USD', 'CY2024');
+    expect(
+      frame?.data
+        .map((d) => [d.cik, d.entityName, d.val, d.accn])
+        .sort((a, b) => Number(a[0]) - Number(b[0])),
+    ).toEqual([
+      [320193, 'Apple Inc.', 93736000000, '0000320193-26-000026'],
+      [1827635, 'Veradermics, Inc', -26488000, '0001827635-26-000013'],
+    ]);
+    expect(frame?.pts).toBe(2);
+    expect(await mirror.holdsFiler('1827635')).toBe(true);
+    expect((await mirror.getCompanyFacts(VERADERMICS))?.cik).toBe(1827635);
   });
 });

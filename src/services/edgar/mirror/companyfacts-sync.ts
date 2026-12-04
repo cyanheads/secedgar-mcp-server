@@ -29,14 +29,33 @@ const EMPTY = new Uint8Array(0);
  * Shape of one `CIK*.json` entry inside companyfacts.zip — the same payload the
  * live companyfacts API serves. Every field is optional here because the archive
  * is parsed from untrusted JSON, so `fileToRows` guards each level before use.
+ * SEC serves `cik` as a number for some filers (`320193`) and as a zero-padded
+ * string for others (`"0001827635"`), about a fifth of them (#263).
  */
 export type CompanyFactsFile = Partial<CompanyFactsResponse>;
 
-/** Expand one company's `facts` into per-(taxonomy, tag) rows. Exported for tests. */
+/** One to ten digits, not all zeros: a CIK as SEC writes it, padded or not. */
+const CIK_DIGITS = /^(?!0+$)\d{1,10}$/;
+
+/**
+ * The 10-digit zero-padded CIK an entry's `cik` names — a positive integer, served as
+ * a number or a digit string — or `undefined` when it names none (#263).
+ */
+function entryCik(cik: unknown): string | undefined {
+  const digits = typeof cik === 'number' ? String(cik) : cik;
+  return typeof digits === 'string' && CIK_DIGITS.test(digits)
+    ? digits.padStart(10, '0')
+    : undefined;
+}
+
+/**
+ * Expand one company's `facts` into per-(taxonomy, tag) rows keyed by its padded CIK;
+ * none for an entry whose `cik` names no filer ({@link entryCik}). Exported for tests.
+ */
 export function fileToRows(json: CompanyFactsFile): MirrorRow[] {
   const rows: MirrorRow[] = [];
-  if (typeof json.cik !== 'number' || !json.facts) return rows;
-  const cik = String(json.cik).padStart(10, '0');
+  const cik = entryCik(json.cik);
+  if (cik === undefined || !json.facts) return rows;
   const entityName = json.entityName ?? '';
   for (const [taxonomy, tags] of Object.entries(json.facts)) {
     for (const [tag, concept] of Object.entries(tags)) {
@@ -134,8 +153,16 @@ export function makeCompanyFactsSync(opts: {
         if (!final) return;
         try {
           const json = JSON.parse(Buffer.concat(chunks).toString('utf8')) as CompanyFactsFile;
-          const rows = fileToRows(json);
-          if (rows.length) pending.push(...rows);
+          if (entryCik(json.cik) === undefined) {
+            // Counted like an unparseable entry, so a change in how SEC serves `cik`
+            // shows in the completion log instead of dropping filers silently (#263).
+            skipped += 1;
+            opts.log?.warning?.('Skipping companyfacts entry whose cik names no filer', {
+              name: file.name,
+            });
+          } else {
+            pending.push(...fileToRows(json));
+          }
         } catch {
           skipped += 1;
           opts.log?.warning?.('Skipping unparseable companyfacts entry', { name: file.name });

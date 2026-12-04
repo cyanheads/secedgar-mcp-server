@@ -202,9 +202,11 @@ export interface CompanyFactsConcept {
  * XBRL companyfacts API response — every fact a filer has reported, keyed by
  * taxonomy then tag. The same payload shape appears as one `CIK*.json` entry
  * inside SEC's `companyfacts.zip` bulk archive, which the mirror ingests.
+ * SEC serves `cik` as a number for some filers and as a zero-padded string for
+ * others (#263).
  */
 export interface CompanyFactsResponse {
-  cik?: number;
+  cik?: number | string;
   entityName?: string;
   facts: Record<string, Record<string, CompanyFactsConcept>>;
 }
