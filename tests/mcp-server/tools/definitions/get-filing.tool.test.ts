@@ -147,6 +147,13 @@ const mockSubmissions: SubmissionsResponse = {
   tickers: ['AAPL'],
 };
 
+/**
+ * The notice on a periodic report outside `mockSubmissions`' recent window, which
+ * opens on 2023-11-03 and names no amendment of it (#268).
+ */
+const OUTSIDE_WINDOW_NOTICE =
+  'No amendment of it was filed from 2023-11-03 on. Amendments filed before 2023-11-03 were not looked for.';
+
 const mockApi = {
   findFilingCiks: vi.fn(),
   tryGetFilingIndex: vi.fn(),
@@ -3613,7 +3620,8 @@ describe('primary document the archive does not serve (#158)', () => {
     const sc = bag(result.structuredContent);
     expect(sc.cik).toBe(LEGACY_CIK);
     expect(sc.primary_document).toBe('0001.htm');
-    expect(sc.notice).toBeUndefined();
+    // No fallback notice; the 2000 10-Q predates the feed's window (#268).
+    expect(sc.notice).toBe(OUTSIDE_WINDOW_NOTICE);
     expect(mockApi.tryGetFilingDocument.mock.calls).toEqual([
       ['0000899681', LEGACY_ACCN, '0001.htm', expect.any(CallScope)],
       ['0000899681', LEGACY_ACCN, `${LEGACY_ACCN}-0001.htm`, expect.any(CallScope)],
@@ -3638,7 +3646,8 @@ describe('primary document the archive does not serve (#158)', () => {
       filing_url: missUrl,
       primary_document: '0001.htm',
     });
-    expect(sc.notice).toBeUndefined();
+    // No fallback notice; the 2000 10-Q predates the feed's window (#268).
+    expect(sc.notice).toBe(OUTSIDE_WINDOW_NOTICE);
     expect(allText(hit)).toContain(`(CIK ${LEGACY_CIK})`);
     expect(allText(hit)).toContain(`URL: ${missUrl}`);
     // The hit read no body and ran no candidate search.
@@ -3801,7 +3810,8 @@ describe('a sequence-numbered document under its accession-prefixed name (#213)'
       content: '10-Q text',
     });
     expect(sc.requested_document).toBeUndefined();
-    expect(sc.notice).toBeUndefined();
+    // No fallback notice; the 2000 10-Q predates the feed's window (#268).
+    expect(sc.notice).toBe(OUTSIDE_WINDOW_NOTICE);
     // The catalog keeps the names the index lists.
     expect(records(bag(sc.documents).primary)).toEqual([
       expect.objectContaining({ name: '0001.htm', type: '10-Q' }),
@@ -4008,7 +4018,8 @@ describe('a sequence-numbered document under its accession-prefixed name (#213)'
       filing_url: `${DIR_URL}/${PREFIXED_10Q}`,
       content: '10-Q text',
     });
-    expect(sc.notice).toBeUndefined();
+    // No fallback notice; the 2000 10-Q predates the feed's window (#268).
+    expect(sc.notice).toBe(OUTSIDE_WINDOW_NOTICE);
     expect(allText(hit)).toContain(`Primary: ${PREFIXED_10Q} |`);
     expect(bag(miss.structuredContent).primary_document).toBe(PREFIXED_10Q);
   });
@@ -5791,5 +5802,578 @@ describe('content_limit above the 200000 cap (#197)', () => {
     const off = createGetFilingTool({ clampOversizedLimits: false });
     const rejected = await runToolContract(off, { ...args, content_limit: 200_001 });
     expect(wireError(rejected).code).toBe(JsonRpcErrorCode.InvalidParams);
+  });
+});
+
+// ── Later filings that amend or withdraw the filing read (#268) ──────────────
+
+describe('later filings that amend or withdraw the filing read (#268)', () => {
+  /** One `recent` row: accession, form, filing date, report date, file number. */
+  type FeedRow = [string, string, string, string, string];
+
+  /** A submissions feed whose recent window lists `rows`, newest first, as SEC orders it. */
+  function feedOf(rows: FeedRow[]): SubmissionsResponse {
+    return {
+      ...mockSubmissions,
+      filings: {
+        recent: {
+          accessionNumber: rows.map((r) => r[0]),
+          form: rows.map((r) => r[1]),
+          filingDate: rows.map((r) => r[2]),
+          reportDate: rows.map((r) => r[3]),
+          fileNumber: rows.map((r) => r[4]),
+          primaryDocument: rows.map(() => 'aapl-20230930.htm'),
+          primaryDocDescription: rows.map(() => ''),
+        },
+        files: [],
+      },
+    };
+  }
+
+  /** `get_filing` over `rows`, reading `accession`. */
+  function read(accession: string, rows: FeedRow[], args: Record<string, unknown> = {}) {
+    mockApi.getSubmissions.mockResolvedValue(feedOf(rows));
+    return runToolContract(getFilingTool, { accession_number: accession, cik: '320193', ...args });
+  }
+
+  const later = (result: { structuredContent?: unknown }) =>
+    bag(result.structuredContent).later_filings;
+
+  /** GoPro's feed (0001500435) around its FY2025 10-K and the 2026-10-19 restatement. */
+  const GOPRO: FeedRow[] = [
+    ['0001500435-26-000076', '10-Q', '2026-11-16', '2026-09-30', '001-36514'],
+    ['0001500435-26-000075', '8-K', '2026-11-16', '2026-11-16', '001-36514'],
+    ['0001500435-26-000070', '10-Q/A', '2026-10-19', '2026-06-30', '001-36514'],
+    ['0001500435-26-000069', '10-Q/A', '2026-10-19', '2026-03-31', '001-36514'],
+    ['0001500435-26-000068', '10-K/A', '2026-10-19', '2025-12-31', '001-36514'],
+    ['0001500435-26-000064', '8-K', '2026-10-16', '2026-10-09', '001-36514'],
+    ['0001628280-26-020246', 'S-1', '2026-03-20', '', '333-294507'],
+    ['0001500435-26-000006', '10-K', '2026-03-12', '2025-12-31', '001-36514'],
+    ['0001500435-26-000003', '8-K', '2026-03-05', '2026-02-27', '001-36514'],
+  ];
+  /** Tesla's feed (0001318605): two fiscal years' 10-Ks and their 10-K/As. */
+  const TESLA: FeedRow[] = [
+    ['0001104659-26-053166', '10-K/A', '2026-04-30', '2025-12-31', '001-34756'],
+    ['0001628280-26-003952', '10-K', '2026-01-29', '2025-12-31', '001-34756'],
+    ['0001104659-25-042659', '10-K/A', '2025-04-30', '2024-12-31', '001-34756'],
+    ['0001628280-25-003063', '10-K', '2025-01-30', '2024-12-31', '001-34756'],
+  ];
+  /** Imunon's feed (0000749647): a 2026 S-1, its amendment and withdrawal, and other 333- rows. */
+  const IMUNON: FeedRow[] = [
+    ['0001493152-26-053679', 'RW', '2026-11-23', '', '333-299647'],
+    ['0001493152-26-051203', '10-Q', '2026-11-13', '2026-09-30', '001-41116'],
+    ['0001493152-26-048776', 'S-1/A', '2026-10-28', '', '333-299647'],
+    ['0001493152-26-048630', 'S-1', '2026-10-27', '', '333-299647'],
+    ['0001493152-26-029086', 'S-8', '2026-06-17', '', '333-296855'],
+    ['0001493152-26-012161', '424B5', '2026-03-23', '', '333-279425'],
+    ['9999999995-25-001928', 'EFFECT', '2025-06-13', '', '333-287699'],
+    ['0001641172-25-013088', 'S-1', '2025-05-30', '', '333-287699'],
+  ];
+
+  it('names a 10-K/A for the same period and not the 10-Q/As filed with it, on both surfaces', async () => {
+    const result = await read('0001500435-26-000006', GOPRO);
+
+    expect(result.isError).toBeFalsy();
+    expect(later(result)).toEqual([
+      { accession_number: '0001500435-26-000068', form: '10-K/A', filing_date: '2026-10-19' },
+    ]);
+    const notice =
+      'Later filings amend or withdraw this one: 10-K/A 0001500435-26-000068 (filed 2026-10-19). Read one by passing its accession_number to secedgar_get_filing.';
+    expect(bag(result.structuredContent).notice).toBe(notice);
+    const text = allText(result);
+    expect(text).toContain('Later filings: 10-K/A 0001500435-26-000068 (filed 2026-10-19)\n');
+    expect(text).toContain(notice);
+  });
+
+  it('sends no request a call without later filings does not', async () => {
+    await read('0001500435-26-000006', GOPRO);
+
+    expect(mockApi.getSubmissions).toHaveBeenCalledTimes(1);
+    expect(mockApi.tryGetFilingIndex).toHaveBeenCalledTimes(1);
+    expect(mockApi.tryGetFilingHeaders).toHaveBeenCalledTimes(1);
+    expect(mockApi.tryGetFilingDocument).toHaveBeenCalledTimes(1);
+    expect(mockApi.tryGetSubmissionHeader).not.toHaveBeenCalled();
+    expect(mockApi.tryGetFilingPartyCiks).not.toHaveBeenCalled();
+    expect(mockApi.findFilingCiks).not.toHaveBeenCalled();
+  });
+
+  it('names a 10-K/A for its own period, not the prior year’s', async () => {
+    const result = await read('0001628280-26-003952', TESLA);
+    expect(later(result)).toEqual([
+      { accession_number: '0001104659-26-053166', form: '10-K/A', filing_date: '2026-04-30' },
+    ]);
+  });
+
+  it('names an S-1’s amendment and withdrawal, oldest first, and no other 333- row', async () => {
+    const result = await read('0001493152-26-048630', IMUNON);
+    expect(later(result)).toEqual([
+      { accession_number: '0001493152-26-048776', form: 'S-1/A', filing_date: '2026-10-28' },
+      { accession_number: '0001493152-26-053679', form: 'RW', filing_date: '2026-11-23' },
+    ]);
+    expect(allText(result)).toContain(
+      'Later filings: S-1/A 0001493152-26-048776 (filed 2026-10-28), RW 0001493152-26-053679 (filed 2026-11-23)\n',
+    );
+  });
+
+  it('leaves out an EFFECT, a prospectus, and a post-effective amendment under the same number', async () => {
+    const rows: FeedRow[] = [
+      ['0001493152-26-060001', 'POS AM', '2026-12-01', '', '333-299647'],
+      ['0001493152-26-055555', '424B4', '2026-11-20', '', '333-299647'],
+      ['9999999995-26-001111', 'EFFECT', '2026-11-19', '', '333-299647'],
+      ...IMUNON.slice(2),
+    ];
+    const result = await read('0001493152-26-048630', rows);
+    expect(later(result)).toEqual([
+      { accession_number: '0001493152-26-048776', form: 'S-1/A', filing_date: '2026-10-28' },
+    ]);
+  });
+
+  it('names from an amendment only what was filed after it', async () => {
+    const result = await read('0001493152-26-048776', IMUNON);
+    expect(later(result)).toEqual([
+      { accession_number: '0001493152-26-053679', form: 'RW', filing_date: '2026-11-23' },
+    ]);
+  });
+
+  /** Americas Gold & Silver's feed (0001286973): a 40-F amended twice. */
+  const AMERICAS_GOLD: FeedRow[] = [
+    ['0001062993-26-001831', '40-F/A', '2026-04-02', '2025-12-31', '001-37982'],
+    ['0001062993-26-001707', '40-F/A', '2026-03-31', '2025-12-31', '001-37982'],
+    ['0001062993-26-001679', '40-F', '2026-03-30', '2025-12-31', '001-37982'],
+    ['0001477932-25-002262', '40-F', '2025-03-31', '2024-12-31', '001-37982'],
+  ];
+
+  it.each([
+    ['the original', '0001062993-26-001679', ['0001062993-26-001707', '0001062993-26-001831']],
+    ['the first amendment', '0001062993-26-001707', ['0001062993-26-001831']],
+  ])(
+    'names every later amendment of a twice-amended 40-F, read from %s',
+    async (_label, read40F, named) => {
+      const result = await read(read40F, AMERICAS_GOLD);
+      expect(records(later(result)).map((f) => f.accession_number)).toEqual(named);
+    },
+  );
+
+  // Within one filing date the feed lists filings by acceptance time, newest
+  // first, so a listed filing's same-day rows split at its own row (#268).
+  it('names from a listed filing the same-day amendment above its row, not the one below', async () => {
+    const result = await read('0001062993-26-001707', [
+      ['0001062993-26-001831', '40-F/A', '2026-03-31', '2025-12-31', '001-37982'],
+      ['0001062993-26-001707', '40-F/A', '2026-03-31', '2025-12-31', '001-37982'],
+      ['0001062993-26-001700', '40-F/A', '2026-03-31', '2025-12-31', '001-37982'],
+      ['0001062993-26-001679', '40-F', '2026-03-30', '2025-12-31', '001-37982'],
+    ]);
+
+    expect(later(result)).toEqual([
+      { accession_number: '0001062993-26-001831', form: '40-F/A', filing_date: '2026-03-31' },
+    ]);
+    expect(bag(result.structuredContent).notice).toBe(
+      'Later filings amend or withdraw this one: 40-F/A 0001062993-26-001831 (filed 2026-03-31). Read one by passing its accession_number to secedgar_get_filing.',
+    );
+  });
+
+  it.each([
+    [
+      '10-KT (KalVista, 0001348911)',
+      [
+        ['0001193125-26-223976', '10-Q', '2026-05-14', '2026-03-31', '001-36830'],
+        ['0001193125-26-197556', '10-KT/A', '2026-04-30', '2025-12-31', '001-36830'],
+        ['0001193125-26-124232', '10-KT', '2026-03-25', '2025-12-31', '001-36830'],
+      ] satisfies FeedRow[],
+    ],
+    [
+      '10-QT (Shorepower, 0000764630)',
+      [
+        ['0001493152-24-045717', '10-Q', '2024-11-14', '2024-09-30', '001-15913'],
+        ['0001493152-24-029091', '10-QT/A', '2024-07-25', '2024-06-30', '001-15913'],
+        ['0001493152-24-028360', '10-QT', '2024-07-18', '2024-06-30', '001-15913'],
+      ] satisfies FeedRow[],
+    ],
+    [
+      '20-F (Cosan, 0001430162)',
+      [
+        ['0001554855-26-002126', '20-F/A', '2026-10-15', '2025-12-31', '001-40155'],
+        ['0001554855-26-000590', '20-F', '2026-04-10', '2025-12-31', '001-40155'],
+      ] satisfies FeedRow[],
+    ],
+    [
+      '10-Q (GoPro)',
+      [
+        ['0001500435-26-000070', '10-Q/A', '2026-10-19', '2026-06-30', '001-36514'],
+        ['0001500435-26-000069', '10-Q/A', '2026-10-19', '2026-03-31', '001-36514'],
+        ['0001500435-26-000045', '10-Q', '2026-08-06', '2026-06-30', '001-36514'],
+      ] satisfies FeedRow[],
+    ],
+  ])('names the amendment of a %s for the same period', async (_label, rows) => {
+    // The last row is the original read; its one amendment for the same period is the first /A row with its report date.
+    const original = at(rows, rows.length - 1);
+    const amendment = at(rows.filter((r) => r[1] === `${original[1]}/A` && r[3] === original[3]));
+    const result = await read(original[0], rows);
+    expect(later(result)).toEqual([
+      { accession_number: amendment[0], form: amendment[1], filing_date: amendment[2] },
+    ]);
+  });
+
+  it.each([['S-3'], ['F-1'], ['F-10'], ['SF-3']])(
+    'names a %s’s amendment and withdrawal under its own 333- number',
+    async (form) => {
+      const rows: FeedRow[] = [
+        ['0000000001-26-000005', 'RW', '2026-09-01', '', '333-200001'],
+        ['0000000001-26-000004', `${form}/A`, '2026-08-01', '', '333-299999'],
+        ['0000000001-26-000003', `${form}/A`, '2026-07-01', '', '333-200001'],
+        ['0000000001-26-000002', form, '2026-06-01', '', '333-200001'],
+      ];
+      const result = await read('0000000001-26-000002', rows);
+      expect(records(later(result)).map((f) => f.accession_number)).toEqual([
+        '0000000001-26-000003',
+        '0000000001-26-000005',
+      ]);
+    },
+  );
+
+  it.each([
+    [
+      'an 8-K whose 8-K/A shares its event date',
+      '0000000001-26-000001',
+      [
+        ['0000000001-26-000002', '8-K/A', '2026-06-08', '2026-06-01', '001-11111'],
+        ['0000000001-26-000001', '8-K', '2026-06-02', '2026-06-01', '001-11111'],
+      ] satisfies FeedRow[],
+    ],
+    [
+      'a 10-K with no later amendment',
+      '0001500435-26-000006',
+      GOPRO.filter((r) => r[1] !== '10-K/A'),
+    ],
+    ['the last amendment of a 40-F', '0001062993-26-001831', AMERICAS_GOLD],
+    ['an S-1 whose number later carries only its EFFECT', '0001641172-25-013088', IMUNON],
+  ])('carries no later_filings key and no notice for %s', async (_label, accession, rows) => {
+    const result = await read(accession, rows);
+
+    expect(result.isError).toBeFalsy();
+    expect(bag(result.structuredContent).later_filings).toBeUndefined();
+    expect(bag(result.structuredContent).notice).toBeUndefined();
+    expect(allText(result)).not.toContain('Later filings');
+  });
+
+  /** The sentence for a registration statement whose rows cannot be matched (#268). */
+  const NO_FILE_NUMBER =
+    'Amendments and withdrawals of it were not looked for, since its 333- file number could not be read.';
+
+  // A key the rows cannot be matched on leaves nothing looked for, which the
+  // notice says rather than reading as no later filing (#268).
+  it.each([
+    ['an empty file number', ''],
+    ['a number outside the 333- series', '33-99999'],
+  ])('says an S-1 row with %s was not checked, on both surfaces', async (_label, fileNumber) => {
+    const rows: FeedRow[] = [
+      ['0000000001-26-000003', 'RW', '2026-07-01', '', fileNumber],
+      ['0000000001-26-000002', 'S-1', '2026-06-01', '', fileNumber],
+    ];
+    const result = await read('0000000001-26-000002', rows);
+
+    expect(later(result)).toBeUndefined();
+    expect(bag(result.structuredContent).notice).toBe(NO_FILE_NUMBER);
+    expect(allText(result)).toContain(NO_FILE_NUMBER);
+    expect(allText(result)).not.toContain('Later filings:');
+  });
+
+  it('says an S-1 in a feed that records no file numbers was not checked', async () => {
+    const { fileNumber: _dropped, ...recent } = feedOf(IMUNON).filings.recent;
+    mockApi.getSubmissions.mockResolvedValue({
+      ...mockSubmissions,
+      filings: { recent, files: [] },
+    });
+
+    const result = await runToolContract(getFilingTool, {
+      accession_number: '0001493152-26-048630',
+      cik: '320193',
+    });
+
+    expect(later(result)).toBeUndefined();
+    expect(bag(result.structuredContent).notice).toBe(NO_FILE_NUMBER);
+  });
+
+  it('says a 10-K row with no period of report was not checked', async () => {
+    const result = await read('0000000001-97-000002', [
+      ['0000000001-97-000003', '10-K/A', '1997-06-01', '', '000-12345'],
+      ['0000000001-97-000002', '10-K', '1997-03-28', '', '000-12345'],
+    ]);
+
+    expect(later(result)).toBeUndefined();
+    const notice =
+      'Amendments of it were not looked for, since its period of report could not be read.';
+    expect(bag(result.structuredContent).notice).toBe(notice);
+    expect(allText(result)).toContain(notice);
+  });
+
+  it('rides in the truncation guidance with a section line landing, both sentences kept', async () => {
+    const text = 'Cover prose.\n\nLiquidity and Capital Resources\n\nCash prose.';
+    vi.mocked(filingToExtract).mockReturnValue(text);
+    vi.mocked(windowText).mockReturnValue({
+      text: 'Liquidity',
+      truncated: true,
+      totalLength: text.length,
+      nextOffset: 30,
+    });
+
+    const result = await read('0001500435-26-000006', GOPRO, {
+      section: 'liquidity and capital resources',
+    });
+
+    const notice = String(bag(result.structuredContent).notice);
+    expect(notice).toMatch(
+      /^Later filings amend or withdraw this one: 10-K\/A 0001500435-26-000068 \(filed 2026-10-19\)\. Read one by passing its accession_number to secedgar_get_filing\. No detected heading matches section 'liquidity and capital resources', so this page starts at the first document line that does\. Showing 9 of \d+ characters\./,
+    );
+    expect(allText(result)).toContain(notice);
+  });
+
+  it('names them on an extract-cache hit too', async () => {
+    vi.mocked(getExtractCache).mockReturnValueOnce(
+      cachedExtract('cached extracted text', 'aapl-20230930.htm', CIK),
+    );
+
+    const result = await read('0001500435-26-000006', GOPRO);
+
+    expect(mockApi.tryGetFilingDocument).not.toHaveBeenCalled();
+    expect(records(later(result)).map((f) => f.accession_number)).toEqual(['0001500435-26-000068']);
+  });
+
+  describe('for a filing outside the recent window', () => {
+    /** JPMorgan's FY2024 10-K (0000019617-25-000270), older than its feed's recent window. */
+    const OLD_10K = '0000019617-25-000270';
+    const RECENT: FeedRow[] = [
+      ['0000019617-26-000090', '10-Q', '2026-05-01', '2026-03-31', '001-05805'],
+      ['0000019617-26-000050', '10-K/A', '2026-01-20', '2024-12-31', '001-05805'],
+      ['0000019617-25-000900', '10-Q', '2025-12-10', '2025-09-30', '001-05805'],
+    ];
+    const header = (form: string, periodOfReport?: string) =>
+      mockApi.tryGetFilingHeaders.mockResolvedValue({
+        documents: new Map([['aapl-20230930.htm', { type: form, sequence: '1' }]]),
+        submission: { form, filingDate: '2025-02-14', ...(periodOfReport && { periodOfReport }) },
+      });
+
+    it('names an amendment the window holds and says filings before it were not looked at', async () => {
+      header('10-K', '2024-12-31');
+
+      const result = await read(OLD_10K, RECENT);
+
+      expect(later(result)).toEqual([
+        { accession_number: '0000019617-26-000050', form: '10-K/A', filing_date: '2026-01-20' },
+      ]);
+      const notice =
+        'Later filings amend or withdraw this one: 10-K/A 0000019617-26-000050 (filed 2026-01-20). Read one by passing its accession_number to secedgar_get_filing. Amendments filed before 2025-12-10 were not looked for.';
+      expect(bag(result.structuredContent).notice).toBe(notice);
+      expect(allText(result)).toContain(notice);
+    });
+
+    /** What an older periodic report the window names nothing for says (#268). */
+    const NONE_SINCE =
+      'No amendment of it was filed from 2025-12-10 on. Amendments filed before 2025-12-10 were not looked for.';
+
+    // No later_filings key from a window that does not reach back to the filing
+    // is not "none": the notice says how far back it was looked for (#268).
+    it.each([
+      ['10-K', '2023-12-31'],
+      ['10-Q/A', '2024-06-30'],
+      ['40-F', '2023-12-31'],
+    ])(
+      'says a %s the window names no amendment of was looked for only from the window on, on both surfaces',
+      async (form, period) => {
+        header(form, period);
+
+        const result = await read(OLD_10K, RECENT);
+
+        expect(later(result)).toBeUndefined();
+        expect(bag(result.structuredContent).notice).toBe(NONE_SINCE);
+        expect(allText(result)).toContain(NONE_SINCE);
+        expect(allText(result)).not.toContain('Later filings:');
+      },
+    );
+
+    it.each([['S-1'], ['S-4/A'], ['F-6']])(
+      'says a %s’s amendments and withdrawals were not looked for, its file number out of reach',
+      async (form) => {
+        header(form);
+
+        const result = await read(OLD_10K, [
+          ['0000019617-26-000070', 'RW', '2026-02-01', '', '333-280000'],
+          ...RECENT,
+        ]);
+
+        expect(later(result)).toBeUndefined();
+        expect(bag(result.structuredContent).notice).toBe(NO_FILE_NUMBER);
+        expect(allText(result)).toContain(NO_FILE_NUMBER);
+      },
+    );
+
+    it('says a periodic report whose header has no period was not checked', async () => {
+      header('10-Q');
+
+      const result = await read(OLD_10K, RECENT);
+
+      expect(later(result)).toBeUndefined();
+      expect(bag(result.structuredContent).notice).toBe(
+        'Amendments of it were not looked for, since its period of report could not be read.',
+      );
+    });
+
+    it.each([
+      ['a whole page', false],
+      ['a truncated page', true],
+    ])('leads %s’s other notices with it, each sentence kept', async (_label, truncated) => {
+      header('10-K', '2023-12-31');
+      const text = 'Cover prose.\n\nLiquidity and Capital Resources\n\nCash prose.';
+      vi.mocked(filingToExtract).mockReturnValue(text);
+      vi.mocked(windowText).mockReturnValue({
+        text: 'Liquidity',
+        truncated,
+        totalLength: text.length,
+        ...(truncated && { nextOffset: 30 }),
+      });
+
+      const result = await read(OLD_10K, RECENT, { section: 'liquidity and capital resources' });
+
+      const notice = String(bag(result.structuredContent).notice);
+      const lead = `${NONE_SINCE} No detected heading matches section 'liquidity and capital resources', so this page starts at the first document line that does.`;
+      expect(notice.slice(0, lead.length)).toBe(lead);
+      if (truncated) expect(notice).toContain(`Showing 9 of ${text.length} characters.`);
+      else expect(notice).toBe(lead);
+      expect(allText(result)).toContain(notice);
+    });
+
+    // An older filing of a form the check does not cover: no field, no notice.
+    it('says nothing for a form the check does not cover', async () => {
+      header('8-K', '2025-02-10');
+
+      const result = await read(OLD_10K, [
+        ['0000019617-26-000070', 'RW', '2026-02-01', '', '333-280000'],
+        ...RECENT,
+      ]);
+
+      expect(bag(result.structuredContent).later_filings).toBeUndefined();
+      expect(bag(result.structuredContent).notice).toBeUndefined();
+      expect(allText(result)).not.toContain('Later filings');
+    });
+
+    // A filing the window omits is not always older than it: the feed can lag a
+    // filing just made. Only rows dated after the filing's own filing date
+    // follow it; a same-day row's order against a filing the feed does not list
+    // is unknown, so it is named as such, never as later (#268).
+    describe('placed by its own filing date', () => {
+      const headerFiled = (form: string, filingDate: string | undefined, periodOfReport: string) =>
+        mockApi.tryGetFilingHeaders.mockResolvedValue({
+          documents: new Map([['aapl-20230930.htm', { type: form, sequence: '1' }]]),
+          submission: { form, periodOfReport, ...(filingDate && { filingDate }) },
+        });
+      /** What a filing dated after every row of the window says (#268). */
+      const pastFeed = (date: string) =>
+        `The filer's submissions feed lists neither this filing nor any filed after ${date}, so later amendments of it were not looked for.`;
+      /** GoPro's feed with a second 10-K/A for FY2025, filed 2026-10-30. */
+      const WITH_LATER_10KA: FeedRow[] = [
+        ...GOPRO.slice(0, 2),
+        ['0001500435-26-000072', '10-K/A', '2026-10-30', '2025-12-31', '001-36514'],
+        ...GOPRO.slice(2),
+      ];
+
+      it.each([
+        ['a 10-K/A whose earlier 10-K/A the window holds', '10-K/A', '2025-12-31', GOPRO],
+        ['a 10-Q/A whose period the window holds no amendment of', '10-Q/A', '2026-09-30', GOPRO],
+        ['a 10-K/A over an empty window', '10-K/A', '2025-12-31', []],
+      ] satisfies Array<[string, string, string, FeedRow[]]>)(
+        'names nothing later from %s newer than every row, and says nothing was looked for',
+        async (_label, form, period, rows) => {
+          headerFiled(form, '2026-11-20', period);
+
+          const result = await read('0001500435-26-000080', rows);
+
+          expect(result.isError).toBeFalsy();
+          expect(later(result)).toBeUndefined();
+          expect(bag(result.structuredContent).notice).toBe(pastFeed('2026-11-20'));
+          expect(allText(result)).toContain(pastFeed('2026-11-20'));
+          expect(allText(result)).not.toContain('Later filings:');
+        },
+      );
+
+      it('names a same-day amendment as of unknown order, never as later, on its newest date', async () => {
+        headerFiled('10-K/A', '2026-11-16', '2025-12-31');
+
+        const result = await read('0001500435-26-000081', [
+          ['0001500435-26-000077', '10-K/A', '2026-11-16', '2025-12-31', '001-36514'],
+          ...GOPRO,
+        ]);
+
+        expect(later(result)).toBeUndefined();
+        const notice = `${pastFeed('2026-11-16')} 10-K/A 0001500435-26-000077 was filed the same day (2026-11-16); the feed does not show whether before or after this one.`;
+        expect(bag(result.structuredContent).notice).toBe(notice);
+        expect(allText(result)).toContain(notice);
+        expect(allText(result)).not.toContain('Later filings:');
+      });
+
+      it('names only the amendments dated after it from inside the window, the same-day one apart', async () => {
+        headerFiled('10-K/A', '2026-10-19', '2025-12-31');
+
+        const result = await read('0001500435-26-000066', WITH_LATER_10KA);
+
+        expect(later(result)).toEqual([
+          { accession_number: '0001500435-26-000072', form: '10-K/A', filing_date: '2026-10-30' },
+        ]);
+        const notice =
+          'Later filings amend or withdraw this one: 10-K/A 0001500435-26-000072 (filed 2026-10-30). Read one by passing its accession_number to secedgar_get_filing. 10-K/A 0001500435-26-000068 was filed the same day (2026-10-19); the feed does not show whether before or after this one.';
+        expect(bag(result.structuredContent).notice).toBe(notice);
+        expect(allText(result)).toContain(notice);
+        expect(allText(result)).toContain(
+          'Later filings: 10-K/A 0001500435-26-000072 (filed 2026-10-30)\n',
+        );
+      });
+
+      it('says none was filed after its date, a same-day row of another form unnamed', async () => {
+        headerFiled('10-Q', '2026-10-16', '2026-08-31');
+
+        const result = await read('0001500435-26-000065', GOPRO);
+
+        expect(later(result)).toBeUndefined();
+        const notice = 'No amendment of it was filed after 2026-10-16.';
+        expect(bag(result.structuredContent).notice).toBe(notice);
+        expect(allText(result)).toContain(notice);
+      });
+
+      it('says nothing was looked for when its header has no filing date', async () => {
+        headerFiled('10-K', undefined, '2024-12-31');
+
+        const result = await read(OLD_10K, RECENT);
+
+        expect(later(result)).toBeUndefined();
+        expect(bag(result.structuredContent).notice).toBe(
+          'Amendments of it were not looked for, since its filing date could not be read.',
+        );
+      });
+    });
+  });
+
+  it('format() renders each later filing and nothing when absent', () => {
+    const base = {
+      accession_number: ACCN,
+      cik: CIK,
+      primary_document: 'filing.htm',
+      documents: { primary: [], exhibits: [], auxiliary: [] },
+      content: 'page content',
+      content_truncated: false,
+      content_total_length: 12,
+      filing_url: 'https://example.com',
+    };
+    const withLater = blockText(
+      getFilingTool.format!({
+        ...base,
+        later_filings: [
+          { accession_number: '0001493152-26-048776', form: 'S-1/A', filing_date: '2026-10-28' },
+          { accession_number: '0001493152-26-053679', form: 'RW', filing_date: '2026-11-23' },
+        ],
+      }),
+    );
+    expect(readCommonMark(withLater)).toContain(
+      'Later filings: S-1/A 0001493152-26-048776 (filed 2026-10-28), RW 0001493152-26-053679 (filed 2026-11-23)\n',
+    );
+    expect(blockText(getFilingTool.format!(base))).not.toContain('Later filings');
   });
 });

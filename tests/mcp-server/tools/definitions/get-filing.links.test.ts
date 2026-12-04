@@ -128,6 +128,7 @@ beforeEach(async () => {
         primaryDocument: [DOCUMENT],
         primaryDocDescription: [''],
         reportDate: [''],
+        fileNumber: ['333-292001'],
       },
       files: [],
     },
