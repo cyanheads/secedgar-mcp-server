@@ -428,6 +428,7 @@ describe('getInsiderTransactionsTool', () => {
           filing_date: '2024-03-16',
           period_of_report: '2024-03-15',
           accession_number: '0001214128-24-000010',
+          form: '4' as const,
           reporting_person: 'LEVINSON ARTHUR D',
           relationship: 'Director',
           security_title: 'Common Stock',
@@ -472,6 +473,7 @@ describe('getInsiderTransactionsTool', () => {
           filing_date: '2024-03-10',
           period_of_report: undefined,
           accession_number: '0001234567-24-000005',
+          form: '4' as const,
           reporting_person: 'COOK TIMOTHY D',
           relationship: 'Officer (CEO)',
           security_title: 'Common Stock',
@@ -523,6 +525,7 @@ describe('getInsiderTransactionsTool', () => {
           filing_date: '2024-01-01',
           period_of_report: undefined,
           accession_number: 'X-1',
+          form: '4' as const,
           reporting_person: 'Smith John',
           relationship: 'Director',
           security_title: 'Common Stock',
@@ -558,6 +561,7 @@ describe('getInsiderTransactionsTool', () => {
           filing_date: '2024-01-01',
           period_of_report: undefined,
           accession_number: 'X-1',
+          form: '4' as const,
           reporting_person: 'Smith John',
           relationship: 'Officer (CEO)',
           security_title: 'Stock Option',
@@ -1248,6 +1252,75 @@ describe('getInsiderTransactionsTool — filed_after / filed_before window (#127
   });
 });
 
+// Wiring only, in both clamp modes: the calendar and window rules are tabled in
+// tests/mcp-server/tools/filing-dates.test.ts (#272).
+describe('getInsiderTransactionsTool — impossible dates and inverted windows (#272)', () => {
+  const modes = [
+    ['clamps on', getInsiderTransactionsTool],
+    ['clamps off', createGetInsiderTransactionsTool({ clampOversizedLimits: false })],
+  ] as const;
+
+  describe.each(modes)('%s', (_mode, definition) => {
+    it.each([
+      { alias: 'start_date', value: '2026-99-99', key: 'filed_after' },
+      { alias: 'date_to', value: '2026-02-29', key: 'filed_before' },
+    ])(
+      'fails an impossible date sent as $alias, naming $key and the alias, before any request',
+      async ({ alias, value, key }) => {
+        const result = await runToolContract(definition, {
+          company: 'AAPL',
+          [alias]: value,
+        } as never);
+
+        const error = wireError(result);
+        expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+        expect(error.data.reason).toBe('invalid_arguments');
+        const text = blockText(result.content);
+        expect(text).toContain(`${key}: ${value} is not a calendar date`);
+        expect(text).toContain(`Validated ${alias} as ${key}.`);
+        expect(mockApi.resolveCik).not.toHaveBeenCalled();
+        expect(mockApi.getSubmissions).not.toHaveBeenCalled();
+      },
+    );
+
+    it('fails filed_after later than filed_before with one issue naming both', async () => {
+      const result = await runToolContract(definition, {
+        company: 'AAPL',
+        filed_after: '2026-11-01',
+        filed_before: '2026-10-01',
+      });
+
+      const error = wireError(result);
+      expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(error.data.issues).toEqual([
+        expect.objectContaining({
+          path: ['filed_after'],
+          message: '2026-11-01 is after filed_before 2026-10-01; swap the bounds',
+        }),
+      ]);
+      expect(blockText(result.content)).toContain(
+        'filed_after: 2026-11-01 is after filed_before 2026-10-01',
+      );
+      expect(mockApi.resolveCik).not.toHaveBeenCalled();
+    });
+
+    it('answers equal bounds as a one-day window', async () => {
+      const result = await runToolContract(definition, {
+        company: 'AAPL',
+        filed_after: '2024-03-16',
+        filed_before: '2024-03-16',
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        filings_scanned: 1,
+        history_scanned_through: '2024-03-16',
+      });
+      expect(blockText(result.content)).toContain('LEVINSON ARTHUR D');
+    });
+  });
+});
+
 // --- Form 4s the company filed as a reporting owner of another issuer (#157) ---
 
 /** A Form 4 the resolved company filed as a 10% owner of a different issuer. */
@@ -1916,7 +1989,7 @@ describe('getInsiderTransactionsTool — format() values read back under CommonM
       `⟨strong⟩Insider Transactions⟨/strong⟩ — ${issuer} (CIK 0000320193, ABC)`,
     );
     expect(text).toContain(
-      '⟨strong⟩DOE JANE \\DE\\⟨/strong⟩ (Officer (EVP *Interim* _Ops_)) — sale',
+      '⟨strong⟩DOE JANE \\DE\\⟨/strong⟩ (CIK 0001214128, Officer (EVP *Interim* _Ops_)) — sale',
     );
     expect(text).toContain(
       '2024-03-15 | Common [Pref](y) *A* | 10,000 shares disposed @ $175.50 | owns 500,000 after (indirect: By `Trust` _2_) | report period: 2024-03-15',
@@ -1929,8 +2002,10 @@ describe('getInsiderTransactionsTool — format() values read back under CommonM
 
 /**
  * The success schema 0.20.0 advertised (`output.extend(enrichment)`), descriptions
- * stripped: generated with `z.toJSONSchema` from that release's tool source. Every
- * object is closed, so a key the default path starts emitting fails the parse.
+ * stripped: generated with `z.toJSONSchema` from that release's tool source, plus the
+ * row keys added since on purpose, each allowed and none required — the owner CIKs
+ * (#264) and the form and amendment keys (#267). Every object is closed, so any other
+ * key the default path starts emitting fails the parse.
  */
 const OUTPUT_SCHEMA_0_20_0 = {
   type: 'object',
@@ -1959,6 +2034,25 @@ const OUTPUT_SCHEMA_0_20_0 = {
           shares_owned_after: { type: 'number' },
           ownership_type: { type: 'string', enum: ['direct', 'indirect'] },
           ownership_nature: { type: 'string' },
+          // Added by #267.
+          form: { type: 'string', enum: ['4', '4/A'] },
+          amends_filing_date: { type: 'string' },
+          amended_by: { type: 'string' },
+          // Added by #264.
+          reporting_person_cik: { type: 'string' },
+          joint_filers: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                name: { type: 'string' },
+                cik: { type: 'string' },
+                relationship: { type: 'string' },
+              },
+              required: ['name', 'relationship'],
+              additionalProperties: false,
+            },
+          },
         },
         required: [
           'filing_date',
@@ -2231,10 +2325,10 @@ describe('getInsiderTransactionsTool — role reporting_owner (#260)', () => {
       '2 transaction(s) from 2 Form 4 filing(s) scanned (role: reporting_owner)',
     ]);
     expect(lines).toContain(
-      '**Musk Elon** (Director, 10% Owner) at Space Exploration Technologies Corp. (SPCX, CIK 0001181412) — sale',
+      '**Musk Elon** (CIK 0001494730, Director, 10% Owner) at Space Exploration Technologies Corp. (SPCX, CIK 0001181412) — sale',
     );
     expect(lines).toContain(
-      '**Musk Elon** (Director, Officer (CEO), 10% Owner) at Tesla, Inc. (TSLA, CIK 0001318605) — sale',
+      '**Musk Elon** (CIK 0001494730, Director, Officer (CEO), 10% Owner) at Tesla, Inc. (TSLA, CIK 0001318605) — sale',
     );
   });
 
@@ -2294,7 +2388,7 @@ describe('getInsiderTransactionsTool — role reporting_owner (#260)', () => {
       },
     ]);
     expect(blockText(result.content)).toContain(
-      '**DNT Asset Trust** (10% Owner, Other) at BlackRock MuniHoldings Fund, Inc. (MHD, CIK 0001034665) — sale',
+      '**DNT Asset Trust** (CIK 0002005954, 10% Owner, Other) at BlackRock MuniHoldings Fund, Inc. (MHD, CIK 0001034665) — sale',
     );
   });
 
@@ -2546,9 +2640,595 @@ describe('getInsiderTransactionsTool — role reporting_owner (#260)', () => {
     expect(rowsOf(result)).toMatchObject([{ issuer_name: issuer.name, issuer_ticker: 'X_Y' }]);
     const text = readCommonMark(blockText(result.content));
     expect(text).toContain(
-      `⟨strong⟩Musk Elon⟨/strong⟩ (10% Owner) at ${issuer.name} (X_Y, CIK 0001181412) — sale`,
+      `⟨strong⟩Musk Elon⟨/strong⟩ (CIK 0001494730, 10% Owner) at ${issuer.name} (X_Y, CIK 0001181412) — sale`,
     );
     expect(text).not.toMatch(/⟨(em|code_inline|a )/);
+  });
+});
+
+// --- Every reporting owner of a joint Form 4 (#264) ---
+
+describe('getInsiderTransactionsTool — joint filers (#264)', () => {
+  const call = (args: Record<string, unknown>) =>
+    runToolContract(getInsiderTransactionsTool, args as never);
+  const rowsOf = (result: { structuredContent?: unknown }) =>
+    (result.structuredContent as { transactions: Array<Record<string, unknown>> }).transactions;
+  /** The rows the one dataframe registration staged. */
+  const stagedRows = (bridge: ReturnType<typeof stubBridge>) =>
+    bridge.registerDataframe.mock.calls[0]?.[1].rows ?? [];
+
+  /** The BlackRock fund's feed holding the joint Form 4 alone. */
+  function arrangeMhd() {
+    mockApi.resolveCik.mockResolvedValue(MHD);
+    mockApi.getSubmissions.mockResolvedValue(
+      feedOf(MHD, [{ accession: MHD_FILING, date: '2026-06-05' }]),
+    );
+    serveDocs({ [MHD_FILING]: MHD_XML });
+    const bridge = stubBridge();
+    vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+    return bridge;
+  }
+
+  it('keeps the first owner listed as the row’s person and lists the others on every surface', async () => {
+    const bridge = arrangeMhd();
+
+    const result = await call({ company: 'MHD' });
+
+    expect(result.isError).toBeFalsy();
+    expect(rowsOf(result)).toHaveLength(1);
+    expect(rowsOf(result)[0]).toMatchObject({
+      reporting_person: 'JPMORGAN CHASE & CO',
+      reporting_person_cik: JPM.cik,
+      relationship: '10% Owner',
+      joint_filers: [{ name: 'DNT Asset Trust', cik: DNT.cik, relationship: '10% Owner, Other' }],
+    });
+    const lines = blockText(result.content).split('\n');
+    expect(lines).toContain('**JPMORGAN CHASE & CO** (CIK 0000019617, 10% Owner) — sale');
+    expect(lines).toContain('Joint filers: DNT Asset Trust (CIK 0002005954, 10% Owner, Other)');
+    expect(stagedRows(bridge)).toHaveLength(1);
+    expect(stagedRows(bridge)[0]).toMatchObject({
+      reporting_person: 'JPMORGAN CHASE & CO',
+      reporting_person_cik: JPM.cik,
+      joint_filers: 'DNT Asset Trust (CIK 0002005954, 10% Owner, Other)',
+    });
+  });
+
+  it('names the owner matching the CIK under reporting_owner and lists the rest in filing order', async () => {
+    const third: OwnerSpec = { cik: '7', name: 'Third Owner LLC', relationship: TEN_PERCENT };
+    mockApi.resolveCik.mockResolvedValue({ cik: DNT.cik });
+    mockApi.getSubmissions.mockResolvedValue(
+      feedOf(DNT, [{ accession: MHD_FILING, date: '2026-06-05', fileNumber: '811-08081' }]),
+    );
+    serveDocs({
+      [MHD_FILING]: ownerForm4Xml(MHD, [
+        { ...JPM, relationship: TEN_PERCENT },
+        { ...DNT, relationship: TEN_PERCENT },
+        third,
+      ]),
+    });
+
+    const result = await call({ company: '2005954', role: 'reporting_owner' });
+
+    expect(rowsOf(result)[0]).toMatchObject({
+      reporting_person: 'DNT Asset Trust',
+      reporting_person_cik: DNT.cik,
+      joint_filers: [
+        { name: 'JPMORGAN CHASE & CO', cik: JPM.cik, relationship: '10% Owner' },
+        // A CIK written without zero-padding reads back padded, as reporting_person_cik does.
+        { name: 'Third Owner LLC', cik: '0000000007', relationship: '10% Owner' },
+      ],
+    });
+    expect(blockText(result.content).split('\n')).toContain(
+      'Joint filers: JPMORGAN CHASE & CO (CIK 0000019617, 10% Owner); Third Owner LLC (CIK 0000000007, 10% Owner)',
+    );
+  });
+
+  it('carries the owner CIK and no joint_filers on a single-owner filing, staging joint_filers null', async () => {
+    const bridge = stubBridge();
+    vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+    mockApi.tryGetFilingDocument.mockResolvedValue(
+      SALE_XML.replace(
+        '<rptOwnerCik>0001214128</rptOwnerCik>',
+        '<rptOwnerCik>1214128</rptOwnerCik>',
+      ),
+    );
+
+    const result = await call({ company: 'AAPL' });
+
+    expect(rowsOf(result)).toHaveLength(1);
+    expect(rowsOf(result)[0]).toMatchObject({ reporting_person_cik: '0001214128' });
+    expect(rowsOf(result)[0]).not.toHaveProperty('joint_filers');
+    expect(blockText(result.content)).not.toContain('Joint filers');
+    expect(blockText(result.content).split('\n')).toContain(
+      '**LEVINSON ARTHUR D** (CIK 0001214128, Director) — sale',
+    );
+    expect(stagedRows(bridge)[0]).toMatchObject({
+      reporting_person_cik: '0001214128',
+      joint_filers: null,
+    });
+  });
+
+  it('leaves a CIK the filing omits absent rather than inventing one', async () => {
+    const bridge = stubBridge();
+    vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+    mockApi.resolveCik.mockResolvedValue(MHD);
+    mockApi.getSubmissions.mockResolvedValue(
+      feedOf(MHD, [{ accession: MHD_FILING, date: '2026-06-05' }]),
+    );
+    serveDocs({
+      [MHD_FILING]: ownerForm4Xml(MHD, [
+        { ...JPM, cik: '', relationship: TEN_PERCENT },
+        { ...DNT, cik: '', relationship: TEN_PERCENT },
+      ]),
+    });
+
+    const result = await call({ company: 'MHD' });
+
+    const row = rowsOf(result)[0];
+    expect(row).not.toHaveProperty('reporting_person_cik');
+    expect(row?.joint_filers).toEqual([{ name: 'DNT Asset Trust', relationship: '10% Owner' }]);
+    const lines = blockText(result.content).split('\n');
+    expect(lines).toContain('**JPMORGAN CHASE & CO** (10% Owner) — sale');
+    expect(lines).toContain('Joint filers: DNT Asset Trust (10% Owner)');
+    expect(stagedRows(bridge)[0]).toMatchObject({
+      reporting_person_cik: null,
+      joint_filers: 'DNT Asset Trust (10% Owner)',
+    });
+  });
+
+  it('names no owner, CIK, or joint filer from a filing that lists no reporting owner', async () => {
+    mockApi.tryGetFilingDocument.mockResolvedValue(
+      SALE_XML.replace(/<reportingOwner>[\s\S]*<\/reportingOwner>/, ''),
+    );
+
+    const result = await call({ company: 'AAPL' });
+
+    const row = rowsOf(result)[0];
+    expect(row).toMatchObject({ reporting_person: 'Unknown', relationship: 'Unknown' });
+    expect(row).not.toHaveProperty('reporting_person_cik');
+    expect(row).not.toHaveProperty('joint_filers');
+    expect(blockText(result.content).split('\n')).toContain('**Unknown** (Unknown) — sale');
+  });
+
+  it('keeps one row per transaction, so the staged rows count each joint trade once', async () => {
+    const bridge = arrangeMhd();
+    serveDocs({
+      [MHD_FILING]: MHD_XML.replace(
+        /<nonDerivativeTransaction>[\s\S]*<\/nonDerivativeTransaction>/,
+        (tx) => tx.repeat(2),
+      ),
+    });
+
+    const result = await call({ company: 'MHD' });
+
+    expect(rowsOf(result)).toHaveLength(2);
+    expect(stagedRows(bridge).map((row) => row.reporting_person)).toEqual([
+      'JPMORGAN CHASE & CO',
+      'JPMORGAN CHASE & CO',
+    ]);
+  });
+
+  it('reads joint filers back under CommonMark as filed', async () => {
+    mockApi.resolveCik.mockResolvedValue(MHD);
+    mockApi.getSubmissions.mockResolvedValue(
+      feedOf(MHD, [{ accession: MHD_FILING, date: '2026-06-05' }]),
+    );
+    const odd: OwnerSpec = {
+      cik: '0002005954',
+      name: 'A_B *Trust* [x](y) `z`',
+      relationship: '<isOfficer>1</isOfficer><officerTitle>EVP *Ops*</officerTitle>',
+    };
+    serveDocs({ [MHD_FILING]: ownerForm4Xml(MHD, [{ ...JPM, relationship: TEN_PERCENT }, odd]) });
+
+    const result = await call({ company: 'MHD' });
+
+    expect(rowsOf(result)[0]?.joint_filers).toEqual([
+      { name: odd.name, cik: odd.cik, relationship: 'Officer (EVP *Ops*)' },
+    ]);
+    const text = readCommonMark(blockText(result.content));
+    expect(text).toContain(`Joint filers: ${odd.name} (CIK 0002005954, Officer (EVP *Ops*))`);
+    expect(text).not.toMatch(/⟨(em|code_inline|a )/);
+  });
+});
+
+// --- A Form 4/A and the Form 4 it amends (#267) ---
+
+/** One transaction of a Form 4 fixture: code, shares (signed by the A/D code), transaction date. */
+interface RowSpec {
+  code: string;
+  date: string;
+  shares: number;
+  title?: string;
+}
+
+/** A Form 4 of Alphabet by one officer, or with `amends` a 4/A stating that original filing date. */
+function alphabetForm4Xml(spec: {
+  owner: FilerSpec;
+  rows: RowSpec[];
+  amends?: string;
+  period?: string;
+}): string {
+  return `<?xml version="1.0"?>
+<ownershipDocument>
+  <documentType>${spec.amends ? '4/A' : '4'}</documentType>
+  <periodOfReport>${spec.period ?? '2026-01-13'}</periodOfReport>${spec.amends ? `\n  <dateOfOriginalSubmission>${spec.amends}</dateOfOriginalSubmission>` : ''}
+  <issuer>
+    <issuerCik>0001652044</issuerCik>
+    <issuerName>Alphabet Inc.</issuerName>
+    <issuerTradingSymbol>GOOGL</issuerTradingSymbol>
+  </issuer>
+  <reportingOwner>
+    <reportingOwnerId>
+      <rptOwnerCik>${spec.owner.cik}</rptOwnerCik>
+      <rptOwnerName>${spec.owner.name}</rptOwnerName>
+    </reportingOwnerId>
+    <reportingOwnerRelationship><isOfficer>1</isOfficer><officerTitle>Officer</officerTitle></reportingOwnerRelationship>
+  </reportingOwner>
+  <nonDerivativeTable>${spec.rows
+    .map(
+      (r) => `
+    <nonDerivativeTransaction>
+      <securityTitle><value>${r.title ?? 'Class C Capital Stock'}</value></securityTitle>
+      <transactionDate><value>${r.date}</value></transactionDate>
+      <transactionCoding><transactionCode>${r.code}</transactionCode></transactionCoding>
+      <transactionAmounts>
+        <transactionShares><value>${Math.abs(r.shares)}</value></transactionShares>
+        <transactionAcquiredDisposedCode><value>${r.shares < 0 ? 'D' : 'A'}</value></transactionAcquiredDisposedCode>
+      </transactionAmounts>
+      <ownershipNature><directOrIndirectOwnership><value>D</value></directOrIndirectOwnership></ownershipNature>
+    </nonDerivativeTransaction>`,
+    )
+    .join('')}
+  </nonDerivativeTable>
+</ownershipDocument>`;
+}
+
+describe('getInsiderTransactionsTool — Form 4/A amendments (#267)', () => {
+  const call = (args: Record<string, unknown>) =>
+    runToolContract(getInsiderTransactionsTool, args as never);
+  const rowsOf = (result: { structuredContent?: unknown }) =>
+    (result.structuredContent as { transactions: Array<Record<string, unknown>> }).transactions;
+  const noticeOf = (result: { structuredContent?: unknown }) =>
+    String((result.structuredContent as { notice?: unknown }).notice);
+
+  const ALPHABET: FilerSpec = { cik: '0001652044', name: 'Alphabet Inc.', ticker: 'GOOGL' };
+  const PORAT: FilerSpec = { cik: '0001232582', name: 'Porat Ruth' };
+  const WALKER: FilerSpec = { cik: '0001196013', name: 'WALKER JOHN KENT' };
+  const AWARD: RowSpec = { code: 'A', date: '2026-01-13', shares: 47_574 };
+  const WITHHELD: RowSpec = { code: 'F', date: '2026-01-13', shares: -47_141 };
+  const CORRECTED_AWARD: RowSpec = { ...AWARD, shares: 94_715 };
+
+  /** Porat's 4/A restates both rows; Walker's restates the award alone. */
+  const DOCS: Record<string, string> = {
+    'porat-4a': alphabetForm4Xml({
+      owner: PORAT,
+      rows: [CORRECTED_AWARD, WITHHELD],
+      amends: '2026-01-15',
+    }),
+    'walker-4a': alphabetForm4Xml({ owner: WALKER, rows: [CORRECTED_AWARD], amends: '2026-01-15' }),
+    'porat-4': alphabetForm4Xml({ owner: PORAT, rows: [AWARD, WITHHELD] }),
+    'walker-4': alphabetForm4Xml({ owner: WALKER, rows: [AWARD, WITHHELD] }),
+  };
+  const FEED: Form4Spec[] = [
+    { accession: 'porat-4a', date: '2026-02-20', form: '4/A' },
+    { accession: 'walker-4a', date: '2026-02-20', form: '4/A' },
+    { accession: 'porat-4', date: '2026-01-15' },
+    { accession: 'walker-4', date: '2026-01-15' },
+  ];
+
+  beforeEach(() => {
+    mockApi.resolveCik.mockResolvedValue(ALPHABET);
+    mockApi.getSubmissions.mockResolvedValue(feedOf(ALPHABET, FEED));
+    serveDocs(DOCS);
+  });
+
+  /** The tool description's net-activity recipe over staged rows, per insider. */
+  function netActivity(rows: Array<Record<string, unknown>>) {
+    const net = new Map<string, number>();
+    for (const row of rows) {
+      if (row.amended_by !== null) continue;
+      const shares = Number(row.shares_traded) * (row.direction === 'dispose' ? -1 : 1);
+      const person = String(row.reporting_person);
+      net.set(person, (net.get(person) ?? 0) + shares);
+    }
+    return Object.fromEntries(net);
+  }
+
+  it('marks the rows a 4/A in the scan restates, on every surface, and nets each trade once', async () => {
+    const bridge = stubBridge();
+    vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+
+    const result = await call({
+      company: 'GOOGL',
+      filed_after: '2026-01-15',
+      filed_before: '2026-02-20',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(
+      rowsOf(result).map((row) => [
+        row.accession_number,
+        row.transaction_code,
+        row.form,
+        row.amends_filing_date,
+        row.amended_by,
+      ]),
+    ).toEqual([
+      ['porat-4a', 'A', '4/A', '2026-01-15', undefined],
+      ['porat-4a', 'F', '4/A', '2026-01-15', undefined],
+      ['walker-4a', 'A', '4/A', '2026-01-15', undefined],
+      ['porat-4', 'A', '4', undefined, 'porat-4a'],
+      ['porat-4', 'F', '4', undefined, 'porat-4a'],
+      ['walker-4', 'A', '4', undefined, 'walker-4a'],
+      // Walker's 4/A restates only the award, so his withholding still stands.
+      ['walker-4', 'F', '4', undefined, undefined],
+    ]);
+    const lines = blockText(result.content).split('\n');
+    expect(lines).toContain(
+      'Code: A | Form 4/A | Filed: 2026-02-20 [porat-4a] | Amends: Form 4 filed 2026-01-15',
+    );
+    expect(lines).toContain(
+      'Code: A | Form 4 | Filed: 2026-01-15 [walker-4] | Amended by: walker-4a',
+    );
+    expect(lines).toContain('Code: F | Form 4 | Filed: 2026-01-15 [walker-4]');
+    const staged = bridge.registerDataframe.mock.calls[0]?.[1].rows ?? [];
+    expect(
+      staged.map((row) => [row.accession_number, row.form, row.amends_filing_date, row.amended_by]),
+    ).toEqual([
+      ['porat-4a', '4/A', '2026-01-15', null],
+      ['porat-4a', '4/A', '2026-01-15', null],
+      ['walker-4a', '4/A', '2026-01-15', null],
+      ['porat-4', '4', null, 'porat-4a'],
+      ['porat-4', '4', null, 'porat-4a'],
+      ['walker-4', '4', null, 'walker-4a'],
+      ['walker-4', '4', null, null],
+    ]);
+    expect(netActivity(staged)).toEqual({ 'Porat Ruth': 47_574, 'WALKER JOHN KENT': 47_574 });
+    const amendments =
+      'Form 4/A amendments in this scan: porat-4a amends porat-4; walker-4a amends walker-4. Rows a 4/A restates carry amended_by; leave them out of net activity (WHERE amended_by IS NULL).';
+    expect(noticeOf(result)).toContain(amendments);
+    expect(allText(result)).toContain(amendments);
+  });
+
+  it('names the window that reads a 4/A with a Form 4 filed before the scan, marking nothing', async () => {
+    const result = await call({
+      company: 'GOOGL',
+      filed_after: '2026-02-20',
+      filed_before: '2026-02-20',
+    });
+
+    expect(rowsOf(result).map((row) => row.amended_by)).toEqual([undefined, undefined, undefined]);
+    const sentence =
+      'porat-4a and walker-4a amend Form 4s filed 2026-01-15, before the filings this call read; pass filed_after=2026-01-15 to read them with the Form 4s they amend.';
+    expect(noticeOf(result)).toBe(sentence);
+    expect(allText(result)).toContain(sentence);
+  });
+
+  it('names both bounds for an undated call stopped short of the Form 4', async () => {
+    mockApi.getSubmissions.mockResolvedValue(
+      feedOf(ALPHABET, [
+        FEED[1] as Form4Spec,
+        { accession: 'other', date: '2026-02-10' },
+        ...FEED.slice(2),
+      ]),
+    );
+    serveDocs({
+      ...DOCS,
+      other: alphabetForm4Xml({ owner: PORAT, rows: [WITHHELD], period: '2026-02-09' }),
+    });
+
+    const result = await call({ company: 'GOOGL', limit: 1 });
+
+    expect(fetchedAccessions()).toEqual(['walker-4a']);
+    expect(noticeOf(result)).toContain(
+      'walker-4a amends a Form 4 filed 2026-01-15, before the filings this call read; pass filed_after=2026-01-15 and filed_before=2026-02-20 to read it with the Form 4 it amends.',
+    );
+  });
+
+  it('bounds the named window by the newest of several 4/As amending one date', async () => {
+    mockApi.getSubmissions.mockResolvedValue(
+      feedOf(ALPHABET, [
+        { accession: 'porat-4a', date: '2026-02-25', form: '4/A' },
+        FEED[1] as Form4Spec,
+        { accession: 'other', date: '2026-02-10' },
+        ...FEED.slice(2),
+      ]),
+    );
+    serveDocs({
+      ...DOCS,
+      other: alphabetForm4Xml({ owner: PORAT, rows: [WITHHELD], period: '2026-02-09' }),
+    });
+
+    // Porat's two rows and Walker's one fill limit 3 on the two 4/A dates; the scan stops there.
+    const result = await call({ company: 'GOOGL', limit: 3 });
+
+    expect(fetchedAccessions()).toEqual(['porat-4a', 'walker-4a']);
+    expect(noticeOf(result)).toContain(
+      'porat-4a and walker-4a amend Form 4s filed 2026-01-15, before the filings this call read; pass filed_after=2026-01-15 and filed_before=2026-02-25 to read them with the Form 4s they amend.',
+    );
+  });
+
+  it.each([
+    [
+      'a key several rows of the Form 4 share',
+      { 'porat-4': alphabetForm4Xml({ owner: PORAT, rows: [AWARD, AWARD, WITHHELD] }) },
+      [
+        ['porat-4', 'A', undefined],
+        ['porat-4', 'A', undefined],
+        ['porat-4', 'F', 'porat-4a'],
+      ],
+      'porat-4a restates a security, date, and code that several rows of porat-4 share, so those rows carry no amended_by; check them against it.',
+    ],
+    [
+      'a row matching none of the Form 4',
+      {
+        'porat-4a': alphabetForm4Xml({
+          owner: PORAT,
+          rows: [{ ...CORRECTED_AWARD, date: '2026-01-12' }, WITHHELD],
+          amends: '2026-01-15',
+        }),
+      },
+      [
+        ['porat-4', 'A', undefined],
+        ['porat-4', 'F', 'porat-4a'],
+      ],
+      'porat-4a holds a row matching no row of porat-4 by security, date, and code — a corrected date or code — so any row it replaces carries no amended_by; check them against it.',
+    ],
+  ])('flags a 4/A restating %s', async (_label, docs, porat, flag) => {
+    mockApi.getSubmissions.mockResolvedValue(
+      feedOf(ALPHABET, [FEED[0] as Form4Spec, FEED[2] as Form4Spec]),
+    );
+    serveDocs({ ...DOCS, ...docs });
+
+    const result = await call({
+      company: 'GOOGL',
+      filed_after: '2026-01-15',
+      filed_before: '2026-02-20',
+    });
+
+    expect(
+      rowsOf(result)
+        .filter((row) => row.accession_number === 'porat-4')
+        .map((row) => [row.accession_number, row.transaction_code, row.amended_by]),
+    ).toEqual(porat);
+    expect(noticeOf(result)).toContain('porat-4a amends porat-4');
+    expect(noticeOf(result)).toContain(flag);
+  });
+
+  it('says each kind of flag once however many pairs raise it', async () => {
+    const moved = { ...CORRECTED_AWARD, date: '2026-01-12' };
+    serveDocs({
+      'porat-4a': alphabetForm4Xml({ owner: PORAT, rows: [moved, AWARD], amends: '2026-01-15' }),
+      'walker-4a': alphabetForm4Xml({ owner: WALKER, rows: [moved, AWARD], amends: '2026-01-15' }),
+      'porat-4': alphabetForm4Xml({ owner: PORAT, rows: [AWARD, AWARD, WITHHELD] }),
+      'walker-4': alphabetForm4Xml({ owner: WALKER, rows: [AWARD, AWARD, WITHHELD] }),
+    });
+
+    const result = await call({
+      company: 'GOOGL',
+      filed_after: '2026-01-15',
+      filed_before: '2026-02-20',
+    });
+
+    expect(rowsOf(result).every((row) => row.amended_by === undefined)).toBe(true);
+    const notice = noticeOf(result);
+    expect(notice).toContain(
+      'porat-4a and walker-4a each restate a security, date, and code that several rows of the Form 4 it amends share, so those rows carry no amended_by; check them against the 4/A.',
+    );
+    expect(notice).toContain(
+      'porat-4a and walker-4a each hold a row matching no row of the Form 4 it amends by security, date, and code — a corrected date or code — so any row it replaces carries no amended_by; check them against the 4/A.',
+    );
+    expect(notice.match(/restate/g)).toHaveLength(2);
+  });
+
+  it('marks nothing when two 4/As amend one Form 4, and says so', async () => {
+    mockApi.getSubmissions.mockResolvedValue(
+      feedOf(ALPHABET, [
+        { accession: 'porat-4a-2', date: '2026-03-02', form: '4/A' },
+        FEED[0] as Form4Spec,
+        FEED[2] as Form4Spec,
+      ]),
+    );
+    serveDocs({ ...DOCS, 'porat-4a-2': DOCS['porat-4a'] as string });
+
+    const result = await call({
+      company: 'GOOGL',
+      filed_after: '2026-01-15',
+      filed_before: '2026-03-02',
+    });
+
+    expect(rowsOf(result).every((row) => row.amended_by === undefined)).toBe(true);
+    const notice = noticeOf(result);
+    expect(notice).toContain(
+      'porat-4a-2 and porat-4a both amend porat-4, so none of its rows carries amended_by; check them against both.',
+    );
+    expect(notice).not.toContain('Form 4/A amendments in this scan');
+  });
+
+  it.each([
+    [
+      'a 4/A whose Form 4 the scan read is not there',
+      { 'porat-4a': alphabetForm4Xml({ owner: PORAT, rows: [WITHHELD], amends: '2026-01-16' }) },
+      'porat-4a amends a Form 4 filed 2026-01-16, but no Form 4 this call read from that date has its issuer and reporting owners.',
+    ],
+    [
+      'a 4/A matching several Form 4s',
+      {
+        'walker-4': alphabetForm4Xml({ owner: PORAT, rows: [AWARD, WITHHELD] }),
+        'walker-4a': alphabetForm4Xml({ owner: WALKER, rows: [], amends: '2026-01-15' }),
+      },
+      'porat-4a matches several Form 4s filed 2026-01-15 by the same reporting owners, and neither period nor a shared row singles one out, so it pairs with none.',
+    ],
+    [
+      'a 4/A stating no original date',
+      {
+        'porat-4a': alphabetForm4Xml({ owner: PORAT, rows: [WITHHELD] }).replace(
+          '<documentType>4</documentType>',
+          '<documentType>4/A</documentType>',
+        ),
+      },
+      'porat-4a states no original filing date, so it pairs with no Form 4.',
+    ],
+  ])('says why %s pairs with none', async (_label, docs, sentence) => {
+    serveDocs({ ...DOCS, ...docs });
+
+    const result = await call({
+      company: 'GOOGL',
+      filed_after: '2026-01-15',
+      filed_before: '2026-02-20',
+    });
+
+    expect(
+      rowsOf(result)
+        .filter((row) => row.accession_number === 'porat-4')
+        .map((row) => row.amended_by),
+    ).toEqual([undefined, undefined]);
+    expect(noticeOf(result)).toContain(sentence);
+  });
+
+  it('names no amendment whose filings contribute no row the filter keeps', async () => {
+    const result = await call({
+      company: 'GOOGL',
+      filed_after: '2026-02-20',
+      filed_before: '2026-02-20',
+      transaction_type: 'sale',
+    });
+
+    expect(rowsOf(result)).toEqual([]);
+    expect(noticeOf(result)).not.toContain('amend');
+  });
+
+  it('labels every row with its form, and only a 4/A row with the date it amends', async () => {
+    const result = await call({
+      company: 'GOOGL',
+      filed_after: '2026-01-15',
+      filed_before: '2026-02-20',
+    });
+
+    for (const row of rowsOf(result)) {
+      expect(row.form).toBe(String(row.accession_number).endsWith('-4a') ? '4/A' : '4');
+      expect('amends_filing_date' in row).toBe(row.form === '4/A');
+    }
+  });
+
+  it('keeps the amendment sentences, and the marks, when limit cuts the inline list', async () => {
+    const bridge = stubBridge();
+    vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+
+    const result = await call({
+      company: 'GOOGL',
+      filed_after: '2026-01-15',
+      filed_before: '2026-02-20',
+      limit: 2,
+    });
+
+    expect(rowsOf(result)).toHaveLength(2);
+    expect(result.structuredContent).toMatchObject({ truncated: true, shown: 2, cap: 2 });
+    const notice = noticeOf(result);
+    expect(notice).toContain(dataframeGuidance({ name: 'df_TEST0_TEST1', row_count: 7 }));
+    expect(notice).toContain('Form 4/A amendments in this scan: porat-4a amends porat-4');
+    const staged = bridge.registerDataframe.mock.calls[0]?.[1].rows ?? [];
+    expect(staged.filter((row) => row.amended_by !== null)).toHaveLength(3);
   });
 });
 
@@ -2598,12 +3278,14 @@ describe('getInsiderTransactionsTool — a filer the ticker file lacks (#260)', 
     vi.unstubAllGlobals();
   });
 
+  // With role omitted, both Form 4s carry another issuer's file number, so neither is
+  // fetched (#265); role reporting_owner reads them.
   it.each([
-    ['omitted', {}],
-    ['reporting_owner', { role: 'reporting_owner' }],
+    ['omitted', {}, 0],
+    ['reporting_owner', { role: 'reporting_owner' }, 2],
   ])(
     'names Musk Elon with role %s, reading the submissions document once',
-    async (_label, role) => {
+    async (_label, role, documentReads) => {
       const sent: string[] = [];
       vi.stubGlobal('fetch', (input: string) => {
         sent.push(input);
@@ -2631,7 +3313,7 @@ describe('getInsiderTransactionsTool — a filer the ticker file lacks (#260)', 
       expect(sent.filter((url) => url.includes('/submissions/'))).toEqual([
         `https://data.sec.gov/submissions/CIK${MUSK.cik}.json`,
       ]);
-      expect(sent.filter((url) => url.includes('/Archives/'))).toHaveLength(2);
+      expect(sent.filter((url) => url.includes('/Archives/'))).toHaveLength(documentReads);
     },
   );
 });
@@ -3294,5 +3976,378 @@ describe('getInsiderTransactionsTool — the oldest filing read and a filed_befo
       notice,
     });
     expect(allText(result)).toContain(notice);
+  });
+});
+
+// --- Form 4s the company filed as another issuer's owner, skipped by file number (#265) ---
+
+/** CTT Pharmaceutical, whose CEO's Form 4s list the company itself as their reporting owner. */
+const CTT: FilerSpec = {
+  cik: '0001035422',
+  name: 'CTT PHARMACEUTICAL HOLDINGS, INC.',
+  ticker: 'CTTH',
+};
+const CTT_FILING = '0001035422-26-000022';
+/** CTT's file number: its periodic filings carry it, and so do the Form 4s it files about itself. */
+const CTT_FILE_NUMBER = '000-30651';
+const CTT_XML = ownerForm4Xml(CTT, [
+  {
+    ...CTT,
+    relationship:
+      '<isDirector>1</isDirector><isOfficer>1</isOfficer><officerTitle>CEO</officerTitle>',
+  },
+]);
+
+/** A Form 4 of JPMorgan's own CEO, which JPMorgan's feed lists with no file number. */
+const JPM_INSIDER_XML = ownerForm4Xml(JPM, [
+  {
+    cik: '0001195345',
+    name: 'DIMON JAMES',
+    relationship:
+      '<isDirector>1</isDirector><isOfficer>1</isOfficer><officerTitle>CEO</officerTitle>',
+  },
+]);
+/** A 10-K row, whose file number is JPMorgan's own. */
+const JPM_10K: Form4Spec = {
+  accession: 'jpm-10k',
+  date: '2026-02-12',
+  form: '10-K',
+  doc: 'jpm-10k.htm',
+  fileNumber: '001-05805',
+};
+
+/** Apple's 10-K row, under Apple's own file number. */
+const APPLE_10K: Form4Spec = {
+  accession: 'aapl-10k',
+  date: '2025-10-31',
+  form: '10-K',
+  doc: 'aapl-20250927.htm',
+  fileNumber: '001-36743',
+};
+
+/** A file number of another issuer, as a reporting owner's feed lists that issuer's Form 4s. */
+const OTHER_FILE_NUMBER = '811-08081';
+
+describe('getInsiderTransactionsTool — Form 4s filed as another issuer’s owner, skipped unread (#265)', () => {
+  const call = (args: Record<string, unknown>) =>
+    runToolContract(getInsiderTransactionsTool, args as never);
+  const rowsOf = (result: { structuredContent?: unknown }) =>
+    (result.structuredContent as { transactions: Array<Record<string, unknown>> }).transactions;
+  const ROLE_LEVER = 'Pass role: "reporting_owner" to read them as this filer\'s own trades.';
+
+  it('fetches no document for a windowed Form 4 the feed lists under another issuer’s number, still counting it', async () => {
+    mockApi.resolveCik.mockResolvedValue(JPM);
+    mockApi.getSubmissions.mockResolvedValue(
+      feedOf(JPM, [
+        { accession: 'jpm-insider', date: '2026-06-09' },
+        { accession: MHD_FILING, date: '2026-06-05', fileNumber: OTHER_FILE_NUMBER },
+        { accession: 'jpm-insider-old', date: '2026-06-01' },
+        JPM_10K,
+      ]),
+    );
+    serveDocs({
+      [MHD_FILING]: MHD_XML,
+      'jpm-insider': JPM_INSIDER_XML,
+      'jpm-insider-old': JPM_INSIDER_XML,
+    });
+
+    const result = await call({
+      company: 'JPM',
+      filed_after: '2026-06-05',
+      filed_before: '2026-06-05',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(fetchedAccessions()).toEqual([]);
+    const notice = `No insider transactions found for 'JPM' in the 1 Form 4 filing filed between 2026-06-05 and 2026-06-05: it names a different issuer — a Form 4 this company filed as a reporting owner of another company — so it reports that company's insider activity, not this one's. ${ROLE_LEVER}`;
+    expect(result.structuredContent).toMatchObject({
+      transactions: [],
+      filings_scanned: 1,
+      filings_other_issuer: 1,
+      history_scanned_through: '2026-06-05',
+      notice,
+    });
+    expect(allText(result)).toContain(notice);
+    expect(blockText(result.content)).toContain(
+      '0 transaction(s) from 1 Form 4 filing(s) scanned; 1 names another issuer and contributes none',
+    );
+  });
+
+  it.each(['issuer', 'reporting_owner'])(
+    'reads a Form 4 the feed lists under the company’s own number, with role %s',
+    async (role) => {
+      mockApi.resolveCik.mockResolvedValue(CTT);
+      mockApi.getSubmissions.mockResolvedValue(
+        feedOf(CTT, [
+          { accession: CTT_FILING, date: '2026-12-01', fileNumber: CTT_FILE_NUMBER },
+          // Outside the window: own numbers come from every filing in the feed.
+          {
+            accession: 'ctt-10q',
+            date: '2026-11-14',
+            form: '10-Q',
+            doc: 'ctt-10q.htm',
+            fileNumber: CTT_FILE_NUMBER,
+          },
+        ]),
+      );
+      serveDocs({ [CTT_FILING]: CTT_XML });
+
+      const result = await call({
+        company: '1035422',
+        role,
+        filed_after: '2026-12-01',
+        filed_before: '2026-12-01',
+      });
+
+      expect(fetchedAccessions()).toEqual([CTT_FILING]);
+      expect(result.structuredContent).toMatchObject({
+        filings_scanned: 1,
+        filings_other_issuer: 0,
+        history_scanned_through: '2026-12-01',
+      });
+      expect(rowsOf(result)).toMatchObject([
+        {
+          accession_number: CTT_FILING,
+          reporting_person: CTT.name,
+          reporting_person_cik: CTT.cik,
+          relationship: 'Director, Officer (CEO)',
+        },
+      ]);
+    },
+  );
+
+  it('fills the undated canvas floor with the company’s own Form 4s, counting the skipped rows it passed', async () => {
+    // 75 Form 4s a day apart; rows 1 and 3 of every five are another issuer's.
+    const rows = dailyRows(75, '2026-11-30', 'bx').map((row, i) =>
+      i % 5 === 1 || i % 5 === 3 ? { ...row, fileNumber: '001-36505' } : row,
+    );
+    mockApi.getSubmissions.mockResolvedValue(submissionsWith([...rows, APPLE_10K]));
+    const skipped = new Set(rows.filter((row) => row.fileNumber).map((row) => row.accession));
+    mockApi.tryGetFilingDocument.mockImplementation(async (_cik: string, accession: string) =>
+      skipped.has(accession) ? OTHER_ISSUER_XML : SALE_XML,
+    );
+    const bridge = stubBridge();
+    vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+
+    const result = await call({ company: 'AAPL' });
+
+    // The 40th own Form 4 is row 65; the 26 skipped rows before it count as scanned.
+    const own = rows.filter((row) => !row.fileNumber).map((row) => row.accession);
+    expect(fetchedAccessions()).toEqual(own.slice(0, 40));
+    expect(result.structuredContent).toMatchObject({
+      filings_scanned: 66,
+      filings_other_issuer: 26,
+      history_scanned_through: rows[65]?.date,
+      dataset: { row_count: 40, truncated: true },
+    });
+    const stagedIssuers = bridge.registerDataframe.mock.calls[0]?.[1].rows.map(
+      (row) => row.issuer_cik,
+    );
+    expect(new Set(stagedIssuers)).toEqual(new Set(['0000320193']));
+    expect(blockText(result.content)).toContain(
+      '20 transaction(s) from 66 Form 4 filing(s) scanned; 26 name another issuer and contribute none',
+    );
+  });
+
+  it.each([
+    [[], ''],
+    [
+      [page('CIK0001494730-submissions-001.json', '2010-06-25', '2025-06-30')],
+      ' Older Form 4 filings may exist before 2026-05-20; pass filed_before=2026-05-19 to read them.',
+    ],
+  ])(
+    'answers an undated feed of only other issuers’ Form 4s from the feed, not no_filings_found (%#)',
+    async (files, continuation) => {
+      mockApi.resolveCik.mockResolvedValue({ cik: MUSK.cik });
+      mockApi.getSubmissions.mockResolvedValue(
+        feedOf(
+          MUSK,
+          [
+            { accession: SPACEX_FILING, date: '2026-06-17', fileNumber: '001-43344' },
+            { accession: TESLA_FILING, date: '2026-05-20', fileNumber: '001-34756' },
+            {
+              accession: 'musk-13d',
+              date: '2026-05-01',
+              form: 'SC 13D/A',
+              fileNumber: '005-86716',
+              doc: 'sc13da.htm',
+            },
+          ],
+          files,
+        ),
+      );
+      serveDocs(MUSK_DOCS);
+
+      const result = await call({ company: '1494730' });
+
+      expect(result.isError).toBeFalsy();
+      expect(fetchedAccessions()).toEqual([]);
+      expect(mockApi.fetchArchivePage).not.toHaveBeenCalled();
+      const notice = `No insider transactions found for '1494730' in the 2 most recent Form 4 filings: each names a different issuer — a Form 4 this company filed as a reporting owner of another company — so they report those companies' insider activity, not this one's. ${ROLE_LEVER}${continuation}`;
+      expect(result.structuredContent).toMatchObject({
+        transactions: [],
+        filings_scanned: 2,
+        filings_other_issuer: 2,
+        history_scanned_through: '2026-05-20',
+        notice,
+      });
+      expect(allText(result)).toContain(notice);
+    },
+  );
+
+  it('still reads, drops, and counts a Form 4 listed without a number whose XML names another issuer (#157)', async () => {
+    mockApi.getSubmissions.mockResolvedValue(
+      submissionsWith([
+        { accession: 'own-a', date: '2024-03-20' },
+        { accession: 'skipped', date: '2024-03-18', fileNumber: OTHER_FILE_NUMBER },
+        { accession: 'blank-other', date: '2024-03-15' },
+        { accession: 'own-b', date: '2024-03-10' },
+        APPLE_10K,
+      ]),
+    );
+    serveDocs({
+      'own-a': SALE_XML,
+      skipped: OTHER_ISSUER_XML,
+      'blank-other': OTHER_ISSUER_XML,
+      'own-b': PURCHASE_XML,
+    });
+
+    const result = await call({ company: 'AAPL' });
+
+    expect(fetchedAccessions()).toEqual(['own-a', 'blank-other', 'own-b']);
+    expect(rowsOf(result).map((row) => row.accession_number)).toEqual(['own-a', 'own-b']);
+    const notice = `2 of the 4 Form 4 filings scanned name a different issuer — a Form 4 this company filed as a reporting owner of another company — and contribute none. ${ROLE_LEVER}`;
+    expect(result.structuredContent).toMatchObject({
+      filings_scanned: 4,
+      filings_other_issuer: 2,
+      history_scanned_through: '2024-03-10',
+      notice,
+    });
+    expect(allText(result)).toContain(notice);
+    expect(blockText(result.content)).toContain(
+      '2 transaction(s) from 4 Form 4 filing(s) scanned; 2 name another issuer and contribute none',
+    );
+  });
+
+  it.each([
+    [
+      'stopped at limit: the skipped rows on or after the oldest filing read',
+      1,
+      ['own-a'],
+      { filings_scanned: 3, filings_other_issuer: 2, history_scanned_through: '2024-03-20' },
+      `2 of the 3 Form 4 filings scanned name a different issuer — a Form 4 this company filed as a reporting owner of another company — and contribute none. ${ROLE_LEVER} Older Form 4 filings exist before 2024-03-20; pass filed_before=2024-03-19 to read them.`,
+    ],
+    [
+      'every own Form 4 read: every skipped row, the oldest naming the history',
+      20,
+      ['own-a', 'own-b'],
+      { filings_scanned: 5, filings_other_issuer: 3, history_scanned_through: '2024-03-10' },
+      `3 of the 5 Form 4 filings scanned name a different issuer — a Form 4 this company filed as a reporting owner of another company — and contribute none. ${ROLE_LEVER}`,
+    ],
+  ])('counts as scanned %s', async (_label, limit, fetched, counts, notice) => {
+    mockApi.getSubmissions.mockResolvedValue(
+      submissionsWith([
+        { accession: 'other-new', date: '2024-03-21', fileNumber: OTHER_FILE_NUMBER },
+        { accession: 'own-a', date: '2024-03-20' },
+        { accession: 'other-same', date: '2024-03-20', fileNumber: OTHER_FILE_NUMBER },
+        { accession: 'own-b', date: '2024-03-15' },
+        { accession: 'other-old', date: '2024-03-10', fileNumber: OTHER_FILE_NUMBER },
+      ]),
+    );
+    serveDocs({
+      'other-new': OTHER_ISSUER_XML,
+      'own-a': SALE_XML,
+      'other-same': OTHER_ISSUER_XML,
+      'own-b': PURCHASE_XML,
+      'other-old': OTHER_ISSUER_XML,
+    });
+
+    const result = await call({ company: 'AAPL', limit });
+
+    expect(fetchedAccessions()).toEqual(fetched);
+    expect(result.structuredContent).toMatchObject({ ...counts, notice });
+    expect(allText(result)).toContain(notice);
+  });
+
+  it('fills the dated scan cap with own Form 4s, paging on past the rows it skips', async () => {
+    const files = Array.from({ length: 5 }, (_, i) =>
+      page(`p${i + 1}`, `${2014 - i}-01-01`, `${2014 - i}-12-31`),
+    );
+    mockApi.getSubmissions.mockResolvedValue(
+      submissionsWith([...dailyRows(3, '2026-01-10', 'recent'), APPLE_10K], files),
+    );
+    // Each page: 60 Form 4s a day apart, every other one another issuer's — 30 own a page.
+    const pageRows = files.map((f, i) =>
+      dailyRows(60, `${2014 - i}-12-31`, f.name).map((row, j) =>
+        j % 2 === 1 ? { ...row, fileNumber: '001-35707' } : row,
+      ),
+    );
+    servePages(Object.fromEntries(files.map((f, i) => [f.name, pageRows[i] ?? []])));
+    const bridge = stubBridge();
+    vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+
+    const result = await call({ company: 'AAPL', filed_before: '2014-12-31' });
+
+    // Pages 1–4 bring 120 own rows ≥ 101; the 100th is page 4's tenth, filed 2011-12-13,
+    // and the 99 skipped rows filed on or after it count as scanned.
+    expect(mockApi.fetchArchivePage).toHaveBeenCalledTimes(4);
+    const own = pageRows.flat().filter((row) => !row.fileNumber);
+    expect(fetchedAccessions()).toEqual(own.slice(0, 100).map((row) => row.accession));
+    expect(result.structuredContent).toMatchObject({
+      filings_scanned: 199,
+      filings_other_issuer: 99,
+      history_scanned_through: '2011-12-13',
+      dataset: { row_count: 100, truncated: true },
+    });
+    expect(String((result.structuredContent as { notice?: string }).notice)).toContain(
+      'More Form 4 filings in this window predate 2011-12-13; narrow it with filed_before=2011-12-12 to read them.',
+    );
+  });
+
+  it('reads a recent Form 4 under a number an archive page’s filings show to be the company’s own', async () => {
+    // A filer with no periodic filing in its recent window: its own number appears there
+    // only on Form 4s, and on the 10-K an archive page holds.
+    mockApi.resolveCik.mockResolvedValue(CTT);
+    const otherIssuerXml = ownerForm4Xml(TESLA, [{ ...CTT, relationship: TEN_PERCENT }]);
+    mockApi.getSubmissions.mockResolvedValue(
+      feedOf(
+        CTT,
+        [
+          { accession: 'ctt-self', date: '2026-12-01', fileNumber: CTT_FILE_NUMBER },
+          { accession: 'other-new', date: '2026-11-20', fileNumber: '001-34756' },
+        ],
+        [page('CIK0001035422-submissions-001.json', '2019-01-01', '2025-11-30')],
+      ),
+    );
+    servePages({
+      'CIK0001035422-submissions-001.json': [
+        {
+          accession: 'ctt-10k',
+          date: '2025-03-31',
+          form: '10-K',
+          doc: 'ctt-10k.htm',
+          fileNumber: CTT_FILE_NUMBER,
+        },
+        { accession: 'ctt-self-old', date: '2025-02-01', fileNumber: CTT_FILE_NUMBER },
+        { accession: 'other-old', date: '2024-06-01', fileNumber: '001-34756' },
+      ],
+    });
+    serveDocs({
+      'ctt-self': CTT_XML,
+      'ctt-self-old': CTT_XML,
+      'other-new': otherIssuerXml,
+      'other-old': otherIssuerXml,
+    });
+
+    const result = await call({ company: '1035422', filed_after: '2020-01-01' });
+
+    expect(mockApi.fetchArchivePage).toHaveBeenCalledTimes(1);
+    expect(fetchedAccessions()).toEqual(['ctt-self', 'ctt-self-old']);
+    expect(rowsOf(result).map((row) => row.accession_number)).toEqual(['ctt-self', 'ctt-self-old']);
+    expect(result.structuredContent).toMatchObject({
+      filings_scanned: 4,
+      filings_other_issuer: 2,
+      history_scanned_through: '2024-06-01',
+    });
   });
 });

@@ -67,6 +67,11 @@ export interface ReportingOwner {
 
 /** Parsed result from a Form 3/4/5 ownershipDocument XML. */
 export interface ParsedForm4 {
+  /**
+   * `dateOfOriginalSubmission` (YYYY-MM-DD) — on an amendment, the EDGAR filing date of the
+   * filing it amends. Absent on an original, or when the value is not a date.
+   */
+  date_of_original_submission: string | undefined;
   issuer_cik: string;
   issuer_name: string;
   issuer_ticker: string | undefined;
@@ -273,7 +278,11 @@ export function parseForm4Xml(xml: string): ParsedForm4 {
     ...derivTxEls.map((el) => parseTransaction(el, true)),
   ];
 
+  // An xs:date, which may carry a timezone suffix (`2026-05-29-05:00`); the day is the first ten characters.
+  const originalSubmission = rootEl ? childText(rootEl, 'dateOfOriginalSubmission') : undefined;
+
   return {
+    date_of_original_submission: originalSubmission?.match(/^\d{4}-\d{2}-\d{2}/)?.[0],
     issuer_cik: (issuerEl ? childText(issuerEl, 'issuerCik') : undefined) ?? '',
     issuer_name: (issuerEl ? childText(issuerEl, 'issuerName') : undefined) ?? '',
     issuer_ticker: (issuerEl ? childText(issuerEl, 'issuerTradingSymbol') : undefined) || undefined,

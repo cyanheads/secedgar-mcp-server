@@ -197,6 +197,27 @@ describe('parseForm4Xml', () => {
     expect(result.transactions).toHaveLength(0);
     expect(result.reporting_owners).toHaveLength(0);
   });
+
+  it('reads the date of original submission a 4/A states (#267)', () => {
+    const amendment = FORM4_SIMPLE.replace(
+      '<documentType>4</documentType>',
+      '<documentType>4/A</documentType>\n  <dateOfOriginalSubmission>2026-05-29</dateOfOriginalSubmission>',
+    );
+    expect(parseForm4Xml(amendment).date_of_original_submission).toBe('2026-05-29');
+    expect(parseForm4Xml(FORM4_SIMPLE).date_of_original_submission).toBeUndefined();
+  });
+
+  it.each([
+    ['2026-05-29-05:00', '2026-05-29'],
+    ['05/29/2026', undefined],
+    ['', undefined],
+  ])('reads the original submission date %j as %j', (written, read) => {
+    const amendment = FORM4_SIMPLE.replace(
+      '<documentType>4</documentType>',
+      `<documentType>4/A</documentType><dateOfOriginalSubmission>${written}</dateOfOriginalSubmission>`,
+    );
+    expect(parseForm4Xml(amendment).date_of_original_submission).toBe(read);
+  });
 });
 
 // ---------------------------------------------------------------------------
