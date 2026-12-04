@@ -1,0 +1,1504 @@
+{
+  "clamped": {
+    "secedgar_company_search": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "query": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Company ticker (\"AAPL\"; equities, ETFs, and mutual funds), name (\"Apple\"), or CIK (\"320193\"). Tickers resolve in feed spellings (\"BRK.B\", \"UEC.N\") and former tickers. Names match current and former names; the corporate suffix can be left off, but one you include must match."
+        },
+        "include_filings": {
+          "default": true,
+          "description": "Include recent filings in the response. Set to false for entity-info-only lookups.",
+          "type": "boolean"
+        },
+        "forms": {
+          "description": "Filter filings to specific form types (e.g., [\"10-K\", \"10-Q\", \"8-K\"]), matched exactly (case-insensitive) — list an amendment such as \"10-K/A\" to include it. Without this, returns all form types.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "filing_limit": {
+          "default": 10,
+          "description": "Maximum number of filings to return in the inline list; when more match, the notice names where the rest are. Capped at 50: a larger value, up to 1000, returns what 50 returns.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "filed_after": {
+          "description": "Only include filings filed on or after this date (YYYY-MM-DD). A date filter routes the scan into the older submissions archive pages, so it reaches filings that predate the recent window — the last year or 1,000 filings, whichever holds more (e.g. a company's 2005 10-K).",
+          "anyOf": [
+            {
+              "type": "string",
+              "const": ""
+            },
+            {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+              "description": "YYYY-MM-DD"
+            }
+          ]
+        },
+        "filed_before": {
+          "description": "Only include filings filed on or before this date (YYYY-MM-DD). Use alone or with filed_after; together they bound the archive-page scan.",
+          "anyOf": [
+            {
+              "type": "string",
+              "const": ""
+            },
+            {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+              "description": "YYYY-MM-DD"
+            }
+          ]
+        }
+      },
+      "required": ["query"],
+      "additionalProperties": false
+    },
+    "secedgar_search_filings": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "query": {
+          "description": "Full-text search terms. Omit or pass \"\" to browse by forms and/or ticker:/cik: scope instead; a date range alone is not a search. Full text covers 2001 onward: an earlier range needs ticker:/cik: scope, or no text terms and a forms filter. ticker: reads tickers as secedgar_company_search does.",
+          "anyOf": [
+            {
+              "type": "string",
+              "const": ""
+            },
+            {
+              "type": "string",
+              "minLength": 1,
+              "description": "Full-text search query. Supports: exact phrases (\"material weakness\"), boolean operators (revenue OR income), exclusion (-preliminary), wildcard suffix (account*), entity targeting (one ticker:AAPL or cik:320193 term, never led by - or NOT). Terms are AND'd by default."
+            }
+          ]
+        },
+        "forms": {
+          "description": "Form types to filter to (e.g. [\"10-K\", \"8-K\"]); omit for all. \"10-K\" also matches 10-K/A. \"SC 13D\"/\"SC 13G\" became \"SCHEDULE 13D\"/\"SCHEDULE 13G\" on 2024-12-18; list both across that date. Forms 3, 4, 5 index by reporting person, with no trades; secedgar_get_insider_transactions parses Form 4.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "filed_after": {
+          "description": "Only include filings filed on or after this date (YYYY-MM-DD). Use alone or with filed_before; alone, the search runs through today (UTC).",
+          "anyOf": [
+            {
+              "type": "string",
+              "const": ""
+            },
+            {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+              "description": "YYYY-MM-DD"
+            }
+          ]
+        },
+        "filed_before": {
+          "description": "Only include filings filed on or before this date (YYYY-MM-DD). Use alone or with filed_after; alone, the search starts at 2001-01-01, or at 1993-01-01 (the archive start) for a date before 2001.",
+          "anyOf": [
+            {
+              "type": "string",
+              "const": ""
+            },
+            {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+              "description": "YYYY-MM-DD"
+            }
+          ]
+        },
+        "limit": {
+          "default": 20,
+          "description": "Results per page. Capped at 100: a larger value, up to 1000, returns what 100 returns.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "offset": {
+          "default": 0,
+          "description": "Where the page starts; pass next_offset to page on. Under sort=relevance on a 2001-onward search it counts documents (a filing can recur); EDGAR serves offsets up to 9900 there, and a deeper offset is rejected. Elsewhere it indexes this call's rows; the notice says when only narrowing reaches more.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9999
+        },
+        "sort": {
+          "default": "filing_date_desc",
+          "description": "\"filing_date_desc\" (default, newest first), \"filing_date_asc\", or \"relevance\" (SEC's search score). Date sorts reorder the top 100 hits, so a broad search without ticker:/cik: scope can miss newer filings past them. A no-query browse and pre-2001 rows have no score; there relevance is newest first.",
+          "type": "string",
+          "enum": ["filing_date_desc", "filing_date_asc", "relevance"]
+        }
+      },
+      "additionalProperties": false
+    },
+    "secedgar_get_filing": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "accession_number": {
+          "type": "string",
+          "pattern": "^(?:\\d{10}-\\d{2}-\\d{6}|\\d{18})$",
+          "description": "Filing accession number in either format: \"0000320193-23-000106\" (dashes) or \"000032019323000106\" (no dashes). Obtained from secedgar_company_search or secedgar_search_filings results."
+        },
+        "cik": {
+          "description": "Filer CIK, digits only (from secedgar_company_search). Optional but faster. Omitted, the filer is found from the accession number through full-text search (2001 on) and its prefix, often a filing agent's CIK, then through the filers its index page names.",
+          "type": "string",
+          "pattern": "^\\d{1,10}$"
+        },
+        "content_limit": {
+          "default": 50000,
+          "description": "Characters of document text per page. Default 50,000 (about 12,000 words); 200,000 fits full financial statements, and a 10-K can pass 500,000. Page on with offset; section and find open a page at a heading or a phrase. Capped at 200000: a larger value, up to 1000000, returns what 200000 returns.",
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 1000000
+        },
+        "document": {
+          "description": "Specific document filename within the filing (e.g., \"ex-21.htm\" for subsidiaries list). Omitted or blank: the primary document. Available documents are listed in the response metadata under documents, and a primary_document value is accepted too; entries marked binary hold no text and are rejected.",
+          "type": "string"
+        },
+        "include_xbrl": {
+          "default": false,
+          "description": "List XBRL viewer artifacts and taxonomy files (R*.htm, linkbase and instance .xml, .xsd, MetaLinks.json, FilingSummary.xml, Show.js, report.css, *-xbrl.zip, Financial_Report.xlsx, EX-101.* exhibits) under documents.xbrl. Off by default: about 100 entries on a typical 10-K, rarely needed to read it.",
+          "type": "boolean"
+        },
+        "offset": {
+          "default": 0,
+          "description": "Character offset into the extracted document text. Pass next_offset from a truncated response to continue reading the next page, and leave section and find out: section takes precedence over offset, and with find, offset is where the search starts. Default 0 reads from the beginning.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "section": {
+          "description": "Jump to a heading or document line (e.g. 'risk factors', 'item 7'), ignoring case, whitespace, and quote style; 'item 1' never reaches Item 10. For a phrase that is not a heading, use find. Outranks find and offset, so leave it out when paging with next_offset.",
+          "type": "string",
+          "minLength": 1
+        },
+        "find": {
+          "description": "Open the page at a phrase (e.g. 'net revenue retention') and list up to 20 occurrences from there. A substring match ignoring case, whitespace runs, and quote style; no patterns. The search starts at offset, so leave find out when paging with next_offset; section outranks it. Blank is omitted.",
+          "type": "string",
+          "maxLength": 200
+        }
+      },
+      "required": ["accession_number"],
+      "additionalProperties": false
+    },
+    "secedgar_get_financials": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "company": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Ticker symbol (e.g., \"AAPL\") or CIK number. Ticker is preferred."
+        },
+        "concept": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Friendly name (\"revenue\", \"eps_diluted\") or raw XBRL tag (\"AccountsPayableCurrent\"). Friendly names follow historical tag changes and match in any case or separator form, in lowerCamelCase (\"operatingIncome\"), or by label (\"capital_expenditures\" for capex); UpperCamelCase is always a raw tag."
+        },
+        "taxonomy": {
+          "default": "us-gaap",
+          "description": "XBRL taxonomy. us-gaap for US companies, ifrs-full for foreign filers, dei for entity info (shares outstanding).",
+          "type": "string",
+          "enum": ["us-gaap", "ifrs-full", "dei"]
+        },
+        "period_type": {
+          "description": "Filter to annual (FY) or quarterly (Q1-Q4) data. \"all\" returns both. For an instant (balance-sheet) concept, \"annual\" returns the values dated on the filer's fiscal-year ends. When omitted, defaults to \"annual\", except that an instant concept returns its full series.",
+          "type": "string",
+          "enum": ["annual", "quarterly", "all"]
+        },
+        "unit": {
+          "description": "SEC unit key, for a concept reported in several (e.g. \"ZAR\" beside a \"USD\" translation, or \"USD/EUR\"); \"USD-per-shares\" reads as \"USD/shares\". Omitted: the unit of the newest value, then the one with more periods; caveats name the other units.",
+          "type": "string",
+          "minLength": 1
+        },
+        "limit": {
+          "description": "Cap the inline data[] to the most-recent N periods (the series is newest-first). The full series is always registered to the dataframe, so older periods stay queryable via secedgar_dataframe_query. Omit to return every period inline.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        }
+      },
+      "required": ["company", "concept"],
+      "additionalProperties": false
+    },
+    "secedgar_get_snapshot": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "company": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Ticker symbol (e.g. \"AAPL\") or CIK number. Ticker is preferred."
+        },
+        "taxonomy": {
+          "default": "us-gaap",
+          "description": "XBRL taxonomy every concept resolves under. ifrs-full covers only concepts with confirmed IFRS tags, and the rest, the dei entity-info concepts included, come back under gaps. Leave us-gaap for domestic filers, where each concept uses its own preferred taxonomy.",
+          "type": "string",
+          "enum": ["us-gaap", "ifrs-full"]
+        },
+        "period_type": {
+          "default": "both",
+          "description": "Which duration periods to report per concept: the latest full year, the latest single quarter, or both (default). Balance-sheet and entity-info concepts are point-in-time and always report their latest instant value regardless of this setting.",
+          "type": "string",
+          "enum": ["annual", "quarterly", "both"]
+        }
+      },
+      "required": ["company"],
+      "additionalProperties": false
+    },
+    "secedgar_get_material_events": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "company": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Company ticker symbol (e.g. \"AAPL\"), name (e.g. \"Apple\"), or CIK number (e.g. \"320193\"). Ticker is the exact lookup; name search matches current and former names."
+        },
+        "items": {
+          "description": "Item codes; a filing matches when it reports any. Omit for every 8-K. Codes are dotted (\"2.02\") from 2004-08-23 and bare integers (\"12\") before, with no overlap, so pair them (\"2.02\", \"12\") for a window spanning the change. Decode table: the secedgar://filing-types resource.",
+          "maxItems": 20,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "1",
+              "2",
+              "3",
+              "4",
+              "5",
+              "6",
+              "7",
+              "8",
+              "9",
+              "10",
+              "11",
+              "12",
+              "1.01",
+              "1.02",
+              "1.03",
+              "1.04",
+              "1.05",
+              "2.01",
+              "2.02",
+              "2.03",
+              "2.04",
+              "2.05",
+              "2.06",
+              "3.01",
+              "3.02",
+              "3.03",
+              "4.01",
+              "4.02",
+              "5.01",
+              "5.02",
+              "5.03",
+              "5.04",
+              "5.05",
+              "5.06",
+              "5.07",
+              "5.08",
+              "6.01",
+              "6.02",
+              "6.03",
+              "6.04",
+              "6.05",
+              "6.06",
+              "7.01",
+              "8.01",
+              "9.01"
+            ]
+          }
+        },
+        "filed_after": {
+          "description": "Only include filings filed on or after this date (YYYY-MM-DD). A date filter routes the scan into the older submissions archive pages, so it reaches 8-K filings that predate the recent window (the last year or 1,000 filings of every form, whichever holds more).",
+          "anyOf": [
+            {
+              "type": "string",
+              "const": ""
+            },
+            {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+              "description": "YYYY-MM-DD"
+            }
+          ]
+        },
+        "filed_before": {
+          "description": "Only include filings filed on or before this date (YYYY-MM-DD). Use alone or with filed_after; together they bound the archive-page scan.",
+          "anyOf": [
+            {
+              "type": "string",
+              "const": ""
+            },
+            {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+              "description": "YYYY-MM-DD"
+            }
+          ]
+        },
+        "limit": {
+          "default": 20,
+          "description": "Filings returned inline, newest first. Every scanned filing that passes the filter is materialized as a dataframe when there are more than this and a canvas is available. Default 20. Capped at 100: a larger value, up to 1000, returns what 100 returns.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        }
+      },
+      "required": ["company"],
+      "additionalProperties": false
+    },
+    "secedgar_get_insider_transactions": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "company": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The issuer whose Form 4 filings to read, or under role reporting_owner the insider who filed them. A ticker (e.g., \"AAPL\"), a CIK with or without zero-padding (e.g., \"320193\"), or a current or former company name; a person only by CIK. A name matching several companies fails and lists them."
+        },
+        "role": {
+          "default": "issuer",
+          "description": "Whose Form 4s to read. \"issuer\" (default): those of the company's insiders. \"reporting_owner\": those the company filed as an insider itself (a person, or a 10% holder), across every issuer, each transaction naming its issuer.",
+          "type": "string",
+          "enum": ["issuer", "reporting_owner"]
+        },
+        "transaction_type": {
+          "default": "all",
+          "description": "Filter by direction. \"purchase\" = open-market buys (code P). \"sale\" = open-market sells (code S). \"all\" includes grants, awards, exercises, gifts, and other coded transaction types as well.",
+          "type": "string",
+          "enum": ["purchase", "sale", "all"]
+        },
+        "limit": {
+          "default": 20,
+          "description": "Maximum number of transactions to return across all Form 4 filings fetched. Filings are scanned newest-first. Default 20. Capped at 100: a larger value, up to 1000, returns what 100 returns.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "filed_after": {
+          "description": "Only read Form 4 filings filed on or after this date (YYYY-MM-DD). A date window pages into the archive past the recent submissions window, and with a canvas every Form 4 filed inside it is parsed, up to 100. Structured Form 4 XML begins in mid-2003, so an earlier window finds nothing.",
+          "anyOf": [
+            {
+              "type": "string",
+              "const": ""
+            },
+            {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+              "description": "YYYY-MM-DD"
+            }
+          ]
+        },
+        "filed_before": {
+          "description": "Only read Form 4 filings filed on or before this date (YYYY-MM-DD). Use alone or with filed_after. Without either bound the tool reads the newest Form 4 filings.",
+          "anyOf": [
+            {
+              "type": "string",
+              "const": ""
+            },
+            {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+              "description": "YYYY-MM-DD"
+            }
+          ]
+        }
+      },
+      "required": ["company"],
+      "additionalProperties": false
+    },
+    "secedgar_get_institutional_holdings": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "company": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The 13F filer, never the portfolio company: a 10-digit CIK (most reliable; \"0000102909\" is VANGUARD GROUP INC), ticker, or name. A name shared by several filers returns the candidates. An operating company files no 13F: secedgar_find_holders lists who holds one."
+        },
+        "quarter": {
+          "description": "Quarter, \"YYYY-QN\" (e.g. \"2025-Q4\"), matched against each 13F-HR's period of report; Q4 2025 is filed about Jan–Mar 2026. Omit for the newest 13F-HR in the recent submissions window; an older quarter is read from the archive. A quarter covered by a 13F-NT notice fails, naming it.",
+          "type": "string"
+        },
+        "limit": {
+          "default": 20,
+          "description": "Maximum number of holdings rows to return. 13F filings from large institutions can contain thousands of positions. Default 20. Capped at 500: a larger value, up to 1000, returns what 500 returns.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "offset": {
+          "default": 0,
+          "description": "Row to start the page at, 0-based, over the ordered position list. Pass the next_offset from the previous response to read the next page — the filing is parsed whole and sliced, so paging is stable and gap-free. An offset at or past the position count returns an empty page.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "consolidate": {
+          "default": true,
+          "description": "True (default): sub-lines of one security (CUSIP + class + put/call) are summed and sorted by market value, so `limit` returns the largest distinct holdings. False: raw information-table rows in filing order, one per discretion/manager sub-line, with investment_discretion.",
+          "type": "boolean"
+        }
+      },
+      "required": ["company"],
+      "additionalProperties": false
+    },
+    "secedgar_find_holders": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "issuer": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The portfolio company: a ticker (\"AAPL\"), 10-digit CIK, or name. Without cusip, its EDGAR name, minus a qualifier such as \\DE\\ or /OH/, is phrase-matched against 13F information tables, so it must identify one company; with cusip, it only labels the result."
+        },
+        "cusip": {
+          "description": "The issuer's 9-character CUSIP (\"037833100\", Apple common) or CINS (\"H1467J104\"): the precise match key, free of name-phrase misses. Each share class has its own, so call once per class. Read one off the holdings secedgar_get_institutional_holdings returns.",
+          "anyOf": [
+            {
+              "type": "string",
+              "const": ""
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9A-Za-z]{9}$",
+              "description": "9-character CUSIP/CINS"
+            }
+          ]
+        },
+        "quarter": {
+          "description": "Quarter, \"YYYY-QN\" (e.g. \"2026-Q1\"). Omit for the newest quarter past its 45-day filing deadline; the response echoes the quarter and filing window. A quarter still inside its deadline holds only the managers that filed early.",
+          "anyOf": [
+            {
+              "type": "string",
+              "const": ""
+            },
+            {
+              "type": "string",
+              "pattern": "^\\d{4}-Q[1-4]$",
+              "description": "YYYY-QN"
+            }
+          ]
+        },
+        "limit": {
+          "default": 20,
+          "description": "Filer rows returned inline. The full fetched set (up to 500 rows) is materialized as a dataframe when a canvas is available. Default 20. Capped at 100: a larger value, up to 1000, returns what 100 returns.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        }
+      },
+      "required": ["issuer"],
+      "additionalProperties": false
+    },
+    "secedgar_get_beneficial_owners": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "issuer": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The company whose blockholders you want, or under role filer the holder whose own schedules to read: a ticker (\"AAPL\"), a 10-digit CIK (\"0000320193\"), or a company name. A holder with no ticker resolves only by CIK."
+        },
+        "role": {
+          "default": "issuer",
+          "description": "\"issuer\" (default): read the schedules filed about the company, naming its holders. \"filer\": those it filed, its own stakes across issuers. A co-reporting person named only on another filer's cover page is found instead by secedgar_search_filings on its quoted 10-digit CIK.",
+          "type": "string",
+          "enum": ["issuer", "filer"]
+        },
+        "form_kind": {
+          "default": "all",
+          "description": "\"13D\": the activist form, from a holder that may seek to influence control, with a stated purpose. \"13G\": the passive form, for institutions and holders under 20% certifying no control intent. \"all\" (default): both, newest first.",
+          "type": "string",
+          "enum": ["all", "13D", "13G"]
+        },
+        "include_amendments": {
+          "default": true,
+          "description": "Include amendments (SCHEDULE 13D/A, 13G/A), true by default: they carry the current position of an ongoing stake. False returns only filings that opened a position.",
+          "type": "boolean"
+        },
+        "limit": {
+          "default": 10,
+          "description": "Parsed filings to return, newest first. Other-issuer schedules and failed documents do not consume this limit; at most 50 documents are examined. Default 10. Capped at 20: a larger value, up to 1000, returns what 20 returns.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        }
+      },
+      "required": ["issuer"],
+      "additionalProperties": false
+    },
+    "secedgar_get_fund_holdings": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "fund": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Fund ticker (\"VOO\"), series ID (\"S000002839\"), or 10-digit CIK. A ticker routes to its series; a CIK names the registrant, which needs series_id when it runs several funds. Trusts index by ticker and series, so a name resolves only for a fund trading under it (\"SPDR S&P 500 ETF Trust\")."
+        },
+        "series_id": {
+          "description": "SEC fund series identifier (\"S000002839\"), naming which fund of the registrant to report. Takes precedence over any series the fund input implies. Series IDs come back on fund results from secedgar_company_search and in the series list of a series_required error.",
+          "type": "string",
+          "pattern": "^S\\d{9}$"
+        },
+        "report_date": {
+          "description": "Period end to target (YYYY-MM-DD, e.g. \"2025-12-31\"); omit for the newest. Ends follow the fund's fiscal quarters (Direxion: Feb, May, Aug, Nov). A date absent from available_report_periods is still worth requesting: a report the submissions window no longer dates is dated by reading it.",
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "limit": {
+          "default": 20,
+          "description": "Positions returned inline, largest first by percent of net assets. Default 20. A broad index fund holds thousands, so this is a preview: read the whole portfolio from the dataframe, or page with offset. Capped at 100: a larger value, up to 1000, returns what 100 returns.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "offset": {
+          "default": 0,
+          "description": "Position to start the page at, 0-based, over the full ordered holdings list. Pass the returned next_offset to read the next page — the report is parsed whole and sliced, so paging is stable and gap-free.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": ["fund"],
+      "additionalProperties": false
+    },
+    "secedgar_fetch_frames": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "concept": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Financial concept — same friendly names and spellings as secedgar_get_financials (e.g., \"revenue\", \"assets\", \"eps_basic\", \"capital_expenditures\") or raw XBRL tag."
+        },
+        "taxonomy": {
+          "default": "us-gaap",
+          "description": "Namespace a raw tag is read from: us-gaap for statement tags, dei for cover-page tags (EntityCommonStockSharesOutstanding); SEC has frames for no other. A friendly name keeps its mapped taxonomy (shares_outstanding reads dei) unless dei is passed, as in secedgar_get_financials.",
+          "type": "string",
+          "enum": ["us-gaap", "dei"]
+        },
+        "period": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^CY\\d{4}(Q[1-4]I?)?$",
+          "description": "Calendar period. Use duration periods (no I suffix) for income/cash-flow items: \"CY2023\" (full year), \"CY2024Q2\" (single quarter). Use instant periods (I suffix) for balance-sheet items: \"CY2023Q4I\" (snapshot at Q4 close)."
+        },
+        "unit": {
+          "default": "USD",
+          "description": "Unit of measure. Use \"USD-per-shares\" (or equivalently \"USD/shares\") for EPS, \"shares\" for share counts, \"pure\" for ratios. Ignored when concept resolves to a friendly name with a known unit.",
+          "type": "string",
+          "enum": ["USD", "USD-per-shares", "USD/shares", "shares", "pure"]
+        },
+        "limit": {
+          "default": 25,
+          "description": "Number of companies to return. Capped at 100: a larger value, up to 1000, returns what 100 returns.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "offset": {
+          "default": 0,
+          "description": "Rank to start the page at, 0-based, over the sorted frame. Pass the next_offset from the previous response to read the next page — the ranked list is fetched whole and sliced, so paging is stable and gap-free. An offset at or past total_companies returns an empty page.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "sort": {
+          "default": "desc",
+          "description": "Sort direction. \"desc\" for highest values first (typical for revenue, assets). \"asc\" for lowest values.",
+          "type": "string",
+          "enum": ["desc", "asc"]
+        }
+      },
+      "required": ["concept", "period"],
+      "additionalProperties": false
+    },
+    "secedgar_compare_companies": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "companies": {
+          "minItems": 2,
+          "maxItems": 100,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Ticker symbol or CIK number."
+          },
+          "description": "Companies to compare, as ticker symbols (preferred) or CIK numbers. A company that does not resolve is reported in failed_companies and the rest of the comparison still runs. The first 10 inputs are read; a longer list, up to 100, returns the rest unread in deferred_companies."
+        },
+        "concepts": {
+          "minItems": 1,
+          "maxItems": 100,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Friendly concept name or raw XBRL tag."
+          },
+          "description": "Concepts to compare: friendly names (\"revenue\") in any spelling secedgar_get_financials accepts, or raw XBRL tags; list them with secedgar_search_concepts. The first 8 distinct concepts are read; a longer list, up to 100, returns the inputs naming further ones in deferred_concepts."
+        },
+        "taxonomy": {
+          "default": "us-gaap",
+          "description": "XBRL taxonomy to resolve concepts under. Use ifrs-full only when every company in the list reports under IFRS; mixing IFRS and US GAAP filers in one call resolves them all under the same taxonomy.",
+          "type": "string",
+          "enum": ["us-gaap", "ifrs-full"]
+        },
+        "period_type": {
+          "default": "annual",
+          "description": "Align on fiscal years, each under the calendar-year key SEC frames it as (annual), or on calendar quarters (quarterly). Quarterly comparisons of off-calendar filers are missing at least one calendar quarter per year — see caveats.",
+          "type": "string",
+          "enum": ["annual", "quarterly"]
+        },
+        "periods": {
+          "default": 4,
+          "description": "Most recent periods the inline matrix covers, newest first; an upper bound, since older periods drop when companies x concepts x periods is too large to return. The dataframe holds the full series. Capped at 12: a larger value, up to 1000, returns what 12 returns.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        }
+      },
+      "required": ["companies", "concepts"],
+      "additionalProperties": false
+    },
+    "secedgar_search_concepts": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "search": {
+          "description": "Case-insensitive substring matched against friendly name, aliases, label, and XBRL tags. Examples: \"cash\" finds cash and operating_cash_flow; \"earnings\" finds eps_basic and eps_diluted; \"NetIncomeLoss\" reverse-maps to net_income. Omit to list all concepts.",
+          "type": "string"
+        },
+        "group": {
+          "description": "One statement group: income_statement (P&L), balance_sheet (positions; use instant periods in secedgar_fetch_frames), cash_flow, per_share (EPS, diluted share count, dividends per share), or entity_info (DEI items such as shares outstanding).",
+          "type": "string",
+          "enum": ["income_statement", "balance_sheet", "cash_flow", "per_share", "entity_info"]
+        },
+        "taxonomy": {
+          "description": "Filter to a single XBRL taxonomy. us-gaap for US filers, ifrs-full for foreign filers, dei for entity info.",
+          "type": "string",
+          "enum": ["us-gaap", "ifrs-full", "dei"]
+        }
+      },
+      "additionalProperties": false
+    },
+    "secedgar_dataframe_describe": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "name": {
+          "description": "Table name (df_XXXXX_XXXXX) to describe: the `dataset` name a data tool returned, or a register_as name. Omit it, or pass an empty string, to list every active dataframe; over HTTP with auth none that listing is refused.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "secedgar_dataframe_query": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "sql": {
+          "type": "string",
+          "minLength": 1,
+          "description": "One SELECT in DuckDB SQL (joins, aggregates, window functions, CTEs) against df_<id> tables: the name in a data tool's `dataset` field, or a register_as name. BIGINT columns (XBRL `value`, COUNT/SUM) come back as JSON strings, exact past 2^53; CAST(col AS DOUBLE) for inline math."
+        },
+        "register_as": {
+          "description": "When set, persist the result as a new dataframe under this name (must match df_XXXXX_XXXXX shape, or pass a fresh df_<id> generated by the agent). Fresh TTL window — not inherited from the parents in the SELECT. Use to chain analyses without re-running the source SQL.",
+          "type": "string",
+          "pattern": "^df_[A-Z0-9]{5}_[A-Z0-9]{5}$"
+        },
+        "preview": {
+          "description": "Rows to include in the immediate response. Defaults to `row_limit`, and a value above `row_limit` is read as `row_limit`. Set lower (e.g., 50) when chaining via register_as and only a sample is needed inline. Capped at 10000: a larger value, up to 100000, returns what 10000 returns.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "row_limit": {
+          "default": 1000,
+          "description": "Most rows the query materializes. Default 1000. More matching rows stop at the cap with `row_count_capped` true; register_as keeps the full result, so do not raise this to keep it. A SQL LIMIT equal to the cap reads as exact. Capped at 10000: a larger value, up to 100000, returns what 10000 returns.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000
+        }
+      },
+      "required": ["sql"],
+      "additionalProperties": false
+    },
+    "secedgar_dataframe_drop": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Canvas table name (df_XXXXX_XXXXX) to drop."
+        }
+      },
+      "required": ["name"],
+      "additionalProperties": false
+    }
+  },
+  "bounded": {
+    "secedgar_company_search": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "query": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Company ticker (\"AAPL\"; equities, ETFs, and mutual funds), name (\"Apple\"), or CIK (\"320193\"). Tickers resolve in feed spellings (\"BRK.B\", \"UEC.N\") and former tickers. Names match current and former names; the corporate suffix can be left off, but one you include must match."
+        },
+        "include_filings": {
+          "default": true,
+          "description": "Include recent filings in the response. Set to false for entity-info-only lookups.",
+          "type": "boolean"
+        },
+        "forms": {
+          "description": "Filter filings to specific form types (e.g., [\"10-K\", \"10-Q\", \"8-K\"]), matched exactly (case-insensitive) — list an amendment such as \"10-K/A\" to include it. Without this, returns all form types.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "filing_limit": {
+          "default": 10,
+          "description": "Maximum number of filings to return in the inline list; when more match, the notice names where the rest are. At most 50.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50
+        },
+        "filed_after": {
+          "description": "Only include filings filed on or after this date (YYYY-MM-DD). A date filter routes the scan into the older submissions archive pages, so it reaches filings that predate the recent window — the last year or 1,000 filings, whichever holds more (e.g. a company's 2005 10-K).",
+          "anyOf": [
+            {
+              "type": "string",
+              "const": ""
+            },
+            {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+              "description": "YYYY-MM-DD"
+            }
+          ]
+        },
+        "filed_before": {
+          "description": "Only include filings filed on or before this date (YYYY-MM-DD). Use alone or with filed_after; together they bound the archive-page scan.",
+          "anyOf": [
+            {
+              "type": "string",
+              "const": ""
+            },
+            {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+              "description": "YYYY-MM-DD"
+            }
+          ]
+        }
+      },
+      "required": ["query"],
+      "additionalProperties": false
+    },
+    "secedgar_search_filings": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "query": {
+          "description": "Full-text search terms. Omit or pass \"\" to browse by forms and/or ticker:/cik: scope instead; a date range alone is not a search. Full text covers 2001 onward: an earlier range needs ticker:/cik: scope, or no text terms and a forms filter. ticker: reads tickers as secedgar_company_search does.",
+          "anyOf": [
+            {
+              "type": "string",
+              "const": ""
+            },
+            {
+              "type": "string",
+              "minLength": 1,
+              "description": "Full-text search query. Supports: exact phrases (\"material weakness\"), boolean operators (revenue OR income), exclusion (-preliminary), wildcard suffix (account*), entity targeting (one ticker:AAPL or cik:320193 term, never led by - or NOT). Terms are AND'd by default."
+            }
+          ]
+        },
+        "forms": {
+          "description": "Form types to filter to (e.g. [\"10-K\", \"8-K\"]); omit for all. \"10-K\" also matches 10-K/A. \"SC 13D\"/\"SC 13G\" became \"SCHEDULE 13D\"/\"SCHEDULE 13G\" on 2024-12-18; list both across that date. Forms 3, 4, 5 index by reporting person, with no trades; secedgar_get_insider_transactions parses Form 4.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "filed_after": {
+          "description": "Only include filings filed on or after this date (YYYY-MM-DD). Use alone or with filed_before; alone, the search runs through today (UTC).",
+          "anyOf": [
+            {
+              "type": "string",
+              "const": ""
+            },
+            {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+              "description": "YYYY-MM-DD"
+            }
+          ]
+        },
+        "filed_before": {
+          "description": "Only include filings filed on or before this date (YYYY-MM-DD). Use alone or with filed_after; alone, the search starts at 2001-01-01, or at 1993-01-01 (the archive start) for a date before 2001.",
+          "anyOf": [
+            {
+              "type": "string",
+              "const": ""
+            },
+            {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+              "description": "YYYY-MM-DD"
+            }
+          ]
+        },
+        "limit": {
+          "default": 20,
+          "description": "Results per page. At most 100.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "offset": {
+          "default": 0,
+          "description": "Where the page starts; pass next_offset to page on. Under sort=relevance on a 2001-onward search it counts documents (a filing can recur); EDGAR serves offsets up to 9900 there, and a deeper offset is rejected. Elsewhere it indexes this call's rows; the notice says when only narrowing reaches more.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9999
+        },
+        "sort": {
+          "default": "filing_date_desc",
+          "description": "\"filing_date_desc\" (default, newest first), \"filing_date_asc\", or \"relevance\" (SEC's search score). Date sorts reorder the top 100 hits, so a broad search without ticker:/cik: scope can miss newer filings past them. A no-query browse and pre-2001 rows have no score; there relevance is newest first.",
+          "type": "string",
+          "enum": ["filing_date_desc", "filing_date_asc", "relevance"]
+        }
+      },
+      "additionalProperties": false
+    },
+    "secedgar_get_filing": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "accession_number": {
+          "type": "string",
+          "pattern": "^(?:\\d{10}-\\d{2}-\\d{6}|\\d{18})$",
+          "description": "Filing accession number in either format: \"0000320193-23-000106\" (dashes) or \"000032019323000106\" (no dashes). Obtained from secedgar_company_search or secedgar_search_filings results."
+        },
+        "cik": {
+          "description": "Filer CIK, digits only (from secedgar_company_search). Optional but faster. Omitted, the filer is found from the accession number through full-text search (2001 on) and its prefix, often a filing agent's CIK, then through the filers its index page names.",
+          "type": "string",
+          "pattern": "^\\d{1,10}$"
+        },
+        "content_limit": {
+          "default": 50000,
+          "description": "Characters of document text per page. Default 50,000 (about 12,000 words); 200,000 fits full financial statements, and a 10-K can pass 500,000. Page on with offset; section and find open a page at a heading or a phrase. At most 200000.",
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 200000
+        },
+        "document": {
+          "description": "Specific document filename within the filing (e.g., \"ex-21.htm\" for subsidiaries list). Omitted or blank: the primary document. Available documents are listed in the response metadata under documents, and a primary_document value is accepted too; entries marked binary hold no text and are rejected.",
+          "type": "string"
+        },
+        "include_xbrl": {
+          "default": false,
+          "description": "List XBRL viewer artifacts and taxonomy files (R*.htm, linkbase and instance .xml, .xsd, MetaLinks.json, FilingSummary.xml, Show.js, report.css, *-xbrl.zip, Financial_Report.xlsx, EX-101.* exhibits) under documents.xbrl. Off by default: about 100 entries on a typical 10-K, rarely needed to read it.",
+          "type": "boolean"
+        },
+        "offset": {
+          "default": 0,
+          "description": "Character offset into the extracted document text. Pass next_offset from a truncated response to continue reading the next page, and leave section and find out: section takes precedence over offset, and with find, offset is where the search starts. Default 0 reads from the beginning.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "section": {
+          "description": "Jump to a heading or document line (e.g. 'risk factors', 'item 7'), ignoring case, whitespace, and quote style; 'item 1' never reaches Item 10. For a phrase that is not a heading, use find. Outranks find and offset, so leave it out when paging with next_offset.",
+          "type": "string",
+          "minLength": 1
+        },
+        "find": {
+          "description": "Open the page at a phrase (e.g. 'net revenue retention') and list up to 20 occurrences from there. A substring match ignoring case, whitespace runs, and quote style; no patterns. The search starts at offset, so leave find out when paging with next_offset; section outranks it. Blank is omitted.",
+          "type": "string",
+          "maxLength": 200
+        }
+      },
+      "required": ["accession_number"],
+      "additionalProperties": false
+    },
+    "secedgar_get_financials": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "company": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Ticker symbol (e.g., \"AAPL\") or CIK number. Ticker is preferred."
+        },
+        "concept": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Friendly name (\"revenue\", \"eps_diluted\") or raw XBRL tag (\"AccountsPayableCurrent\"). Friendly names follow historical tag changes and match in any case or separator form, in lowerCamelCase (\"operatingIncome\"), or by label (\"capital_expenditures\" for capex); UpperCamelCase is always a raw tag."
+        },
+        "taxonomy": {
+          "default": "us-gaap",
+          "description": "XBRL taxonomy. us-gaap for US companies, ifrs-full for foreign filers, dei for entity info (shares outstanding).",
+          "type": "string",
+          "enum": ["us-gaap", "ifrs-full", "dei"]
+        },
+        "period_type": {
+          "description": "Filter to annual (FY) or quarterly (Q1-Q4) data. \"all\" returns both. For an instant (balance-sheet) concept, \"annual\" returns the values dated on the filer's fiscal-year ends. When omitted, defaults to \"annual\", except that an instant concept returns its full series.",
+          "type": "string",
+          "enum": ["annual", "quarterly", "all"]
+        },
+        "unit": {
+          "description": "SEC unit key, for a concept reported in several (e.g. \"ZAR\" beside a \"USD\" translation, or \"USD/EUR\"); \"USD-per-shares\" reads as \"USD/shares\". Omitted: the unit of the newest value, then the one with more periods; caveats name the other units.",
+          "type": "string",
+          "minLength": 1
+        },
+        "limit": {
+          "description": "Cap the inline data[] to the most-recent N periods (the series is newest-first). The full series is always registered to the dataframe, so older periods stay queryable via secedgar_dataframe_query. Omit to return every period inline.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        }
+      },
+      "required": ["company", "concept"],
+      "additionalProperties": false
+    },
+    "secedgar_get_snapshot": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "company": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Ticker symbol (e.g. \"AAPL\") or CIK number. Ticker is preferred."
+        },
+        "taxonomy": {
+          "default": "us-gaap",
+          "description": "XBRL taxonomy every concept resolves under. ifrs-full covers only concepts with confirmed IFRS tags, and the rest, the dei entity-info concepts included, come back under gaps. Leave us-gaap for domestic filers, where each concept uses its own preferred taxonomy.",
+          "type": "string",
+          "enum": ["us-gaap", "ifrs-full"]
+        },
+        "period_type": {
+          "default": "both",
+          "description": "Which duration periods to report per concept: the latest full year, the latest single quarter, or both (default). Balance-sheet and entity-info concepts are point-in-time and always report their latest instant value regardless of this setting.",
+          "type": "string",
+          "enum": ["annual", "quarterly", "both"]
+        }
+      },
+      "required": ["company"],
+      "additionalProperties": false
+    },
+    "secedgar_get_material_events": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "company": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Company ticker symbol (e.g. \"AAPL\"), name (e.g. \"Apple\"), or CIK number (e.g. \"320193\"). Ticker is the exact lookup; name search matches current and former names."
+        },
+        "items": {
+          "description": "Item codes; a filing matches when it reports any. Omit for every 8-K. Codes are dotted (\"2.02\") from 2004-08-23 and bare integers (\"12\") before, with no overlap, so pair them (\"2.02\", \"12\") for a window spanning the change. Decode table: the secedgar://filing-types resource.",
+          "maxItems": 20,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "1",
+              "2",
+              "3",
+              "4",
+              "5",
+              "6",
+              "7",
+              "8",
+              "9",
+              "10",
+              "11",
+              "12",
+              "1.01",
+              "1.02",
+              "1.03",
+              "1.04",
+              "1.05",
+              "2.01",
+              "2.02",
+              "2.03",
+              "2.04",
+              "2.05",
+              "2.06",
+              "3.01",
+              "3.02",
+              "3.03",
+              "4.01",
+              "4.02",
+              "5.01",
+              "5.02",
+              "5.03",
+              "5.04",
+              "5.05",
+              "5.06",
+              "5.07",
+              "5.08",
+              "6.01",
+              "6.02",
+              "6.03",
+              "6.04",
+              "6.05",
+              "6.06",
+              "7.01",
+              "8.01",
+              "9.01"
+            ]
+          }
+        },
+        "filed_after": {
+          "description": "Only include filings filed on or after this date (YYYY-MM-DD). A date filter routes the scan into the older submissions archive pages, so it reaches 8-K filings that predate the recent window (the last year or 1,000 filings of every form, whichever holds more).",
+          "anyOf": [
+            {
+              "type": "string",
+              "const": ""
+            },
+            {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+              "description": "YYYY-MM-DD"
+            }
+          ]
+        },
+        "filed_before": {
+          "description": "Only include filings filed on or before this date (YYYY-MM-DD). Use alone or with filed_after; together they bound the archive-page scan.",
+          "anyOf": [
+            {
+              "type": "string",
+              "const": ""
+            },
+            {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+              "description": "YYYY-MM-DD"
+            }
+          ]
+        },
+        "limit": {
+          "default": 20,
+          "description": "Filings returned inline, newest first. Every scanned filing that passes the filter is materialized as a dataframe when there are more than this and a canvas is available. Default 20. At most 100.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        }
+      },
+      "required": ["company"],
+      "additionalProperties": false
+    },
+    "secedgar_get_insider_transactions": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "company": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The issuer whose Form 4 filings to read, or under role reporting_owner the insider who filed them. A ticker (e.g., \"AAPL\"), a CIK with or without zero-padding (e.g., \"320193\"), or a current or former company name; a person only by CIK. A name matching several companies fails and lists them."
+        },
+        "role": {
+          "default": "issuer",
+          "description": "Whose Form 4s to read. \"issuer\" (default): those of the company's insiders. \"reporting_owner\": those the company filed as an insider itself (a person, or a 10% holder), across every issuer, each transaction naming its issuer.",
+          "type": "string",
+          "enum": ["issuer", "reporting_owner"]
+        },
+        "transaction_type": {
+          "default": "all",
+          "description": "Filter by direction. \"purchase\" = open-market buys (code P). \"sale\" = open-market sells (code S). \"all\" includes grants, awards, exercises, gifts, and other coded transaction types as well.",
+          "type": "string",
+          "enum": ["purchase", "sale", "all"]
+        },
+        "limit": {
+          "default": 20,
+          "description": "Maximum number of transactions to return across all Form 4 filings fetched. Filings are scanned newest-first. Default 20. At most 100.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "filed_after": {
+          "description": "Only read Form 4 filings filed on or after this date (YYYY-MM-DD). A date window pages into the archive past the recent submissions window, and with a canvas every Form 4 filed inside it is parsed, up to 100. Structured Form 4 XML begins in mid-2003, so an earlier window finds nothing.",
+          "anyOf": [
+            {
+              "type": "string",
+              "const": ""
+            },
+            {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+              "description": "YYYY-MM-DD"
+            }
+          ]
+        },
+        "filed_before": {
+          "description": "Only read Form 4 filings filed on or before this date (YYYY-MM-DD). Use alone or with filed_after. Without either bound the tool reads the newest Form 4 filings.",
+          "anyOf": [
+            {
+              "type": "string",
+              "const": ""
+            },
+            {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+              "description": "YYYY-MM-DD"
+            }
+          ]
+        }
+      },
+      "required": ["company"],
+      "additionalProperties": false
+    },
+    "secedgar_get_institutional_holdings": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "company": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The 13F filer, never the portfolio company: a 10-digit CIK (most reliable; \"0000102909\" is VANGUARD GROUP INC), ticker, or name. A name shared by several filers returns the candidates. An operating company files no 13F: secedgar_find_holders lists who holds one."
+        },
+        "quarter": {
+          "description": "Quarter, \"YYYY-QN\" (e.g. \"2025-Q4\"), matched against each 13F-HR's period of report; Q4 2025 is filed about Jan–Mar 2026. Omit for the newest 13F-HR in the recent submissions window; an older quarter is read from the archive. A quarter covered by a 13F-NT notice fails, naming it.",
+          "type": "string"
+        },
+        "limit": {
+          "default": 20,
+          "description": "Maximum number of holdings rows to return. 13F filings from large institutions can contain thousands of positions. Default 20. At most 500.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500
+        },
+        "offset": {
+          "default": 0,
+          "description": "Row to start the page at, 0-based, over the ordered position list. Pass the next_offset from the previous response to read the next page — the filing is parsed whole and sliced, so paging is stable and gap-free. An offset at or past the position count returns an empty page.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "consolidate": {
+          "default": true,
+          "description": "True (default): sub-lines of one security (CUSIP + class + put/call) are summed and sorted by market value, so `limit` returns the largest distinct holdings. False: raw information-table rows in filing order, one per discretion/manager sub-line, with investment_discretion.",
+          "type": "boolean"
+        }
+      },
+      "required": ["company"],
+      "additionalProperties": false
+    },
+    "secedgar_find_holders": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "issuer": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The portfolio company: a ticker (\"AAPL\"), 10-digit CIK, or name. Without cusip, its EDGAR name, minus a qualifier such as \\DE\\ or /OH/, is phrase-matched against 13F information tables, so it must identify one company; with cusip, it only labels the result."
+        },
+        "cusip": {
+          "description": "The issuer's 9-character CUSIP (\"037833100\", Apple common) or CINS (\"H1467J104\"): the precise match key, free of name-phrase misses. Each share class has its own, so call once per class. Read one off the holdings secedgar_get_institutional_holdings returns.",
+          "anyOf": [
+            {
+              "type": "string",
+              "const": ""
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9A-Za-z]{9}$",
+              "description": "9-character CUSIP/CINS"
+            }
+          ]
+        },
+        "quarter": {
+          "description": "Quarter, \"YYYY-QN\" (e.g. \"2026-Q1\"). Omit for the newest quarter past its 45-day filing deadline; the response echoes the quarter and filing window. A quarter still inside its deadline holds only the managers that filed early.",
+          "anyOf": [
+            {
+              "type": "string",
+              "const": ""
+            },
+            {
+              "type": "string",
+              "pattern": "^\\d{4}-Q[1-4]$",
+              "description": "YYYY-QN"
+            }
+          ]
+        },
+        "limit": {
+          "default": 20,
+          "description": "Filer rows returned inline. The full fetched set (up to 500 rows) is materialized as a dataframe when a canvas is available. Default 20. At most 100.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        }
+      },
+      "required": ["issuer"],
+      "additionalProperties": false
+    },
+    "secedgar_get_beneficial_owners": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "issuer": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The company whose blockholders you want, or under role filer the holder whose own schedules to read: a ticker (\"AAPL\"), a 10-digit CIK (\"0000320193\"), or a company name. A holder with no ticker resolves only by CIK."
+        },
+        "role": {
+          "default": "issuer",
+          "description": "\"issuer\" (default): read the schedules filed about the company, naming its holders. \"filer\": those it filed, its own stakes across issuers. A co-reporting person named only on another filer's cover page is found instead by secedgar_search_filings on its quoted 10-digit CIK.",
+          "type": "string",
+          "enum": ["issuer", "filer"]
+        },
+        "form_kind": {
+          "default": "all",
+          "description": "\"13D\": the activist form, from a holder that may seek to influence control, with a stated purpose. \"13G\": the passive form, for institutions and holders under 20% certifying no control intent. \"all\" (default): both, newest first.",
+          "type": "string",
+          "enum": ["all", "13D", "13G"]
+        },
+        "include_amendments": {
+          "default": true,
+          "description": "Include amendments (SCHEDULE 13D/A, 13G/A), true by default: they carry the current position of an ongoing stake. False returns only filings that opened a position.",
+          "type": "boolean"
+        },
+        "limit": {
+          "default": 10,
+          "description": "Parsed filings to return, newest first. Other-issuer schedules and failed documents do not consume this limit; at most 50 documents are examined. Default 10. At most 20.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20
+        }
+      },
+      "required": ["issuer"],
+      "additionalProperties": false
+    },
+    "secedgar_get_fund_holdings": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "fund": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Fund ticker (\"VOO\"), series ID (\"S000002839\"), or 10-digit CIK. A ticker routes to its series; a CIK names the registrant, which needs series_id when it runs several funds. Trusts index by ticker and series, so a name resolves only for a fund trading under it (\"SPDR S&P 500 ETF Trust\")."
+        },
+        "series_id": {
+          "description": "SEC fund series identifier (\"S000002839\"), naming which fund of the registrant to report. Takes precedence over any series the fund input implies. Series IDs come back on fund results from secedgar_company_search and in the series list of a series_required error.",
+          "type": "string",
+          "pattern": "^S\\d{9}$"
+        },
+        "report_date": {
+          "description": "Period end to target (YYYY-MM-DD, e.g. \"2025-12-31\"); omit for the newest. Ends follow the fund's fiscal quarters (Direxion: Feb, May, Aug, Nov). A date absent from available_report_periods is still worth requesting: a report the submissions window no longer dates is dated by reading it.",
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "limit": {
+          "default": 20,
+          "description": "Positions returned inline, largest first by percent of net assets. Default 20. A broad index fund holds thousands, so this is a preview: read the whole portfolio from the dataframe, or page with offset. At most 100.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "offset": {
+          "default": 0,
+          "description": "Position to start the page at, 0-based, over the full ordered holdings list. Pass the returned next_offset to read the next page — the report is parsed whole and sliced, so paging is stable and gap-free.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": ["fund"],
+      "additionalProperties": false
+    },
+    "secedgar_fetch_frames": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "concept": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Financial concept — same friendly names and spellings as secedgar_get_financials (e.g., \"revenue\", \"assets\", \"eps_basic\", \"capital_expenditures\") or raw XBRL tag."
+        },
+        "taxonomy": {
+          "default": "us-gaap",
+          "description": "Namespace a raw tag is read from: us-gaap for statement tags, dei for cover-page tags (EntityCommonStockSharesOutstanding); SEC has frames for no other. A friendly name keeps its mapped taxonomy (shares_outstanding reads dei) unless dei is passed, as in secedgar_get_financials.",
+          "type": "string",
+          "enum": ["us-gaap", "dei"]
+        },
+        "period": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^CY\\d{4}(Q[1-4]I?)?$",
+          "description": "Calendar period. Use duration periods (no I suffix) for income/cash-flow items: \"CY2023\" (full year), \"CY2024Q2\" (single quarter). Use instant periods (I suffix) for balance-sheet items: \"CY2023Q4I\" (snapshot at Q4 close)."
+        },
+        "unit": {
+          "default": "USD",
+          "description": "Unit of measure. Use \"USD-per-shares\" (or equivalently \"USD/shares\") for EPS, \"shares\" for share counts, \"pure\" for ratios. Ignored when concept resolves to a friendly name with a known unit.",
+          "type": "string",
+          "enum": ["USD", "USD-per-shares", "USD/shares", "shares", "pure"]
+        },
+        "limit": {
+          "default": 25,
+          "description": "Number of companies to return. At most 100.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "offset": {
+          "default": 0,
+          "description": "Rank to start the page at, 0-based, over the sorted frame. Pass the next_offset from the previous response to read the next page — the ranked list is fetched whole and sliced, so paging is stable and gap-free. An offset at or past total_companies returns an empty page.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "sort": {
+          "default": "desc",
+          "description": "Sort direction. \"desc\" for highest values first (typical for revenue, assets). \"asc\" for lowest values.",
+          "type": "string",
+          "enum": ["desc", "asc"]
+        }
+      },
+      "required": ["concept", "period"],
+      "additionalProperties": false
+    },
+    "secedgar_compare_companies": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "companies": {
+          "minItems": 2,
+          "maxItems": 10,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Ticker symbol or CIK number."
+          },
+          "description": "Companies to compare, as ticker symbols (preferred) or CIK numbers. A company that does not resolve is reported in failed_companies and the rest of the comparison still runs. At most 10."
+        },
+        "concepts": {
+          "minItems": 1,
+          "maxItems": 8,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Friendly concept name or raw XBRL tag."
+          },
+          "description": "Concepts to compare: friendly names (\"revenue\") in any spelling secedgar_get_financials accepts, or raw XBRL tags; list them with secedgar_search_concepts. At most 8."
+        },
+        "taxonomy": {
+          "default": "us-gaap",
+          "description": "XBRL taxonomy to resolve concepts under. Use ifrs-full only when every company in the list reports under IFRS; mixing IFRS and US GAAP filers in one call resolves them all under the same taxonomy.",
+          "type": "string",
+          "enum": ["us-gaap", "ifrs-full"]
+        },
+        "period_type": {
+          "default": "annual",
+          "description": "Align on fiscal years, each under the calendar-year key SEC frames it as (annual), or on calendar quarters (quarterly). Quarterly comparisons of off-calendar filers are missing at least one calendar quarter per year — see caveats.",
+          "type": "string",
+          "enum": ["annual", "quarterly"]
+        },
+        "periods": {
+          "default": 4,
+          "description": "Most recent periods the inline matrix covers, newest first; an upper bound, since older periods drop when companies x concepts x periods is too large to return. The dataframe holds the full series. At most 12.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 12
+        }
+      },
+      "required": ["companies", "concepts"],
+      "additionalProperties": false
+    },
+    "secedgar_search_concepts": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "search": {
+          "description": "Case-insensitive substring matched against friendly name, aliases, label, and XBRL tags. Examples: \"cash\" finds cash and operating_cash_flow; \"earnings\" finds eps_basic and eps_diluted; \"NetIncomeLoss\" reverse-maps to net_income. Omit to list all concepts.",
+          "type": "string"
+        },
+        "group": {
+          "description": "One statement group: income_statement (P&L), balance_sheet (positions; use instant periods in secedgar_fetch_frames), cash_flow, per_share (EPS, diluted share count, dividends per share), or entity_info (DEI items such as shares outstanding).",
+          "type": "string",
+          "enum": ["income_statement", "balance_sheet", "cash_flow", "per_share", "entity_info"]
+        },
+        "taxonomy": {
+          "description": "Filter to a single XBRL taxonomy. us-gaap for US filers, ifrs-full for foreign filers, dei for entity info.",
+          "type": "string",
+          "enum": ["us-gaap", "ifrs-full", "dei"]
+        }
+      },
+      "additionalProperties": false
+    },
+    "secedgar_dataframe_describe": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "name": {
+          "description": "Table name (df_XXXXX_XXXXX) to describe: the `dataset` name a data tool returned, or a register_as name. Omit it, or pass an empty string, to list every active dataframe; over HTTP with auth none that listing is refused.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "secedgar_dataframe_query": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "sql": {
+          "type": "string",
+          "minLength": 1,
+          "description": "One SELECT in DuckDB SQL (joins, aggregates, window functions, CTEs) against df_<id> tables: the name in a data tool's `dataset` field, or a register_as name. BIGINT columns (XBRL `value`, COUNT/SUM) come back as JSON strings, exact past 2^53; CAST(col AS DOUBLE) for inline math."
+        },
+        "register_as": {
+          "description": "When set, persist the result as a new dataframe under this name (must match df_XXXXX_XXXXX shape, or pass a fresh df_<id> generated by the agent). Fresh TTL window — not inherited from the parents in the SELECT. Use to chain analyses without re-running the source SQL.",
+          "type": "string",
+          "pattern": "^df_[A-Z0-9]{5}_[A-Z0-9]{5}$"
+        },
+        "preview": {
+          "description": "Rows to include in the immediate response. Defaults to `row_limit`, and a value above `row_limit` is read as `row_limit`. Set lower (e.g., 50) when chaining via register_as and only a sample is needed inline. At most 10000.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000
+        },
+        "row_limit": {
+          "default": 1000,
+          "description": "Most rows the query materializes. Default 1000. More matching rows stop at the cap with `row_count_capped` true; register_as keeps the full result, so do not raise this to keep it. A SQL LIMIT equal to the cap reads as exact. At most 10000.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000
+        }
+      },
+      "required": ["sql"],
+      "additionalProperties": false
+    },
+    "secedgar_dataframe_drop": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Canvas table name (df_XXXXX_XXXXX) to drop."
+        }
+      },
+      "required": ["name"],
+      "additionalProperties": false
+    }
+  }
+}

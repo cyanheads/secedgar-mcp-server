@@ -8,12 +8,16 @@
  * company-identifier spellings on it too (#152), and a tool whose one count input
  * counts filings accepts `company_search`'s name for that count (#212). The
  * per-tool test files drive each alias through the argument parser; this file pins
- * that the declarations agree across tools.
+ * that the declarations agree across tools, and that a filing-date bound under any
+ * spelling meets the same calendar and window checks on every tool carrying one (#272).
  * @module tests/mcp-server/tools/input-aliases
  */
 
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it } from 'vitest';
 import { buildToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
+import { blockText, wireError } from '../../support/assertions.js';
 
 /** Canonical key → every other spelling a tool declaring that key must accept. */
 const ALIASES_BY_KEY: Record<string, string[]> = {
@@ -140,3 +144,89 @@ describe('parameter names across tools (#115)', () => {
     }
   });
 });
+
+/** The arguments each tool carrying a filing-date bound needs beside its dates. */
+const DATE_TOOL_BASE_ARGS: Record<string, Record<string, unknown>> = {
+  secedgar_company_search: { query: 'AAPL' },
+  secedgar_get_insider_transactions: { company: 'AAPL' },
+  secedgar_get_material_events: { company: 'AAPL' },
+  secedgar_search_filings: { forms: ['8-K'] },
+};
+
+/** An impossible date for each bound. */
+const IMPOSSIBLE: Record<'filed_after' | 'filed_before', string> = {
+  filed_after: '2026-02-30',
+  filed_before: '2026-13-01',
+};
+
+// The aliases are rewritten before validation, so a bound sent under any spelling meets the
+// calendar and window checks. Wiring across the surface; the rules themselves are tabled in
+// tests/mcp-server/tools/filing-dates.test.ts (#272).
+describe.each([
+  ['clamped', true],
+  ['bounded', false],
+] as const)(
+  'filing-date checks under every spelling, %s limits (#272)',
+  (_mode, clampOversizedLimits) => {
+    const dateTools = buildToolDefinitions({ dropEnabled: true, clampOversizedLimits }).filter(
+      (def) => 'filed_after' in (def.input as unknown as { shape: Record<string, unknown> }).shape,
+    );
+
+    const call = (name: string, args: Record<string, unknown>) => {
+      const definition = dateTools.find((d) => d.name === name);
+      const base = DATE_TOOL_BASE_ARGS[name];
+      if (!definition || !base) throw new Error(`${name} has no base arguments here.`);
+      return runToolContract(definition, { ...base, ...args } as never);
+    };
+
+    it('covers every tool carrying the pair', () => {
+      expect(dateTools.map((d) => d.name).sort()).toEqual(Object.keys(DATE_TOOL_BASE_ARGS).sort());
+    });
+
+    it.each(
+      dateTools.flatMap((def) =>
+        (['filed_after', 'filed_before'] as const).flatMap((key) =>
+          [key, ...(ALIASES_BY_KEY[key] ?? [])].map((spelling) => ({
+            name: def.name,
+            spelling,
+            key,
+          })),
+        ),
+      ),
+    )(
+      '$name rejects an impossible date sent as $spelling, naming $key',
+      async ({ name, spelling, key }) => {
+        const result = await call(name, { [spelling]: IMPOSSIBLE[key] });
+
+        const error = wireError(result);
+        expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+        expect(error.data.reason).toBe('invalid_arguments');
+        const text = blockText(result.content);
+        expect(text).toContain(`${key}: ${IMPOSSIBLE[key]} is not a calendar date`);
+        if (spelling !== key) expect(text).toContain(`Validated ${spelling} as ${key}.`);
+      },
+    );
+
+    const pairs = [
+      { after: 'filed_after', before: 'filed_before' },
+      { after: 'start_date', before: 'end_date' },
+      { after: 'date_from', before: 'date_to' },
+    ];
+
+    it.each(dateTools.flatMap((def) => pairs.map((pair) => ({ name: def.name, ...pair }))))(
+      '$name rejects an inverted window sent as $after / $before',
+      async ({ name, after, before }) => {
+        const result = await call(name, { [after]: '2026-11-01', [before]: '2026-10-01' });
+
+        const error = wireError(result);
+        expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+        expect(error.data.issues).toEqual([
+          expect.objectContaining({
+            path: ['filed_after'],
+            message: '2026-11-01 is after filed_before 2026-10-01; swap the bounds',
+          }),
+        ]);
+      },
+    );
+  },
+);
