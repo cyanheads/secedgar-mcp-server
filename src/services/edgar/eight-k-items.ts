@@ -6,7 +6,8 @@
  * code's SHAPE, not the filing date: a dotted code is always current-regime, a
  * bare integer is always legacy. That makes a mis-decode impossible for filings
  * straddling the changeover, where filers reported pre-changeover events under
- * the old numbers for months after the effective date.
+ * the old numbers for months after the effective date. Also the 8-K form test and
+ * the dataframe columns both item-decoding tools share.
  * @module services/edgar/eight-k-items
  */
 
@@ -149,4 +150,32 @@ export function parseEightKItems(raw: string | undefined): string[] {
     .split(',')
     .map((code) => code.trim())
     .filter((code) => code.length > 0);
+}
+
+/**
+ * True for 8-K and its amendments (8-K/A) — the forms whose `items` this module
+ * decodes. The 8-K12B family (a successor issuer's registration) is left out, and so
+ * is everything else: EDGAR full-text search sends `items` on Form 1-U hits too, in
+ * 1-U's own numbering, which the 8-K tables would mislabel (#277).
+ */
+export function isMaterialEventForm(form: string): boolean {
+  const upper = form.toUpperCase();
+  return upper === '8-K' || upper.startsWith('8-K/');
+}
+
+/**
+ * A filing's items as dataframe columns: codes comma-separated, labels joined with
+ * ` | ` (a code with no label stands in for its own), and the first item's regime.
+ * One derivation for every tool that stages 8-K rows, so their tables union (#277).
+ */
+export function eightKItemColumns(items: readonly DecodedEightKItem[]): {
+  item_codes: string;
+  item_labels: string;
+  item_regime: EightKItemRegime | null;
+} {
+  return {
+    item_codes: items.map((item) => item.code).join(','),
+    item_labels: items.map((item) => item.label ?? item.code).join(' | '),
+    item_regime: items[0]?.regime ?? null,
+  };
 }

@@ -7,6 +7,7 @@ import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, notFound } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getMaterialEventsTool } from '@/mcp-server/tools/definitions/get-material-events.tool.js';
 import { buildToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
 import {
   createSearchFilingsTool,
@@ -3475,6 +3476,50 @@ describe('searchFilingsTool date window (#185)', () => {
   });
 });
 
+// Wiring only, in both clamp modes: the calendar and window rules are tabled in
+// tests/mcp-server/tools/filing-dates.test.ts. A window this tool fills stays a zero-match
+// result (#185, above); only bounds the caller sent are judged (#272).
+describe('searchFilingsTool — impossible dates and inverted windows (#272)', () => {
+  const modes = [
+    ['clamps on', searchFilingsTool],
+    ['clamps off', createSearchFilingsTool({ clampOversizedLimits: false })],
+  ] as const;
+
+  it.each(modes)('%s: fails month 13 before any request', async (_mode, definition) => {
+    const result = await runToolContract(definition, { forms: ['8-K'], filed_after: '2026-13-01' });
+
+    const error = wireError(result);
+    expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(error.data.reason).toBe('invalid_arguments');
+    expect(blockText(result.content)).toContain('filed_after: 2026-13-01 is not a calendar date');
+    expect(mockApi.searchFilings).not.toHaveBeenCalled();
+  });
+
+  it.each(modes)(
+    '%s: fails an inverted window with one issue naming both, sending nothing',
+    async (_mode, definition) => {
+      const result = await runToolContract(definition, {
+        forms: ['8-K'],
+        filed_after: '2026-11-01',
+        filed_before: '2026-10-01',
+      });
+
+      const error = wireError(result);
+      expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(error.data.issues).toEqual([
+        expect.objectContaining({
+          path: ['filed_after'],
+          message: '2026-11-01 is after filed_before 2026-10-01; swap the bounds',
+        }),
+      ]);
+      expect(blockText(result.content)).toContain(
+        'filed_after: 2026-11-01 is after filed_before 2026-10-01',
+      );
+      expect(mockApi.searchFilings).not.toHaveBeenCalled();
+    },
+  );
+});
+
 // Every route reads the one normalized form list (#194). The value table lives in
 // tests/mcp-server/tools/form-filter.test.ts; these cases prove each route's wiring.
 describe('searchFilingsTool form filter (#194)', () => {
@@ -4841,4 +4886,310 @@ describe('searchFilingsTool — entity tokens read in time linear in the query�
     },
     0,
   );
+});
+
+/**
+ * 8-K and 8-K/A rows carry their items, decoded as secedgar_get_material_events decodes
+ * them: from each full-text hit's `items` (an exhibit hit carries its filing's) and from
+ * the submissions feed's `items` column. Full-index rows carry none, since `master.idx`
+ * has no items, and no other form is decoded — Form 1-U hits carry codes in 1-U's own
+ * numbering and 8-K12B hits in 8-K's (#277).
+ */
+describe('searchFilingsTool — 8-K item codes on 8-K rows (#277)', () => {
+  const NON_RELIANCE =
+    'Non-Reliance on Previously Issued Financial Statements or a Related Audit Report or Completed Interim Review';
+  const DSGR_ITEMS = ['1.01', '2.01', '2.03', '3.01', '3.03', '5.02', '5.03', '7.01', '9.01'];
+
+  /** One full-text hit of a filing's document; `items` exactly as EDGAR sends it, or absent. */
+  const hit = (
+    id: string,
+    form: string,
+    date: string,
+    items?: string[],
+    fileType: string = form,
+  ) => ({
+    _id: id,
+    _source: {
+      adsh: id.split(':')[0] ?? '',
+      form,
+      file_type: fileType,
+      file_date: date,
+      display_names: ['ACME CORP  (ACME)  (CIK 0000000001)'],
+      ciks: ['0000000001'],
+      ...(items && { items }),
+    },
+  });
+  const window = (hits: ReturnType<typeof hit>[]) => ({
+    hits: { total: { value: hits.length, relation: 'eq' }, hits },
+    query: { from: 0, size: 100, query: '' },
+  });
+  const rowOf = (result: { structuredContent?: unknown }, accession: string) =>
+    records(bag(result.structuredContent).results).find(
+      (row) => row.accession_number === accession,
+    );
+
+  const BROWSE = [
+    hit('0000000001-26-000001:a.htm', '8-K', '2026-10-02', ['4.02', '9.01']),
+    hit('0000000002-26-000001:b.htm', '8-K/A', '2026-10-02', ['5.02']),
+    hit('0001193125-26-483088:d1ex41.htm', '8-K', '2026-10-01', DSGR_ITEMS, 'EX-4.1'),
+    hit('0000000003-26-000001:c.htm', '8-K', '2026-10-01', []),
+    hit('0000000004-26-000001:d.htm', '8-K', '2026-10-01'),
+    hit('0000000005-03-000001:e.htm', '8-K', '2003-05-01', ['5', '7']),
+    hit('0000000006-26-000001:f.htm', '8-K', '2026-09-30', ['9.99', 'X1']),
+  ];
+
+  it('decodes each 8-K and 8-K/A row’s items, an exhibit hit’s included', async () => {
+    mockApi.searchFilings.mockResolvedValue(window(BROWSE));
+    const result = await runToolContract(searchFilingsTool, {
+      query: '"non-reliance on previously issued financial statements"',
+      forms: ['8-K'],
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(rowOf(result, '0000000001-26-000001')?.items).toEqual([
+      { code: '4.02', label: NON_RELIANCE, regime: 'current' },
+      { code: '9.01', label: 'Financial Statements and Exhibits', regime: 'current' },
+    ]);
+    expect(rowOf(result, '0000000002-26-000001')?.items).toEqual([
+      {
+        code: '5.02',
+        label:
+          'Departure of Directors or Certain Officers; Election of Directors; Appointment of Certain Officers; Compensatory Arrangements of Certain Officers',
+        regime: 'current',
+      },
+    ]);
+    // The row an exhibit matched shows its filing's nine items, none of them 4.02.
+    const dsgr = records(rowOf(result, '0001193125-26-483088')?.items);
+    expect(dsgr.map((item) => item.code)).toEqual(DSGR_ITEMS);
+    expect(dsgr.every((item) => item.regime === 'current' && item.label)).toBe(true);
+    // A pre-2004 filing's bare integers decode against the legacy table.
+    expect(rowOf(result, '0000000005-03-000001')?.items).toEqual([
+      { code: '5', label: 'Other Events', regime: 'legacy' },
+      {
+        code: '7',
+        label: 'Financial Statements, Pro Forma Financial Information and Exhibits',
+        regime: 'legacy',
+      },
+    ]);
+    // A code no table defines keeps what EDGAR sent and no guessed label.
+    expect(rowOf(result, '0000000006-26-000001')?.items).toEqual([
+      { code: '9.99', regime: 'current' },
+      { code: 'X1' },
+    ]);
+  });
+
+  it('carries [] on an 8-K EDGAR records no items on, whether items is empty or absent', async () => {
+    mockApi.searchFilings.mockResolvedValue(window(BROWSE));
+    const result = await runToolContract(searchFilingsTool, { forms: ['8-K'] });
+
+    expect(rowOf(result, '0000000003-26-000001')?.items).toEqual([]);
+    expect(rowOf(result, '0000000004-26-000001')?.items).toEqual([]);
+  });
+
+  it('carries no items field on any other form, codes or not', async () => {
+    mockApi.searchFilings.mockResolvedValue(
+      window([
+        hit('0000000011-26-000001:a.htm', '10-K', '2026-10-02', []),
+        hit('0000000012-26-000001:b.htm', '6-K', '2026-10-02', []),
+        hit('0000000013-26-000001:c.htm', 'SCHEDULE 13D', '2026-10-02', []),
+        hit('0000000014-26-000001:d.htm', '1-U', '2026-10-02', ['7', '9.1']),
+        hit('0000000015-26-000001:e.htm', '8-K12B', '2026-10-02', ['1.01', '9.01']),
+      ]),
+    );
+    const result = await runToolContract(searchFilingsTool, { query: 'acme' });
+
+    const rows = records(bag(result.structuredContent).results);
+    expect(rows).toHaveLength(5);
+    expect(rows.filter((row) => 'items' in row)).toEqual([]);
+    const text = blockText(result.content);
+    expect(text).not.toContain('Financial Statements');
+    expect(text).not.toContain('no items recorded');
+  });
+
+  it('lists each row’s codes, labels, and regimes under it in content[]', async () => {
+    mockApi.searchFilings.mockResolvedValue(window(BROWSE));
+    const result = await runToolContract(searchFilingsTool, { forms: ['8-K'], limit: 100 });
+
+    const text = blockText(result.content);
+    expect(text).toContain(
+      `[0000000001-26-000001]\n  - 4.02 ${NON_RELIANCE} [current]\n  - 9.01 Financial Statements and Exhibits [current]\n`,
+    );
+    expect(text).toContain(
+      '[0000000005-03-000001]\n  - 5 Other Events [legacy]\n  - 7 Financial Statements, Pro Forma Financial Information and Exhibits [legacy]\n',
+    );
+    expect(text).toContain(
+      '[0000000006-26-000001]\n  - 9.99 (code not in the Form 8-K item list) [current]\n  - X1 (code not in the Form 8-K item list) [unrecognized numbering]',
+    );
+    expect(text).toContain('[0000000003-26-000001]\n  - no items recorded\n');
+    // A CommonMark client reads the items as a plain-text list nested in their row.
+    const read = readCommonMark(text);
+    expect(read).toContain(
+      `[0000000001-26-000001]\n\n⟨bullet_list_open⟩\n\n⟨list_item_open⟩\n\n4.02 ${NON_RELIANCE} [current]\n\n⟨list_item_close⟩`,
+    );
+    expect(read).not.toMatch(/⟨(em|strong|code_inline|a |ordered_list_open)/);
+  });
+
+  it('stages item_codes, item_labels, and item_regime as get_material_events does, null on other forms', async () => {
+    const registerDataframe = vi.fn().mockResolvedValue({
+      tableName: 'df_ITEMS_8KROW',
+      rowCount: 9,
+      expiresAt: '2026-12-31T00:00:00.000Z',
+      columnSchema: [],
+    });
+    vi.mocked(getCanvasBridge).mockReturnValue({ registerDataframe } as any);
+    mockApi.searchFilings.mockResolvedValue(
+      window([...BROWSE, hit('0000000011-26-000001:a.htm', '10-K', '2026-09-01', [])]),
+    );
+    await runToolContract(searchFilingsTool, { query: 'acme', limit: 1 });
+
+    const rows: Array<Record<string, unknown>> = registerDataframe.mock.calls[0]![1].rows;
+    const staged = (accession: string) => rows.find((row) => row.accession_number === accession);
+    expect(staged('0000000001-26-000001')).toMatchObject({
+      item_codes: '4.02,9.01',
+      item_labels: `${NON_RELIANCE} | Financial Statements and Exhibits`,
+      item_regime: 'current',
+    });
+    expect(staged('0000000005-03-000001')).toMatchObject({
+      item_codes: '5,7',
+      item_regime: 'legacy',
+    });
+    expect(staged('0000000003-26-000001')).toMatchObject({
+      item_codes: '',
+      item_labels: '',
+      item_regime: null,
+    });
+    expect(staged('0000000011-26-000001')).toMatchObject({
+      item_codes: null,
+      item_labels: null,
+      item_regime: null,
+    });
+    // One fully keyed shape: no row carries the inline items array.
+    expect(rows.every((row) => !('items' in row) && 'item_codes' in row)).toBe(true);
+  });
+
+  describe('before 2001', () => {
+    const PRE_2001 = { filed_after: '1996-01-01', filed_before: '2000-12-31' };
+
+    beforeEach(() => {
+      mockApi.resolveCik.mockResolvedValue({
+        cik: '0000320193',
+        name: 'Apple Inc.',
+        ticker: 'AAPL',
+      });
+      // The feed's items column, as Apple's archive page 001 carries it.
+      mockApi.getSubmissions.mockResolvedValue({
+        cik: '0000320193',
+        name: 'APPLE COMPUTER INC',
+        filings: {
+          recent: {
+            accessionNumber: [
+              '0000912057-00-002128',
+              '0000320193-99-000010',
+              '0000320193-98-000099',
+              '0000320193-97-000001',
+            ],
+            form: ['8-K', '8-K', '8-K', '10-K'],
+            filingDate: ['2000-01-24', '1999-09-07', '1998-02-01', '1997-12-05'],
+            items: ['5,7', '2', '', ''],
+            reportDate: ['', '', '', ''],
+            primaryDocument: ['', '', '', ''],
+            primaryDocDescription: ['', '', '', ''],
+          },
+          files: [],
+        },
+      });
+    });
+
+    it('carries the submissions feed’s items on entity-scoped rows', async () => {
+      const result = await runToolContract(searchFilingsTool, {
+        query: 'cik:320193',
+        ...PRE_2001,
+      });
+
+      expect(rowOf(result, '0000912057-00-002128')).toMatchObject({
+        source: 'submissions',
+        items: [
+          { code: '5', label: 'Other Events', regime: 'legacy' },
+          {
+            code: '7',
+            label: 'Financial Statements, Pro Forma Financial Information and Exhibits',
+            regime: 'legacy',
+          },
+        ],
+      });
+      expect(rowOf(result, '0000320193-99-000010')?.items).toEqual([
+        { code: '2', label: 'Acquisition or Disposition of Assets', regime: 'legacy' },
+      ]);
+      expect(rowOf(result, '0000320193-98-000099')?.items).toEqual([]);
+      expect(rowOf(result, '0000320193-97-000001')).not.toHaveProperty('items');
+    });
+
+    it('carries no items on full-index rows, whose index has none', async () => {
+      const registerDataframe = vi.fn().mockResolvedValue({
+        tableName: 'df_FULL1_IDX33',
+        rowCount: 2,
+        expiresAt: '2026-12-31T00:00:00.000Z',
+        columnSchema: [],
+      });
+      vi.mocked(getCanvasBridge).mockReturnValue({ registerDataframe } as any);
+      mockApi.fetchFullIndexQuarter.mockResolvedValue([
+        {
+          cik: '0000320193',
+          companyName: 'APPLE COMPUTER INC',
+          form: '8-K',
+          filingDate: '1998-02-01',
+          accessionNumber: '0000320193-98-000099',
+        },
+        {
+          cik: '0000320193',
+          companyName: 'APPLE COMPUTER INC',
+          form: '8-K/A',
+          filingDate: '1998-02-02',
+          accessionNumber: '0000320193-98-000100',
+        },
+      ]);
+      const result = await runToolContract(searchFilingsTool, {
+        forms: ['8-K'],
+        filed_after: '1998-01-01',
+        filed_before: '1998-03-31',
+        limit: 1,
+      });
+
+      const rows = records(bag(result.structuredContent).results);
+      expect(rows.map((row) => row.source)).toEqual(['full-index']);
+      expect(rows[0]).not.toHaveProperty('items');
+      expect(blockText(result.content)).not.toContain('no items recorded');
+      const staged: Array<Record<string, unknown>> = registerDataframe.mock.calls[0]![1].rows;
+      expect(staged.map((row) => row.item_codes)).toEqual([null, null]);
+    });
+
+    it('keeps each row’s own rule across a range split at 2001-01-01', async () => {
+      mockApi.searchFilings.mockResolvedValue(
+        window([hit('0000320193-26-000011:a.htm', '8-K', '2026-04-30', ['2.02', '9.01'])]),
+      );
+      const result = await runToolContract(searchFilingsTool, {
+        query: 'cik:320193',
+        forms: ['8-K'],
+        filed_after: '2000-01-01',
+        filed_before: '2026-12-31',
+      });
+
+      expect(rowOf(result, '0000320193-26-000011')).toMatchObject({
+        source: 'efts',
+        items: [{ code: '2.02' }, { code: '9.01' }],
+      });
+      expect(rowOf(result, '0000912057-00-002128')).toMatchObject({
+        source: 'submissions',
+        items: [{ code: '5' }, { code: '7' }],
+      });
+    });
+  });
+
+  it('advertises the item object secedgar_get_material_events returns', () => {
+    const shared = (output: z.ZodObject, list: string) =>
+      (z.toJSONSchema(output) as any).properties[list].items.properties.items.items;
+    expect(shared(searchFilingsTool.output, 'results')).toEqual(
+      shared(getMaterialEventsTool.output, 'filings'),
+    );
+  });
 });

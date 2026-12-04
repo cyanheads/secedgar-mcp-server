@@ -1,7 +1,8 @@
 /**
  * @fileoverview Tests for get-material-events — 8-K filings filtered by item code.
  * Covers item decoding across both numbering regimes, the item filter, the archive
- * scan and its page cap, and both zero-hit causes.
+ * scan and its page cap, both zero-hit causes, and the 6-K count a filer with no 8-K
+ * gets.
  * @module tests/mcp-server/tools/definitions/get-material-events.tool
  */
 
@@ -14,10 +15,11 @@ import {
   getMaterialEventsTool,
 } from '@/mcp-server/tools/definitions/get-material-events.tool.js';
 import { buildToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
+import { searchFilingsTool } from '@/mcp-server/tools/definitions/search-filings.tool.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
 import type { FilingsRecent, SubmissionsResponse } from '@/services/edgar/types.js';
 import { allText, bag, blockText, records, wireError } from '../../../support/assertions.js';
-import { readCommonMark } from '../../../support/commonmark.js';
+import { codeSpansIn, readCommonMark } from '../../../support/commonmark.js';
 
 vi.mock('@/services/edgar/edgar-api-service.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/services/edgar/edgar-api-service.js')>();
@@ -338,6 +340,8 @@ describe('getMaterialEventsTool', () => {
     expect(rows?.[0]).toMatchObject({
       accession_number: '0000320193-26-000011',
       item_codes: '2.02,9.01',
+      item_labels:
+        'Results of Operations and Financial Condition | Financial Statements and Exhibits',
       item_regime: 'current',
     });
     expect(getEnrichment(ctx).truncated).toBe(true);
@@ -1173,6 +1177,69 @@ describe('getMaterialEventsTool parameter names (#115)', () => {
   });
 });
 
+// Wiring only, in both clamp modes: the calendar and window rules are tabled in
+// tests/mcp-server/tools/filing-dates.test.ts (#272).
+describe('getMaterialEventsTool — impossible dates and inverted windows (#272)', () => {
+  const modes = [
+    ['clamps on', getMaterialEventsTool],
+    ['clamps off', createGetMaterialEventsTool({ clampOversizedLimits: false })],
+  ] as const;
+
+  it.each(modes)(
+    '%s: fails an impossible date sent as start_date, naming filed_after, before any request',
+    async (_mode, definition) => {
+      const result = await runToolContract(definition, {
+        company: 'AAPL',
+        start_date: '2026-02-30',
+      } as never);
+
+      const error = wireError(result);
+      expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(error.data.reason).toBe('invalid_arguments');
+      const text = blockText(result.content);
+      expect(text).toContain('filed_after: 2026-02-30 is not a calendar date');
+      expect(text).toContain('start_date');
+      expect(mockApi.resolveCik).not.toHaveBeenCalled();
+      expect(mockApi.getSubmissions).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(modes)(
+    '%s: fails filed_after later than filed_before with one issue naming both',
+    async (_mode, definition) => {
+      const result = await runToolContract(definition, {
+        company: 'AAPL',
+        filed_after: '2026-11-01',
+        filed_before: '2026-10-01',
+      });
+
+      const error = wireError(result);
+      expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(error.data.issues).toEqual([
+        expect.objectContaining({
+          path: ['filed_after'],
+          message: '2026-11-01 is after filed_before 2026-10-01; swap the bounds',
+        }),
+      ]);
+      expect(blockText(result.content)).toContain(
+        'filed_after: 2026-11-01 is after filed_before 2026-10-01',
+      );
+      expect(mockApi.resolveCik).not.toHaveBeenCalled();
+    },
+  );
+
+  it('answers equal bounds', async () => {
+    const result = await runToolContract(getMaterialEventsTool, {
+      company: 'AAPL',
+      filed_after: '2026-04-20',
+      filed_before: '2026-04-20',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({ total_matched: 1 });
+  });
+});
+
 // Wiring only: the archive walk's entry and stop tests, the staging test, and the page
 // take the applied limit when the switch is on. The mechanism itself is tabled in
 // tests/mcp-server/tools/limit-clamp.test.ts (#197).
@@ -1283,5 +1350,245 @@ describe('getMaterialEventsTool — limit above the 100 cap (#197)', () => {
     expect(rejected.isError).toBe(true);
     expect(wireError(rejected).code).toBe(JsonRpcErrorCode.InvalidParams);
     expect(mockApi.resolveCik).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * A foreign private issuer reports current events on Form 6-K. When no 8-K turns up, the
+ * notice reads by how far the scan reached, and counts the 6-K and 6-K/A rows of the
+ * blocks the call already read — inside any window — naming a secedgar_search_filings
+ * call that lists them (#274).
+ */
+describe('getMaterialEventsTool — a filer with no 8-K (#274)', () => {
+  const TSM = {
+    cik: '0001046179',
+    name: 'TAIWAN SEMICONDUCTOR MANUFACTURING CO LTD',
+    ticker: 'TSM',
+  };
+  const notice = (result: { structuredContent?: unknown }) =>
+    String(bag(result.structuredContent).notice);
+  const searchCall = (window: Record<string, string> = {}) =>
+    JSON.stringify({ query: 'cik:0001046179', forms: ['6-K'], ...window });
+  /** The JSON argument objects content[] shows as code. */
+  const jsonSpans = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+    codeSpansIn(allText(result)).filter((span) => span.startsWith('{'));
+
+  /** Current reports on 6-K and 6-K/A, the annual report on 20-F; no 8-K anywhere. */
+  const RECENT_6K: FilingSpec[] = [
+    { accession: '0001046179-26-000100', date: '2026-11-25', form: '6-K' },
+    { accession: '0001046179-26-000090', date: '2026-10-22', form: '6-K' },
+    { accession: '0001046179-26-000085', date: '2026-10-09', form: '6-K/A' },
+    { accession: '0001046179-26-000080', date: '2026-10-01', form: '6-K' },
+    { accession: '0001046179-26-000070', date: '2026-09-30', form: '6-K' },
+    { accession: '0001046179-26-000040', date: '2026-04-16', form: '20-F' },
+  ];
+  const ONLY_PAGE = [
+    {
+      name: 'CIK0001046179-submissions-001.json',
+      filingCount: 823,
+      filingFrom: '1998-02-11',
+      filingTo: '2015-04-08',
+    },
+  ];
+  const PAGE_001 = block([
+    { accession: '0001046179-15-000020', date: '2015-03-25', form: '6-K' },
+    { accession: '0001046179-10-000011', date: '2010-06-01', form: '6-K/A' },
+    { accession: '0001046179-02-000030', date: '2002-06-28', form: '20-F' },
+    { accession: '0001046179-02-000001', date: '2002-01-25', form: '6-K' },
+    { accession: '0000950103-98-000100', date: '1998-02-11', form: 'F-1' },
+  ]);
+
+  beforeEach(() => {
+    mockApi.resolveCik.mockResolvedValue(TSM);
+    mockApi.getSubmissions.mockResolvedValue(
+      buildSubmissions({ filings: RECENT_6K, files: ONLY_PAGE, name: TSM.name }),
+    );
+    mockApi.fetchArchivePage.mockResolvedValue(PAGE_001);
+  });
+
+  it('counts every 6-K of the history it read to the first filing, with no widen advice', async () => {
+    const result = await runToolContract(getMaterialEventsTool, { company: 'TSM', limit: 5 });
+
+    expect(result.isError).toBeFalsy();
+    // The count comes from the blocks the scan read anyway: no added request.
+    expect(mockApi.getSubmissions).toHaveBeenCalledTimes(1);
+    expect(mockApi.fetchArchivePage).toHaveBeenCalledTimes(1);
+    expect(result.structuredContent).toMatchObject({
+      total_8k_scanned: 0,
+      history_scanned_through: '1998-02-11',
+      older_filings_unexamined: false,
+    });
+    const call = searchCall();
+    expect(notice(result)).toBe(
+      `TAIWAN SEMICONDUCTOR MANUFACTURING CO LTD filed no 8-K in its EDGAR history, read back to its first filing on 1998-02-11. It filed 8 Form 6-K reports in that history, the newest on 2026-11-25; list them with secedgar_search_filings \`${call}\`.`,
+    );
+    // content[] shows the call as code a client reads back as the JSON arguments.
+    expect(allText(result)).toContain(notice(result));
+    expect(jsonSpans(result)).toEqual([call]);
+    expect(searchFilingsTool.input.parse(JSON.parse(call))).toMatchObject({
+      query: 'cik:0001046179',
+      forms: ['6-K'],
+    });
+  });
+
+  it('counts only the 6-Ks inside a window, naming the window in the call', async () => {
+    const window = { filed_after: '2026-10-01', filed_before: '2026-10-31' };
+    const result = await runToolContract(getMaterialEventsTool, { company: 'TSM', ...window });
+
+    expect(mockApi.fetchArchivePage).not.toHaveBeenCalled();
+    const call = searchCall(window);
+    expect(notice(result)).toBe(
+      `TAIWAN SEMICONDUCTOR MANUFACTURING CO LTD filed no 8-K between 2026-10-01 and 2026-10-31. It filed 3 Form 6-K reports in that window, the newest on 2026-10-22; list them with secedgar_search_filings \`${call}\`.`,
+    );
+    expect(jsonSpans(result)).toEqual([call]);
+  });
+
+  it('carries a lone bound into the call as given', async () => {
+    const result = await runToolContract(getMaterialEventsTool, {
+      company: 'TSM',
+      filed_after: '2026-10-01',
+    });
+
+    expect(notice(result)).toBe(
+      `TAIWAN SEMICONDUCTOR MANUFACTURING CO LTD filed no 8-K on or after 2026-10-01. It filed 4 Form 6-K reports in that window, the newest on 2026-11-25; list them with secedgar_search_filings \`${searchCall({ filed_after: '2026-10-01' })}\`.`,
+    );
+  });
+
+  it('counts the 6-Ks of archive pages a window reaches', async () => {
+    const window = { filed_after: '2002-01-01', filed_before: '2015-12-31' };
+    const result = await runToolContract(getMaterialEventsTool, { company: 'TSM', ...window });
+
+    expect(mockApi.fetchArchivePage).toHaveBeenCalledTimes(1);
+    expect(notice(result)).toBe(
+      `TAIWAN SEMICONDUCTOR MANUFACTURING CO LTD filed no 8-K between 2002-01-01 and 2015-12-31. It filed 3 Form 6-K reports in that window, the newest on 2015-03-25; list them with secedgar_search_filings \`${searchCall(window)}\`.`,
+    );
+  });
+
+  it('words a single 6-K in the singular', async () => {
+    const window = { filed_after: '2026-11-01', filed_before: '2026-11-30' };
+    const result = await runToolContract(getMaterialEventsTool, { company: 'TSM', ...window });
+
+    expect(notice(result)).toBe(
+      `TAIWAN SEMICONDUCTOR MANUFACTURING CO LTD filed no 8-K between 2026-11-01 and 2026-11-30. It filed 1 Form 6-K report in that window, on 2026-11-25; list it with secedgar_search_filings \`${searchCall(window)}\`.`,
+    );
+  });
+
+  describe('a scan the archive page cap cut short', () => {
+    /** Fourteen archive pages, each holding one 6-K and one 20-F. */
+    const FILES = Array.from({ length: 14 }, (_, i) => ({
+      name: `CIK0001046179-submissions-${String(i + 1).padStart(3, '0')}.json`,
+      filingCount: 2,
+      filingFrom: `${2014 - i}-01-01`,
+      filingTo: `${2014 - i}-12-31`,
+    }));
+
+    beforeEach(() => {
+      mockApi.getSubmissions.mockResolvedValue(
+        buildSubmissions({ filings: RECENT_6K, files: FILES, name: TSM.name }),
+      );
+      mockApi.fetchArchivePage.mockImplementation(async (name: string) => {
+        const year = 2014 - (Number(name.slice(-8, -5)) - 1);
+        return block([
+          { accession: `${name}-0`, date: `${year}-06-01`, form: '6-K' },
+          { accession: `${name}-1`, date: `${year}-03-01`, form: '20-F' },
+        ]);
+      });
+    });
+
+    it('keeps the depth sentence and counts only the rows of the pages read', async () => {
+      const result = await runToolContract(getMaterialEventsTool, { company: 'TSM' });
+
+      expect(mockApi.fetchArchivePage).toHaveBeenCalledTimes(10);
+      // Five recent 6-Ks and one on each of the ten pages read; pages 011–014 go uncounted.
+      expect(notice(result)).toBe(
+        `TAIWAN SEMICONDUCTOR MANUFACTURING CO LTD filed no 8-K in the scanned history. The archive scan stopped after 10 pages, at filings from 2005-01-01; pass filed_before=2005-01-01, or a filed_after / filed_before window, to reach older 8-K filings. It filed 15 Form 6-K reports in the filings read, the newest on 2026-11-25; list them with secedgar_search_filings \`${searchCall()}\`.`,
+      );
+    });
+
+    it('carries a dated call’s window into the search call', async () => {
+      const window = { filed_after: '1990-01-01', filed_before: '2026-10-15' };
+      const result = await runToolContract(getMaterialEventsTool, { company: 'TSM', ...window });
+
+      expect(mockApi.fetchArchivePage).toHaveBeenCalledTimes(10);
+      expect(notice(result)).toBe(
+        `TAIWAN SEMICONDUCTOR MANUFACTURING CO LTD filed no 8-K between 1990-01-01 and 2026-10-15 as far back as the scan reached. The archive scan stopped after 10 pages, at filings from 2005-01-01; narrow the window with filed_before=2005-01-01 to reach older ones. It filed 13 Form 6-K reports in the filings read, the newest on 2026-10-09; list them with secedgar_search_filings \`${searchCall(window)}\`.`,
+      );
+    });
+  });
+
+  describe('a filer with no 6-K either', () => {
+    const DOMESTIC: FilingSpec[] = [
+      { accession: '0000320193-25-000090', date: '2025-10-30', form: '10-Q' },
+      { accession: '0000320193-25-000070', date: '2025-08-01', form: '10-Q' },
+    ];
+
+    beforeEach(() => {
+      mockApi.resolveCik.mockResolvedValue({
+        cik: '0000320193',
+        name: 'Apple Inc.',
+        ticker: 'AAPL',
+      });
+    });
+
+    it('says the history was read to its first filing, pointing to company_search', async () => {
+      mockApi.getSubmissions.mockResolvedValue(buildSubmissions({ filings: DOMESTIC }));
+      const result = await runToolContract(getMaterialEventsTool, { company: 'AAPL' });
+
+      expect(notice(result)).toBe(
+        'Apple Inc. filed no 8-K in its EDGAR history, read back to its first filing on 2025-08-01. List every form type with secedgar_company_search.',
+      );
+      expect(jsonSpans(result)).toEqual([]);
+    });
+
+    it('keeps the widen advice for a window', async () => {
+      mockApi.getSubmissions.mockResolvedValue(buildSubmissions({ filings: DOMESTIC }));
+      const result = await runToolContract(getMaterialEventsTool, {
+        company: 'AAPL',
+        filed_after: '2026-11-10',
+        filed_before: '2026-11-30',
+      });
+
+      expect(notice(result)).toBe(
+        'Apple Inc. filed no 8-K between 2026-11-10 and 2026-11-30. Widen the date range, or list every form type with secedgar_company_search.',
+      );
+    });
+
+    it('says EDGAR lists no filing for a filer with none', async () => {
+      mockApi.getSubmissions.mockResolvedValue(buildSubmissions({ filings: [] }));
+      const result = await runToolContract(getMaterialEventsTool, { company: 'AAPL' });
+
+      expect(notice(result)).toBe('Apple Inc. has no filings on EDGAR.');
+    });
+  });
+
+  it('leaves a result holding any 8-K unchanged, 6-Ks or not', async () => {
+    mockApi.getSubmissions.mockResolvedValue(
+      buildSubmissions({
+        filings: [
+          ...RECENT_6K,
+          { accession: '0001046179-25-000001', date: '2025-12-01', items: '8.01' },
+        ],
+        name: TSM.name,
+      }),
+    );
+    const result = await runToolContract(getMaterialEventsTool, {
+      company: 'TSM',
+      items: ['4.02'],
+    });
+
+    expect(result.structuredContent).toMatchObject({ total_8k_scanned: 1, total_matched: 0 });
+    expect(notice(result)).not.toContain('6-K');
+    expect(notice(result)).toMatch(/^1 8-K filings found in the scanned history, none reporting/);
+  });
+});
+
+// secedgar_search_filings carries each 8-K row's items, so the description no longer
+// says it cannot see them (#277); the shared item schema is asserted in its own tests.
+describe('getMaterialEventsTool — items across companies (#277)', () => {
+  it('points a cross-company item screen to secedgar_search_filings', () => {
+    expect(getMaterialEventsTool.description).toContain(
+      "secedgar_search_filings returns each 8-K's decoded items across companies",
+    );
+    expect(getMaterialEventsTool.description).not.toContain('neither of which can see items');
   });
 });

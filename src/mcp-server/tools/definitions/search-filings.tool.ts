@@ -16,6 +16,11 @@ import {
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { ambiguousMatches } from '@/mcp-server/tools/ambiguous-matches.js';
 import { datasetSchema } from '@/mcp-server/tools/dataset-schema.js';
+import {
+  eightKItemSchema,
+  eightKItemText,
+} from '@/mcp-server/tools/definitions/get-material-events.tool.js';
+import { checkFilingDates, filingDateField } from '@/mcp-server/tools/filing-dates.js';
 import { normalizeFormFilter } from '@/mcp-server/tools/form-filter.js';
 import {
   type LimitClampOptions,
@@ -37,6 +42,13 @@ import {
   getEdgarApiService,
   quartersInRange,
 } from '@/services/edgar/edgar-api-service.js';
+import {
+  type DecodedEightKItem,
+  decodeEightKItem,
+  eightKItemColumns,
+  isMaterialEventForm,
+  parseEightKItems,
+} from '@/services/edgar/eight-k-items.js';
 import { filingToExtract } from '@/services/edgar/filing-to-text.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
 import { SubmissionsArchiveWalk } from '@/services/edgar/submissions-archive.js';
@@ -124,6 +136,8 @@ type MatchedDocument = { name: string; type?: string | undefined };
  * sources (efts, submissions, full-index) so the canvas schema is stable and a
  * `source` column is always present. Absent fields are `null`; the inline
  * result mapper drops nulls to `undefined` for the optional output fields.
+ * `items` is an 8-K or 8-K/A row's decoded items (`[]` when EDGAR records none),
+ * and `null` on every other form and on full-index rows, whose index has none (#277).
  */
 type SearchRow = {
   accession_number: string;
@@ -135,6 +149,7 @@ type SearchRow = {
   ticker: string | null;
   file_description: string | null;
   matched_documents: MatchedDocument[] | null;
+  items: DecodedEightKItem[] | null;
   sic: string | null;
   location: string | null;
   source: FilingSource;
@@ -187,6 +202,7 @@ type SearchFilingsResult = {
     ticker?: string | undefined;
     file_description?: string | undefined;
     matched_documents?: MatchedDocument[] | undefined;
+    items?: DecodedEightKItem[] | undefined;
     sic?: string | undefined;
     location?: string | undefined;
     source?: FilingSource | undefined;
@@ -201,7 +217,8 @@ type SearchFilingsResult = {
  * answers one hit per matching document (`_id` is `<accession>:<filename>`), so a
  * filing whose body and exhibits both match arrives several times. A row takes its
  * first-ranked hit's fields — the filing-level ones agree across a filing's hits —
- * and lists every matching document in rank order (#124).
+ * and lists every matching document in rank order (#124). Every hit of an 8-K carries
+ * the filing's `items`, an exhibit's too, decoded on 8-K rows alone (#277).
  */
 function collapseEftsHits(hits: EftsHit[]): SearchRow[] {
   const rows = new Map<string, SearchRow>();
@@ -217,9 +234,10 @@ function collapseEftsHits(hits: EftsHit[]): SearchRow[] {
       continue;
     }
     const displayName = hit._source.display_names?.[0] || '';
+    const form = hit._source.form ?? null;
     rows.set(accession, {
       accession_number: accession,
-      form: hit._source.form ?? null,
+      form,
       filing_date: hit._source.file_date,
       period_ending: hit._source.period_ending ?? null,
       company_name: cleanDisplayName(displayName),
@@ -227,6 +245,8 @@ function collapseEftsHits(hits: EftsHit[]): SearchRow[] {
       ticker: extractTicker(displayName),
       file_description: hit._source.file_description ?? null,
       matched_documents: document,
+      items:
+        form && isMaterialEventForm(form) ? (hit._source.items ?? []).map(decodeEightKItem) : null,
       sic: hit._source.sics?.[0] ?? null,
       location: hit._source.biz_locations?.[0] ?? null,
       source: 'efts',
@@ -263,6 +283,7 @@ function toInlineResult(row: SearchRow): SearchFilingsResult['results'][number] 
     ...(row.file_description != null && { file_description: row.file_description }),
     ...(row.matched_documents != null &&
       row.matched_documents.length > 0 && { matched_documents: row.matched_documents }),
+    ...(row.items != null && { items: row.items }),
     ...(row.sic != null && { sic: row.sic }),
     ...(row.location != null && { location: row.location }),
     source: row.source,
@@ -272,14 +293,20 @@ function toInlineResult(row: SearchRow): SearchFilingsResult['results'][number] 
 /**
  * Map a {@link SearchRow} to its dataframe row: matched documents ride as a
  * comma-separated filename column (EDGAR filenames carry no commas), null on
- * archive rows, so the column stays VARCHAR.
+ * archive rows, so the column stays VARCHAR. Items ride as the columns
+ * `secedgar_get_material_events` stages, null on rows without items, so the two
+ * tools' tables union (#277).
  */
 function toCanvasRow(row: SearchRow): Record<string, unknown> {
+  const { items, ...fields } = row;
   return {
-    ...row,
+    ...fields,
     matched_documents: row.matched_documents?.length
       ? row.matched_documents.map((doc) => doc.name).join(',')
       : null,
+    ...(items
+      ? eightKItemColumns(items)
+      : { item_codes: null, item_labels: null, item_regime: null }),
   };
 }
 
@@ -658,7 +685,8 @@ async function finishAssembledResult(
  * form + date, read through the shared archive walk (`SubmissionsArchiveWalk`,
  * newest-first, page cap included). Rows are tagged `source: 'submissions'`; the EFTS-only fields
  * (period_ending, ticker, file_description, matched_documents, sic, location) are left
- * null for a uniform archive-row shape.
+ * null for a uniform archive-row shape. An 8-K row's items come from the feed's own
+ * `items` column, which carries pre-2001 codes too (#277).
  */
 async function collectSubmissionsRows(
   ctx: Context,
@@ -716,6 +744,9 @@ async function collectSubmissionsRows(
         ticker: null,
         file_description: null,
         matched_documents: null,
+        items: isMaterialEventForm(form)
+          ? parseEightKItems(block.items?.[i]).map(decodeEightKItem)
+          : null,
         sic: null,
         location: null,
         source: 'submissions',
@@ -785,6 +816,8 @@ async function collectFullIndexRows(
         ticker: null,
         file_description: null,
         matched_documents: null,
+        // `master.idx` lists no items, so an 8-K's are unknown here, not none.
+        items: null,
         sic: null,
         location: null,
         source: 'full-index',
@@ -912,7 +945,7 @@ const resultsLimit = limitClamp({
 
 export const searchFilingsTool = tool('secedgar_search_filings', {
   description:
-    "Search EDGAR filings since 1993. Full-text search covers 2001-present (the EFTS index floor); pre-2001 date ranges (to 1993) are served from the archives by form and entity/date. Pre-2001 free text needs entity scope (ticker:/cik:) — with it, the tool reads the entity's matching filings and matches the terms locally, which costs a few seconds (SEC's request rate caps the scan at roughly 5s for the 50-document maximum). A range crossing 2001-01-01 is split at the boundary and the two eras merged, each row tagged with its source. Supports exact phrases, boolean operators, wildcards, and entity targeting (ticker:AAPL or cik:320193 in query). When the match set outruns the inline list it is also staged as df_<id> — inspect it with secedgar_dataframe_describe, then analyze it with secedgar_dataframe_query.",
+    "Search EDGAR filings since 1993. Full-text search covers 2001-present (the EFTS index floor); pre-2001 date ranges (to 1993) are served from the archives by form and entity/date. Pre-2001 free text needs entity scope (ticker:/cik:) — with it, the tool reads the entity's matching filings and matches the terms locally, which costs a few seconds (SEC's request rate caps the scan at roughly 5s for the 50-document maximum). A range crossing 2001-01-01 is split at the boundary and the two eras merged, each row tagged with its source. Supports exact phrases, boolean operators, wildcards, and entity targeting (ticker:AAPL or cik:320193 in query). 8-K rows carry their decoded item codes. When the match set outruns the inline list it is also staged as df_<id> — inspect it with secedgar_dataframe_describe, then analyze it with secedgar_dataframe_query.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   // Agent-facing context for the success path — the query as EDGAR executed it and
@@ -1007,69 +1040,53 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
     EFTS_DEGRADED_ERROR,
   ],
 
-  input: z.object({
-    query: z
-      .union([
-        z.literal(''),
-        z
-          .string()
-          .trim()
-          .min(1, 'Query cannot be blank')
-          .describe(
-            'Full-text search query. Supports: exact phrases ("material weakness"), boolean operators (revenue OR income), exclusion (-preliminary), wildcard suffix (account*), entity targeting (one ticker:AAPL or cik:320193 term, never led by - or NOT). Terms are AND\'d by default.',
-          ),
-      ])
-      .optional()
-      .describe(
-        'Full-text search terms. Omit or pass "" to browse by forms and/or ticker:/cik: scope instead; a date range alone is not a search. Full text covers 2001 onward: an earlier range needs ticker:/cik: scope, or no text terms and a forms filter. ticker: reads tickers as secedgar_company_search does.',
-      ),
-    forms: z
-      .array(z.string())
-      .optional()
-      .describe(
-        'Form types to filter to (e.g. ["10-K", "8-K"]); omit for all. "10-K" also matches 10-K/A. "SC 13D"/"SC 13G" became "SCHEDULE 13D"/"SCHEDULE 13G" on 2024-12-18; list both across that date. Forms 3, 4, 5 index by reporting person, with no trades; secedgar_get_insider_transactions parses Form 4.',
-      ),
-    filed_after: z
-      .union([
-        z.literal(''),
-        z
-          .string()
-          .regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected YYYY-MM-DD')
-          .describe('YYYY-MM-DD'),
-      ])
-      .optional()
-      .describe(
+  input: z
+    .object({
+      query: z
+        .union([
+          z.literal(''),
+          z
+            .string()
+            .trim()
+            .min(1, 'Query cannot be blank')
+            .describe(
+              'Full-text search query. Supports: exact phrases ("material weakness"), boolean operators (revenue OR income), exclusion (-preliminary), wildcard suffix (account*), entity targeting (one ticker:AAPL or cik:320193 term, never led by - or NOT). Terms are AND\'d by default.',
+            ),
+        ])
+        .optional()
+        .describe(
+          'Full-text search terms. Omit or pass "" to browse by forms and/or ticker:/cik: scope instead; a date range alone is not a search. Full text covers 2001 onward: an earlier range needs ticker:/cik: scope, or no text terms and a forms filter. ticker: reads tickers as secedgar_company_search does.',
+        ),
+      forms: z
+        .array(z.string())
+        .optional()
+        .describe(
+          'Form types to filter to (e.g. ["10-K", "8-K"]); omit for all. "10-K" also matches 10-K/A. "SC 13D"/"SC 13G" became "SCHEDULE 13D"/"SCHEDULE 13G" on 2024-12-18; list both across that date. Forms 3, 4, 5 index by reporting person, with no trades; secedgar_get_insider_transactions parses Form 4.',
+        ),
+      filed_after: filingDateField(
         'Only include filings filed on or after this date (YYYY-MM-DD). Use alone or with filed_before; alone, the search runs through today (UTC).',
       ),
-    filed_before: z
-      .union([
-        z.literal(''),
-        z
-          .string()
-          .regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected YYYY-MM-DD')
-          .describe('YYYY-MM-DD'),
-      ])
-      .optional()
-      .describe(
+      filed_before: filingDateField(
         'Only include filings filed on or before this date (YYYY-MM-DD). Use alone or with filed_after; alone, the search starts at 2001-01-01, or at 1993-01-01 (the archive start) for a date before 2001.',
       ),
-    limit: resultsLimit.schema(true),
-    offset: z
-      .number()
-      .int()
-      .min(0)
-      .max(9999)
-      .default(0)
-      .describe(
-        `Where the page starts; pass next_offset to page on. Under sort=relevance on a 2001-onward search it counts documents (a filing can recur); EDGAR serves offsets up to ${MAX_RELEVANCE_OFFSET} there, and a deeper offset is rejected. Elsewhere it indexes this call's rows; the notice says when only narrowing reaches more.`,
-      ),
-    sort: z
-      .enum(['filing_date_desc', 'filing_date_asc', 'relevance'])
-      .default('filing_date_desc')
-      .describe(
-        '"filing_date_desc" (default, newest first), "filing_date_asc", or "relevance" (SEC\'s search score). Date sorts reorder the top 100 hits, so a broad search without ticker:/cik: scope can miss newer filings past them. A no-query browse and pre-2001 rows have no score; there relevance is newest first.',
-      ),
-  }),
+      limit: resultsLimit.schema(true),
+      offset: z
+        .number()
+        .int()
+        .min(0)
+        .max(9999)
+        .default(0)
+        .describe(
+          `Where the page starts; pass next_offset to page on. Under sort=relevance on a 2001-onward search it counts documents (a filing can recur); EDGAR serves offsets up to ${MAX_RELEVANCE_OFFSET} there, and a deeper offset is rejected. Elsewhere it indexes this call's rows; the notice says when only narrowing reaches more.`,
+        ),
+      sort: z
+        .enum(['filing_date_desc', 'filing_date_asc', 'relevance'])
+        .default('filing_date_desc')
+        .describe(
+          '"filing_date_desc" (default, newest first), "filing_date_asc", or "relevance" (SEC\'s search score). Date sorts reorder the top 100 hits, so a broad search without ticker:/cik: scope can miss newer filings past them. A no-query browse and pre-2001 rows have no score; there relevance is newest first.',
+        ),
+    })
+    .superRefine(checkFilingDates),
   // This tool's former date spellings, and other spellings in use across tools (#115):
   // company_search names its filing count filing_limit (#212).
   inputAliases: {
@@ -1157,6 +1174,12 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
               .optional()
               .describe(
                 'Documents of this filing that matched, in rank order; a comma-separated filename column in the dataframe.',
+              ),
+            items: z
+              .array(eightKItemSchema)
+              .optional()
+              .describe(
+                '8-K and 8-K/A rows: items decoded as in secedgar_get_material_events, [] when EDGAR records none; absent on full-index rows. Dataframe: item_codes ("4.02,9.01"), item_labels, item_regime.',
               ),
             sic: z
               .string()
@@ -1631,6 +1654,11 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
       lines.push(
         `- ${r.form ?? 'N/A'} ${r.filing_date}${period} — ${escapeMarkdownInline(r.company_name)} (${ident})${sic}${loc}${desc}${matched}${src} [${r.accession_number}]`,
       );
+      // An 8-K row's items, nested under it; an empty list is EDGAR recording none.
+      if (r.items) {
+        if (r.items.length === 0) lines.push('  - no items recorded');
+        for (const item of r.items) lines.push(`  - ${eightKItemText(item)}`);
+      }
     }
     if (result.form_distribution) {
       const dist = Object.entries(result.form_distribution)
