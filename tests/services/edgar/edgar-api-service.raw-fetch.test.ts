@@ -15,13 +15,16 @@
  * body rides the error's `cause` to the log, never its `data`, which reaches the
  * caller (#244). A 200 whose
  * JSON names a backend error is returned as read unless the request opts in to
- * retrying it, as only EDGAR full-text search's readers do (#206). A
+ * retrying it, as only EDGAR full-text search's readers do (#206). A text body
+ * decodes in the charset its `Content-Type` or a `<meta>` declares, a JSON body as
+ * UTF-8 (#273). A
  * User-Agent that `fetch` refuses before sending is a configuration error at
  * startup instead, never a no-response attempt. No request ever reaches sec.gov:
  * a real 429 would block this IP for ten minutes.
  * @module tests/services/edgar/edgar-api-service.raw-fetch
  */
 
+import { readFileSync } from 'node:fs';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -1915,6 +1918,216 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
 
       await expect(result).resolves.toBe('<a></header>');
       expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  // --- A text body decoded in the charset its response declares (#273) ---
+
+  describe('a text body decoded in the charset its response declares (#273)', () => {
+    /** SEC's Form 144 rendering of 0002152878-26-000010: `charset=iso-8859-1` in a `<meta>`, 18 raw 0xA0 bytes. */
+    const FORM_144 = new Uint8Array(
+      readFileSync(
+        new URL(
+          '../../fixtures/raw-fetch/form144-0002152878-26-000010-rendering.html',
+          import.meta.url,
+        ),
+      ),
+    );
+    /** The `Content-Type` SEC sends for its archive renderings: no charset. */
+    const SEC_HTML = { 'content-type': 'text/html' };
+
+    /** `prefix` and `suffix` as UTF-8, with the raw byte `byte` between them. */
+    const withByte = (prefix: string, byte: number, suffix: string) =>
+      new Uint8Array([...encoder.encode(prefix), byte, ...encoder.encode(suffix)]);
+
+    /** A 200 whose body hands out `bytes` `size` at a time, recording reads and cancellation. */
+    function byteChunks(bytes: Uint8Array, size: number, headers: Record<string, string>) {
+      const state = { cancelled: false, pulled: 0 };
+      const response = new Response(
+        new ReadableStream<Uint8Array>(
+          {
+            pull(controller) {
+              const start = state.pulled * size;
+              if (start >= bytes.byteLength) {
+                controller.close();
+                return;
+              }
+              state.pulled++;
+              controller.enqueue(bytes.slice(start, start + size));
+            },
+            cancel() {
+              state.cancelled = true;
+            },
+          },
+          { highWaterMark: 0 },
+        ),
+        { status: 200, headers },
+      );
+      return { response, state };
+    }
+
+    async function readText(response: Response): Promise<string> {
+      stubSequence(() => response);
+      const text = getEdgarApiService().fetchText(DOCUMENT_URL, scope());
+      await vi.advanceTimersByTimeAsync(1_000);
+      return text;
+    }
+
+    const count = (text: string, char: string) => text.split(char).length - 1;
+    const REPLACEMENT_CHARACTER = String.fromCodePoint(0xfffd);
+    const NO_BREAK_SPACE = String.fromCodePoint(0xa0);
+
+    it('decodes SEC’s Form 144 rendering in the ISO-8859-1 its <meta> declares', async () => {
+      const text = await readText(new Response(FORM_144, { status: 200, headers: SEC_HTML }));
+
+      expect(count(text, REPLACEMENT_CHARACTER)).toBe(0);
+      expect(count(text, NO_BREAK_SPACE)).toBe(18);
+      expect(text.length).toBe(14_618);
+      const tabs = '\t'.repeat(8);
+      expect(text).toContain(`SAO PAULO\n${tabs}${NO_BREAK_SPACE}\n${tabs}D5`);
+    });
+
+    it('holds a head that arrives in reads under 1024 bytes until it can read the <meta>', async () => {
+      const { response, state } = byteChunks(FORM_144, 100, SEC_HTML);
+
+      const text = await readText(response);
+
+      expect(count(text, REPLACEMENT_CHARACTER)).toBe(0);
+      expect(count(text, NO_BREAK_SPACE)).toBe(18);
+      expect(state.pulled).toBe(147);
+    });
+
+    it('decodes a body shorter than 1024 bytes, read in pieces, in the charset its <meta> declares', async () => {
+      const { response } = byteChunks(
+        withByte('<meta charset="iso-8859-1"><p>Caf', 0xe9, '</p>'),
+        8,
+        SEC_HTML,
+      );
+
+      await expect(readText(response)).resolves.toBe('<meta charset="iso-8859-1"><p>Café</p>');
+    });
+
+    it.each([
+      [
+        'its Content-Type charset',
+        { 'content-type': 'text/html; charset=ISO-8859-1' },
+        ['<p>Caf', 0xe9, '</p>'],
+        '<p>Café</p>',
+      ],
+      [
+        'its quoted Content-Type charset',
+        { 'content-type': 'text/html; charset="windows-1252"' },
+        ['<p>', 0x80, ' 5</p>'],
+        '<p>€ 5</p>',
+      ],
+      [
+        'a <meta charset>',
+        SEC_HTML,
+        ['<meta charset=iso-8859-1><p>Caf', 0xe9, '</p>'],
+        '<meta charset=iso-8859-1><p>Café</p>',
+      ],
+      [
+        'its Content-Type charset, over a <meta> naming another',
+        { 'content-type': 'text/html; charset=windows-1252' },
+        ['<meta charset="utf-8"><p>', 0x80, '</p>'],
+        '<meta charset="utf-8"><p>€</p>',
+      ],
+      [
+        'a <meta>, past a Content-Type label TextDecoder does not know',
+        { 'content-type': 'text/html; charset=x-no-such-charset' },
+        ['<meta charset="iso-8859-1"><p>Caf', 0xe9, '</p>'],
+        '<meta charset="iso-8859-1"><p>Café</p>',
+      ],
+      [
+        'the second <meta>, past one TextDecoder does not know',
+        SEC_HTML,
+        ['<meta charset="x-no-such-charset"><meta charset="latin1"><p>Caf', 0xe9, '</p>'],
+        '<meta charset="x-no-such-charset"><meta charset="latin1"><p>Café</p>',
+      ],
+    ] as const)(
+      'decodes in the charset %s names',
+      async (_by, headers, [prefix, byte, suffix], expected) => {
+        const body = withByte(prefix, byte, suffix);
+
+        await expect(readText(new Response(body, { status: 200, headers }))).resolves.toBe(
+          expected,
+        );
+      },
+    );
+
+    it.each([
+      ['declares nothing', SEC_HTML, '<p>'],
+      [
+        'names a Content-Type label TextDecoder does not know',
+        { 'content-type': 'text/html; charset=x-no-such-charset' },
+        '<p>',
+      ],
+      ['names a <meta> label TextDecoder does not know', SEC_HTML, '<meta charset="x-bad"><p>'],
+      ['names its charset only inside a comment', SEC_HTML, '<!-- <meta charset="latin1"> --><p>'],
+      [
+        'names its charset past the first 1024 bytes',
+        SEC_HTML,
+        `${' '.repeat(1024)}<meta charset="latin1"><p>`,
+      ],
+      [
+        'names UTF-16 in a <meta>, which a readable <meta> cannot be',
+        SEC_HTML,
+        '<meta charset="utf-16le"><p>',
+      ],
+    ])(
+      'decodes as UTF-8 when the response %s, an invalid byte as U+FFFD',
+      async (_case, headers, prefix) => {
+        const body = withByte(`${prefix}Société `, 0xe9, '</p>');
+
+        const text = readText(new Response(body, { status: 200, headers }));
+
+        await expect(text).resolves.toBe(`${prefix}Société ${REPLACEMENT_CHARACTER}</p>`);
+      },
+    );
+
+    it('keeps a UTF-8 character split across the 1024th byte whole', async () => {
+      // 22 + 1001 bytes, so `é` spans bytes 1023 and 1024.
+      const head = `<meta charset="utf-8">${'x'.repeat(1001)}`;
+      const { response } = byteChunks(encoder.encode(`${head}é</p>`), 1024, SEC_HTML);
+
+      await expect(readText(response)).resolves.toBe(`${head}é</p>`);
+    });
+
+    it('reads JSON as UTF-8 whatever its Content-Type or a <meta> inside it declares', async () => {
+      const body = { html: '<meta charset="iso-8859-1">', name: 'Société Générale' };
+      stubSequence(
+        () =>
+          new Response(JSON.stringify(body), {
+            status: 200,
+            headers: { 'content-type': 'application/json; charset=iso-8859-1' },
+          }),
+      );
+
+      const json = getEdgarApiService().fetchJson(DOCUMENT_URL, scope());
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      await expect(json).resolves.toEqual(body);
+    });
+
+    it('settles a head read’s charset on its first read, so it stops at the read holding stopAt', async () => {
+      // The read holding `</header>` is the first, and shorter than the prescan's 1024 bytes.
+      const first = withByte('<meta charset="iso-8859-1"><a>Caf', 0xe9, '</header>');
+      const rest = encoder.encode(`<b>${'<c>'.repeat(400)}`);
+      const body = byteChunks(new Uint8Array([...first, ...rest]), first.byteLength, SEC_HTML);
+      stubSequence(() => body.response);
+
+      const result = getEdgarApiService().tryGetFilingDocumentHead(
+        '320193',
+        '0000320193-23-000106',
+        'primary_doc.xml',
+        { maxBytes: 1_000_000, stopAt: '</header>' },
+        scope(),
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      await expect(result).resolves.toBe('<meta charset="iso-8859-1"><a>Café</header>');
+      expect(body.state.pulled).toBe(1);
+      expect(body.state.cancelled).toBe(true);
     });
   });
 

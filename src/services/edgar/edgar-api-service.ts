@@ -25,6 +25,7 @@ import {
 import { parseDocument } from 'htmlparser2';
 import { getServerConfig } from '@/config/server-config.js';
 import { type EdgarMirror, getEdgarMirror } from '@/services/edgar/mirror/index.js';
+import { type BodyCharset, BodyTextDecoder } from './body-text-decoder.js';
 import { CALL_FAILURE_BUDGET_MS, CallScope } from './call-scope.js';
 import formerNamesData from './data/former-names.json' with { type: 'json' };
 import formerTickersData from './data/former-tickers.json' with { type: 'json' };
@@ -1878,7 +1879,8 @@ class EdgarApiService {
         }
         if (response.ok) {
           const readFrom = Date.now();
-          const body = await readBody(response, scope, options.cutoff);
+          const charset = acceptJson ? 'utf-8' : 'declared';
+          const body = await readBody(response, scope, charset, options.cutoff);
           if (body.kind === 'read') {
             const error = options.backendFailure?.(body.text, url);
             if (error === undefined) return body.text;
@@ -2769,17 +2771,24 @@ async function fetchUntilHeaders(
  * way. Both cutoff checks run between reads, so neither can cut below one read
  * chunk. Once the caller's signal has fired, the read's rejection is rethrown as
  * it came, never a body failure. A failed read carries the text that arrived
- * before it failed.
+ * before it failed. `charset` picks the decoding ({@link BodyTextDecoder}): UTF-8, or
+ * the charset the response declares in its `Content-Type` or a `<meta>` (#273); a head
+ * read settles the declared charset on its first chunk, so it stops where it always did.
  */
 async function readBody(
   response: Response,
   scope: CallScope,
+  charset: BodyCharset,
   cutoff?: HeadCutoff,
 ): Promise<BodyRead> {
   if (!response.body) return { kind: 'read', text: '' };
   const stalled = new DOMException("No body bytes within the read's idle limit.", 'TimeoutError');
   const reader = response.body.getReader();
-  const decoder = new TextDecoder();
+  const decoder = new BodyTextDecoder(
+    charset,
+    response.headers.get('content-type'),
+    cutoff !== undefined,
+  );
   let text = '';
   let bytes = 0;
   let capMs = 0;
@@ -2790,11 +2799,11 @@ async function readBody(
       readFrom = Date.now();
       const { done, value } = await nextChunk(reader, stalled, capMs, scope.signal);
       if (done) {
-        text += decoder.decode();
+        text += decoder.end();
         break;
       }
       bytes += value.byteLength;
-      text += decoder.decode(value, { stream: true });
+      text += decoder.push(value);
       if (cutoff?.stopAt !== undefined && text.includes(cutoff.stopAt)) break;
     }
     return { kind: 'read', text };
@@ -2806,7 +2815,7 @@ async function readBody(
       capMs,
       rejection,
       stalled: rejection === stalled,
-      text,
+      text: text + decoder.settle(),
       waitedMs: Date.now() - readFrom,
     };
   } finally {
@@ -2834,7 +2843,7 @@ async function errorBodyHead(response: Response, scope: CallScope): Promise<stri
   // Up to 3 bytes of a split code point stay in the decoder, so a read stopped at
   // this cutoff still holds more than the limit as text: a body cut short is never
   // mistaken for a whole one.
-  const read = await readBody(response, scope, { maxBytes: ERROR_BODY_LIMIT_BYTES + 4 });
+  const read = await readBody(response, scope, 'utf-8', { maxBytes: ERROR_BODY_LIMIT_BYTES + 4 });
   if (read.kind === 'body_failed') scope.charge(read.waitedMs);
   const cut = cutToErrorLimit(read.text);
   if (cut !== undefined) return cut;
