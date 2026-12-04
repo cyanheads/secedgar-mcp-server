@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.21.0](changelog/0.21.x/0.21.0.md) — 2026-12-03 · ⚠️ Breaking
+
+The debt concept reads LongTermDebtNoncurrent only (breaking: a filer tagging only LongTermDebt now fails no_concept_data); get_insider_transactions marks joint filers and 4/A restatements; get_filing names later amendments; get_beneficial_owners reads a holder's own 13D/13G stakes; dividends_per_share is a concept.
+
 ## [0.20.1](changelog/0.20.x/0.20.1.md) — 2026-12-03
 
 secedgar_get_insider_transactions reads an insider's own Form 4 trades across issuers (role: reporting_owner) and names a filed_before continuation; secedgar_get_filing keeps HTML table rows apart and fails a missing archive listing as retryable; secedgar_search_filings returns next_offset. Opt-in usage reports.

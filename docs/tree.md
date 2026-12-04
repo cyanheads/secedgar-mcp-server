@@ -1,6 +1,6 @@
 # secedgar-mcp-server - Directory Structure
 
-Generated on: 2026-11-18 06:00:20
+Generated on: 2026-12-04 07:53:28
 
 ```text
 secedgar-mcp-server/
@@ -37,6 +37,7 @@ secedgar-mcp-server/
 │   ├── 0.19.x/
 │   ├── 0.2.x/
 │   ├── 0.20.x/
+│   ├── 0.21.x/
 │   ├── 0.3.x/
 │   ├── 0.4.x/
 │   ├── 0.5.x/
@@ -197,7 +198,10 @@ secedgar-mcp-server/
 │   │       │   ├── search-concepts.tool.ts
 │   │       │   └── search-filings.tool.ts
 │   │       ├── ambiguous-matches.ts
+│   │       ├── annual-report-reads.ts
+│   │       ├── calendar-quarter.ts
 │   │       ├── dataset-schema.ts
+│   │       ├── filing-dates.ts
 │   │       ├── fixed-point.ts
 │   │       ├── form-filter.ts
 │   │       ├── format-usd.ts
@@ -218,6 +222,7 @@ secedgar-mcp-server/
 │   │       │   ├── tickers-sync.ts
 │   │       │   └── types.ts
 │   │       ├── beneficial-ownership-parser.ts
+│   │       ├── body-text-decoder.ts
 │   │       ├── call-scope.ts
 │   │       ├── concept-map.ts
 │   │       ├── concept-series.ts
@@ -226,6 +231,7 @@ secedgar-mcp-server/
 │   │       ├── filing-headers.ts
 │   │       ├── filing-to-text.ts
 │   │       ├── fiscal-periods.ts
+│   │       ├── form4-amendments.ts
 │   │       ├── former-tickers.ts
 │   │       ├── listing-codes.ts
 │   │       ├── nport-parser.ts
@@ -249,9 +255,16 @@ secedgar-mcp-server/
 │   │   │   ├── fts10k-clinisys.json
 │   │   │   ├── fts10k-strata-decision-technology.json
 │   │   │   └── fts10k-vertafore.json
-│   │   └── get-filing/
-│   │       ├── maplebear-13da-primary_doc.xml
-│   │       └── maplebear-13da-rendering.html
+│   │   ├── companyfacts/
+│   │   │   ├── CIK0000320193.json
+│   │   │   └── CIK0001827635.json
+│   │   ├── get-filing/
+│   │   │   ├── maplebear-13da-primary_doc.xml
+│   │   │   └── maplebear-13da-rendering.html
+│   │   ├── input-schemas/
+│   │   │   └── tools-list.json
+│   │   └── raw-fetch/
+│   │       └── form144-0002152878-26-000010-rendering.html
 │   ├── mcp-server/
 │   │   ├── prompts/
 │   │   │   └── definitions/
@@ -287,9 +300,13 @@ secedgar-mcp-server/
 │   │       │   ├── search-filings.tool.test.ts
 │   │       │   ├── security.test.ts
 │   │       │   └── tool-definitions.test.ts
+│   │       ├── advertised-input-schemas.test.ts
 │   │       ├── ambiguous-matches.test.ts
 │   │       ├── amendment-disclosure.test.ts
+│   │       ├── annual-report-reads.test.ts
+│   │       ├── calendar-quarter.test.ts
 │   │       ├── dataframe-pointers.test.ts
+│   │       ├── filing-dates.test.ts
 │   │       ├── fixed-point.test.ts
 │   │       ├── form-filter.test.ts
 │   │       ├── format-usd.test.ts
@@ -333,6 +350,7 @@ secedgar-mcp-server/
 │   │       ├── filing-to-text.links.test.ts
 │   │       ├── filing-to-text.test.ts
 │   │       ├── fiscal-periods.test.ts
+│   │       ├── form4-amendments.test.ts
 │   │       ├── former-tickers.test.ts
 │   │       ├── listing-codes.test.ts
 │   │       ├── nport-parser.test.ts
@@ -344,6 +362,7 @@ secedgar-mcp-server/
 │   ├── support/
 │   │   ├── assertions.ts
 │   │   ├── commonmark.ts
+│   │   ├── submissions-feed.ts
 │   │   └── ticker-files.ts
 │   └── index.test.ts
 ├── .dockerignore
