@@ -17,7 +17,7 @@ import {
 } from '@/mcp-server/tools/definitions/get-beneficial-owners.tool.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
 import type { FilingsRecent } from '@/services/edgar/types.js';
-import { allText, bag, blockText, wireError } from '../../../support/assertions.js';
+import { allText, at, bag, blockText, records, wireError } from '../../../support/assertions.js';
 import { readCommonMark } from '../../../support/commonmark.js';
 
 vi.mock('@/services/edgar/edgar-api-service.js', async (importActual) => {
@@ -43,15 +43,24 @@ import { getCanvasBridge } from '@/services/canvas-bridge/canvas-bridge.js';
 
 interface FilingRow {
   accessionNumber: string;
+  /**
+   * EDGAR's file number on this feed's row: a schedule's `005-` number sits on its subject
+   * company's row, and the filer's row carries none (`''`). Defaults to the subject side.
+   */
+  fileNumber?: string;
   filingDate: string;
   form: string;
   primaryDocument?: string;
 }
 
+/** The subject company's `005-` file number every fixture row carries by default. */
+const SUBJECT_FILE_NUMBER = '005-12345';
+
 function recent(rows: FilingRow[]): FilingsRecent {
   return {
     form: rows.map((r) => r.form),
     accessionNumber: rows.map((r) => r.accessionNumber),
+    fileNumber: rows.map((r) => r.fileNumber ?? SUBJECT_FILE_NUMBER),
     filingDate: rows.map((r) => r.filingDate),
     reportDate: rows.map(() => ''),
     primaryDocument: rows.map((r) => r.primaryDocument ?? 'xslSCHEDULE_13G_X01/primary_doc.xml'),
@@ -1325,5 +1334,571 @@ describe('getBeneficialOwnersTool — limit above the 20 cap (#197)', () => {
     const rejected = await runToolContract(off, { ...args, limit: 21 });
     expect(rejected.isError).toBe(true);
     expect(wireError(rejected).code).toBe(JsonRpcErrorCode.InvalidParams);
+  });
+});
+
+/**
+ * Which side of a schedule a call reads (#276). EDGAR lists a structured schedule under two
+ * CIKs: its subject company, whose feed row carries the schedule's `005-` file number, and
+ * its one filer, whose row carries none. Each role selects its side from the feed before any
+ * document read, and counts the other side for its notice.
+ */
+describe('getBeneficialOwnersTool — role (#276)', () => {
+  it('keeps the issuer-role result as it was when role is omitted', async () => {
+    const bridge = stubBridge();
+    vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+
+    const result = await runToolContract(getBeneficialOwnersTool, { issuer: 'AAPL' });
+
+    expect(result.isError).toBeFalsy();
+    const structured = bag(result.structuredContent);
+    expect(structured).not.toHaveProperty('role');
+    expect(records(structured.filings)).toHaveLength(2);
+    for (const filing of records(structured.filings)) {
+      expect(filing).not.toHaveProperty('issuer_cik');
+      expect(filing).not.toHaveProperty('issuer_name');
+    }
+    expect(structured).toMatchObject({
+      total_structured_filings: 2,
+      filings_examined: 2,
+      filings_parsed: 2,
+      filings_excluded_other_issuer: 0,
+      legacy_filings_before_coverage: 1,
+    });
+    // Every dataframe row names the resolved issuer, whatever the schedule's own cover says.
+    for (const row of bridge.registerDataframe.mock.calls[0]?.[1].rows ?? []) {
+      expect(row).toMatchObject({ issuer_cik: '0000320193', issuer_name: 'Apple Inc.' });
+    }
+    expect(blockText(result.content)).not.toContain('role');
+    expect(blockText(result.content)).toContain(
+      '**5%+ beneficial owners of Apple Inc.** (CIK 0000320193) — input "AAPL"',
+    );
+  });
+
+  it('reads every schedule of a feed without file numbers on the issuer role, the other-issuer check deciding', async () => {
+    const { fileNumber: _absent, ...noColumn } = recent([
+      { form: 'SCHEDULE 13G', accessionNumber: 'about', filingDate: '2026-04-29' },
+      { form: 'SCHEDULE 13G', accessionNumber: 'own', filingDate: '2026-04-28' },
+    ]);
+    mockApi.getSubmissions.mockResolvedValue({ name: 'Apple Inc.', filings: { recent: noColumn } });
+    mockApi.tryGetFilingDocument.mockImplementation(async (_cik: string, accession: string) =>
+      accession === 'own'
+        ? about(thirteenG('Holder Co', 6), '0001506293', 'Pinterest, Inc.')
+        : thirteenG('The Vanguard Group', 7.48),
+    );
+
+    const result = await runToolContract(getBeneficialOwnersTool, { issuer: 'AAPL' });
+
+    expect(mockApi.tryGetFilingDocument.mock.calls.map((call) => call[1])).toEqual([
+      'about',
+      'own',
+    ]);
+    expect(result.structuredContent).toMatchObject({
+      total_structured_filings: 2,
+      filings_examined: 2,
+      filings_parsed: 1,
+      filings_excluded_other_issuer: 1,
+      filings: [{ accession_number: 'about' }],
+    });
+  });
+
+  const ELLIOTT_CIK = '0001791786';
+  const ELLIOTT = 'Elliott Investment Management L.P.';
+
+  /** A filer with no ticker, resolved by CIK. */
+  function asElliott(): void {
+    mockApi.resolveCik.mockResolvedValue({ cik: ELLIOTT_CIK, name: ELLIOTT });
+  }
+
+  /** The company's feed holds `rows`; `doc` serves each accession's document, null when absent. */
+  function serve(
+    name: string,
+    rows: FilingRow[],
+    doc: (accession: string) => string | null = () => null,
+  ): void {
+    mockApi.getSubmissions.mockResolvedValue({ name, filings: { recent: recent(rows) } });
+    mockApi.tryGetFilingDocument.mockImplementation(async (_cik: string, accession: string) =>
+      doc(accession),
+    );
+  }
+
+  /** A fixture schedule's subject rewritten from Apple to `cik` and `name`, as its cover files it. */
+  function about(xml: string, cik: string, name: string): string {
+    return xml.replace('0000320193', cik).replace('Apple Inc.', name);
+  }
+
+  /** `n` structured schedules the company filed itself: no file number on its own feed. */
+  const ownRows = (n: number): FilingRow[] =>
+    Array.from({ length: n }, (_, i) => ({
+      accessionNumber: `own-${i}`,
+      form: 'SCHEDULE 13G',
+      filingDate: '2026-04-29',
+      fileNumber: '',
+    }));
+
+  /** `n` structured schedules filed about the company: its `005-` number on its own feed. */
+  const aboutRows = (n: number): FilingRow[] =>
+    Array.from({ length: n }, (_, i) => ({
+      accessionNumber: `about-${i}`,
+      form: 'SCHEDULE 13G',
+      filingDate: '2026-04-29',
+    }));
+
+  /** A joint SCHEDULE 13G/A, one cover page per reporting person, none carrying a CIK. */
+  function jointThirteenG(
+    issuerCik: string,
+    issuerName: string,
+    persons: Array<[string, number]>,
+  ): string {
+    const covers = persons
+      .map(
+        ([name, percent]) =>
+          `<coverPageHeaderReportingPersonDetails><reportingPersonName>${xmlText(name)}</reportingPersonName><classPercent>${percent}</classPercent><typeOfReportingPerson>HC</typeOfReportingPerson></coverPageHeaderReportingPersonDetails>`,
+      )
+      .join('');
+    return `<?xml version="1.0"?><edgarSubmission xmlns="http://www.sec.gov/edgar/schedule13g"><headerData><submissionType>SCHEDULE 13G/A</submissionType></headerData><formData><coverPageHeader><issuerInfo><issuerCik>${issuerCik}</issuerCik><issuerName>${xmlText(issuerName)}</issuerName></issuerInfo><issuerCusip>531914109</issuerCusip></coverPageHeader>${covers}</formData></edgarSubmission>`;
+  }
+
+  it('takes role issuer by default and rejects any other value', () => {
+    expect(getBeneficialOwnersTool.input.parse({ issuer: 'AAPL' })).toMatchObject({
+      role: 'issuer',
+    });
+    expect(getBeneficialOwnersTool.input.parse({ issuer: 'AAPL', role: 'filer' })).toMatchObject({
+      role: 'filer',
+    });
+    expect(() =>
+      getBeneficialOwnersTool.input.parse({ issuer: 'AAPL', role: 'reporting_person' }),
+    ).toThrow();
+  });
+
+  it('reads none of the schedules a company filed itself on the issuer role, and names role filer', async () => {
+    asElliott();
+    serve(
+      ELLIOTT,
+      [
+        ...ownRows(3),
+        { form: 'SC 13D/A', accessionNumber: 'legacy', filingDate: '2024-03-01', fileNumber: '' },
+      ],
+      () => about(thirteenG(ELLIOTT, 6), '0001506293', 'Pinterest, Inc.'),
+    );
+
+    const result = await runToolContract(getBeneficialOwnersTool, { issuer: '1791786' });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockApi.tryGetFilingDocument).not.toHaveBeenCalled();
+    expect(result.structuredContent).toMatchObject({
+      total_structured_filings: 0,
+      filings_examined: 0,
+      filings_parsed: 0,
+      filings_excluded_other_issuer: 0,
+      filings_not_examined: 0,
+      legacy_filings_before_coverage: 0,
+      filings: [],
+    });
+    const notice =
+      'No structured SCHEDULE 13D/13G filing in its recent submissions names this company as the subject. 3 schedules in its recent submissions were filed by this company itself and were not read. Pass role: "filer" to read them as this company\'s own stakes.';
+    expect(bag(result.structuredContent).notice).toBe(notice);
+    expect(readCommonMark(allText(result))).toContain(notice);
+  });
+
+  it('reads only the schedules filed about a company when its own sit beside them', async () => {
+    serve(
+      'Apple Inc.',
+      [
+        {
+          form: 'SCHEDULE 13D/A',
+          accessionNumber: 'own-a',
+          filingDate: '2026-05-02',
+          fileNumber: '',
+        },
+        { form: 'SCHEDULE 13G', accessionNumber: 'about-a', filingDate: '2026-05-01' },
+        {
+          form: 'SCHEDULE 13G',
+          accessionNumber: 'own-b',
+          filingDate: '2026-04-30',
+          fileNumber: '',
+        },
+        { form: 'SCHEDULE 13G/A', accessionNumber: 'about-b', filingDate: '2026-04-29' },
+      ],
+      (accession) =>
+        accession.startsWith('own')
+          ? about(thirteenG('Apple Inc. as holder', 6), '0001506293', 'Pinterest, Inc.')
+          : thirteenG('The Vanguard Group', 7.48),
+    );
+
+    const result = await runToolContract(getBeneficialOwnersTool, { issuer: 'AAPL' });
+
+    expect(mockApi.tryGetFilingDocument.mock.calls.map((call) => call[1])).toEqual([
+      'about-a',
+      'about-b',
+    ]);
+    expect(result.structuredContent).toMatchObject({
+      total_structured_filings: 2,
+      filings_examined: 2,
+      filings_parsed: 2,
+      filings_excluded_other_issuer: 0,
+      filings_not_examined: 0,
+    });
+    expect(String(bag(result.structuredContent).notice)).toContain(
+      '2 schedules in its recent submissions were filed by this company itself and were not read. Pass role: "filer" to read them as this company\'s own stakes.',
+    );
+  });
+
+  it('reads none of 51 schedules a company filed itself, so no scan ceiling or filter lever', async () => {
+    serve('CITADEL ADVISORS LLC', ownRows(51), () =>
+      about(thirteenG('Citadel Advisors LLC', 0), '0000814586', 'Lifeway Foods, Inc.'),
+    );
+
+    const result = await runToolContract(getBeneficialOwnersTool, { issuer: '1423053' });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockApi.tryGetFilingDocument).not.toHaveBeenCalled();
+    expect(result.structuredContent).toMatchObject({
+      total_structured_filings: 0,
+      filings_examined: 0,
+      filings_not_examined: 0,
+    });
+    expect(bag(result.structuredContent).truncated).toBeUndefined();
+    const text = readCommonMark(allText(result));
+    expect(text).toContain(
+      '51 schedules in its recent submissions were filed by this company itself',
+    );
+    expect(text).not.toContain('form_kind');
+    expect(text).not.toContain('include_amendments');
+    expect(text).not.toContain('scan ceiling');
+  });
+
+  it.each([
+    ['issuer', 2],
+    ['filer', 3],
+  ] as const)('counts the legacy filings on the %s side only', async (role, legacy) => {
+    serve(
+      'BERKSHIRE HATHAWAY INC',
+      [
+        { form: 'SCHEDULE 13G', accessionNumber: 'about', filingDate: '2026-04-29' },
+        {
+          form: 'SCHEDULE 13D/A',
+          accessionNumber: 'own',
+          filingDate: '2026-04-28',
+          fileNumber: '',
+        },
+        ...['SC 13D', 'SC 13G/A'].map((form, i) => ({
+          form,
+          accessionNumber: `legacy-about-${i}`,
+          filingDate: '2023-01-03',
+        })),
+        ...['SC 13D', 'SC 13D/A', 'SC 13G'].map((form, i) => ({
+          form,
+          accessionNumber: `legacy-own-${i}`,
+          filingDate: '2022-01-03',
+          fileNumber: '',
+        })),
+      ],
+      (accession) =>
+        accession === 'own'
+          ? about(thirteenD('Investment.'), '0000920760', 'Lennar Corp')
+          : thirteenG('The Vanguard Group', 7.48),
+    );
+
+    // The issuer role is the default, so its case omits role as a 0.20.1 caller does.
+    const result = await runToolContract(getBeneficialOwnersTool, {
+      issuer: 'BRK.B',
+      ...(role === 'filer' && { role }),
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      legacy_filings_before_coverage: legacy,
+      total_structured_filings: 1,
+      filings_parsed: 1,
+    });
+    expect(blockText(result.content)).toContain(`${legacy} legacy SC 13D/SC 13G filings`);
+  });
+
+  it.each([
+    ['issuer', 1],
+    ['filer', 2],
+  ] as const)(
+    'fails no_filings_found on the %s role only when neither side holds a structured schedule',
+    async (role, legacy) => {
+      serve('Apple Inc.', [
+        { form: 'SC 13G/A', accessionNumber: 'legacy-about', filingDate: '2024-02-13' },
+        {
+          form: 'SC 13D',
+          accessionNumber: 'legacy-own-1',
+          filingDate: '2023-02-13',
+          fileNumber: '',
+        },
+        {
+          form: 'SC 13D/A',
+          accessionNumber: 'legacy-own-2',
+          filingDate: '2023-03-13',
+          fileNumber: '',
+        },
+        {
+          form: '10-K',
+          accessionNumber: 'annual',
+          filingDate: '2026-01-30',
+          fileNumber: '001-36743',
+        },
+      ]);
+
+      const result = await runToolContract(getBeneficialOwnersTool, {
+        issuer: 'AAPL',
+        ...(role === 'filer' && { role }),
+      });
+
+      const error = wireError(result);
+      expect(error.data).toMatchObject({
+        reason: 'no_filings_found',
+        legacy_filings_before_coverage: legacy,
+      });
+      expect(error.message).toContain(`${legacy} legacy SC 13D/SC 13G filings`);
+      expect(mockApi.tryGetFilingDocument).not.toHaveBeenCalled();
+    },
+  );
+
+  it('reads the schedules a company filed, each naming its subject on both surfaces and in the dataframe', async () => {
+    asElliott();
+    const bridge = stubBridge();
+    vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+    serve(
+      ELLIOTT,
+      [
+        {
+          form: 'SCHEDULE 13D/A',
+          accessionNumber: '0000919574-26-007484',
+          filingDate: '2026-11-20',
+          fileNumber: '',
+        },
+        {
+          form: 'SCHEDULE 13G',
+          accessionNumber: '0000919574-26-005513',
+          filingDate: '2026-08-14',
+          fileNumber: '',
+        },
+        { form: 'SCHEDULE 13G', accessionNumber: 'about-elliott', filingDate: '2026-02-01' },
+      ],
+      (accession) =>
+        accession === '0000919574-26-007484'
+          ? about(
+              thirteenD('Board representation.'),
+              '0001829726',
+              'Triple Flag Precious Metals Corp.',
+            )
+          : about(thirteenG(ELLIOTT, 5.8), '1506293', 'Pinterest, Inc.'),
+    );
+
+    const result = await runToolContract(getBeneficialOwnersTool, {
+      issuer: '1791786',
+      role: 'filer',
+      limit: 20,
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockApi.tryGetFilingDocument.mock.calls.map((call) => [call[0], call[1]])).toEqual([
+      [ELLIOTT_CIK, '0000919574-26-007484'],
+      [ELLIOTT_CIK, '0000919574-26-005513'],
+    ]);
+    expect(result.structuredContent).toMatchObject({
+      role: 'filer',
+      issuer: '1791786',
+      issuer_cik: ELLIOTT_CIK,
+      issuer_name: ELLIOTT,
+      total_structured_filings: 2,
+      filings_examined: 2,
+      filings_parsed: 2,
+      filings_excluded_other_issuer: 0,
+      filings_not_examined: 0,
+      filings: [
+        {
+          accession_number: '0000919574-26-007484',
+          schedule: '13D',
+          issuer_cik: '0001829726',
+          issuer_name: 'Triple Flag Precious Metals Corp.',
+          cusips: ['037833100'],
+        },
+        {
+          accession_number: '0000919574-26-005513',
+          schedule: '13G',
+          issuer_cik: '0001506293',
+          issuer_name: 'Pinterest, Inc.',
+        },
+      ],
+    });
+    // A joint 13D keeps every reporting person as filed, each with the CIK its cover page gives.
+    const persons = records(at(records(bag(result.structuredContent).filings)).reporting_persons);
+    expect(persons.map((p) => [p.name, p.cik])).toEqual([
+      ['Activist LP', '0001111111'],
+      ['Activist GP', '0002222222'],
+    ]);
+    const staged = bridge.registerDataframe.mock.calls[0]?.[1];
+    expect(
+      staged?.rows.map((row) => [row.issuer_cik, row.issuer_name, row.reporting_person]),
+    ).toEqual([
+      ['0001829726', 'Triple Flag Precious Metals Corp.', 'Activist LP'],
+      ['0001829726', 'Triple Flag Precious Metals Corp.', 'Activist GP'],
+      ['0001506293', 'Pinterest, Inc.', ELLIOTT],
+    ]);
+    expect(staged).toMatchObject({ queryParams: { role: 'filer', issuer_cik: ELLIOTT_CIK } });
+    const text = readCommonMark(allText(result));
+    expect(text).toContain('(role: filer)');
+    expect(text).toContain('subject Triple Flag Precious Metals Corp. (CIK 0001829726)');
+    expect(text).toContain('subject Pinterest, Inc. (CIK 0001506293)');
+    expect(String(bag(result.structuredContent).notice)).toContain(
+      '1 schedule in its recent submissions names this company as the subject, which omitting role reads.',
+    );
+  });
+
+  // Full-text search does not index every schedule a filer made: Elliott's
+  // `cik:` search lists 16 of its 19, missing 0000919574-26-005513. The notice
+  // claims only what that search finds, and names the limit that reads them all
+  // when one call can (#276).
+  it.each([
+    [
+      'names the limit that reads them all, then the search',
+      3,
+      1,
+      '2 indexed schedules remain unexamined after the 1-filing result limit. Pass limit: 3 to read all 3 in one call.',
+    ],
+    [
+      'keeps the limit and filter levers past what one call reads',
+      25,
+      10,
+      '15 indexed schedules remain unexamined after the 10-filing result limit. Raise limit to reach further back, or narrow with form_kind or include_amendments=false.',
+    ],
+  ] as const)(
+    'on role filer with schedules unread, %s, claiming only what full-text search lists',
+    async (_label, own, limit, lead) => {
+      asElliott();
+      serve(ELLIOTT, ownRows(own), () =>
+        about(thirteenG(ELLIOTT, 5.8), '0001506293', 'Pinterest, Inc.'),
+      );
+
+      const result = await runToolContract(getBeneficialOwnersTool, {
+        issuer: '1791786',
+        role: 'filer',
+        limit,
+      });
+
+      const notice = `${lead} secedgar_search_filings with query "cik:${ELLIOTT_CIK}" and forms ["SCHEDULE 13D","SCHEDULE 13D/A","SCHEDULE 13G","SCHEDULE 13G/A"] lists the ones full-text search has indexed, along with those filed about this company.`;
+      expect(bag(result.structuredContent).notice).toBe(notice);
+      expect(readCommonMark(allText(result))).toContain(notice);
+    },
+  );
+
+  it('keeps every reporting person of a joint 13G a filer submitted, none carrying a CIK', async () => {
+    serve(
+      'CITADEL ADVISORS LLC',
+      [
+        {
+          form: 'SCHEDULE 13G/A',
+          accessionNumber: '0001104659-26-128231',
+          filingDate: '2026-11-14',
+          fileNumber: '',
+        },
+      ],
+      () =>
+        jointThirteenG('0000814586', 'Lifeway Foods, Inc.', [
+          ['Citadel Advisors LLC', 0],
+          ['Citadel Advisors Holdings LP', 0],
+          ['Kenneth Griffin', 1.1],
+        ]),
+    );
+
+    const result = await runToolContract(getBeneficialOwnersTool, {
+      issuer: '1423053',
+      role: 'filer',
+    });
+
+    const filing = at(records(bag(result.structuredContent).filings));
+    expect(filing).toMatchObject({ issuer_cik: '0000814586', issuer_name: 'Lifeway Foods, Inc.' });
+    expect(
+      records(filing.reporting_persons).map((p) => [p.name, p.percent_of_class, p.cik]),
+    ).toEqual([
+      ['Citadel Advisors LLC', 0, undefined],
+      ['Citadel Advisors Holdings LP', 0, undefined],
+      ['Kenneth Griffin', 1.1, undefined],
+    ]);
+  });
+
+  it('answers a filer with no schedules of its own with zero filings, counting those about it', async () => {
+    serve('SOUTHWEST AIRLINES CO', aboutRows(3));
+
+    const result = await runToolContract(getBeneficialOwnersTool, { issuer: 'LUV', role: 'filer' });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockApi.tryGetFilingDocument).not.toHaveBeenCalled();
+    expect(result.structuredContent).toMatchObject({
+      role: 'filer',
+      total_structured_filings: 0,
+      filings_parsed: 0,
+      filings: [],
+    });
+    const notice =
+      'No structured SCHEDULE 13D/13G filing in its recent submissions was filed by this company. 3 schedules in its recent submissions name this company as the subject, which omitting role reads.';
+    expect(bag(result.structuredContent).notice).toBe(notice);
+    expect(readCommonMark(allText(result))).toContain(notice);
+  });
+
+  it('selects nothing on the filer role from a feed without file numbers', async () => {
+    const { fileNumber: _absent, ...noColumn } = recent(ownRows(2));
+    mockApi.getSubmissions.mockResolvedValue({ name: 'Apple Inc.', filings: { recent: noColumn } });
+
+    const result = await runToolContract(getBeneficialOwnersTool, {
+      issuer: 'AAPL',
+      role: 'filer',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockApi.tryGetFilingDocument).not.toHaveBeenCalled();
+    expect(result.structuredContent).toMatchObject({ total_structured_filings: 0, filings: [] });
+  });
+
+  it('names the full-text browse for the schedules a filer call leaves unexamined', async () => {
+    asElliott();
+    serve(ELLIOTT, ownRows(21), () =>
+      about(thirteenG(ELLIOTT, 5), '0001506293', 'Pinterest, Inc.'),
+    );
+
+    const result = await runToolContract(getBeneficialOwnersTool, {
+      issuer: '1791786',
+      role: 'filer',
+      limit: 20,
+    });
+
+    expect(mockApi.tryGetFilingDocument).toHaveBeenCalledTimes(20);
+    expect(result.structuredContent).toMatchObject({
+      filings_parsed: 20,
+      filings_examined: 20,
+      filings_not_examined: 1,
+      truncated: true,
+      cap: 20,
+    });
+    expect(String(bag(result.structuredContent).notice)).toContain(
+      'secedgar_search_filings with query "cik:0001791786" and forms ["SCHEDULE 13D","SCHEDULE 13D/A","SCHEDULE 13G","SCHEDULE 13G/A"]',
+    );
+  });
+
+  it('examines at most 50 documents on the filer role, failures included', async () => {
+    serve('Apple Inc.', ownRows(51));
+
+    const result = await runToolContract(getBeneficialOwnersTool, {
+      issuer: 'AAPL',
+      role: 'filer',
+      limit: 1,
+    });
+
+    expect(mockApi.tryGetFilingDocument).toHaveBeenCalledTimes(50);
+    expect(result.structuredContent).toMatchObject({
+      filings_examined: 50,
+      filings_parsed: 0,
+      filings_not_examined: 1,
+      partial: true,
+      truncated: true,
+      cap: 50,
+    });
+    expect(records(bag(result.structuredContent).filings_failed)).toHaveLength(50);
+    expect(String(bag(result.structuredContent).notice)).toContain('50-document scan ceiling');
   });
 });

@@ -1,11 +1,12 @@
 /**
- * @fileoverview Blockholder ownership for one issuer, parsed from the structured
- * SCHEDULE 13D / SCHEDULE 13G XML that SEC has required since 2024-12-18. Completes the
- * ownership triangle alongside secedgar_get_insider_transactions (Form 4 officers and
- * directors) and secedgar_get_institutional_holdings (13F portfolios): this tool covers the
- * 5%-and-over stakes, activist and passive. Discovery runs off the issuer's own submissions
- * feed — SEC cross-lists a 13D/G under every CIK party to it. Each document's issuer CIK
- * must therefore match before its ownership is attributed to the requested company.
+ * @fileoverview Blockholder ownership parsed from the structured SCHEDULE 13D / SCHEDULE 13G
+ * XML that SEC has required since 2024-12-18: the schedules filed about one issuer, or under
+ * role `filer` those one holder filed across issuers. Completes the ownership triangle
+ * alongside secedgar_get_insider_transactions (Form 4 officers and directors) and
+ * secedgar_get_institutional_holdings (13F portfolios): this tool covers the 5%-and-over
+ * stakes, activist and passive. Discovery runs off the company's own submissions feed, which
+ * lists each schedule it is party to on one side — about it, or filed by it — so each role
+ * reads its own side and counts the other before any document is read (#276).
  * @module mcp-server/tools/definitions/get-beneficial-owners
  */
 
@@ -41,7 +42,9 @@ import { sameCik } from '@/services/edgar/same-cik.js';
  * First filing date on which every beneficial-ownership filing arrived in the structured
  * format. The legacy `SC 13D` / `SC 13G` names stop dead here: EDGAR full-text search counts
  * 37 legacy filings on 2024-12-17 and zero on 2024-12-18, against 44 structured ones the
- * same day. Filings before it are text or HTML documents with no XML to parse.
+ * same day. Filings before it are text or HTML documents with no XML to parse. A few keep the
+ * legacy name after it, still text, such as a tender offer's combined SC TO-T/A + SC 13D/A
+ * amendment: EDGAR's quarterly indexes list 36 SC 13D/A accessions from 2025-Q1 through 2026-Q3.
  */
 const STRUCTURED_FROM = '2024-12-18';
 
@@ -53,6 +56,36 @@ const FILING_RESULT_CAP = 20;
 
 /** Legacy form names that carry the same disclosure with no parseable XML. */
 const LEGACY_FORMS = ['SC 13D', 'SC 13D/A', 'SC 13G', 'SC 13G/A'];
+
+/** The structured form names, as a secedgar_search_filings `forms` value. */
+const SCHEDULE_FORMS = '["SCHEDULE 13D","SCHEDULE 13D/A","SCHEDULE 13G","SCHEDULE 13G/A"]';
+
+/** Which side of its schedules a call reads: those about the company, or those it filed (#276). */
+type Role = 'issuer' | 'filer';
+
+/**
+ * The side a schedule row of a company's own submissions feed sits on. EDGAR files a schedule
+ * under its subject company's `005-` file number and lists it in two feeds: the subject's,
+ * whose row carries that number, and its one filer's, whose row carries none — the inverse of
+ * a Form 4 (#260). Only an empty file number marks the filer's side, so a feed without the
+ * column reads as all subject-side: the issuer role reads every row, its issuer check after
+ * the read deciding (#189), and the filer role selects none.
+ */
+function sideOf(fileNumbers: string[] | undefined, i: number): Role {
+  return fileNumbers?.[i] === '' ? 'filer' : 'issuer';
+}
+
+/**
+ * The notice sentence counting the schedules on the side `role` leaves unread, naming the
+ * role that reads them.
+ */
+function otherSideSentence(role: Role, count: number): string {
+  const one = count === 1;
+  const lead = `${count} ${one ? 'schedule' : 'schedules'} in its recent submissions`;
+  return role === 'issuer'
+    ? `${lead} ${one ? 'was' : 'were'} filed by this company itself and ${one ? 'was' : 'were'} not read. Pass role: "filer" to read ${one ? 'it' : 'them'} as this company's own ${one ? 'stake' : 'stakes'}.`
+    : `${lead} ${one ? 'names' : 'name'} this company as the subject, which omitting role reads.`;
+}
 
 /**
  * Character bound on the Item 4 purpose-of-transaction prose, line breaks counted. Item 4 is
@@ -111,13 +144,13 @@ const filingsLimit = limitClamp({
   bound: 1000,
   shape: (n) => n.default(10),
   description:
-    'Number of successfully parsed filings naming the requested issuer to return, newest first. Other-issuer schedules and failed documents do not consume this limit; at most 50 documents are examined. Default 10.',
+    'Parsed filings to return, newest first. Other-issuer schedules and failed documents do not consume this limit; at most 50 documents are examined. Default 10.',
 });
 
 export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
   title: 'Get Beneficial Owners',
   description:
-    "List the 5%-and-over beneficial owners of a public company, parsed from the structured SCHEDULE 13D and SCHEDULE 13G filings made about it. The input is the ISSUER — the company being held — which is the opposite direction from secedgar_get_institutional_holdings, where the input is the manager. 13D is the activist form and carries the filer's stated purpose of the transaction; 13G is the passive form and has no purpose field at all, which is the substantive difference between a stake that intends to influence control and one that does not. Every filing is returned with each reporting person listed separately, because voting power, dispositive power, and percent of class are reported per person even on a joint filing where several funds and their controlling principal report overlapping shares — summing those percentages double-counts the same position. Coverage starts at 2024-12-18, when SEC replaced the legacy SC 13D / SC 13G text filings with this XML format; earlier stakes are readable but not parseable, and the response reports how many of them the issuer has. The full parsed set is materialized as df_<id> when a canvas is available, one row per reporting person, so it joins against the insider dataframes on issuer CIK and the 13F and NPORT-P dataframes on CUSIP — inspect it with secedgar_dataframe_describe, then analyze it with secedgar_dataframe_query.",
+    'List the 5%-and-over beneficial owners of a public company from the structured SCHEDULE 13D and 13G filings made about it. The input is the ISSUER, the company held — the reverse of secedgar_get_institutional_holdings, whose input is the manager; with role "filer" it is a holder instead, and the result is the schedules that holder filed, across issuers. 13D is the activist form and states the filer\'s purpose; 13G is the passive form, with no purpose field. Each reporting person is listed separately: voting power, dispositive power, and percent of class are reported per person even on a joint filing, where a fund, its adviser, and its principal report the same shares, so summing them double-counts. Coverage starts 2024-12-18, when SEC replaced the legacy SC 13D / SC 13G text filings with this XML; earlier ones are readable but not parseable, and the response counts them. The full parsed set is materialized as df_<id> when a canvas is available, one row per reporting person, joining the insider, 13F, and NPORT-P dataframes — inspect it with secedgar_dataframe_describe, then query it with secedgar_dataframe_query.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   errors: [
@@ -137,7 +170,7 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
     {
       reason: 'no_filings_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The issuer has no structured SCHEDULE 13D/13G filings matching the requested form kind',
+      when: 'No structured SCHEDULE 13D/13G matching the form filters sits on either side of the recent filings — none about the company and none it filed',
       recovery:
         'Use secedgar_search_filings with forms ["SC 13D","SC 13G"] to reach the pre-2024-12-18 text filings, then read them with secedgar_get_filing.',
     },
@@ -150,7 +183,13 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
       .trim()
       .min(1, 'Issuer cannot be blank')
       .describe(
-        'The company whose blockholders you want — a ticker ("AAPL"), a 10-digit CIK ("0000320193"), or a company name. This is the subject company of the schedule, not the investor filing it; passing an investment manager here returns the schedules filed about that manager, which is almost always empty.',
+        'The company whose blockholders you want, or under role filer the holder whose own schedules to read: a ticker ("AAPL"), a 10-digit CIK ("0000320193"), or a company name. A holder with no ticker resolves only by CIK.',
+      ),
+    role: z
+      .enum(['issuer', 'filer'])
+      .default('issuer')
+      .describe(
+        '"issuer" (default): read the schedules filed about the company, naming its holders. "filer": those it filed, its own stakes across issuers. A co-reporting person named only on another filer\'s cover page is found instead by secedgar_search_filings on its quoted 10-digit CIK.',
       ),
     form_kind: z
       .enum(['all', '13D', '13G'])
@@ -162,7 +201,7 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
       .boolean()
       .default(true)
       .describe(
-        'Whether to include amendments (SCHEDULE 13D/A, SCHEDULE 13G/A). Amendments carry the current position and are how an ongoing stake is tracked, so they are included by default. Set false to see only filings that opened a new position.',
+        'Include amendments (SCHEDULE 13D/A, 13G/A), true by default: they carry the current position of an ongoing stake. False returns only filings that opened a position.',
       ),
     limit: filingsLimit.schema(true),
   }),
@@ -178,16 +217,15 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
 
   output: z.object({
     issuer: z.string().describe('The issuer input, echoed.'),
-    issuer_cik: z.string().describe('CIK of the resolved issuer, zero-padded to 10 digits.'),
-    issuer_name: z.string().describe('EDGAR-conformed name of the resolved issuer.'),
+    issuer_cik: z.string().describe('Resolved CIK, zero-padded to 10 digits.'),
+    issuer_name: z.string().describe('EDGAR-conformed name of the resolved CIK.'),
+    role: z.literal('filer').optional().describe('Role filer only; issuer_* then name the filer.'),
     form_kind: z
       .enum(['all', '13D', '13G'])
       .describe('The schedule filter applied (default "all").'),
     total_structured_filings: z
       .number()
-      .describe(
-        'Indexed 13D/13G schedules matching form/amendment filters in the recent submissions window.',
-      ),
+      .describe('Role-side schedules in the recent submissions window matching the form filters.'),
     filings_parsed: z.number().describe('Matching parsed filings, capped by limit.'),
     filings_examined: z.number().describe('Matches + exclusions + failures; at most 50 documents.'),
     filings_excluded_other_issuer: z
@@ -213,29 +251,30 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
       .describe('True when filings_failed is nonempty, independently of truncation.'),
     structured_coverage_from: z
       .string()
-      .describe(
-        'First date SEC required this XML format (YYYY-MM-DD); earlier filings cannot be parsed here.',
-      ),
+      .describe('First date of the XML format (YYYY-MM-DD); earlier filings are not parsed.'),
     legacy_filings_before_coverage: z
       .number()
       .describe(
-        'Legacy SC 13D / SC 13G filings (pre-2024-12-18) in the recent submissions window (last year or 1,000 filings), so a floor; find them with secedgar_search_filings.',
+        'Role-side legacy SC 13D / SC 13G text filings in the recent submissions window (last year or 1,000 filings), so a floor; find them with secedgar_search_filings.',
       ),
     filings: z
       .array(
         z
           .object({
             form: z.string().describe('EDGAR form name, e.g. "SCHEDULE 13D" or "SCHEDULE 13G/A".'),
-            schedule: z
-              .enum(['13D', '13G'])
-              .describe('Which schedule this is — 13D activist, 13G passive.'),
-            is_amendment: z.boolean().describe('True when the form name carries the /A suffix.'),
+            schedule: z.enum(['13D', '13G']).describe('13D activist or 13G passive.'),
+            is_amendment: z.boolean().describe('True when the form ends in /A.'),
             amendment_number: z
               .string()
               .optional()
-              .describe('Amendment sequence from the cover page. Absent on an original filing.'),
+              .describe('Amendment number from the cover page; absent on an original.'),
             accession_number: z.string().describe('Accession number for secedgar_get_filing.'),
-            filing_date: z.string().describe('Date the schedule was submitted (YYYY-MM-DD).'),
+            filing_date: z.string().describe('Filing date (YYYY-MM-DD).'),
+            issuer_cik: z
+              .string()
+              .optional()
+              .describe('Subject CIK, zero-padded (role filer only).'),
+            issuer_name: z.string().optional().describe('Subject name as filed (role filer only).'),
             event_date: z
               .string()
               .optional()
@@ -255,7 +294,7 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
               .string()
               .optional()
               .describe(
-                'Item 4 purpose of transaction as filed; 13D only. Absent on 13G and on an amendment that restates none.',
+                'Item 4 purpose of transaction as filed; absent on 13G and on a 13D amendment restating none.',
               ),
             purpose_truncated: z
               .boolean()
@@ -318,7 +357,7 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
                       .boolean()
                       .optional()
                       .describe(
-                        'True when the aggregate excludes shares this person disclaims. Absent when the filing does not say.',
+                        'True when the aggregate excludes shares this person disclaims; absent when unstated.',
                       ),
                     notes: z
                       .string()
@@ -338,16 +377,16 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
                 'Every reporting person; a joint filing lists each fund, adviser, and principal separately.',
               ),
           })
-          .describe('One SCHEDULE 13D or 13G filing made about this issuer.'),
+          .describe('One SCHEDULE 13D or 13G filing.'),
       )
-      .describe('Blockholder filings, newest first, capped at limit.'),
+      .describe('Parsed filings, newest first, capped at limit.'),
     dataset: datasetSchema
       .extend({
         truncated: z.boolean().describe('True when indexed schedules remain unexamined.'),
       })
       .optional()
       .describe(
-        'Dataframe with one row per reporting person across parsed filings; joins insider dataframes on issuer_cik, and 13F and NPORT-P dataframes on cusip. Absent when canvas is unavailable or nothing parsed.',
+        'One row per reporting person across parsed filings; joins insider dataframes on issuer_cik, 13F and NPORT-P ones on cusip. Absent without a canvas or when nothing parsed.',
       ),
   }),
 
@@ -355,9 +394,9 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
     notice: z
       .string()
       .optional()
-      .describe('Exclusions, document recovery, scan bounds, cut text, and dataframe guidance.'),
+      .describe('Unread side, exclusions, failures, scan bounds, cut text, dataframe guidance.'),
     truncated: z.boolean().optional().describe('True when filings_not_examined > 0.'),
-    shown: z.number().optional().describe('Number of filings returned.'),
+    shown: z.number().optional().describe('Filings returned.'),
     cap: z.number().optional().describe('Result limit or document ceiling that stopped scanning.'),
     resolvedAs: resolvedAsField,
   },
@@ -394,24 +433,27 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
 
     const submissions = await api.getSubmissions(match.cik, scope);
     const recent = submissions.filings.recent;
+    const filer = input.role === 'filer';
 
-    // SEC indexes a 13D/G under every CIK party to it, so the issuer's own feed already
-    // carries the schedules filed about it — no entity-scoped search needed.
+    // SEC lists a 13D/G in the feed of every CIK party to it, so the company's own feed holds
+    // both sides — no entity-scoped search needed. The role's side is read; the other side's
+    // matching schedules are only counted, for the notice that names the role reading them.
     const selected: FilingRef[] = [];
-    let totalMatching = 0;
+    const matching: Record<Role, number> = { issuer: 0, filer: 0 };
     let legacyCount = 0;
     for (let i = 0; i < recent.form.length; i++) {
       const form = recent.form[i] ?? '';
+      const side = sideOf(recent.fileNumber, i);
       if (LEGACY_FORMS.includes(form)) {
-        legacyCount++;
+        if (side === input.role) legacyCount++;
         continue;
       }
       const schedule = formNameToSchedule(form);
       if (!schedule) continue;
       if (input.form_kind !== 'all' && schedule !== input.form_kind) continue;
       if (!input.include_amendments && form.endsWith('/A')) continue;
-      totalMatching++;
-      if (selected.length < FILING_SCAN_CAP) {
+      matching[side]++;
+      if (side === input.role && selected.length < FILING_SCAN_CAP) {
         selected.push({
           form,
           schedule,
@@ -421,13 +463,15 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
         });
       }
     }
+    const totalMatching = matching[input.role];
+    const otherSide = matching[filer ? 'issuer' : 'filer'];
+    const kindLabel =
+      input.form_kind === 'all' ? 'SCHEDULE 13D/13G' : `SCHEDULE ${input.form_kind}`;
 
-    if (totalMatching === 0) {
-      const kindLabel =
-        input.form_kind === 'all' ? 'SCHEDULE 13D/13G' : `SCHEDULE ${input.form_kind}`;
+    if (totalMatching === 0 && otherSide === 0) {
       const legacyHint =
         legacyCount > 0
-          ? `Its submissions window does hold ${legacyCount} legacy SC 13D/SC 13G filings from before ${STRUCTURED_FROM}; those are text filings with no XML to parse — read them with secedgar_get_filing.`
+          ? `Its submissions window does hold ${legacyCount} legacy SC 13D/SC 13G filings ${filer ? 'it filed ' : ''}from before ${STRUCTURED_FROM}; those are text filings with no XML to parse — read them with secedgar_get_filing.`
           : `Blockholder filings from before ${STRUCTURED_FROM} use the legacy SC 13D / SC 13G names and are not parseable into this schema — search for them with secedgar_search_filings.`;
       throw ctx.fail(
         'no_filings_found',
@@ -455,6 +499,9 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
       amendment_number: string | undefined;
       accession_number: string;
       filing_date: string;
+      /** The schedule's own subject, on a `filer` filing only. */
+      issuer_cik?: string;
+      issuer_name?: string;
       event_date: string | undefined;
       security_class: string | undefined;
       cusips: string[];
@@ -464,7 +511,8 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
     }> = [];
     // One row per reporting person — the grain the ownership question is asked at, and the
     // grain that joins to the insider dataframes on issuer_cik and the 13F and NPORT-P ones on
-    // cusip. Rows take the filer text from the parse, uncut, where the inline result is bounded.
+    // cusip. Rows take the filer text from the parse, uncut, where the inline result is bounded,
+    // and name the resolved issuer, or under `filer` each schedule's own subject.
     const rows: Record<string, unknown>[] = [];
 
     for (const ref of selected) {
@@ -489,10 +537,13 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
         });
         continue;
       }
-      if (!sameCik(parsed.issuer_cik, match.cik)) {
+      // The feed placed this schedule on the issuer's side; its own cover page has the last
+      // word on whose holders it reports (#189). Under `filer` every subject is kept.
+      if (!filer && !sameCik(parsed.issuer_cik, match.cik)) {
         otherIssuer++;
         continue;
       }
+      const subjectCik = parsed.issuer_cik.padStart(10, '0');
       const purpose = clip(parsed.purpose_of_transaction, PURPOSE_MAX_CHARS);
       const filing = {
         form: ref.form,
@@ -501,6 +552,10 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
         amendment_number: parsed.amendment_number,
         accession_number: ref.accessionNumber,
         filing_date: ref.filingDate,
+        ...(filer && {
+          issuer_cik: subjectCik,
+          ...(parsed.issuer_name && { issuer_name: parsed.issuer_name }),
+        }),
         event_date: parsed.event_date,
         security_class: parsed.security_class,
         cusips: parsed.issuer_cusips,
@@ -528,8 +583,8 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
       filings.push(filing);
       for (const o of parsed.owners) {
         rows.push({
-          issuer_cik: match.cik,
-          issuer_name: submissions.name,
+          issuer_cik: filer ? subjectCik : match.cik,
+          issuer_name: filer ? (parsed.issuer_name ?? null) : submissions.name,
           form: filing.form,
           schedule: filing.schedule,
           is_amendment: filing.is_amendment,
@@ -569,6 +624,7 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
         queryParams: {
           issuer: input.issuer,
           issuer_cik: match.cik,
+          role: input.role,
           form_kind: input.form_kind,
           include_amendments: input.include_amendments,
           limit,
@@ -579,6 +635,16 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
     }
 
     const guidance: string[] = [];
+    if (otherSide > 0) {
+      if (totalMatching === 0) {
+        guidance.push(
+          filer
+            ? `No structured ${kindLabel} filing in its recent submissions was filed by this company.`
+            : `No structured ${kindLabel} filing in its recent submissions names this company as the subject.`,
+        );
+      }
+      guidance.push(otherSideSentence(input.role, otherSide));
+    }
     if (otherIssuer > 0)
       guidance.push(
         `${otherIssuer} examined filings name another issuer and contribute no ownership rows.`,
@@ -588,11 +654,24 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
         `${failed.length} documents failed; this is a partial result. Inspect the accessions in filings_failed with secedgar_get_filing; document_not_found means SEC returned 404, and unparseable means no schedule with a usable issuer CIK could be read.`,
       );
     if (truncated) {
+      // A filer's own schedules: a limit that reads every one, when one call can, leads, since
+      // full-text search does not index them all (Elliott's lists 16 of its 19).
+      const levers =
+        filer && totalMatching <= FILING_RESULT_CAP
+          ? `Pass limit: ${totalMatching} to read all ${totalMatching} in one call.`
+          : limit < FILING_RESULT_CAP
+            ? 'Raise limit to reach further back, or narrow with form_kind or include_amendments=false.'
+            : 'Narrow with form_kind or include_amendments=false.';
       guidance.push(
         examined === FILING_SCAN_CAP
           ? `${notExamined} indexed schedules remain unexamined after the 50-document scan ceiling. Narrow with form_kind or include_amendments=false; raising limit does not extend this ceiling.`
-          : `${notExamined} indexed schedules remain unexamined after the ${limit}-filing result limit. ${limit < FILING_RESULT_CAP ? 'Raise limit to reach further back, or narrow with form_kind or include_amendments=false.' : 'Narrow with form_kind or include_amendments=false.'}`,
+          : `${notExamined} indexed schedules remain unexamined after the ${limit}-filing result limit. ${levers}`,
       );
+      if (filer) {
+        guidance.push(
+          `secedgar_search_filings with query "cik:${match.cik}" and forms ${SCHEDULE_FORMS} lists the ones full-text search has indexed, along with those filed about this company.`,
+        );
+      }
     }
     if (dataset) guidance.push(dataframeGuidance(dataset));
     const purposesCut = filings.filter((f) => f.purpose_truncated).length;
@@ -634,8 +713,10 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
 
     ctx.log.info('Beneficial owners retrieved', {
       cik: match.cik,
+      role: input.role,
       formKind: input.form_kind,
       totalMatching,
+      otherSide,
       parsed: filings.length,
       owners: rows.length,
       datasetName: dataset?.name,
@@ -645,6 +726,7 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
       issuer: input.issuer,
       issuer_cik: match.cik,
       issuer_name: submissions.name,
+      ...(filer && { role: 'filer' as const }),
       form_kind: input.form_kind,
       total_structured_filings: totalMatching,
       filings_parsed: filings.length,
@@ -665,7 +747,9 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
     // through escapeMarkdownInline, the free text as a blockquote, so content[] reads back
     // the structuredContent value as text (#200, #221).
     const lines: string[] = [
-      `**5%+ beneficial owners of ${escapeMarkdownInline(result.issuer_name)}** (CIK ${result.issuer_cik}) — input "${escapeMarkdownInline(result.issuer)}"`,
+      result.role === 'filer'
+        ? `**5%+ stakes filed by ${escapeMarkdownInline(result.issuer_name)}** (CIK ${result.issuer_cik}) — input "${escapeMarkdownInline(result.issuer)}" (role: filer)`
+        : `**5%+ beneficial owners of ${escapeMarkdownInline(result.issuer_name)}** (CIK ${result.issuer_cik}) — input "${escapeMarkdownInline(result.issuer)}"`,
       `Schedule filter: ${result.form_kind} | ${result.filings_parsed} of ${result.total_structured_filings} structured filings parsed`,
       `${result.filings_examined} examined | ${result.filings_excluded_other_issuer} excluded for another issuer | ${result.filings_failed.length} failed | ${result.filings_not_examined} not examined | partial: ${result.partial}`,
       `Structured coverage starts ${result.structured_coverage_from}; ${result.legacy_filings_before_coverage} legacy SC 13D/SC 13G filings sit before it in the submissions window (read those with secedgar_get_filing).`,
@@ -682,6 +766,11 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
         : '';
       lines.push(`## ${f.form}${amendment} — filed ${f.filing_date} [${f.accession_number}]`);
       const bits = [`Schedule ${f.schedule}`];
+      const subject = [
+        f.issuer_name && escapeMarkdownInline(f.issuer_name),
+        f.issuer_cik && `(CIK ${f.issuer_cik})`,
+      ].filter(Boolean);
+      if (subject.length > 0) bits.push(`subject ${subject.join(' ')}`);
       if (f.event_date) bits.push(`event ${f.event_date}`);
       if (f.security_class) bits.push(escapeMarkdownInline(f.security_class));
       if (f.cusips.length > 0) bits.push(`CUSIP ${escapeMarkdownInline(f.cusips.join(', '))}`);
