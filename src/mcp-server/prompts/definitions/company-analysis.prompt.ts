@@ -32,8 +32,8 @@ export const companyAnalysisPrompt = prompt('secedgar_company_analysis', {
 
     const steps: string[] = [
       '**Company Identification** — Use `secedgar_company_search` to resolve the company and review recent filings.',
-      '**Financial Trends** — Use `secedgar_get_snapshot` for the latest value of every supported concept in one call, then `secedgar_get_financials` for the 3-5 year trend of the lines that matter most (for example revenue, net_income, eps_diluted, debt, operating_cash_flow).',
-      '**Recent Filings Review** — Use `secedgar_get_filing` to read the most recent 10-K or 10-Q for qualitative insights (risk factors, MD&A, business overview).',
+      '**Financial Trends** — Use `secedgar_get_snapshot` for the latest value of every supported concept in one call, then `secedgar_get_financials` for the 3-5 year trend of the lines that matter most (for example revenue, net_income, eps_diluted, debt, operating_cash_flow). For a 20-F or 40-F filer that reports under IFRS, pass `taxonomy: "ifrs-full"` to both.',
+      '**Recent Filings Review** — Use `secedgar_get_filing` to read the most recent 10-K or 10-Q, or a foreign private issuer’s 20-F or 40-F annual report and recent 6-Ks, for qualitative insights (risk factors, MD&A, business overview).',
       '**Material Events** — Use `secedgar_get_material_events` to surface recent 8-K filings with their item codes decoded, narrowing to the events that matter (`items: ["1.01"]` for material agreements, `["2.02"]` for results, `["5.02"]` for officer changes, `["4.02"]` for non-reliance).',
     ];
     if (wantsInsider) {
@@ -52,7 +52,7 @@ export const companyAnalysisPrompt = prompt('secedgar_company_analysis', {
       );
     }
     steps.push(
-      '**Industry Context** — Choose a few comparable companies and use `secedgar_compare_companies` with this company and those peers as `companies` (2-10 in all) and the key metrics as `concepts` (up to 8), aligned on fiscal years (or calendar quarters). To see where one metric ranks across every reporting company in a single period, use `secedgar_fetch_frames`.',
+      '**Industry Context** — Choose a few comparable companies and use `secedgar_compare_companies` with this company and those peers as `companies` (2-10 in all) and the key metrics as `concepts` (up to 8), aligned on fiscal years (or calendar quarters). `taxonomy` applies to every company in one call, so compare IFRS and us-gaap peers in separate calls. To see where one metric ranks across every reporting company in a single period, use `secedgar_fetch_frames`.',
     );
 
     const findings: string[] = [

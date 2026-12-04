@@ -20,11 +20,20 @@ import {
   createCompareCompaniesTool,
 } from '@/mcp-server/tools/definitions/compare-companies.tool.js';
 import { buildToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
-import type { CompanyConceptUnit, CompanyFactsResponse } from '@/services/edgar/types.js';
+import { resolveConcept } from '@/services/edgar/concept-map.js';
+import type {
+  CompanyConceptUnit,
+  CompanyFactsResponse,
+  SubmissionsResponse,
+} from '@/services/edgar/types.js';
 
 vi.mock('@/services/edgar/edgar-api-service.js', () => ({
   getEdgarApiService: vi.fn(),
   initEdgarApiService: vi.fn(),
+}));
+vi.mock('@/config/server-config.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/config/server-config.js')>()),
+  getServerConfig: () => ({ rateLimitRps: 10, mirrorFallbackLive: true }),
 }));
 
 // Partial mock: the canvas accessors are stubbed, but `dataframeGuidance` stays
@@ -39,6 +48,7 @@ import { getCanvasBridge, toDatasetField } from '@/services/canvas-bridge/canvas
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 import { allText, at, bag, blockText, records, wireError } from '../../../support/assertions.js';
 import { readCommonMark } from '../../../support/commonmark.js';
+import { feed } from '../../../support/submissions-feed.js';
 
 function fact(overrides: Partial<CompanyConceptUnit> & { frame: string }): CompanyConceptUnit {
   return {
@@ -128,6 +138,7 @@ const juneFiler: CompanyFactsResponse = {
 const mockApi = {
   resolveCik: vi.fn(),
   tryGetCompanyFacts: vi.fn(),
+  getSubmissions: vi.fn(),
 };
 
 /** Route resolveCik / tryGetCompanyFacts by the supplied ticker. */
@@ -146,6 +157,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(getEdgarApiService).mockReturnValue(mockApi as never);
   wireTwoFilers();
+  mockApi.getSubmissions.mockResolvedValue(feed([]));
 });
 
 describe('compareCompaniesTool', () => {
@@ -3514,5 +3526,733 @@ describe('caller and SEC strings in content[] (#221)', () => {
     expect(text).toContain(`deferred_companies: '${DEFERRED}'.`);
     // A failed input's own message, listed since #231, reads back the same way.
     expect(text).toContain(notFoundMessages([UNRESOLVED]).trim());
+  });
+});
+
+/** December filers' full years and year-end balances, keyed by the filer's own accession. */
+const decemberYear = (prefix: string, year: number, val: number, form = '10-K') =>
+  fact({
+    frame: `CY${year}`,
+    start: `${year}-01-01`,
+    end: `${year}-12-31`,
+    filed: `${year + 1}-03-01`,
+    accn: `${prefix}-${year}`,
+    form,
+    val,
+  });
+const decemberBalance = (prefix: string, year: number, val: number, form = '10-K') =>
+  fact({
+    frame: `CY${year}Q4I`,
+    end: `${year}-12-31`,
+    filed: `${year + 1}-03-01`,
+    accn: `${prefix}-${year}`,
+    form,
+    val,
+  });
+
+/** Route resolveCik and tryGetCompanyFacts over a ticker table. */
+function wireFilers(
+  filers: Record<string, { cik: string; name: string; facts: CompanyFactsResponse }>,
+) {
+  mockApi.resolveCik.mockImplementation(async (q: string) => {
+    const filer = filers[q];
+    return filer ? { cik: filer.cik, name: filer.name, ticker: q } : [];
+  });
+  mockApi.tryGetCompanyFacts.mockImplementation(
+    async (cik: string) => Object.values(filers).find((f) => f.cik === cik)?.facts,
+  );
+}
+
+/**
+ * A filer read under the taxonomy it does not report in (#271): a gap the other
+ * taxonomy answers names it, and a company whose statements run later under the other
+ * taxonomy gets one caveat naming a separate call, since `taxonomy` applies to every
+ * company — all from the payloads in hand.
+ */
+describe('compareCompaniesTool — taxonomy retry (#271)', () => {
+  const TSM = 'TAIWAN SEMICONDUCTOR MANUFACTURING CO LTD';
+  /** TSMC's shape: ifrs-full statements and a dei cover fact, nothing under us-gaap. */
+  const tsmFacts: CompanyFactsResponse = {
+    facts: {
+      dei: {
+        EntityCommonStockSharesOutstanding: {
+          label: 'Shares Outstanding',
+          units: { shares: [fact({ frame: 'CY2026Q1I', end: '2026-03-31', form: '20-F' })] },
+        },
+      },
+      'ifrs-full': {
+        Revenue: {
+          label: 'Revenue',
+          units: {
+            TWD: [
+              decemberYear('tsm', 2023, 2_161, '20-F'),
+              decemberYear('tsm', 2024, 2_894, '20-F'),
+            ],
+          },
+        },
+        ProfitLossAttributableToOwnersOfParent: {
+          label: 'Profit attributable to owners of parent',
+          units: { TWD: [decemberYear('tsm', 2024, 1_173, '20-F')] },
+        },
+        LongtermBorrowings: {
+          label: 'Long-term borrowings',
+          units: { TWD: [decemberBalance('tsm', 2024, 900, '20-F')] },
+        },
+      },
+    },
+  };
+  /** SAP's shape: ifrs-full only. */
+  const sapFacts: CompanyFactsResponse = {
+    facts: {
+      'ifrs-full': {
+        Revenue: { label: 'Revenue', units: { EUR: [decemberYear('sap', 2025, 36, '20-F')] } },
+        ProfitLossAttributableToOwnersOfParent: {
+          label: 'Profit attributable to owners of parent',
+          units: { EUR: [decemberYear('sap', 2025, 7, '20-F')] },
+        },
+      },
+    },
+  };
+  /** A us-gaap filer with a calendar fiscal year. */
+  const nvdaFacts: CompanyFactsResponse = {
+    facts: {
+      'us-gaap': {
+        Revenues: {
+          label: 'Revenues',
+          units: {
+            USD: [
+              decemberYear('nvda', 2024, 130),
+              decemberYear('nvda', 2025, 216),
+              fact({
+                frame: 'CY2025Q4',
+                start: '2025-10-01',
+                end: '2025-12-31',
+                accn: 'nvda-2025',
+                val: 68,
+              }),
+            ],
+          },
+        },
+        NetIncomeLoss: {
+          label: 'Net Income (Loss)',
+          units: { USD: [decemberYear('nvda', 2024, 73), decemberYear('nvda', 2025, 120)] },
+        },
+      },
+    },
+  };
+  /** Toyota's shape: us-gaap statements through fiscal 2020, ifrs-full ones after. */
+  const tmFacts: CompanyFactsResponse = {
+    facts: {
+      'us-gaap': {
+        Revenues: {
+          label: 'Revenues',
+          units: {
+            JPY: [
+              fact({
+                frame: 'CY2019',
+                start: '2019-04-01',
+                end: '2020-03-31',
+                accn: 'tm-2020',
+                form: '20-F',
+                val: 29_929,
+              }),
+            ],
+          },
+        },
+      },
+      'ifrs-full': {
+        Revenue: {
+          label: 'Revenue',
+          units: {
+            JPY: [
+              fact({
+                frame: 'CY2024',
+                start: '2024-04-01',
+                end: '2025-03-31',
+                accn: 'tm-2025',
+                form: '20-F',
+                val: 48_036,
+              }),
+            ],
+          },
+        },
+      },
+    },
+  };
+
+  beforeEach(() => {
+    vi.mocked(getCanvasBridge).mockReturnValue(undefined);
+    wireFilers({
+      TSM: { cik: '0001046179', name: TSM, facts: tsmFacts },
+      SAP: { cik: '0001000184', name: 'SAP SE', facts: sapFacts },
+      NVDA: { cik: '0001045810', name: 'NVIDIA CORP', facts: nvdaFacts },
+      TM: { cik: '0001094517', name: 'TOYOTA MOTOR CORP', facts: tmFacts },
+    });
+  });
+
+  const gapOf = (gaps: ReadonlyArray<Record<string, unknown>>, company: string, concept: string) =>
+    gaps.find((g) => g.company === company && g.concept === concept);
+  const tsmCaveat = `${TSM}: Retry with taxonomy: "ifrs-full" in a separate call — this company’s financial statements run through a period ending 2024-12-31 under ifrs-full, against none under us-gaap, and taxonomy applies to every company in a call.`;
+
+  it('names the taxonomy and tag each IFRS gap resolves to and one company-prefixed caveat, on both surfaces, leaving the us-gaap filer as it was', async () => {
+    const result = await runToolContract(compareCompaniesTool, {
+      companies: ['TSM', 'NVDA'],
+      concepts: ['revenue', 'net_income'],
+    });
+
+    const output = compareCompaniesTool.output.parse(result.structuredContent);
+    expect(gapOf(output.gaps, TSM, 'revenue')).toMatchObject({
+      retry_taxonomy: 'ifrs-full',
+      retry_tag: 'Revenue',
+    });
+    expect(gapOf(output.gaps, TSM, 'net_income')).toMatchObject({
+      retry_taxonomy: 'ifrs-full',
+      retry_tag: 'ProfitLossAttributableToOwnersOfParent',
+    });
+    expect(output.gaps.filter((g) => g.company === 'NVIDIA CORP')).toEqual([]);
+    expect(output.cells.filter((c) => c.company === 'NVIDIA CORP')).toHaveLength(4);
+    expect(output.caveats.filter((c) => c.includes('Retry with taxonomy'))).toEqual([tsmCaveat]);
+
+    const text = blockText(result.content);
+    expect(text).toMatch(
+      /reports no revenue — tried: [^\n]* — resolves under ifrs-full to Revenue\n/,
+    );
+    expect(text).toContain(
+      'reports no net_income — tried: NetIncomeLoss — resolves under ifrs-full to ProfitLossAttributableToOwnersOfParent',
+    );
+    expect(text).toContain(`Caveat: ${escapeMarkdownInline(tsmCaveat)}`);
+    expect(mockApi.tryGetCompanyFacts).toHaveBeenCalledTimes(2);
+  });
+
+  it('names a us-gaap filer’s retry back to us-gaap, and nothing for the IFRS filer, under ifrs-full', async () => {
+    const result = await runToolContract(compareCompaniesTool, {
+      companies: ['TSM', 'NVDA'],
+      concepts: ['revenue'],
+      taxonomy: 'ifrs-full',
+    });
+
+    const output = compareCompaniesTool.output.parse(result.structuredContent);
+    expect(output.gaps).toEqual([
+      expect.objectContaining({
+        company: 'NVIDIA CORP',
+        retry_taxonomy: 'us-gaap',
+        retry_tag: 'Revenues',
+      }),
+    ]);
+    expect(output.caveats.filter((c) => c.includes('Retry with taxonomy'))).toEqual([
+      'NVIDIA CORP: Retry with taxonomy: "us-gaap" in a separate call — this company’s financial statements run through a period ending 2025-12-31 under us-gaap, against none under ifrs-full, and taxonomy applies to every company in a call.',
+    ]);
+  });
+
+  it('names the newer taxonomy for a company whose stale profile still answers, though its line resolves', async () => {
+    const result = await runToolContract(compareCompaniesTool, {
+      companies: ['TM', 'NVDA'],
+      concepts: ['revenue'],
+    });
+
+    const output = compareCompaniesTool.output.parse(result.structuredContent);
+    expect(output.cells.some((c) => c.company === 'TOYOTA MOTOR CORP')).toBe(true);
+    expect(output.gaps).toEqual([]);
+    expect(output.caveats).toContain(
+      'TOYOTA MOTOR CORP: Retry with taxonomy: "ifrs-full" in a separate call — this company’s financial statements run through a period ending 2025-03-31 under ifrs-full, against 2020-03-31 under us-gaap, and taxonomy applies to every company in a call.',
+    );
+  });
+
+  it('leads the no_comparable_data hint with the retry and carries the fields on data.gaps', async () => {
+    const result = await runToolContract(compareCompaniesTool, {
+      companies: ['TSM', 'SAP'],
+      concepts: ['revenue', 'net_income'],
+    });
+
+    const error = wireError(result);
+    expect(error.data.reason).toBe('no_comparable_data');
+    expect(error.message).toBe(
+      'None of the 2 resolved companies report any of the requested concepts for annual periods.',
+    );
+    const hint = `Retry with taxonomy: "ifrs-full" — ${TSM} and SAP SE report under ifrs-full.`;
+    expect(bag(error.data.recovery).hint).toBe(hint);
+    expect(
+      records(error.data.gaps).map((g) => [g.company, g.concept, g.retry_taxonomy, g.retry_tag]),
+    ).toEqual([
+      [TSM, 'revenue', 'ifrs-full', 'Revenue'],
+      [TSM, 'net_income', 'ifrs-full', 'ProfitLossAttributableToOwnersOfParent'],
+      ['SAP SE', 'revenue', 'ifrs-full', 'Revenue'],
+      ['SAP SE', 'net_income', 'ifrs-full', 'ProfitLossAttributableToOwnersOfParent'],
+    ]);
+    // The value to send back renders as a code span, so it copies without escapes.
+    expect(readCommonMark(blockText(result.content))).toContain(
+      `Recovery: ${hint.replaceAll('ifrs-full', '⟨code_inline:ifrs-full⟩')}`,
+    );
+
+    // The call the hint names compares them.
+    const retried = await runToolContract(compareCompaniesTool, {
+      companies: ['TSM', 'SAP'],
+      concepts: ['revenue', 'net_income'],
+      taxonomy: 'ifrs-full',
+    });
+    expect(retried.isError).toBeFalsy();
+    expect(compareCompaniesTool.output.parse(retried.structuredContent).gaps).toEqual([]);
+  });
+
+  it('names the taxonomy retry in the no_comparable_data contract recovery', () => {
+    const entry = compareCompaniesTool.errors?.find((e) => e.reason === 'no_comparable_data');
+    expect(entry?.recovery).toBe(
+      'Retry with the taxonomy or related tag the hint names, switch period_type, or discover reported concept names with secedgar_search_concepts.',
+    );
+  });
+
+  it('names no retry on a gap the annual matrix left empty for an off-year-end snapshot (#171)', async () => {
+    /** Equity only at mid-year under us-gaap; ifrs-full holds a year-end value and the net income us-gaap lacks. */
+    const halfYear: CompanyFactsResponse = {
+      facts: {
+        'us-gaap': {
+          Revenues: { label: 'Revenues', units: { USD: [decemberYear('half', 2024, 10)] } },
+          StockholdersEquity: {
+            label: "Stockholders' Equity",
+            units: {
+              USD: [fact({ frame: 'CY2024Q2I', end: '2024-06-30', accn: 'half-q2', form: '10-Q' })],
+            },
+          },
+        },
+        'ifrs-full': {
+          EquityAttributableToOwnersOfParent: {
+            label: 'Equity',
+            units: { USD: [decemberBalance('half', 2024, 5)] },
+          },
+          ProfitLossAttributableToOwnersOfParent: {
+            label: 'Profit',
+            units: { USD: [decemberYear('half', 2024, 2)] },
+          },
+        },
+      },
+    };
+    wireFilers({
+      HALF: { cik: '0000000077', name: 'HALF CO', facts: halfYear },
+      NVDA: { cik: '0001045810', name: 'NVIDIA CORP', facts: nvdaFacts },
+    });
+
+    const result = await runToolContract(compareCompaniesTool, {
+      companies: ['HALF', 'NVDA'],
+      concepts: ['equity', 'net_income'],
+    });
+
+    const output = compareCompaniesTool.output.parse(result.structuredContent);
+    const equity = gapOf(output.gaps, 'HALF CO', 'equity');
+    expect(equity).toBeDefined();
+    expect(equity).not.toHaveProperty('retry_taxonomy');
+    expect(equity).not.toHaveProperty('retry_tag');
+    expect(gapOf(output.gaps, 'HALF CO', 'net_income')).toMatchObject({
+      retry_taxonomy: 'ifrs-full',
+      retry_tag: 'ProfitLossAttributableToOwnersOfParent',
+    });
+  });
+
+  it('names no retry on a gap period_type emptied, whose concept the requested taxonomy holds', async () => {
+    const result = await runToolContract(compareCompaniesTool, {
+      companies: ['TM', 'NVDA'],
+      concepts: ['revenue'],
+      period_type: 'quarterly',
+    });
+
+    const output = compareCompaniesTool.output.parse(result.structuredContent);
+    const revenue = gapOf(output.gaps, 'TOYOTA MOTOR CORP', 'revenue');
+    expect(revenue).toBeDefined();
+    expect(revenue).not.toHaveProperty('retry_taxonomy');
+    // The profile caveat still names the taxonomy the statements run later under.
+    expect(output.caveats.some((c) => c.startsWith('TOYOTA MOTOR CORP: Retry with taxonomy'))).toBe(
+      true,
+    );
+  });
+});
+
+/**
+ * Caveats never reach an error, so a matrix every pair of which gaps names in its
+ * no_comparable_data hint the related tag those companies report, as a raw concept
+ * the same call takes (#258, #270).
+ */
+describe('no_comparable_data names the related tag the gaps’ companies report', () => {
+  const debtNote = resolveConcept('debt')?.relatedTags?.find((r) => r.tag === 'LongTermDebt')?.note;
+  const netIncomeNote = resolveConcept('net_income')?.relatedTags?.find(
+    (r) => r.tag === 'ProfitLoss',
+  )?.note;
+  /** A bank's shape: an unclassified balance sheet, so LongTermDebt and no noncurrent line. */
+  const bank = (prefix: string): CompanyFactsResponse => ({
+    facts: {
+      'us-gaap': {
+        Revenues: {
+          label: 'Revenues',
+          units: { USD: [decemberYear(prefix, 2024, 100), decemberYear(prefix, 2025, 110)] },
+        },
+        LongTermDebt: {
+          label: 'Long-Term Debt',
+          units: { USD: [decemberBalance(prefix, 2024, 300), decemberBalance(prefix, 2025, 320)] },
+        },
+      },
+    },
+  });
+  /** Illinois Tool Works' shape: ProfitLoss only, annual only. */
+  const totalOnly = (prefix: string): CompanyFactsResponse => ({
+    facts: {
+      'us-gaap': {
+        ProfitLoss: {
+          label: 'Profit Loss',
+          units: { USD: [decemberYear(prefix, 2024, 3), decemberYear(prefix, 2025, 4)] },
+        },
+      },
+    },
+  });
+
+  beforeEach(() => {
+    vi.mocked(getCanvasBridge).mockReturnValue(undefined);
+    wireFilers({
+      BAC: { cik: '0000070858', name: 'BANK OF AMERICA CORP /DE/', facts: bank('bac') },
+      C: { cik: '0000831001', name: 'CITIGROUP INC', facts: bank('c') },
+      WFC: { cik: '0000072971', name: 'WELLS FARGO & COMPANY/MN', facts: bank('wfc') },
+      ITW: { cik: '0000049826', name: 'ILLINOIS TOOL WORKS INC', facts: totalOnly('itw') },
+      PNC: {
+        cik: '0000713676',
+        name: 'PNC FINANCIAL SERVICES GROUP, INC.',
+        facts: totalOnly('pnc'),
+      },
+      TSM: {
+        cik: '0001046179',
+        name: 'TAIWAN SEMICONDUCTOR MANUFACTURING CO LTD',
+        facts: {
+          facts: {
+            'ifrs-full': {
+              LongtermBorrowings: {
+                label: 'Long-term borrowings',
+                units: { TWD: [decemberBalance('tsm', 2025, 900, '20-F')] },
+              },
+            },
+          },
+        },
+      },
+    });
+  });
+
+  it('names the related tag both banks report, and the call it names compares them', async () => {
+    expect(debtNote).toBeDefined();
+    const result = await runToolContract(compareCompaniesTool, {
+      companies: ['BAC', 'C'],
+      concepts: ['debt'],
+    });
+
+    const error = wireError(result);
+    expect(error.data.reason).toBe('no_comparable_data');
+    const hint = `BANK OF AMERICA CORP /DE/ and CITIGROUP INC report LongTermDebt, which has a different definition and is never substituted for debt: ${debtNote} Pass "LongTermDebt" in concepts to compare it.`;
+    expect(bag(error.data.recovery).hint).toBe(hint);
+    expect(readCommonMark(blockText(result.content))).toContain(
+      `Recovery: ${hint.replaceAll('LongTermDebt', '⟨code_inline:LongTermDebt⟩')}`,
+    );
+
+    const recalled = await runToolContract(compareCompaniesTool, {
+      companies: ['BAC', 'C'],
+      concepts: ['LongTermDebt'],
+    });
+    const output = compareCompaniesTool.output.parse(recalled.structuredContent);
+    expect(output.cells.map((c) => [c.company, c.period, c.value])).toEqual(
+      expect.arrayContaining([
+        ['BANK OF AMERICA CORP /DE/', 'CY2025', 320],
+        ['CITIGROUP INC', 'CY2025', 320],
+      ]),
+    );
+  });
+
+  it('lists three companies reporting one related tag in one sentence', async () => {
+    const result = await runToolContract(compareCompaniesTool, {
+      companies: ['BAC', 'C', 'WFC'],
+      concepts: ['debt'],
+    });
+
+    expect(String(bag(wireError(result).data.recovery).hint)).toMatch(
+      /^BANK OF AMERICA CORP \/DE\/, CITIGROUP INC, and WELLS FARGO & COMPANY\/MN report LongTermDebt, /,
+    );
+  });
+
+  it('names the period type that reaches a related tag the requested one cannot hold', async () => {
+    const result = await runToolContract(compareCompaniesTool, {
+      companies: ['ITW', 'PNC'],
+      concepts: ['net_income'],
+      period_type: 'quarterly',
+    });
+
+    const error = wireError(result);
+    expect(bag(error.data.recovery).hint).toBe(
+      `ILLINOIS TOOL WORKS INC and PNC FINANCIAL SERVICES GROUP, INC. report ProfitLoss, which has a different definition and is never substituted for net_income: ${netIncomeNote} Pass "ProfitLoss" in concepts with period_type: "annual" to compare it.`,
+    );
+
+    const recalled = await runToolContract(compareCompaniesTool, {
+      companies: ['ITW', 'PNC'],
+      concepts: ['ProfitLoss'],
+      period_type: 'annual',
+    });
+    expect(compareCompaniesTool.output.parse(recalled.structuredContent).cells).toHaveLength(4);
+  });
+
+  it('names the taxonomy retry first and the related tag after it when both apply', async () => {
+    const result = await runToolContract(compareCompaniesTool, {
+      companies: ['TSM', 'BAC'],
+      concepts: ['debt'],
+    });
+
+    const error = wireError(result);
+    expect(bag(error.data.recovery).hint).toBe(
+      `Retry with taxonomy: "ifrs-full" — TAIWAN SEMICONDUCTOR MANUFACTURING CO LTD reports under ifrs-full. BANK OF AMERICA CORP /DE/ reports LongTermDebt, which has a different definition and is never substituted for debt: ${debtNote} Pass "LongTermDebt" in concepts to compare it.`,
+    );
+  });
+
+  it('keeps the plain hint when nothing the payloads hold would answer', async () => {
+    const result = await runToolContract(compareCompaniesTool, {
+      companies: ['BAC', 'C'],
+      concepts: ['goodwill'],
+    });
+
+    expect(bag(wireError(result).data.recovery).hint).toBe(
+      'Switch period_type, or discover reported concept names with secedgar_search_concepts.',
+    );
+  });
+});
+
+/**
+ * Under ifrs-full each company's submissions feed is read beside its companyfacts, and an
+ * annual report SEC's XBRL data holds none of the statement facts of is named in one
+ * caveat per company, prefixed with its name (#269). The read's deadline, cancel, and
+ * strict-mirror rules are tested at their own seam (`annual-report-reads.test.ts`); this
+ * pins the wiring.
+ */
+describe('compareCompaniesTool — annual report missing from SEC’s XBRL data (#269)', () => {
+  const TSM = 'TAIWAN SEMICONDUCTOR MANUFACTURING CO LTD';
+  const TSM_CIK = '0001046179';
+  const SAP_CIK = '0001000184';
+  const SONY_CIK = '0000313838';
+  const TSM_2026 = '0001628280-26-025362';
+  const SONY_2026 = '0001193125-26-274893';
+  /** TSMC's shape: ifrs-full statements through CY2024 and a cover fact from its 2026 20-F. */
+  const tsmFacts: CompanyFactsResponse = {
+    facts: {
+      dei: {
+        EntityCommonStockSharesOutstanding: {
+          label: 'Shares Outstanding',
+          units: {
+            shares: [fact({ frame: 'CY2026Q1I', end: '2026-03-31', form: '20-F', accn: TSM_2026 })],
+          },
+        },
+      },
+      'ifrs-full': {
+        Revenue: {
+          label: 'Revenue',
+          units: {
+            TWD: [
+              decemberYear('tsm', 2023, 2_161, '20-F'),
+              decemberYear('tsm', 2024, 2_894, '20-F'),
+            ],
+          },
+        },
+      },
+    },
+  };
+  /** SAP's shape: its newest 20-F's statements are in the payload. */
+  const sapFacts: CompanyFactsResponse = {
+    facts: {
+      'ifrs-full': {
+        Revenue: {
+          label: 'Revenue',
+          units: {
+            EUR: [decemberYear('sap', 2024, 34, '20-F'), decemberYear('sap', 2025, 36, '20-F')],
+          },
+        },
+      },
+    },
+  };
+  /** Sony's shape: statements through its fiscal year ending 2025-03-31, framed CY2024. */
+  const sonyFacts: CompanyFactsResponse = {
+    facts: {
+      'ifrs-full': {
+        Revenue: {
+          label: 'Revenue',
+          units: {
+            JPY: [
+              fact({
+                frame: 'CY2024',
+                start: '2024-04-01',
+                end: '2025-03-31',
+                accn: 'sony-2025',
+                form: '20-F',
+                val: 12_957,
+              }),
+            ],
+          },
+        },
+      },
+    },
+  };
+  const FEEDS: Record<string, SubmissionsResponse> = {
+    [TSM_CIK]: feed([
+      ['6-K', '2026-11-12', '2026-10-31', 'tsm-6k', 0],
+      ['20-F', '2026-04-16', '2025-12-31', TSM_2026, 1],
+      ['20-F', '2025-04-17', '2024-12-31', 'tsm-2024', 1],
+    ]),
+    [SAP_CIK]: feed([['20-F', '2026-02-26', '2025-12-31', 'sap-2025', 1]]),
+    [SONY_CIK]: feed([['20-F', '2026-06-18', '2026-03-31', SONY_2026, 1]]),
+  };
+  const TSM_CAVEAT = `${TSM}: SEC's XBRL data holds none of the statement facts of this filer's newest annual report, the 20-F for the period ending 2025-12-31, filed 2026-04-16 (accession ${TSM_2026}), so the newest values here come from earlier filings. Read that 20-F's statements with secedgar_get_filing.`;
+  const SONY_CAVEAT = `SONY GROUP CORP: SEC's XBRL data holds none of the statement facts of this filer's newest annual report, the 20-F for the period ending 2026-03-31, filed 2026-06-18 (accession ${SONY_2026}), so the newest values here come from earlier filings. Read that 20-F's statements with secedgar_get_filing.`;
+  const caveatsOf = (structured: unknown) => (structured as { caveats: string[] }).caveats;
+
+  beforeEach(() => {
+    vi.mocked(getCanvasBridge).mockReturnValue(undefined);
+    wireFilers({
+      TSM: { cik: TSM_CIK, name: TSM, facts: tsmFacts },
+      SAP: { cik: SAP_CIK, name: 'SAP SE', facts: sapFacts },
+      SONY: { cik: SONY_CIK, name: 'SONY GROUP CORP', facts: sonyFacts },
+    });
+    mockApi.getSubmissions.mockImplementation(async (cik: string) => FEEDS[cik] ?? feed([]));
+  });
+
+  /** The answer before #269: the same call with feeds naming no annual report. */
+  async function baseline(args: {
+    companies: string[];
+    concepts: string[];
+    taxonomy: 'ifrs-full';
+  }) {
+    mockApi.getSubmissions.mockResolvedValue(feed([]));
+    const result = await runToolContract(compareCompaniesTool, args);
+    mockApi.getSubmissions.mockClear();
+    mockApi.getSubmissions.mockImplementation(async (cik: string) => FEEDS[cik] ?? feed([]));
+    return result;
+  }
+
+  it('names TSMC’s 20-F in one caveat prefixed with its name and none for SAP, leaving the rest as before, on both surfaces', async () => {
+    const args = {
+      companies: ['TSM', 'SAP'],
+      concepts: ['revenue'],
+      taxonomy: 'ifrs-full' as const,
+    };
+    const before = await baseline(args);
+
+    const result = await runToolContract(compareCompaniesTool, args);
+
+    expect(caveatsOf(before.structuredContent)).not.toContain(TSM_CAVEAT);
+    expect(result.structuredContent).toEqual({
+      ...(before.structuredContent as object),
+      caveats: [TSM_CAVEAT, ...caveatsOf(before.structuredContent)],
+    });
+    const text = blockText(result.content);
+    expect(text.replace(`\n\nCaveat: ${escapeMarkdownInline(TSM_CAVEAT)}`, '')).toBe(
+      blockText(before.content),
+    );
+    expect(readCommonMark(text)).toContain(TSM_CAVEAT);
+  });
+
+  it('names each affected company’s own report', async () => {
+    const result = await runToolContract(compareCompaniesTool, {
+      companies: ['SONY', 'SAP', 'TSM'],
+      concepts: ['revenue'],
+      taxonomy: 'ifrs-full',
+    });
+
+    expect(
+      caveatsOf(result.structuredContent).filter((c) => c.includes("SEC's XBRL data holds none")),
+    ).toEqual([SONY_CAVEAT, TSM_CAVEAT]);
+  });
+
+  it('starts each company’s feed read beside the companyfacts reads, after every one of them', async () => {
+    const answers: Array<() => void> = [];
+    mockApi.tryGetCompanyFacts.mockImplementation(
+      (cik: string) =>
+        new Promise<CompanyFactsResponse>((resolve) => {
+          answers.push(() => resolve(cik === TSM_CIK ? tsmFacts : sapFacts));
+        }),
+    );
+
+    const call = runToolContract(compareCompaniesTool, {
+      companies: ['TSM', 'SAP'],
+      concepts: ['revenue'],
+      taxonomy: 'ifrs-full',
+    });
+    await vi.waitFor(() => expect(mockApi.getSubmissions).toHaveBeenCalledTimes(2));
+
+    const factsOrder = mockApi.tryGetCompanyFacts.mock.invocationCallOrder;
+    const feedOrder = mockApi.getSubmissions.mock.invocationCallOrder;
+    expect(Math.max(...factsOrder)).toBeLessThan(Math.min(...feedOrder));
+    expect(mockApi.getSubmissions.mock.calls.map(([cik]) => cik)).toEqual([TSM_CIK, SAP_CIK]);
+    for (const answer of answers) answer();
+    expect(caveatsOf((await call).structuredContent)).toContain(TSM_CAVEAT);
+  });
+
+  it('reads no feed under us-gaap', async () => {
+    await runToolContract(compareCompaniesTool, {
+      companies: ['TSM', 'SAP'],
+      concepts: ['revenue'],
+    });
+
+    expect(mockApi.getSubmissions).not.toHaveBeenCalled();
+  });
+
+  it('leaves the answer as before when a feed read fails', async () => {
+    const args = {
+      companies: ['TSM', 'SAP'],
+      concepts: ['revenue'],
+      taxonomy: 'ifrs-full' as const,
+    };
+    const before = await baseline(args);
+    mockApi.getSubmissions.mockRejectedValue(new Error('SEC EDGAR answered HTTP 503'));
+
+    const result = await runToolContract(compareCompaniesTool, args);
+
+    expect(result.structuredContent).toEqual(before.structuredContent);
+    expect(result.content).toEqual(before.content);
+  });
+
+  it('leaves no_comparable_data as before: caveats never reach an error', async () => {
+    const args = {
+      companies: ['TSM', 'SAP'],
+      concepts: ['NoSuchTag'],
+      taxonomy: 'ifrs-full' as const,
+    };
+    const before = await baseline(args);
+
+    const result = await runToolContract(compareCompaniesTool, args);
+
+    expect(wireError(result).data.reason).toBe('no_comparable_data');
+    expect(result.structuredContent).toEqual(before.structuredContent);
+    expect(result.content).toEqual(before.content);
+    expect(mockApi.getSubmissions).toHaveBeenCalledTimes(2);
+  });
+
+  it('adds nothing for a company with no XBRL facts, whatever its feed lists', async () => {
+    wireFilers({
+      TSM: { cik: TSM_CIK, name: TSM, facts: null as unknown as CompanyFactsResponse },
+      SAP: { cik: SAP_CIK, name: 'SAP SE', facts: sapFacts },
+    });
+    const args = {
+      companies: ['TSM', 'SAP'],
+      concepts: ['revenue'],
+      taxonomy: 'ifrs-full' as const,
+    };
+    const before = await baseline(args);
+
+    const result = await runToolContract(compareCompaniesTool, args);
+
+    expect(result.structuredContent).toEqual(before.structuredContent);
+    expect(
+      (result.structuredContent as { failed_companies: Array<{ reason: string }> })
+        .failed_companies,
+    ).toEqual([expect.objectContaining({ input: 'TSM', reason: 'no_company_facts' })]);
+  });
+
+  it('fails with the companyfacts read’s failure once the feed reads have settled', async () => {
+    mockApi.tryGetCompanyFacts.mockRejectedValue(new Error('SEC EDGAR answered HTTP 403'));
+
+    const result = await runToolContract(compareCompaniesTool, {
+      companies: ['TSM', 'SAP'],
+      concepts: ['revenue'],
+      taxonomy: 'ifrs-full',
+    });
+
+    expect(result.isError).toBe(true);
+    expect(blockText(result.content)).toContain('SEC EDGAR answered HTTP 403');
+    expect(mockApi.getSubmissions).toHaveBeenCalledTimes(2);
   });
 });

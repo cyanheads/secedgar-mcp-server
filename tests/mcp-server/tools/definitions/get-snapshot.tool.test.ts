@@ -15,10 +15,15 @@ vi.mock('@/services/edgar/edgar-api-service.js', () => ({
   getEdgarApiService: vi.fn(),
   initEdgarApiService: vi.fn(),
 }));
+vi.mock('@/config/server-config.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/config/server-config.js')>()),
+  getServerConfig: () => ({ rateLimitRps: 10, mirrorFallbackLive: true }),
+}));
 
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 import { allText, bag, blockText, caught, wireError } from '../../../support/assertions.js';
 import { readCommonMark } from '../../../support/commonmark.js';
+import { feed } from '../../../support/submissions-feed.js';
 
 function fact(overrides: Partial<CompanyConceptUnit> & { frame: string }): CompanyConceptUnit {
   return {
@@ -79,6 +84,7 @@ const appleFacts: CompanyFactsResponse = {
 const mockApi = {
   resolveCik: vi.fn(),
   tryGetCompanyFacts: vi.fn(),
+  getSubmissions: vi.fn(),
 };
 
 beforeEach(() => {
@@ -86,6 +92,7 @@ beforeEach(() => {
   vi.mocked(getEdgarApiService).mockReturnValue(mockApi as never);
   mockApi.resolveCik.mockResolvedValue({ cik: '0000320193', name: 'Apple Inc.', ticker: 'AAPL' });
   mockApi.tryGetCompanyFacts.mockResolvedValue(appleFacts);
+  mockApi.getSubmissions.mockResolvedValue(feed([]));
 });
 
 describe('getSnapshotTool', () => {
@@ -189,14 +196,14 @@ describe('getSnapshotTool', () => {
     expect(result.concepts_total).toBeGreaterThan(result.concepts_resolved);
   });
 
-  it('attempts all 36 catalog concepts, the three #130 additions included', async () => {
+  it('attempts all 37 catalog concepts, the three #130 additions included', async () => {
     const ctx = createMockContext({ errors: getSnapshotTool.errors });
     const result = await getSnapshotTool.handler(
       getSnapshotTool.input.parse({ company: 'AAPL' }),
       ctx,
     );
 
-    expect(result.concepts_total).toBe(36);
+    expect(result.concepts_total).toBe(37);
     const gapNames = result.gaps.map((g) => g.concept);
     for (const concept of ['ppe_net', 'pretax_income', 'shares_diluted']) {
       expect(gapNames).toContain(concept);
@@ -1042,5 +1049,333 @@ describe('getSnapshotTool parameter names (#115)', () => {
     expect(result.isError).toBe(true);
     expect(blockText(result.content)).toContain('bogus');
     expect(mockApi.resolveCik).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * A filer read under the taxonomy it does not report in (#271): each gap the other
+ * taxonomy the tool accepts answers names it, and a profile the other taxonomy carries
+ * further gets one caveat — from the payload in hand, with no request added.
+ */
+describe('getSnapshotTool — taxonomy retry (#271)', () => {
+  const instant = (end: string, val: number) =>
+    fact({ frame: `CY${end.slice(0, 4)}Q${Math.ceil(Number(end.slice(5, 7)) / 3)}I`, end, val });
+  const year = (end: string, val: number, accn = '0001-25-1') =>
+    fact({
+      frame: `CY${end.slice(0, 4)}`,
+      start: `${Number(end.slice(0, 4)) - 1}${end.slice(4)}`,
+      end,
+      val,
+      accn,
+      form: '20-F',
+    });
+  const shares = {
+    label: 'Shares Outstanding',
+    units: { shares: [instant('2026-03-31', 25_932)] },
+  };
+
+  /** TSMC's shape: ifrs-full statements and a dei cover fact, nothing under us-gaap. */
+  const tsmFacts: CompanyFactsResponse = {
+    facts: {
+      dei: { EntityCommonStockSharesOutstanding: shares },
+      'ifrs-full': {
+        Revenue: {
+          label: 'Revenue',
+          units: { TWD: [year('2023-12-31', 2_161), year('2024-12-31', 2_894)] },
+        },
+        ProfitLossAttributableToOwnersOfParent: {
+          label: 'Profit attributable to owners of parent',
+          units: { TWD: [year('2024-12-31', 1_173)] },
+        },
+      },
+    },
+  };
+
+  /** Toyota's shape: us-gaap statements through fiscal 2020, ifrs-full ones after. */
+  const tmFacts: CompanyFactsResponse = {
+    facts: {
+      'us-gaap': {
+        Revenues: { label: 'Revenues', units: { JPY: [year('2020-03-31', 29_929)] } },
+        CostOfGoodsAndServicesSold: {
+          label: 'Cost of goods sold',
+          units: { JPY: [year('2020-03-31', 25_000)] },
+        },
+      },
+      'ifrs-full': {
+        Revenue: { label: 'Revenue', units: { JPY: [year('2025-03-31', 48_036)] } },
+      },
+    },
+  };
+
+  const gapOf = (structured: unknown, concept: string) =>
+    (structured as { gaps: Array<Record<string, unknown>> }).gaps.find(
+      (g) => g.concept === concept,
+    );
+  const caveatsOf = (structured: unknown) => (structured as { caveats: string[] }).caveats;
+
+  it('names the taxonomy and tag each gap resolves to, and the profile the other taxonomy carries, on both surfaces', async () => {
+    mockApi.tryGetCompanyFacts.mockResolvedValue(tsmFacts);
+
+    const result = await runToolContract(getSnapshotTool, { company: 'TSM' });
+
+    expect(gapOf(result.structuredContent, 'revenue')).toMatchObject({
+      retry_taxonomy: 'ifrs-full',
+      retry_tag: 'Revenue',
+    });
+    expect(gapOf(result.structuredContent, 'net_income')).toMatchObject({
+      retry_taxonomy: 'ifrs-full',
+      retry_tag: 'ProfitLossAttributableToOwnersOfParent',
+    });
+    // Nothing answers assets under either taxonomy.
+    expect(gapOf(result.structuredContent, 'assets')).not.toHaveProperty('retry_taxonomy');
+    expect(gapOf(result.structuredContent, 'assets')).not.toHaveProperty('retry_tag');
+    const caveat =
+      'Retry with taxonomy: "ifrs-full" — this filer\'s financial statements run through a period ending 2024-12-31 under ifrs-full, against none under us-gaap.';
+    expect(caveatsOf(result.structuredContent)).toEqual([caveat]);
+    const text = blockText(result.content);
+    expect(text).toMatch(
+      /- Revenue \[revenue, income_statement\] — tried: [^\n]* — resolves under ifrs-full to Revenue\n/,
+    );
+    expect(text).toContain(`\nCaveat: ${escapeMarkdownInline(caveat)}`);
+    expect(mockApi.tryGetCompanyFacts).toHaveBeenCalledTimes(1);
+  });
+
+  it('names us-gaap, never dei, for a cover fact an ifrs-full profile reads as a gap, and adds no profile caveat', async () => {
+    mockApi.tryGetCompanyFacts.mockResolvedValue(tsmFacts);
+
+    const result = await runToolContract(getSnapshotTool, {
+      company: 'TSM',
+      taxonomy: 'ifrs-full',
+    });
+
+    expect(gapOf(result.structuredContent, 'shares_outstanding')).toMatchObject({
+      retry_taxonomy: 'us-gaap',
+      retry_tag: 'EntityCommonStockSharesOutstanding',
+    });
+    expect(caveatsOf(result.structuredContent)).toEqual([]);
+    expect(blockText(result.content)).toContain(
+      '— resolves under us-gaap to EntityCommonStockSharesOutstanding',
+    );
+  });
+
+  it('points a us-gaap filer read under ifrs-full back at us-gaap', async () => {
+    const result = await runToolContract(getSnapshotTool, {
+      company: 'AAPL',
+      taxonomy: 'ifrs-full',
+    });
+
+    expect(gapOf(result.structuredContent, 'revenue')).toMatchObject({
+      retry_taxonomy: 'us-gaap',
+      retry_tag: 'RevenueFromContractWithCustomerExcludingAssessedTax',
+    });
+    expect(caveatsOf(result.structuredContent)).toEqual([
+      // appleFacts' newest framed value is its 10-Q quarter ending 2025-06-28.
+      'Retry with taxonomy: "us-gaap" — this filer\'s financial statements run through a period ending 2025-06-28 under us-gaap, against none under ifrs-full.',
+    ]);
+  });
+
+  it('names the newer taxonomy for a filer that reports both, though none of its gaps resolves there', async () => {
+    mockApi.tryGetCompanyFacts.mockResolvedValue(tmFacts);
+
+    const usGaap = await runToolContract(getSnapshotTool, { company: 'TM' });
+
+    expect(gapOf(usGaap.structuredContent, 'net_income')).not.toHaveProperty('retry_taxonomy');
+    expect(caveatsOf(usGaap.structuredContent)).toContain(
+      'Retry with taxonomy: "ifrs-full" — this filer\'s financial statements run through a period ending 2025-03-31 under ifrs-full, against 2020-03-31 under us-gaap.',
+    );
+
+    const ifrs = await runToolContract(getSnapshotTool, { company: 'TM', taxonomy: 'ifrs-full' });
+
+    expect(gapOf(ifrs.structuredContent, 'cogs')).toMatchObject({
+      retry_taxonomy: 'us-gaap',
+      retry_tag: 'CostOfGoodsAndServicesSold',
+    });
+    expect(caveatsOf(ifrs.structuredContent).some((c) => c.startsWith('Retry with taxonomy'))).toBe(
+      false,
+    );
+  });
+
+  it('names no retry for a gap period_type emptied, whose concept the requested taxonomy holds', async () => {
+    // Annual revenue only under us-gaap; ifrs-full holds it too, but us-gaap is not missing it.
+    mockApi.tryGetCompanyFacts.mockResolvedValue({
+      facts: {
+        'us-gaap': { Revenues: { label: 'Revenues', units: { USD: [year('2025-12-31', 10)] } } },
+        'ifrs-full': { Revenue: { label: 'Revenue', units: { USD: [year('2025-12-31', 10)] } } },
+      },
+    } satisfies CompanyFactsResponse);
+
+    const result = await runToolContract(getSnapshotTool, {
+      company: 'X',
+      period_type: 'quarterly',
+    });
+
+    const revenue = gapOf(result.structuredContent, 'revenue');
+    expect(revenue).toBeDefined();
+    expect(revenue).not.toHaveProperty('retry_taxonomy');
+    expect(
+      caveatsOf(result.structuredContent).some((c) => c.startsWith('Retry with taxonomy')),
+    ).toBe(false);
+  });
+
+  it('declares the gap fields, parsing through the output schema', async () => {
+    mockApi.tryGetCompanyFacts.mockResolvedValue(tsmFacts);
+
+    const result = await runToolContract(getSnapshotTool, { company: 'TSM' });
+    const output = getSnapshotTool.output.parse(result.structuredContent);
+
+    expect(output.gaps.find((g) => g.concept === 'revenue')).toMatchObject({
+      retry_taxonomy: 'ifrs-full',
+      retry_tag: 'Revenue',
+    });
+  });
+});
+
+/**
+ * Under ifrs-full the filer's submissions feed is read beside its companyfacts, and an
+ * annual report SEC's XBRL data holds none of the statement facts of is named in one
+ * caveat (#269). The read's deadline, cancel, and strict-mirror rules are tested at
+ * their own seam (`annual-report-reads.test.ts`); this pins the wiring.
+ */
+describe('getSnapshotTool — annual report missing from SEC’s XBRL data (#269)', () => {
+  const SONY_2026 = '0001193125-26-274893';
+  const year = (end: string, val: number, accn: string) =>
+    fact({
+      frame: `CY${Number(end.slice(0, 4)) - 1}`,
+      start: `${Number(end.slice(0, 4)) - 1}-04-01`,
+      end,
+      val,
+      accn,
+      form: '20-F',
+    });
+  /** Sony's shape: ifrs-full statements through fiscal 2024 and a cover fact from the 2026 20-F. */
+  const sonyFacts: CompanyFactsResponse = {
+    facts: {
+      dei: {
+        EntityCommonStockSharesOutstanding: {
+          label: 'Shares Outstanding',
+          units: { shares: [fact({ frame: 'CY2026Q2I', end: '2026-05-31', accn: SONY_2026 })] },
+        },
+      },
+      'ifrs-full': {
+        Revenue: {
+          label: 'Revenue',
+          units: {
+            JPY: [
+              year('2024-03-31', 13_020, '0001193125-24-167500'),
+              year('2025-03-31', 12_957, '0001193125-25-143137'),
+            ],
+          },
+        },
+      },
+    },
+  };
+  /** Sony's feed: a 6-K filed after both 20-Fs. */
+  const sonyFeed = feed([
+    ['6-K', '2026-12-03', '2026-12-03', '0001104659-26-134157', 0],
+    ['20-F', '2026-06-18', '2026-03-31', SONY_2026, 1],
+    ['20-F', '2025-06-20', '2025-03-31', '0001193125-25-143137', 1],
+  ]);
+  const CAVEAT = `SEC's XBRL data holds none of the statement facts of this filer's newest annual report, the 20-F for the period ending 2026-03-31, filed 2026-06-18 (accession ${SONY_2026}), so the newest values here come from earlier filings. Read that 20-F's statements with secedgar_get_filing.`;
+  const caveatsOf = (structured: unknown) => (structured as { caveats: string[] }).caveats;
+
+  beforeEach(() => {
+    mockApi.resolveCik.mockResolvedValue({ cik: '0000313838', name: 'SONY GROUP CORP' });
+    mockApi.tryGetCompanyFacts.mockResolvedValue(sonyFacts);
+  });
+
+  /** The answer before #269: the same call with a feed naming no annual report. */
+  async function baseline() {
+    mockApi.getSubmissions.mockResolvedValueOnce(feed([]));
+    return runToolContract(getSnapshotTool, { company: 'SONY', taxonomy: 'ifrs-full' });
+  }
+
+  it('names the 20-F in one unprefixed caveat and leaves every line as before, on both surfaces', async () => {
+    const before = await baseline();
+    mockApi.getSubmissions.mockResolvedValue(sonyFeed);
+
+    const result = await runToolContract(getSnapshotTool, {
+      company: 'SONY',
+      taxonomy: 'ifrs-full',
+    });
+
+    expect(caveatsOf(before.structuredContent)).toEqual([]);
+    expect(result.structuredContent).toEqual({
+      ...(before.structuredContent as object),
+      caveats: [CAVEAT],
+    });
+    expect(blockText(result.content)).toBe(
+      `${blockText(before.content)}\n\nCaveat: ${escapeMarkdownInline(CAVEAT)}`,
+    );
+    expect(readCommonMark(blockText(result.content))).toContain(CAVEAT);
+    expect(mockApi.getSubmissions).toHaveBeenLastCalledWith('0000313838', expect.any(CallScope));
+  });
+
+  it('starts the feed read beside the companyfacts read, after it', async () => {
+    let answerFacts: (facts: CompanyFactsResponse) => void = () => {};
+    mockApi.tryGetCompanyFacts.mockReturnValue(
+      new Promise<CompanyFactsResponse>((resolve) => {
+        answerFacts = resolve;
+      }),
+    );
+    mockApi.getSubmissions.mockResolvedValue(sonyFeed);
+
+    const call = runToolContract(getSnapshotTool, { company: 'SONY', taxonomy: 'ifrs-full' });
+    await vi.waitFor(() => expect(mockApi.getSubmissions).toHaveBeenCalledTimes(1));
+
+    expect(mockApi.tryGetCompanyFacts.mock.invocationCallOrder[0]).toBeLessThan(
+      mockApi.getSubmissions.mock.invocationCallOrder[0] ?? 0,
+    );
+    answerFacts(sonyFacts);
+    expect(caveatsOf((await call).structuredContent)).toEqual([CAVEAT]);
+  });
+
+  it('adds nothing when the payload holds the newest annual report (SAP’s shape)', async () => {
+    const before = await baseline();
+    mockApi.getSubmissions.mockResolvedValue(
+      feed([['20-F', '2025-06-20', '2025-03-31', '0001193125-25-143137', 1]]),
+    );
+
+    const result = await runToolContract(getSnapshotTool, {
+      company: 'SONY',
+      taxonomy: 'ifrs-full',
+    });
+
+    expect(result.structuredContent).toEqual(before.structuredContent);
+    expect(result.content).toEqual(before.content);
+  });
+
+  it('leaves the answer as before when the feed read fails', async () => {
+    const before = await baseline();
+    mockApi.getSubmissions.mockRejectedValue(new Error('SEC EDGAR answered HTTP 503'));
+
+    const result = await runToolContract(getSnapshotTool, {
+      company: 'SONY',
+      taxonomy: 'ifrs-full',
+    });
+
+    expect(result.structuredContent).toEqual(before.structuredContent);
+    expect(result.content).toEqual(before.content);
+  });
+
+  it('reads no feed under us-gaap', async () => {
+    mockApi.getSubmissions.mockResolvedValue(sonyFeed);
+
+    const result = await runToolContract(getSnapshotTool, { company: 'SONY' });
+
+    expect(mockApi.getSubmissions).not.toHaveBeenCalled();
+    expect(caveatsOf(result.structuredContent)).not.toContain(CAVEAT);
+  });
+
+  it('fails with the companyfacts read’s failure once the feed read has settled', async () => {
+    mockApi.tryGetCompanyFacts.mockRejectedValue(new Error('SEC EDGAR answered HTTP 403'));
+    mockApi.getSubmissions.mockResolvedValue(sonyFeed);
+
+    const result = await runToolContract(getSnapshotTool, {
+      company: 'SONY',
+      taxonomy: 'ifrs-full',
+    });
+
+    expect(result.isError).toBe(true);
+    expect(blockText(result.content)).toContain('SEC EDGAR answered HTTP 403');
   });
 });

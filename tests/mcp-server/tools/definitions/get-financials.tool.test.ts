@@ -10,6 +10,7 @@ import {
   type MockContextLogger,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
+import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getFinancialsTool } from '@/mcp-server/tools/definitions/get-financials.tool.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
@@ -23,6 +24,10 @@ import type {
 vi.mock('@/services/edgar/edgar-api-service.js', () => ({
   getEdgarApiService: vi.fn(),
   initEdgarApiService: vi.fn(),
+}));
+vi.mock('@/config/server-config.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/config/server-config.js')>()),
+  getServerConfig: () => ({ rateLimitRps: 10, mirrorFallbackLive: true }),
 }));
 
 // Partial mock: the canvas accessors are stubbed, but `dataframeGuidance` stays
@@ -46,6 +51,7 @@ import {
   wireError,
 } from '../../../support/assertions.js';
 import { readCommonMark } from '../../../support/commonmark.js';
+import { feed } from '../../../support/submissions-feed.js';
 
 const mockConceptResponse: CompanyConceptResponse = {
   cik: 320193,
@@ -104,6 +110,7 @@ const mockApi = {
   resolveCik: vi.fn(),
   tryGetCompanyConcept: vi.fn(),
   tryGetCompanyFacts: vi.fn(),
+  getSubmissions: vi.fn(),
 };
 
 /**
@@ -129,6 +136,7 @@ beforeEach(() => {
   mockApi.resolveCik.mockResolvedValue({ cik: '0000320193', name: 'Apple Inc.', ticker: 'AAPL' });
   mockApi.tryGetCompanyConcept.mockResolvedValue(mockConceptResponse);
   mockApi.tryGetCompanyFacts.mockResolvedValue(null);
+  mockApi.getSubmissions.mockResolvedValue(feed([]));
 });
 
 describe('getFinancialsTool', () => {
@@ -4344,5 +4352,305 @@ describe('explicit annual on an instant concept (#167)', () => {
       expect(err.message).toBe('SEC EDGAR API request failed after retries');
       expect(err.data.reason).toBeUndefined();
     });
+  });
+});
+
+/**
+ * Under ifrs-full the filer's submissions feed is read beside the concept's own reads.
+ * When the series ends before the newest XBRL annual report's period and none of its
+ * values carries that report's accession, companyfacts is read — reusing a payload in
+ * hand — to name a report SEC's XBRL data holds none of the statement facts of, and the
+ * #102 staleness caveat then measures against that payload's newest reported period in
+ * place of today (#269). The reads' deadline, cancel, and strict-mirror rules are tested
+ * at their own seam (`annual-report-reads.test.ts`); this pins the wiring.
+ */
+describe('annual report missing from SEC’s XBRL data (#269)', () => {
+  const TSM = {
+    cik: '0001046179',
+    name: 'TAIWAN SEMICONDUCTOR MANUFACTURING CO LTD',
+    ticker: 'TSM',
+  };
+  const TSM_2026 = '0001628280-26-025362';
+  /** One annual fact from the 20-F filed the April after `year`. */
+  const year20F = (year: number, val: number) => ({
+    accn: `tsm-${year}`,
+    start: `${year}-01-01`,
+    end: `${year}-12-31`,
+    filed: `${year + 1}-04-17`,
+    form: '20-F',
+    fp: 'FY',
+    frame: `CY${year}`,
+    fy: year,
+    val,
+  });
+  /** TSMC's Revenue: TWD through CY2024, beside a USD convenience translation of CY2024. */
+  const revenue = conceptPayload('Revenue', 'Revenue', {
+    TWD: [year20F(2022, 2_264), year20F(2023, 2_161), year20F(2024, 2_894)],
+    USD: [year20F(2024, 88)],
+  });
+  /** TSMC's companyfacts: ifrs-full statements through CY2024 and a cover fact from its 2026 20-F. */
+  const tsmFacts: CompanyFactsResponse = {
+    facts: {
+      dei: {
+        EntityCommonStockSharesOutstanding: {
+          label: 'Shares Outstanding',
+          units: {
+            shares: [
+              { ...year20F(2026, 25), accn: TSM_2026, frame: 'CY2026Q1I', end: '2026-03-31' },
+            ],
+          },
+        },
+      },
+      'ifrs-full': { Revenue: { label: 'Revenue', units: revenue.units } },
+    },
+  };
+  const TSM_FEED = feed([
+    ['6-K', '2026-11-12', '2026-10-31', 'tsm-6k', 0],
+    ['20-F', '2026-04-16', '2025-12-31', TSM_2026, 1],
+    ['20-F', '2025-04-17', '2024-12-31', 'tsm-2024', 1],
+  ]);
+  const REPORT_CAVEAT = `SEC's XBRL data holds none of the statement facts of this filer's newest annual report, the 20-F for the period ending 2025-12-31, filed 2026-04-16 (accession ${TSM_2026}), so the newest values here come from earlier filings. Read that 20-F's statements with secedgar_get_filing.`;
+  const UNIT_CAVEAT =
+    'Also reported in USD (1 period, CY2024). This series holds TWD values only — values in different units never share a series; pass unit: "USD" to read another.';
+  const caveatsOf = (result: { structuredContent?: unknown }) =>
+    (result.structuredContent as { caveats?: string[] }).caveats;
+  const callOrder = (fn: { mock: { invocationCallOrder: number[] } }) =>
+    fn.mock.invocationCallOrder;
+
+  beforeEach(() => {
+    vi.setSystemTime(new Date('2026-12-31T00:00:00.000Z'));
+    vi.mocked(getCanvasBridge).mockReturnValue(undefined);
+    mockApi.resolveCik.mockResolvedValue(TSM);
+    mockApi.tryGetCompanyConcept.mockImplementation(
+      async (_cik: string, _tax: string, tag: string) => (tag === 'Revenue' ? revenue : null),
+    );
+    mockApi.tryGetCompanyFacts.mockResolvedValue(tsmFacts);
+    mockApi.getSubmissions.mockResolvedValue(TSM_FEED);
+  });
+  afterAll(() => {
+    vi.setSystemTime(new Date(NOW));
+  });
+
+  const run = (input: Record<string, unknown> = {}) =>
+    runToolContract(getFinancialsTool, {
+      company: 'TSM',
+      concept: 'revenue',
+      taxonomy: 'ifrs-full',
+      ...input,
+    });
+
+  /** The answer before #269: the same call with a feed naming no annual report. */
+  async function baseline(input: Record<string, unknown> = {}) {
+    const feedAnswer = mockApi.getSubmissions.getMockImplementation();
+    mockApi.getSubmissions.mockResolvedValue(feed([]));
+    const result = await run(input);
+    for (const fn of Object.values(mockApi)) fn.mockClear();
+    mockApi.getSubmissions.mockImplementation(feedAnswer ?? (async () => TSM_FEED));
+    return result;
+  }
+
+  it('names TSMC’s 20-F in place of the staleness caveat, leaving the rows as before, on both surfaces', async () => {
+    const before = await baseline();
+    const staleness = caveatsOf(before)?.[0] ?? '';
+    expect(caveatsOf(before)).toEqual([expect.stringContaining('today (2026-12-31)'), UNIT_CAVEAT]);
+
+    const result = await run();
+
+    expect(result.structuredContent).toEqual({
+      ...(before.structuredContent as object),
+      caveats: [REPORT_CAVEAT, UNIT_CAVEAT],
+    });
+    const text = blockText(result.content);
+    expect(text).toBe(
+      blockText(before.content).replace(
+        `Caveat: ${escapeMarkdownInline(staleness)}`,
+        `Caveat: ${escapeMarkdownInline(REPORT_CAVEAT)}`,
+      ),
+    );
+    expect(readCommonMark(text)).toContain(REPORT_CAVEAT);
+  });
+
+  it('starts the feed read beside the concept reads, and reads companyfacts after it', async () => {
+    const answers: Array<() => void> = [];
+    mockApi.tryGetCompanyConcept.mockImplementation(
+      (_cik: string, _tax: string, tag: string) =>
+        new Promise((resolve) => {
+          answers.push(() => resolve(tag === 'Revenue' ? revenue : null));
+        }),
+    );
+
+    const call = run();
+    await vi.waitFor(() => expect(mockApi.getSubmissions).toHaveBeenCalledTimes(1));
+    expect(answers).toHaveLength(2);
+    expect(mockApi.tryGetCompanyFacts).not.toHaveBeenCalled();
+    for (const answer of answers) answer();
+    const result = await call;
+
+    expect(mockApi.getSubmissions).toHaveBeenCalledWith(TSM.cik, expect.any(CallScope));
+    expect(Math.max(...callOrder(mockApi.tryGetCompanyConcept))).toBeLessThan(
+      Math.min(...callOrder(mockApi.getSubmissions)),
+    );
+    expect(mockApi.tryGetCompanyFacts).toHaveBeenCalledTimes(1);
+    expect(mockApi.tryGetCompanyFacts).toHaveBeenCalledWith(TSM.cik, expect.any(CallScope));
+    expect(Math.max(...callOrder(mockApi.getSubmissions))).toBeLessThan(
+      Math.min(...callOrder(mockApi.tryGetCompanyFacts)),
+    );
+    expect(caveatsOf(result)?.[0]).toBe(REPORT_CAVEAT);
+  });
+
+  it('measures a line lagging the filer’s other statements against that payload’s newest period', async () => {
+    mockApi.tryGetCompanyConcept.mockImplementation(
+      async (_cik: string, _tax: string, tag: string) =>
+        tag === 'Revenue'
+          ? conceptPayload('Revenue', 'Revenue', {
+              TWD: [year20F(2021, 1_587), year20F(2022, 2_264)],
+            })
+          : null,
+    );
+    mockApi.tryGetCompanyFacts.mockResolvedValue({
+      facts: {
+        'ifrs-full': {
+          ProfitLoss: {
+            label: 'Profit',
+            units: { TWD: [year20F(2023, 838), year20F(2024, 1_173)] },
+          },
+        },
+      },
+    } satisfies CompanyFactsResponse);
+    const before = await baseline();
+    expect(caveatsOf(before)).toEqual([
+      expect.stringContaining('4.0 years before today (2026-12-31)'),
+    ]);
+
+    const result = await run();
+
+    expect(caveatsOf(result)).toEqual([
+      REPORT_CAVEAT,
+      'This series ends at CY2022, period ending 2022-12-31 — 2.0 years before the newest period this filer reports (ending 2024-12-31). Revenue is a current tag, so nothing in the payload marks the gap: a filer that migrates to a different XBRL element, or stops disclosing the line, leaves a series that looks complete and simply stops. Check secedgar_search_concepts for this concept’s other tags and pass the one this filer reports today.',
+    ]);
+  });
+
+  it('keeps measuring against today when the payload holds the report’s statements', async () => {
+    // Revenue stopped at CY2024 while the 2026 20-F's other statements reached SEC's data.
+    mockApi.tryGetCompanyFacts.mockResolvedValue({
+      facts: {
+        'ifrs-full': {
+          ProfitLoss: {
+            label: 'Profit',
+            units: {
+              TWD: [{ ...year20F(2025, 1_717), accn: TSM_2026, filed: '2026-04-16' }],
+            },
+          },
+        },
+      },
+    } satisfies CompanyFactsResponse);
+    const before = await baseline();
+
+    const result = await run();
+
+    expect(mockApi.tryGetCompanyFacts).toHaveBeenCalledTimes(1);
+    expect(result.structuredContent).toEqual(before.structuredContent);
+    expect(result.content).toEqual(before.content);
+  });
+
+  it.each([
+    [
+      'the series reaches the report’s period',
+      feed([['20-F', '2025-04-17', '2024-12-31', 'tsm-2024', 1]]),
+      revenue,
+    ],
+    [
+      'a value carries the report’s accession',
+      TSM_FEED,
+      conceptPayload('Revenue', 'Revenue', {
+        ...revenue.units,
+        // A comparative the 2026 20-F restated, unframed: the report's facts reached SEC.
+        TWD: [
+          ...(revenue.units.TWD ?? []),
+          {
+            accn: TSM_2026,
+            start: '2024-01-01',
+            end: '2024-12-31',
+            filed: '2026-04-16',
+            form: '20-F',
+            fp: 'FY',
+            fy: 2025,
+            val: 2_894,
+          },
+        ],
+      }),
+    ],
+  ] as const)('reads no companyfacts when %s', async (_, feedAnswer, payload) => {
+    mockApi.getSubmissions.mockResolvedValue(feedAnswer);
+    mockApi.tryGetCompanyConcept.mockImplementation(
+      async (_cik: string, _tax: string, tag: string) => (tag === 'Revenue' ? payload : null),
+    );
+    const before = await baseline();
+
+    const result = await run();
+
+    expect(mockApi.getSubmissions).toHaveBeenCalledTimes(1);
+    expect(mockApi.tryGetCompanyFacts).not.toHaveBeenCalled();
+    expect(result.structuredContent).toEqual(before.structuredContent);
+    expect(result.content).toEqual(before.content);
+  });
+
+  describe('when a tag served without values left a companyfacts payload in hand (#141)', () => {
+    beforeEach(() => {
+      mockApi.tryGetCompanyConcept.mockImplementation(
+        async (_cik: string, _tax: string, tag: string) =>
+          tag === 'Revenue' ? revenue : conceptPayload(tag, tag, {}),
+      );
+    });
+
+    it('reuses it, reading companyfacts once', async () => {
+      const result = await run();
+
+      expect(mockApi.tryGetCompanyFacts).toHaveBeenCalledTimes(1);
+      expect(caveatsOf(result)).toEqual([REPORT_CAVEAT, UNIT_CAVEAT]);
+    });
+
+    it('reads nothing more when that read found no companyfacts', async () => {
+      mockApi.tryGetCompanyFacts.mockResolvedValue(null);
+      const before = await baseline();
+
+      const result = await run();
+
+      expect(mockApi.getSubmissions).toHaveBeenCalledTimes(1);
+      expect(mockApi.tryGetCompanyFacts).toHaveBeenCalledTimes(1);
+      expect(result.structuredContent).toEqual(before.structuredContent);
+    });
+  });
+
+  it('leaves the answer as before when the companyfacts read fails', async () => {
+    mockApi.tryGetCompanyFacts.mockRejectedValue(new Error('SEC EDGAR answered HTTP 503'));
+    const before = await baseline();
+
+    const result = await run();
+
+    expect(mockApi.tryGetCompanyFacts).toHaveBeenCalledTimes(1);
+    expect(result.structuredContent).toEqual(before.structuredContent);
+    expect(result.content).toEqual(before.content);
+  });
+
+  it('reads neither the feed nor companyfacts under us-gaap', async () => {
+    mockApi.tryGetCompanyConcept.mockResolvedValue(revenue);
+
+    const result = await run({ taxonomy: 'us-gaap' });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockApi.getSubmissions).not.toHaveBeenCalled();
+    expect(mockApi.tryGetCompanyFacts).not.toHaveBeenCalled();
+  });
+
+  it('fails with a concept read’s failure once the feed read has settled', async () => {
+    mockApi.tryGetCompanyConcept.mockRejectedValue(new Error('SEC EDGAR answered HTTP 403'));
+
+    const result = await run();
+
+    expect(result.isError).toBe(true);
+    expect(blockText(result.content)).toContain('SEC EDGAR answered HTTP 403');
+    expect(mockApi.getSubmissions).toHaveBeenCalledTimes(1);
+    expect(mockApi.tryGetCompanyFacts).not.toHaveBeenCalled();
   });
 });

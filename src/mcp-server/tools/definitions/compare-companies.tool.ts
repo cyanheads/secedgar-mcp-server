@@ -12,6 +12,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { ambiguousMatches } from '@/mcp-server/tools/ambiguous-matches.js';
+import { AnnualReportReads } from '@/mcp-server/tools/annual-report-reads.js';
 import { datasetSchema } from '@/mcp-server/tools/dataset-schema.js';
 import {
   batchClamp,
@@ -35,20 +36,44 @@ import {
   unknownConceptHint,
 } from '@/services/edgar/concept-map.js';
 import {
+  annualReportGapCaveat,
   conceptLineCaveats,
   type FramedUnit,
   filerFiscalYearEndsWithComparatives,
+  newerTaxonomy,
   newestReportedPeriod,
   type RelatedTagReading,
+  relatedTagAhead,
   relatedTagReadings,
   relatedTagsFor,
   seriesFromCompanyFacts,
   seriesStalenessCaveats,
+  taxonomyRetry,
 } from '@/services/edgar/concept-series.js';
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 import { missingQuarterCaveats } from '@/services/edgar/fiscal-periods.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
-import type { CikMatch, CompanyFactsResponse, ConceptMapping } from '@/services/edgar/types.js';
+import type {
+  CikMatch,
+  CompanyFactsResponse,
+  ConceptMapping,
+  ConceptTaxonomy,
+} from '@/services/edgar/types.js';
+
+/** The taxonomies the `taxonomy` input accepts — the only ones a retry may name. */
+const TAXONOMIES = ['us-gaap', 'ifrs-full'] as const satisfies readonly ConceptTaxonomy[];
+type Taxonomy = (typeof TAXONOMIES)[number];
+
+/** The `no_comparable_data` hint for a matrix emptied only by off-year-end snapshots (#171). */
+const QUARTERLY_SNAPSHOT_HINT =
+  'Retry with period_type: "quarterly" — it aligns point-in-time snapshots on the calendar quarter they fall in. Omitting period_type does not help: it defaults to annual.';
+
+/** `A`, `A and B`, `A, B, and C`. */
+function listNames(names: readonly string[]): string {
+  return names.length <= 2
+    ? names.join(' and ')
+    : `${names.slice(0, -1).join(', ')}, and ${names.at(-1)}`;
+}
 
 /** Full-year duration frame — `CY2024`. */
 const ANNUAL_FRAME = /^CY(\d{4})$/;
@@ -300,7 +325,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
       code: JsonRpcErrorCode.NotFound,
       when: 'Companies resolved but not one of them reports any of the requested concepts for the requested period type; any company or concept inputs past the caps are named, unread, in deferred_companies and deferred_concepts',
       recovery:
-        'Switch period_type, or discover reported concept names with secedgar_search_concepts.',
+        'Retry with the taxonomy or related tag the hint names, switch period_type, or discover reported concept names with secedgar_search_concepts.',
     },
     {
       reason: 'unknown_concept',
@@ -315,7 +340,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
     companies: companiesBatch.schema(true),
     concepts: conceptsBatch.schema(true),
     taxonomy: z
-      .enum(['us-gaap', 'ifrs-full'])
+      .enum(TAXONOMIES)
       .default('us-gaap')
       .describe(
         'XBRL taxonomy to resolve concepts under. Use ifrs-full only when every company in the list reports under IFRS; mixing IFRS and US GAAP filers in one call resolves them all under the same taxonomy.',
@@ -429,6 +454,16 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
             tags_tried: z
               .array(z.string())
               .describe('XBRL tags attempted, in priority order, before giving up.'),
+            retry_taxonomy: z
+              .enum(TAXONOMIES)
+              .optional()
+              .describe(
+                'Taxonomy this filer reports the concept under; pass it when the requested one holds no value.',
+              ),
+            retry_tag: z
+              .string()
+              .optional()
+              .describe('Tag the concept resolves to under retry_taxonomy.'),
           })
           .describe('One company-concept pair with no reported value.'),
       )
@@ -464,7 +499,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
     caveats: z
       .array(z.string())
       .describe(
-        "Comparability warnings, company ones prefixed by name: missing quarters; a concept 2+ years behind the company's other lines or a related tag it reports; an annual instant with no year-end value; differing period ends or units; values only before the inline window; merged inputs; ticker readings.",
+        "Warnings, company ones prefixed by name: a taxonomy to compare it under alone; an annual report SEC's XBRL data lacks statements for; missing quarters; a line 2+ years behind its others or a related tag; an annual instant off year-end; mixed period ends or units; merged inputs; ticker readings.",
       ),
     dataset: datasetSchema
       .optional()
@@ -606,13 +641,37 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
     }));
 
     const cells: Cell[] = [];
-    const gaps: Array<{ cik: string; company: string; concept: string; tags_tried: string[] }> = [];
+    const gaps: Array<{
+      cik: string;
+      company: string;
+      concept: string;
+      tags_tried: string[];
+      retry_taxonomy?: Taxonomy;
+      retry_tag?: string;
+    }> = [];
     const included: Array<{ input: string; cik: string; name: string; ticker?: string }> = [];
     const unitsByConcept = new Map<string, Set<string>>();
     /** Deduped so a caveat shared by several concepts is stated once. */
     const caveatSet = new Set<string>();
     /** Company-concept pairs an annual matrix left empty for holding only off-year-end snapshots. */
     const offYearEndPairs: string[] = [];
+    /**
+     * What `no_comparable_data`'s hint names, since caveats never reach an error: the
+     * companies each other taxonomy answers (#271), and the related tags the gaps'
+     * companies report, keyed by concept, tag, and the period type that reaches the tag
+     * when the requested one cannot (#258, #270).
+     */
+    const retryCompanies = new Map<Taxonomy, string[]>();
+    const relatedLevers = new Map<
+      string,
+      {
+        concept: string;
+        tag: string;
+        note: string;
+        periodType?: 'annual' | 'quarterly';
+        companies: string[];
+      }
+    >();
     for (const reading of readings) caveatSet.add(reading);
     for (const { input: first, merged } of resolvedCompanies) {
       if (merged.length === 0) continue;
@@ -633,18 +692,25 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
      * Every company's facts read starts before any is awaited: the pacer spaces them, and a
      * slow answer SEC still gives is never charged to the failure budget, so reads one after
      * another could sum past the client's request timeout. They settle together, and a
-     * failure fails the call as the first in input order once none is left running.
+     * failure fails the call as the first in input order once none is left running. Under
+     * ifrs-full each company's newest XBRL annual report is read behind them (#269).
      */
-    const reads = await Promise.allSettled(
+    const factsReads = Promise.allSettled(
       resolvedCompanies.map(async (company) => ({
         company,
         facts: await api.tryGetCompanyFacts(company.cik, scope),
       })),
+    ).then((reads) =>
+      reads.map((read) => {
+        if (read.status === 'rejected') throw read.reason;
+        return read.value;
+      }),
     );
-    const companyFacts = reads.map((read) => {
-      if (read.status === 'rejected') throw read.reason;
-      return read.value;
-    });
+    const [companyFacts, reports] = await new AnnualReportReads(
+      resolvedCompanies.map((company) => company.cik),
+      input.taxonomy,
+      ctx,
+    ).settle(factsReads);
 
     for (const { company, facts } of companyFacts) {
       const name = company.name || company.input;
@@ -663,12 +729,74 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
         ...(company.ticker ? { ticker: company.ticker } : {}),
       });
 
+      const retryUnder = (taxonomy: Taxonomy) => {
+        const names = retryCompanies.get(taxonomy) ?? [];
+        if (!names.includes(name)) names.push(name);
+        retryCompanies.set(taxonomy, names);
+      };
+      /**
+       * A profile the other taxonomy carries further (#271) is named per company, ahead
+       * of its other caveats: a per-gap retry misses a filer whose stale namespace still
+       * answers (Toyota under us-gaap), and `taxonomy` applies to every company in a call.
+       */
+      const newer = newerTaxonomy(facts, input.taxonomy, TAXONOMIES);
+      if (newer) {
+        retryUnder(newer.input);
+        caveatSet.add(
+          `${name}: Retry with taxonomy: "${newer.input}" in a separate call — this company’s financial statements run through a period ending ${newer.newest} under ${newer.input}, against ${newer.requestedNewest || 'none'} under ${input.taxonomy}, and taxonomy applies to every company in a call.`,
+        );
+      }
+
       const quarterFrames: string[] = [];
       /** Read once, and only when an annual matrix meets an instant. */
       let yearKeys: Map<string, string> | undefined;
       const fiscalYearKey = () => {
         yearKeys ??= fiscalYearKeys(facts);
         return yearKeys;
+      };
+      /**
+       * A gap names the taxonomy that answers it — only for a concept with no framed
+       * value under the requested one, so a gap the annual matrix or `period_type`
+       * emptied names none (#271) — and keeps the related tag the company reports past
+       * the concept for the error hint, with the period type that reaches the tag when
+       * the requested one holds none of it, so the hint's call returns it (#270).
+       */
+      const gap = (
+        concept: string,
+        tagsTried: string[],
+        newest: FramedUnit | undefined,
+        related: readonly RelatedTagReading[],
+      ) => {
+        const retry = taxonomyRetry(concept, input.taxonomy, facts.facts, TAXONOMIES);
+        gaps.push({
+          cik: company.cik,
+          company: name,
+          concept,
+          tags_tried: tagsTried,
+          ...(retry ? { retry_taxonomy: retry.input, retry_tag: retry.tag } : {}),
+        });
+        if (retry) retryUnder(retry.input);
+        const ahead = relatedTagAhead(newest, related);
+        if (!ahead) return;
+        const series = seriesFromCompanyFacts(facts, 'us-gaap', [ahead.tag])?.series ?? [];
+        const reached = series.some(
+          (unit) => periodKey(unit, input.period_type, fiscalYearKey) !== undefined,
+        );
+        const periodType = reached
+          ? undefined
+          : input.period_type === 'annual'
+            ? 'quarterly'
+            : 'annual';
+        const key = `${concept}\u0000${ahead.tag}\u0000${periodType ?? ''}`;
+        const lever = relatedLevers.get(key) ?? {
+          concept,
+          tag: ahead.tag,
+          note: ahead.note,
+          ...(periodType ? { periodType } : {}),
+          companies: [],
+        };
+        lever.companies.push(name);
+        relatedLevers.set(key, lever);
       };
       /**
        * Every company-concept pair, held until this company's concepts are all read —
@@ -695,12 +823,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
           related: relatedTagReadings(facts, related),
         };
         if (!series || series.series.length === 0) {
-          gaps.push({
-            cik: company.cik,
-            company: name,
-            concept,
-            tags_tried: series?.tagsTried ?? target.tags,
-          });
+          gap(concept, series?.tagsTried ?? target.tags, checked.newest, checked.related);
           checkedLines.push(checked);
           continue;
         }
@@ -741,12 +864,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
         }
 
         if (seen.size === 0) {
-          gaps.push({
-            cik: company.cik,
-            company: name,
-            concept,
-            tags_tried: series.tagsTried,
-          });
+          gap(concept, series.tagsTried, checked.newest, checked.related);
           // The gap alone would read as "never reported" for a cover-date or interim-only line.
           if (offYearEnd) {
             caveatSet.add(
@@ -771,6 +889,10 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
        * company reports past the concept's own series is named in its place (#258).
        */
       const reference = newestReportedPeriod(facts, input.taxonomy);
+      // The newest annual report SEC's XBRL data lacks, named once per company (#269).
+      const report = reports.get(company.cik);
+      const reportGap = report && annualReportGapCaveat(facts, report, reference);
+      if (reportGap) caveatSet.add(`${name}: ${reportGap}`);
       for (const { concept, newest, related, resolved } of checkedLines) {
         const staleness = resolved
           ? seriesStalenessCaveats(resolved.tag, resolved.label, newest, {
@@ -807,18 +929,43 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
         offYearEndPairs.length > 0
           ? `None of the ${included.length} resolved companies has a value an annual matrix can hold. Every value found is a point-in-time snapshot dated off its company’s fiscal-year ends — a cover-page or interim date, which an annual matrix cannot pair with fiscal-year-end income lines: ${offYearEndPairs.join('; ')}.`
           : `None of the ${included.length} resolved companies report any of the requested concepts for ${input.period_type} periods.`;
-      throw ctx.fail('no_comparable_data', `${message}${unknownNote}${unreadNote(deferred)}`, {
-        gaps,
-        ...(unknownConcepts.length > 0 ? { unknown_concepts: unknownConcepts } : {}),
-        ...deferred,
-        ...(offYearEndPairs.length > 0
-          ? {
-              recovery: {
-                hint: 'Retry with period_type: "quarterly" — it aligns point-in-time snapshots on the calendar quarter they fall in. Omitting period_type does not help: it defaults to annual.',
-              },
-            }
-          : {}),
-      });
+      /**
+       * The levers the payloads support, in order: the other taxonomy (#271), the
+       * related tags (#270), quarterly alignment of off-year-end snapshots (#171). Each
+       * is one call with the same other inputs; with none, the generic next steps.
+       */
+      const levers = [
+        ...[...retryCompanies].map(
+          ([taxonomy, names]) =>
+            `Retry with taxonomy: "${taxonomy}" — ${listNames(names)} ${names.length === 1 ? 'reports' : 'report'} under ${taxonomy}.`,
+        ),
+        ...[...relatedLevers.values()].map(
+          ({ concept, tag, note, periodType, companies }) =>
+            `${listNames(companies)} ${companies.length === 1 ? 'reports' : 'report'} ${tag}, which has a different definition and is never substituted for ${concept}: ${note} Pass "${tag}" in concepts${periodType ? ` with period_type: "${periodType}"` : ''} to compare it.`,
+        ),
+        ...(offYearEndPairs.length > 0 ? [QUARTERLY_SNAPSHOT_HINT] : []),
+      ];
+      throw ctx.fail(
+        'no_comparable_data',
+        `${message}${unknownNote}${unreadNote(deferred)}`,
+        {
+          gaps,
+          ...(unknownConcepts.length > 0 ? { unknown_concepts: unknownConcepts } : {}),
+          ...deferred,
+          recovery: {
+            hint:
+              levers.length > 0
+                ? levers.join(' ')
+                : 'Switch period_type, or discover reported concept names with secedgar_search_concepts.',
+          },
+        },
+        {
+          literals: [
+            ...retryCompanies.keys(),
+            ...[...relatedLevers.values()].map(({ tag }) => tag),
+          ],
+        },
+      );
     }
 
     const allPeriods = [...new Set(cells.map((c) => c.period))].sort((a, b) => b.localeCompare(a));
@@ -1054,7 +1201,9 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
       out.push('', `### Not reported (${result.gaps.length})`);
       for (const gap of result.gaps) {
         out.push(
-          `- ${escapeMarkdownInline(gap.company)} (CIK ${gap.cik}) reports no ${gap.concept} — tried: ${gap.tags_tried.join(', ')}`,
+          `- ${escapeMarkdownInline(gap.company)} (CIK ${gap.cik}) reports no ${gap.concept} — tried: ${gap.tags_tried.join(', ')}${
+            gap.retry_taxonomy ? ` — resolves under ${gap.retry_taxonomy}` : ''
+          }${gap.retry_tag ? ` to ${gap.retry_tag}` : ''}`,
         );
       }
     }

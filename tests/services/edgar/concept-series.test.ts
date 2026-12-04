@@ -7,18 +7,23 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import {
+  annualReportGapCaveat,
   conceptLineCaveats,
   type FramedUnit,
   filerFiscalYearEnds,
   filerFiscalYearEndsWithComparatives,
   fiscalYearEnds,
+  hasFramedValue,
   isProxyForm,
   isQuarterlyForm,
   matchesPeriodType,
+  newerTaxonomy,
   newestReportedPeriod,
+  newestXbrlAnnualReport,
   preferredTagIndex,
   type RelatedTagReading,
   rankSeriesUnits,
+  relatedTagAhead,
   relatedTagReadings,
   relatedTagsFor,
   resolveFrameSeries,
@@ -26,8 +31,13 @@ import {
   seriesFromCompanyFacts,
   seriesStalenessCaveats,
   type TagPrioritizedUnit,
+  taxonomyRetry,
 } from '@/services/edgar/concept-series.js';
-import type { CompanyConceptUnit, CompanyFactsResponse } from '@/services/edgar/types.js';
+import type {
+  CompanyConceptUnit,
+  CompanyFactsResponse,
+  FilingsRecent,
+} from '@/services/edgar/types.js';
 
 function unit(overrides: Partial<TagPrioritizedUnit>): TagPrioritizedUnit {
   const tagIndex = overrides.tagIndex ?? 0;
@@ -1757,5 +1767,327 @@ describe('conceptLineCaveats (#258)', () => {
         'This series ends at CY2023 (period ending 2023-12-31), but this filer reports LaterTag through CY2026Q1 (period ending 2026-03-31). LaterTag has',
       ),
     ).toBe(true);
+  });
+});
+
+describe('relatedTagAhead (#258)', () => {
+  const reading = (tag: string, frame: string, end: string): RelatedTagReading => ({
+    tag,
+    note: 'n',
+    newest: framed(frame, end),
+  });
+
+  it('takes the related tag reaching furthest when the concept’s own tags hold nothing', () => {
+    expect(
+      relatedTagAhead(undefined, [
+        reading('EarlierTag', 'CY2025', '2025-12-31'),
+        reading('LaterTag', 'CY2026Q1I', '2026-03-31'),
+      ])?.tag,
+    ).toBe('LaterTag');
+  });
+
+  it('takes one only when it reaches past the concept’s own newest period', () => {
+    const later = reading('LaterTag', 'CY2026Q1', '2026-03-31');
+    expect(relatedTagAhead(framed('CY2025', '2025-12-31'), [later])).toBe(later);
+    expect(relatedTagAhead(framed('CY2026Q1', '2026-03-31'), [later])).toBeUndefined();
+    expect(relatedTagAhead(undefined, [])).toBeUndefined();
+  });
+});
+
+describe('hasFramedValue (#164)', () => {
+  it('is true only for a concept with a frame-aligned value', () => {
+    expect(
+      hasFramedValue({ label: 'x', units: { USD: [fact({ frame: 'CY2024' }), fact({})] } }),
+    ).toBe(true);
+    expect(hasFramedValue({ label: 'x', units: { USD: [fact({})] } })).toBe(false);
+    expect(hasFramedValue({ label: 'x', units: {} })).toBe(false);
+    expect(hasFramedValue(undefined)).toBe(false);
+  });
+
+  it('skips a unit whose values are not an array (#141)', () => {
+    expect(hasFramedValue({ label: 'x', units: { USD: 'not-an-array' as never } })).toBe(false);
+  });
+});
+
+/**
+ * Companyfacts namespaces read from the payload in hand: a concept the requested
+ * taxonomy holds no framed value for resolves under another one the tool accepts (#164, #271).
+ */
+describe('taxonomyRetry (#164, #271)', () => {
+  const year = (end: string) => fact({ frame: `CY${end.slice(0, 4)}`, end });
+  /** TSMC's shape: ifrs-full statements and a dei cover fact, nothing under us-gaap. */
+  const ifrsFiler: CompanyFactsResponse['facts'] = {
+    dei: {
+      EntityCommonStockSharesOutstanding: {
+        label: 'Shares Outstanding',
+        units: { shares: [fact({ frame: 'CY2026Q1I', end: '2026-03-31' })] },
+      },
+    },
+    'ifrs-full': {
+      Revenue: { label: 'Revenue', units: { TWD: [year('2024-12-31')] } },
+      ProfitLossAttributableToOwnersOfParent: {
+        label: 'Profit',
+        units: { TWD: [year('2024-12-31')] },
+      },
+    },
+  };
+  const BOTH = ['us-gaap', 'ifrs-full'] as const;
+
+  it('names the input, namespace, and first ladder tag carrying a framed value for a friendly name', () => {
+    expect(taxonomyRetry('revenue', 'us-gaap', ifrsFiler, BOTH)).toEqual({
+      input: 'ifrs-full',
+      taxonomy: 'ifrs-full',
+      tag: 'Revenue',
+    });
+    expect(taxonomyRetry(' net_income ', 'us-gaap', ifrsFiler, BOTH)).toEqual({
+      input: 'ifrs-full',
+      taxonomy: 'ifrs-full',
+      tag: 'ProfitLossAttributableToOwnersOfParent',
+    });
+  });
+
+  it('names the namespace a raw tag is reported under', () => {
+    expect(taxonomyRetry('Revenue', 'us-gaap', ifrsFiler, BOTH)).toEqual({
+      input: 'ifrs-full',
+      taxonomy: 'ifrs-full',
+      tag: 'Revenue',
+    });
+  });
+
+  it('names the us-gaap input, never dei, for shares_outstanding under ifrs-full when dei is not accepted', () => {
+    expect(taxonomyRetry('shares_outstanding', 'ifrs-full', ifrsFiler, BOTH)).toEqual({
+      input: 'us-gaap',
+      taxonomy: 'dei',
+      tag: 'EntityCommonStockSharesOutstanding',
+    });
+  });
+
+  it('names nothing when the requested taxonomy already holds a framed value', () => {
+    const both: CompanyFactsResponse['facts'] = {
+      ...ifrsFiler,
+      'us-gaap': { Revenues: { label: 'Revenues', units: { USD: [year('2020-12-31')] } } },
+    };
+    expect(taxonomyRetry('revenue', 'us-gaap', both, BOTH)).toBeUndefined();
+    expect(taxonomyRetry('Revenues', 'us-gaap', both, BOTH)).toBeUndefined();
+  });
+
+  it('names one when the requested taxonomy reports the tag without a framed value', () => {
+    const unframed: CompanyFactsResponse['facts'] = {
+      ...ifrsFiler,
+      'us-gaap': { Revenues: { label: 'Revenues', units: { USD: [fact({})] } } },
+    };
+    expect(taxonomyRetry('revenue', 'us-gaap', unframed, BOTH)?.tag).toBe('Revenue');
+  });
+
+  it('names nothing when no accepted taxonomy answers', () => {
+    expect(taxonomyRetry('assets', 'us-gaap', ifrsFiler, BOTH)).toBeUndefined();
+    expect(taxonomyRetry('Revenue', 'us-gaap', ifrsFiler, ['us-gaap'])).toBeUndefined();
+  });
+});
+
+describe('newerTaxonomy (#271)', () => {
+  const year = (end: string) => fact({ frame: `CY${end.slice(0, 4)}`, end });
+  const BOTH = ['us-gaap', 'ifrs-full'] as const;
+  /** Toyota's shape: us-gaap statements through fiscal 2020, ifrs-full ones after. */
+  const migrated: CompanyFactsResponse = {
+    facts: {
+      'us-gaap': { Revenues: { label: 'Revenues', units: { JPY: [year('2020-03-31')] } } },
+      'ifrs-full': { Revenue: { label: 'Revenue', units: { JPY: [year('2025-03-31')] } } },
+    },
+  };
+
+  it('names the other taxonomy when its newest reported period is later, with both periods', () => {
+    expect(newerTaxonomy(migrated, 'us-gaap', BOTH)).toEqual({
+      input: 'ifrs-full',
+      newest: '2025-03-31',
+      requestedNewest: '2020-03-31',
+    });
+    expect(newerTaxonomy(migrated, 'ifrs-full', BOTH)).toBeUndefined();
+  });
+
+  it('gives an empty requestedNewest when the requested taxonomy holds nothing', () => {
+    const ifrsOnly: CompanyFactsResponse = { facts: { 'ifrs-full': migrated.facts['ifrs-full']! } };
+    expect(newerTaxonomy(ifrsOnly, 'us-gaap', BOTH)).toEqual({
+      input: 'ifrs-full',
+      newest: '2025-03-31',
+      requestedNewest: '',
+    });
+  });
+
+  it('never counts dei, so a cover fact does not point an IFRS profile at us-gaap', () => {
+    const withCover: CompanyFactsResponse = {
+      facts: {
+        'ifrs-full': migrated.facts['ifrs-full']!,
+        dei: {
+          EntityCommonStockSharesOutstanding: {
+            label: 'Shares Outstanding',
+            units: { shares: [fact({ frame: 'CY2026Q1I', end: '2026-03-31' })] },
+          },
+        },
+      },
+    };
+    expect(newerTaxonomy(withCover, 'ifrs-full', BOTH)).toBeUndefined();
+  });
+
+  it('compares only the inputs accepted', () => {
+    expect(newerTaxonomy(migrated, 'us-gaap', ['us-gaap'])).toBeUndefined();
+  });
+});
+
+/** A submissions feed's `recent` window from rows of form, filing date, period, accession, and `isXBRL`. */
+function recentRows(
+  rows: ReadonlyArray<
+    readonly [form: string, filed: string, period: string, accn: string, xbrl: 0 | 1]
+  >,
+): FilingsRecent {
+  return {
+    accessionNumber: rows.map((r) => r[3]),
+    filingDate: rows.map((r) => r[1]),
+    form: rows.map((r) => r[0]),
+    isXBRL: rows.map((r) => r[4]),
+    primaryDocDescription: rows.map(() => ''),
+    primaryDocument: rows.map(() => ''),
+    reportDate: rows.map((r) => r[2]),
+  };
+}
+
+describe('newestXbrlAnnualReport (#269)', () => {
+  const TSM_20F = ['20-F', '2026-04-16', '2025-12-31', '0001628280-26-025362', 1] as const;
+
+  it('takes the newest original annual report flagged isXBRL, past the 6-Ks filed after it', () => {
+    // TSMC's feed: 6-Ks newest-first, then the 20-F, then the prior year's.
+    const recent = recentRows([
+      ['6-K', '2026-11-25', '2026-10-31', '0001046179-26-000805', 0],
+      TSM_20F,
+      ['20-F', '2025-04-17', '2024-12-31', '0001193125-25-083423', 1],
+    ]);
+    expect(newestXbrlAnnualReport(recent)).toEqual({
+      accessionNumber: '0001628280-26-025362',
+      filingDate: '2026-04-16',
+      form: '20-F',
+      reportDate: '2025-12-31',
+    });
+  });
+
+  it.each(['10-K', '10-KT', '20-F', '40-F'])('accepts a %s', (form) => {
+    const recent = recentRows([[form, '2026-03-01', '2025-12-31', 'a-1', 1]]);
+    expect(newestXbrlAnnualReport(recent)?.form).toBe(form);
+  });
+
+  it('never takes an amendment, a 6-K, or another form flagged isXBRL', () => {
+    // An isXBRL 20-F/A can tag only its cover page; a flagged 6-K need not tag statements.
+    const recent = recentRows([
+      ['20-F/A', '2026-10-31', '2026-06-30', 'amend', 1],
+      ['10-K/A', '2026-10-20', '2026-06-30', 'amend-k', 1],
+      ['6-K', '2026-07-21', '2026-06-30', 'six-k', 1],
+      ['20-FR', '2026-07-01', '2026-06-30', 'reg', 1],
+      ['40-F/A', '2026-06-01', '2026-03-31', 'amend-f', 1],
+      ['20-F', '2025-10-30', '2025-06-30', 'original', 1],
+    ]);
+    expect(newestXbrlAnnualReport(recent)?.accessionNumber).toBe('original');
+  });
+
+  it('passes over an original not flagged isXBRL, and a row with no period', () => {
+    // DRDGOLD's 2023 shape: the 20-F unflagged, its XBRL filed on the 20-F/A.
+    const recent = recentRows([
+      ['20-F', '2026-10-02', '', 'no-period', 1],
+      ['20-F/A', '2023-10-31', '2023-06-30', 'amend', 1],
+      ['20-F', '2023-10-30', '2023-06-30', 'unflagged', 0],
+      ['20-F', '2022-10-28', '2022-06-30', 'flagged', 1],
+    ]);
+    expect(newestXbrlAnnualReport(recent)?.accessionNumber).toBe('flagged');
+  });
+
+  it('orders by filing date, not by feed position', () => {
+    const recent = recentRows([
+      ['10-K', '2024-02-01', '2023-12-31', 'older', 1],
+      ['10-K', '2026-02-01', '2025-12-31', 'newer', 1],
+      ['10-K', '2025-02-01', '2024-12-31', 'middle', 1],
+    ]);
+    expect(newestXbrlAnnualReport(recent)?.accessionNumber).toBe('newer');
+  });
+
+  it('is undefined for a feed with no flagged annual report, or no isXBRL column', () => {
+    expect(newestXbrlAnnualReport(recentRows([]))).toBeUndefined();
+    expect(
+      newestXbrlAnnualReport(recentRows([['6-K', '2026-01-01', '2025-12-31', 'x', 1]])),
+    ).toBeUndefined();
+    const { isXBRL: _dropped, ...unflagged } = recentRows([TSM_20F]);
+    expect(newestXbrlAnnualReport(unflagged)).toBeUndefined();
+  });
+});
+
+describe('annualReportGapCaveat (#269)', () => {
+  const REPORT = {
+    accessionNumber: '0001628280-26-025362',
+    filingDate: '2026-04-16',
+    form: '20-F',
+    reportDate: '2025-12-31',
+  };
+  const CAVEAT =
+    "SEC's XBRL data holds none of the statement facts of this filer's newest annual report, the 20-F for the period ending 2025-12-31, filed 2026-04-16 (accession 0001628280-26-025362), so the newest values here come from earlier filings. Read that 20-F's statements with secedgar_get_filing.";
+  const year = (end: string, accn: string) =>
+    fact({ frame: `CY${end.slice(0, 4)}`, end, accn, start: `${end.slice(0, 4)}-01-01` });
+  /** TSMC's payload: ifrs-full statements through FY2024, and one dei cover fact from the 2026 20-F. */
+  const tsmFacts: CompanyFactsResponse = {
+    facts: {
+      dei: {
+        EntityCommonStockSharesOutstanding: {
+          label: 'Shares Outstanding',
+          units: {
+            shares: [fact({ frame: 'CY2026Q1I', end: '2026-02-28', accn: REPORT.accessionNumber })],
+          },
+        },
+      },
+      'ifrs-full': {
+        Revenue: {
+          label: 'Revenue',
+          units: { TWD: [year('2024-12-31', '0001193125-25-083423')] },
+        },
+      },
+    },
+  };
+
+  it('names the report when its period is newer than the payload’s and no statement fact carries it', () => {
+    expect(annualReportGapCaveat(tsmFacts, REPORT, '2024-12-31')).toBe(CAVEAT);
+  });
+
+  it('fires when the payload holds no statement period at all', () => {
+    expect(annualReportGapCaveat(tsmFacts, REPORT, '')).toBe(CAVEAT);
+  });
+
+  it('is silent once the payload reaches the report’s period (SAP’s shape)', () => {
+    expect(annualReportGapCaveat(tsmFacts, REPORT, '2025-12-31')).toBeUndefined();
+    expect(annualReportGapCaveat(tsmFacts, REPORT, '2026-03-31')).toBeUndefined();
+  });
+
+  it.each(['ifrs-full', 'us-gaap'])(
+    'is silent when a %s fact carries the report, whatever the reference',
+    (namespace) => {
+      // A line the filer dropped, or a move to us-gaap, is not SEC lacking the filing.
+      const carried: CompanyFactsResponse = {
+        facts: {
+          ...tsmFacts.facts,
+          [namespace]: {
+            ...tsmFacts.facts[namespace],
+            SomeExtensionLine: {
+              label: 'Line',
+              units: { TWD: [fact({ end: '2025-12-31', accn: REPORT.accessionNumber })] },
+            },
+          },
+        },
+      };
+      expect(annualReportGapCaveat(carried, REPORT, '2024-12-31')).toBeUndefined();
+    },
+  );
+
+  it('reads past a unit that is not an array (#141)', () => {
+    const malformed: CompanyFactsResponse = {
+      facts: {
+        ...tsmFacts.facts,
+        'us-gaap': { Revenues: { label: 'Revenues', units: { USD: {} as never } } },
+      },
+    };
+    expect(annualReportGapCaveat(malformed, REPORT, '2024-12-31')).toBe(CAVEAT);
   });
 });

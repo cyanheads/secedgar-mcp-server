@@ -16,8 +16,10 @@ import { listConcepts, resolveConcept, resolveConceptTarget } from './concept-ma
 import { DURATION_QUARTER_FRAME } from './fiscal-periods.js';
 import type {
   CompanyConceptUnit,
+  CompanyFactsConcept,
   CompanyFactsResponse,
   ConceptTaxonomy,
+  FilingsRecent,
   RelatedTag,
   TagSelection,
 } from './types.js';
@@ -577,6 +579,174 @@ export function newestReportedPeriod(
   return newest;
 }
 
+/** Whether a companyfacts concept carries any frame-aligned value (#141: non-array units skipped). */
+export function hasFramedValue(concept: CompanyFactsConcept | undefined): boolean {
+  return Object.values(concept?.units ?? {}).some(
+    (values) => Array.isArray(values) && values.some((value) => value.frame),
+  );
+}
+
+/** Where a concept the requested taxonomy cannot answer resolves instead (#164, #271). */
+export interface TaxonomyRetry<Input extends ConceptTaxonomy = ConceptTaxonomy> {
+  /** The value to pass as the tool's `taxonomy` input. */
+  input: Input;
+  /** The tag carrying framed values there. */
+  tag: string;
+  /** The namespace the concept resolves to under that input — `dei` for `shares_outstanding` under `us-gaap`. */
+  taxonomy: ConceptTaxonomy;
+}
+
+/**
+ * The retry that answers a concept with no framed value under the requested
+ * taxonomy, read from the filer's companyfacts namespaces (#164): the first
+ * other input in `accepted` — the tool's own `taxonomy` values, in order — under
+ * which a friendly name resolves to a namespace other than the one tried and a
+ * tag there carries framed values, or where a raw tag itself does. `undefined`
+ * when the requested taxonomy already holds a framed value (the concept is
+ * there, so another taxonomy is the wrong fix) or when no input answers.
+ */
+export function taxonomyRetry<Input extends ConceptTaxonomy>(
+  concept: string,
+  requested: ConceptTaxonomy,
+  namespaces: CompanyFactsResponse['facts'],
+  accepted: readonly Input[],
+): TaxonomyRetry<Input> | undefined {
+  const name = concept.trim();
+  const tried = resolveConceptTarget(name, requested);
+  if (tried.tags.some((tag) => hasFramedValue(namespaces[tried.taxonomy]?.[tag]))) return;
+  if (!resolveConcept(name)) {
+    const input = accepted.find(
+      (taxonomy) => taxonomy !== tried.taxonomy && hasFramedValue(namespaces[taxonomy]?.[name]),
+    );
+    return input && { input, taxonomy: input, tag: name };
+  }
+  for (const input of accepted) {
+    const target = resolveConceptTarget(name, input);
+    if (target.taxonomy === tried.taxonomy) continue;
+    const tag = target.tags.find((t) => hasFramedValue(namespaces[target.taxonomy]?.[t]));
+    if (tag) return { input, taxonomy: target.taxonomy, tag };
+  }
+  return;
+}
+
+/** Another taxonomy a filer reports under through a later period than the one requested (#271). */
+export interface NewerTaxonomy<Input extends ConceptTaxonomy = ConceptTaxonomy> {
+  /** The value to pass as the tool's `taxonomy` input. */
+  input: Input;
+  /** The newest period end under it ({@link newestReportedPeriod}). */
+  newest: string;
+  /** The newest period end under the requested taxonomy; empty when it holds none. */
+  requestedNewest: string;
+}
+
+/**
+ * The other input in `accepted` whose newest reported period
+ * ({@link newestReportedPeriod}) is later than the requested taxonomy's, the
+ * latest such when several are. It catches what a per-gap retry cannot: Toyota
+ * read under `us-gaap` resolves 32 of 36 concepts from fiscal 2020, and none of
+ * its gaps resolves under `ifrs-full`, where its statements run five years
+ * further. `dei` is never compared, so a filer's cover-page facts never point an
+ * IFRS profile at `us-gaap` (#271).
+ */
+export function newerTaxonomy<Input extends ConceptTaxonomy>(
+  facts: CompanyFactsResponse,
+  requested: ConceptTaxonomy,
+  accepted: readonly Input[],
+): NewerTaxonomy<Input> | undefined {
+  const requestedNewest = newestReportedPeriod(facts, requested);
+  let newer: NewerTaxonomy<Input> | undefined;
+  for (const input of accepted) {
+    if (input === requested) continue;
+    const newest = newestReportedPeriod(facts, input);
+    if (newest > requestedNewest && (!newer || newest > newer.newest)) {
+      newer = { input, newest, requestedNewest };
+    }
+  }
+  return newer;
+}
+
+/**
+ * Original annual reports — the forms a filer's statements for a fiscal year are
+ * filed on. Amendments stay out: an `isXBRL` `/A` often tags only its cover page
+ * (NVS's 2022 and DRDGOLD's 2023 20-F/As carry one `dei` fact each), so its absence
+ * from SEC's XBRL data says nothing (#269).
+ */
+const ORIGINAL_ANNUAL_REPORT_FORM = /^(10-KT?|20-F|40-F)$/;
+
+/** An annual report as a filer's submissions feed lists it. */
+export interface AnnualReport {
+  accessionNumber: string;
+  /** YYYY-MM-DD. */
+  filingDate: string;
+  form: string;
+  /** Period end, YYYY-MM-DD. */
+  reportDate: string;
+}
+
+/**
+ * The newest original annual report (10-K, 10-KT, 20-F, 40-F) a submissions
+ * feed's `recent` window lists with `isXBRL` 1 and a period, by filing date, or
+ * `undefined`. A 6-K is never one: its flag does not show it tags statements
+ * (#269).
+ */
+export function newestXbrlAnnualReport(recent: FilingsRecent): AnnualReport | undefined {
+  let newest: AnnualReport | undefined;
+  for (const [index, form] of recent.form.entries()) {
+    if (!ORIGINAL_ANNUAL_REPORT_FORM.test(form) || recent.isXBRL?.[index] !== 1) continue;
+    const accessionNumber = recent.accessionNumber[index];
+    const filingDate = recent.filingDate[index];
+    const reportDate = recent.reportDate[index];
+    if (!accessionNumber || !filingDate || !reportDate) continue;
+    if (!newest || filingDate > newest.filingDate) {
+      newest = { accessionNumber, filingDate, form, reportDate };
+    }
+  }
+  return newest;
+}
+
+/** Whether any fact in one namespace carries an accession. */
+function namespaceCarries(
+  namespace: Readonly<Record<string, CompanyFactsConcept>> | undefined,
+  accession: string,
+): boolean {
+  for (const concept of Object.values(namespace ?? {})) {
+    for (const values of Object.values(concept.units)) {
+      if (Array.isArray(values) && values.some((value) => value.accn === accession)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The caveat for an annual report SEC's XBRL data holds none of the statement facts
+ * of (#269), or `undefined`: the report's period ends after `reference`, the newest
+ * period the payload holds ({@link newestReportedPeriod}), and no `ifrs-full` or
+ * `us-gaap` fact carries its accession. A filer that dropped a line from its latest
+ * report still has the report's other facts, so this is a statement about the
+ * filing, never a line; checking both namespaces keeps a filer that moved from IFRS
+ * to us-gaap from tripping it under an `ifrs-full` reference, and `dei` is left out
+ * because SEC keeps a report's cover facts when it drops its statements (TSMC's 2026
+ * 20-F). SEC's companyfacts and companyconcept stopped carrying IFRS filings'
+ * `ifrs-full` facts from late March 2026, though the filings are flagged `isXBRL`,
+ * and the year that goes missing sits under the staleness floor, so nothing else
+ * names it.
+ */
+export function annualReportGapCaveat(
+  facts: CompanyFactsResponse,
+  report: AnnualReport,
+  reference: string,
+): string | undefined {
+  if (!(report.reportDate > reference)) return;
+  if (
+    namespaceCarries(facts.facts['ifrs-full'], report.accessionNumber) ||
+    namespaceCarries(facts.facts['us-gaap'], report.accessionNumber)
+  ) {
+    return;
+  }
+  const { accessionNumber, filingDate, form, reportDate } = report;
+  return `SEC's XBRL data holds none of the statement facts of this filer's newest annual report, the ${form} for the period ending ${reportDate}, filed ${filingDate} (accession ${accessionNumber}), so the newest values here come from earlier filings. Read that ${form}'s statements with secedgar_get_filing.`;
+}
+
 /**
  * Caveat for a resolved series whose newest value is far enough behind the
  * reference that the caller should not read it as current.
@@ -665,25 +835,36 @@ export function relatedTagReadings(
 }
 
 /**
- * Pointer to a related tag the filer reports past a concept's own series (#258), or
- * `undefined`. It fires when the concept's own tags hold no standard-period value
- * (`newest` undefined), or when their newest value ends before a related tag's
- * newest one — a filer that moved its figure to the related tag (Broadcom's and
- * Ford's net income to `ProfitLoss`) or tags only it (Illinois Tool Works). It names
- * the related tag reaching furthest, its note, its newest period, and the call that
- * reads it. That call's `period_type` defaults to annual whatever the concept's own
- * series ends on, so a newest period that is a duration quarter is named with the
- * period type that reaches it (Ford's `NetIncomeLoss` ends at a quarter too).
+ * The related tag a filer reports past a concept's own series (#258), or `undefined`:
+ * the one reaching furthest, when the concept's own tags hold no standard-period value
+ * (`newest` undefined) or their newest value ends before it — a filer that moved its
+ * figure to the related tag (Broadcom's and Ford's net income to `ProfitLoss`) or tags
+ * only it (Illinois Tool Works).
  */
-function relatedTagCaveat(
+export function relatedTagAhead(
   newest: FramedUnit | undefined,
   related: readonly RelatedTagReading[],
-): string | undefined {
+): RelatedTagReading | undefined {
   let ahead: RelatedTagReading | undefined;
   for (const reading of related) {
     if (newest && reading.newest.end <= newest.end) continue;
     if (!ahead || reading.newest.end > ahead.newest.end) ahead = reading;
   }
+  return ahead;
+}
+
+/**
+ * Pointer to the related tag {@link relatedTagAhead} picks, or `undefined`. It names
+ * the tag, its note, its newest period, and the call that reads it. That call's
+ * `period_type` defaults to annual whatever the concept's own series ends on, so a
+ * newest period that is a duration quarter is named with the period type that reaches
+ * it (Ford's `NetIncomeLoss` ends at a quarter too).
+ */
+function relatedTagCaveat(
+  newest: FramedUnit | undefined,
+  related: readonly RelatedTagReading[],
+): string | undefined {
+  const ahead = relatedTagAhead(newest, related);
   if (!ahead) return;
   const { tag, note } = ahead;
   const reach = `${ahead.newest.frame} (period ending ${ahead.newest.end})`;

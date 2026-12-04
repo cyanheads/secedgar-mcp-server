@@ -29,14 +29,17 @@ vi.mock('@/services/canvas-bridge/canvas-bridge.js', async (importOriginal) => (
   getCanvasBridge: () => undefined,
 }));
 
+import { ANNUAL_REPORT_GRACE_MS } from '@/mcp-server/tools/annual-report-reads.js';
 import { getFinancialsTool } from '@/mcp-server/tools/definitions/get-financials.tool.js';
 import { initEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 import type {
   CompanyConceptResponse,
   CompanyConceptUnit,
   CompanyFactsResponse,
+  SubmissionsResponse,
 } from '@/services/edgar/types.js';
 import { bag, blockText, wireError } from '../../../support/assertions.js';
+import { feed } from '../../../support/submissions-feed.js';
 
 /** The `revenue` concept's us-gaap tags, in the catalog's priority order. */
 const TAGS = [
@@ -235,12 +238,24 @@ function served([frame, start, end, val, form]: Fact): CompanyConceptUnit {
 /** How SEC answers one read: facts, an HTTP status, or never — until the request is aborted. */
 type Answer = Fact[] | number | 'stall';
 
+/** A request that never answers until it is aborted, then rejects with the abort reason. */
+function stall(init?: RequestInit): Promise<Response> {
+  return new Promise<Response>((_, reject) => {
+    init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+  });
+}
+
 /**
  * Stub SEC for one filer: each `taxonomy/tag` companyconcept read answers per
- * `concepts` (404 when absent), and companyfacts with `facts` (404 when absent).
- * Records every companyconcept and companyfacts request in `sent`, in order.
+ * `concepts` (404 when absent), companyfacts with `facts` (404 when absent), and the
+ * submissions feed with `submissions` (one listing no filing by default). Records every
+ * companyconcept, companyfacts, and submissions request in `sent`, in order.
  */
-function stubFiler(concepts: Record<string, Answer>, facts?: CompanyFactsResponse) {
+function stubFiler(
+  concepts: Record<string, Answer>,
+  facts?: CompanyFactsResponse | 'stall',
+  submissions: SubmissionsResponse = feed([]),
+) {
   const sent: string[] = [];
   vi.stubGlobal('fetch', (input: string, init?: RequestInit) => {
     const url = new URL(input);
@@ -252,8 +267,13 @@ function stubFiler(concepts: Record<string, Answer>, facts?: CompanyFactsRespons
         Response.json({ fields: ['cik', 'seriesId', 'classId', 'symbol'], data: [] }),
       );
     }
+    if (url.pathname === `/submissions/CIK${CIK}.json`) {
+      sent.push('submissions');
+      return Promise.resolve(Response.json(submissions));
+    }
     if (url.pathname === `/api/xbrl/companyfacts/CIK${CIK}.json`) {
       sent.push('companyfacts');
+      if (facts === 'stall') return stall(init);
       return Promise.resolve(facts ? Response.json(facts) : new Response('', { status: 404 }));
     }
     const read = /^\/api\/xbrl\/companyconcept\/CIK\d+\/([\w-]+)\/(\w+)\.json$/.exec(url.pathname);
@@ -262,11 +282,7 @@ function stubFiler(concepts: Record<string, Answer>, facts?: CompanyFactsRespons
     const key = `${taxonomy}/${tag}`;
     sent.push(key);
     const answer = concepts[key] ?? 404;
-    if (answer === 'stall') {
-      return new Promise<Response>((_, reject) => {
-        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
-      });
-    }
+    if (answer === 'stall') return stall(init);
     if (typeof answer === 'number') {
       return Promise.resolve(new Response(`status ${answer}`, { status: answer }));
     }
@@ -542,5 +558,90 @@ describe('getFinancialsTool — related-tag reads (#258)', () => {
     expect(bag(error.data.recovery).hint).toBe(
       `None of this concept’s tags carries a standard-period value for this filer, but it reports ProfitLoss through CY2026Q2 (period ending 2026-05-03). ${profitLossTail('CY2026Q2')}`,
     );
+  });
+});
+
+describe('getFinancialsTool — annual report missing from SEC’s XBRL data (#269)', () => {
+  const REPORT = '0000000001-26-000010';
+  /** TSMC's shape: ifrs-full Revenue through CY2024, its 20-F for 2025 absent from SEC's data. */
+  const REVENUE: Fact[] = [
+    ['CY2024', '2024-01-01', '2024-12-31', 2_894, '20-F'],
+    ['CY2023', '2023-01-01', '2023-12-31', 2_161, '20-F'],
+  ];
+  const FACTS: CompanyFactsResponse = {
+    facts: { 'ifrs-full': { Revenue: { label: 'Revenue', units: { USD: REVENUE.map(served) } } } },
+  };
+  const FEED = feed([
+    ['20-F', '2026-04-16', '2025-12-31', REPORT, 1],
+    ['20-F', '2025-04-17', '2024-12-31', `${CIK}-CY2024`, 1],
+  ]);
+  const REPORT_CAVEAT = `SEC's XBRL data holds none of the statement facts of this filer's newest annual report, the 20-F for the period ending 2025-12-31, filed 2026-04-16 (accession ${REPORT}), so the newest values here come from earlier filings. Read that 20-F's statements with secedgar_get_filing.`;
+  const IFRS_TAGS = ['ifrs-full/Revenue', 'ifrs-full/RevenueFromContractsWithCustomers'];
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-03T12:00:00Z'));
+    initEdgarApiService();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  const call = () =>
+    runToolContract(getFinancialsTool, {
+      company: 'AAA',
+      concept: 'revenue',
+      taxonomy: 'ifrs-full',
+    });
+
+  /**
+   * The answer before #269: the same filer with a feed listing no annual report. A fresh
+   * service follows, so the feed it cached is not what the next call reads.
+   */
+  async function baseline() {
+    stubFiler({ 'ifrs-full/Revenue': REVENUE }, FACTS);
+    const result = call();
+    await vi.advanceTimersByTimeAsync(30_000);
+    initEdgarApiService();
+    return result;
+  }
+
+  it('reads the concept’s tags, then the feed, then companyfacts, and names the report', async () => {
+    const before = await baseline();
+
+    const { sent } = stubFiler({ 'ifrs-full/Revenue': REVENUE }, FACTS, FEED);
+    const pending = call();
+    await vi.advanceTimersByTimeAsync(30_000);
+    const result = await pending;
+
+    expect(sent).toEqual([...IFRS_TAGS, 'submissions', 'companyfacts']);
+    expect(result.structuredContent).toEqual({
+      ...(before.structuredContent as object),
+      caveats: [REPORT_CAVEAT],
+    });
+    expect(
+      blockText(result.content).replace(`\n\nCaveat: ${escapeMarkdownInline(REPORT_CAVEAT)}`, ''),
+    ).toBe(blockText(before.content));
+  });
+
+  it('stops waiting on a companyfacts read that never answers at the reads’ deadline, not the 15 s header timeout', async () => {
+    const before = await baseline();
+    const { sent } = stubFiler({ 'ifrs-full/Revenue': REVENUE }, 'stall', FEED);
+
+    let settled = false;
+    const pending = call();
+    void pending.finally(() => {
+      settled = true;
+    });
+    // The deadline is armed once the concept reads settle, a few pacer gaps in: 3 s of grace
+    // plus a gap for the feed read and one for companyfacts.
+    await vi.advanceTimersByTimeAsync(ANNUAL_REPORT_GRACE_MS);
+    expect(sent).toEqual([...IFRS_TAGS, 'submissions', 'companyfacts']);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(settled).toBe(true);
+    expect((await pending).structuredContent).toEqual(before.structuredContent);
   });
 });

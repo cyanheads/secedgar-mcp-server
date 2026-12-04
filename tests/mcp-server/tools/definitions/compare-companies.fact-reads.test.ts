@@ -31,8 +31,13 @@ vi.mock('@/services/canvas-bridge/canvas-bridge.js', async (importOriginal) => (
 
 import { compareCompaniesTool } from '@/mcp-server/tools/definitions/compare-companies.tool.js';
 import { initEdgarApiService } from '@/services/edgar/edgar-api-service.js';
-import type { CompanyConceptUnit, CompanyFactsResponse } from '@/services/edgar/types.js';
+import type {
+  CompanyConceptUnit,
+  CompanyFactsResponse,
+  SubmissionsResponse,
+} from '@/services/edgar/types.js';
 import { blockText, wireError } from '../../../support/assertions.js';
+import { feed } from '../../../support/submissions-feed.js';
 
 /** The filers the ticker file lists: ticker → CIK and the month each fiscal year ends in. */
 const FILERS = {
@@ -50,8 +55,14 @@ const factsPath = (ticker: Ticker) =>
   `/api/xbrl/companyfacts/CIK${padded(FILERS[ticker].cik)}.json`;
 const factsUrl = (ticker: Ticker) => `https://data.sec.gov${factsPath(ticker)}`;
 
-/** A filer's annual Revenues for 2023 and 2024, each year ending on its own fiscal year end. */
-function companyFacts(ticker: Ticker): CompanyFactsResponse {
+/** The taxonomy a filer's facts are reported under. */
+type Taxonomy = 'us-gaap' | 'ifrs-full';
+
+/**
+ * A filer's annual revenue for 2023 and 2024, each year ending on its own fiscal year end:
+ * `Revenues` under us-gaap, `Revenue` under ifrs-full.
+ */
+function companyFacts(ticker: Ticker, taxonomy: Taxonomy = 'us-gaap'): CompanyFactsResponse {
   const { cik, yearEnd } = FILERS[ticker];
   const year = (fy: number): CompanyConceptUnit => ({
     accn: `${padded(cik)}-${fy + 1}-000001`,
@@ -63,29 +74,70 @@ function companyFacts(ticker: Ticker): CompanyFactsResponse {
     frame: `CY${fy}`,
     val: cik * 1_000 + fy,
   });
+  const tag = taxonomy === 'us-gaap' ? 'Revenues' : 'Revenue';
   return {
     cik,
     entityName: `${ticker} INC`,
-    facts: {
-      'us-gaap': { Revenues: { label: 'Revenues', units: { USD: [year(2023), year(2024)] } } },
-    },
+    facts: { [taxonomy]: { [tag]: { label: tag, units: { USD: [year(2023), year(2024)] } } } },
   };
 }
 
 /** How SEC answers a filer's companyfacts read: its facts, or an HTTP status; `never` holds until aborted. */
 type FactsAnswer = { delayMs: number; status?: number } | 'never';
+/** How SEC answers a filer's submissions read: `body` after `delayMs`; `never` holds until aborted. */
+type FeedAnswer = { delayMs: number; body: SubmissionsResponse } | 'never';
 
 /**
- * Stub SEC: the two ticker files answer at once, and each filer's companyfacts read answers
- * per `answers` (its facts after a 200 when no status is given). Records each companyfacts
- * request as `sent <ticker>` and each answer as `answered <ticker>`, in order, beside every
- * request's signal and the requests still unsettled.
+ * Stub SEC: the two ticker files answer at once, each filer's companyfacts read answers
+ * per `answers` (its facts under `taxonomy` after a 200 when no status is given), and its
+ * submissions read per `feeds`. Records each companyfacts request as `sent <ticker>`, each
+ * submissions request as `sent feed <ticker>`, and each answer as `answered …`, in order,
+ * beside every companyfacts request's signal and the requests still unsettled.
  */
-function stubSec(answers: Partial<Record<Ticker, FactsAnswer>>) {
+function stubSec(
+  answers: Partial<Record<Ticker, FactsAnswer>>,
+  {
+    taxonomy = 'us-gaap',
+    feeds = {},
+  }: { taxonomy?: Taxonomy; feeds?: Partial<Record<Ticker, FeedAnswer>> } = {},
+) {
   const events: string[] = [];
   const signals = new Map<Ticker, AbortSignal>();
   let pending = 0;
   const byPath = new Map(TICKERS.map((ticker) => [factsPath(ticker), ticker]));
+  const byFeedPath = new Map(
+    TICKERS.map((ticker) => [`/submissions/CIK${padded(FILERS[ticker].cik)}.json`, ticker]),
+  );
+  /** A response after `delayMs`, or never — until the request is aborted. */
+  const answerAfter = (
+    event: string,
+    init: RequestInit,
+    delayMs: number | 'never',
+    response: () => Response,
+  ) => {
+    events.push(`sent ${event}`);
+    pending++;
+    return new Promise<Response>((resolve, reject) => {
+      const settle = () => {
+        pending--;
+        init.signal?.removeEventListener('abort', onAbort);
+      };
+      const onAbort = () => {
+        clearTimeout(timer);
+        settle();
+        reject(init.signal?.reason);
+      };
+      init.signal?.addEventListener('abort', onAbort, { once: true });
+      const timer =
+        delayMs === 'never'
+          ? undefined
+          : setTimeout(() => {
+              settle();
+              events.push(`answered ${event}`);
+              resolve(response());
+            }, delayMs);
+    });
+  };
   vi.stubGlobal('fetch', (input: string, init: RequestInit = {}) => {
     const url = new URL(input);
     if (url.pathname === '/files/company_tickers.json') {
@@ -105,36 +157,25 @@ function stubSec(answers: Partial<Record<Ticker, FactsAnswer>>) {
         Response.json({ fields: ['cik', 'seriesId', 'classId', 'symbol'], data: [] }),
       );
     }
+    const feedTicker = byFeedPath.get(url.pathname);
+    const feedAnswer = feedTicker && feeds[feedTicker];
+    if (feedTicker && feedAnswer) {
+      return answerAfter(
+        `feed ${feedTicker}`,
+        init,
+        feedAnswer === 'never' ? 'never' : feedAnswer.delayMs,
+        () => Response.json(feedAnswer === 'never' ? undefined : feedAnswer.body),
+      );
+    }
     const ticker = byPath.get(url.pathname);
     const answer = ticker && answers[ticker];
     if (!ticker || !answer) return Promise.reject(new Error(`unrouted fetch: ${input}`));
-    events.push(`sent ${ticker}`);
     if (init.signal) signals.set(ticker, init.signal);
-    pending++;
-    return new Promise<Response>((resolve, reject) => {
-      const settle = () => {
-        pending--;
-        init.signal?.removeEventListener('abort', onAbort);
-      };
-      const onAbort = () => {
-        clearTimeout(timer);
-        settle();
-        reject(init.signal?.reason);
-      };
-      init.signal?.addEventListener('abort', onAbort, { once: true });
-      const timer =
-        answer === 'never'
-          ? undefined
-          : setTimeout(() => {
-              settle();
-              events.push(`answered ${ticker}`);
-              resolve(
-                answer.status === undefined
-                  ? Response.json(companyFacts(ticker))
-                  : new Response(`status ${answer.status}`, { status: answer.status }),
-              );
-            }, answer.delayMs);
-    });
+    return answerAfter(ticker, init, answer === 'never' ? 'never' : answer.delayMs, () =>
+      answer === 'never' || answer.status === undefined
+        ? Response.json(companyFacts(ticker, taxonomy))
+        : new Response(`status ${answer.status}`, { status: answer.status }),
+    );
   });
   return { events, signals, pending: () => pending };
 }
@@ -276,5 +317,93 @@ describe('compareCompaniesTool — companyfacts reads', () => {
       message: 'client cancelled',
     });
     expect(blockText(result.content)).toBe('Error: client cancelled');
+  });
+});
+
+/**
+ * Under ifrs-full each company's submissions feed is read too (#269): queued behind every
+ * companyfacts request, read while they are out, and ended when one of them fails.
+ */
+describe('compareCompaniesTool — submissions reads under ifrs-full (#269)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    initEdgarApiService();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  const ARGS = {
+    companies: ['AAA', 'BBB', 'CCC'],
+    concepts: ['revenue'],
+    taxonomy: 'ifrs-full' as const,
+  };
+
+  it('sends the feed requests behind every companyfacts request and names the report SEC’s data lacks', async () => {
+    const sec = stubSec(
+      { AAA: { delayMs: 2_000 }, BBB: { delayMs: 2_000 }, CCC: { delayMs: 2_000 } },
+      {
+        taxonomy: 'ifrs-full',
+        feeds: {
+          // AAA's 2025 20-F is missing from its facts; BBB's and CCC's newest 20-Fs are there.
+          AAA: {
+            delayMs: 100,
+            body: feed([['20-F', '2026-04-16', '2025-12-31', 'aaa-2026', 1]]),
+          },
+          BBB: {
+            delayMs: 100,
+            body: feed([['20-F', '2025-02-01', '2024-09-30', `${padded(2)}-2025-000001`, 1]]),
+          },
+          CCC: {
+            delayMs: 100,
+            body: feed([['20-F', '2025-02-01', '2024-12-31', `${padded(3)}-2025-000001`, 1]]),
+          },
+        },
+      },
+    );
+
+    const call = runToolContract(compareCompaniesTool, ARGS);
+    await vi.advanceTimersByTimeAsync(30_000);
+    const result = await call;
+
+    expect(sec.events.filter((e) => e.startsWith('sent'))).toEqual([
+      'sent AAA',
+      'sent BBB',
+      'sent CCC',
+      'sent feed AAA',
+      'sent feed BBB',
+      'sent feed CCC',
+    ]);
+    expect(sec.events.indexOf('answered feed CCC')).toBeLessThan(
+      sec.events.indexOf('answered AAA'),
+    );
+    expect(
+      (result.structuredContent as { caveats: string[] }).caveats.filter((c) =>
+        c.includes("SEC's XBRL data"),
+      ),
+    ).toEqual([
+      "AAA INC: SEC's XBRL data holds none of the statement facts of this filer's newest annual report, the 20-F for the period ending 2025-12-31, filed 2026-04-16 (accession aaa-2026), so the newest values here come from earlier filings. Read that 20-F's statements with secedgar_get_filing.",
+    ]);
+  });
+
+  it('ends the feed reads still out when a companyfacts read fails, failing the call with it', async () => {
+    const sec = stubSec(
+      { AAA: { delayMs: 3_000 }, BBB: { delayMs: 1_500, status: 403 }, CCC: { delayMs: 100 } },
+      { taxonomy: 'ifrs-full', feeds: { AAA: 'never', BBB: 'never', CCC: 'never' } },
+    );
+
+    const call = runToolContract(compareCompaniesTool, ARGS);
+    await vi.advanceTimersByTimeAsync(30_000);
+    const result = await call;
+
+    expect(wireError(result)).toMatchObject({
+      code: JsonRpcErrorCode.Forbidden,
+      data: { status: 403, url: factsUrl('BBB') },
+    });
+    expect(sec.events.filter((e) => e.startsWith('sent feed'))).toHaveLength(3);
+    expect(sec.events.filter((e) => e.startsWith('answered feed'))).toEqual([]);
+    expect(sec.pending()).toBe(0);
   });
 });

@@ -199,6 +199,33 @@ describe('companyAnalysisPrompt — profile and peer steps (#129)', () => {
     expect([...order].sort((a, b) => a - b)).toEqual(order);
   });
 
+  /**
+   * A foreign private issuer reporting under IFRS reads as gaps under the us-gaap
+   * default, files 20-F/40-F/6-K rather than 10-K/10-Q, and cannot share a comparison
+   * with us-gaap peers, since `taxonomy` applies to every company in a call (#271).
+   */
+  it('passes taxonomy "ifrs-full" for a 20-F or 40-F filer reporting under IFRS', () => {
+    const line = step('Financial Trends');
+    expect(line).toContain('20-F or 40-F');
+    expect(line).toContain('`taxonomy: "ifrs-full"`');
+    for (const tool of [getSnapshotTool, getFinancialsTool]) {
+      expect(tool.input.shape).toHaveProperty('taxonomy');
+      expect(tool.input.shape.taxonomy.parse('ifrs-full')).toBe('ifrs-full');
+    }
+  });
+
+  it('reads a foreign private issuer’s 20-F, 40-F, or 6-K beside the 10-K/10-Q step', () => {
+    const line = step('Recent Filings Review');
+    for (const form of ['10-K', '10-Q', '20-F', '40-F', '6-K']) expect(line).toContain(form);
+  });
+
+  it('compares IFRS and us-gaap peers in separate calls', () => {
+    const line = step('Industry Context');
+    expect(line).toContain('IFRS and us-gaap peers in separate calls');
+    expect(argNames(line)).toContain('taxonomy');
+    expect(compareCompaniesTool.input.shape.taxonomy.parse('ifrs-full')).toBe('ifrs-full');
+  });
+
   it('names all four financial tools in the baseline workflow', () => {
     const text = generatedText({ company: 'AAPL' });
     for (const name of [

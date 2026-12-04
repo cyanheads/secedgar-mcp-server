@@ -8,6 +8,7 @@ import { type Context, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { ambiguousMatches } from '@/mcp-server/tools/ambiguous-matches.js';
+import { AnnualReportReads } from '@/mcp-server/tools/annual-report-reads.js';
 import { datasetSchema } from '@/mcp-server/tools/dataset-schema.js';
 import { formatUsd, groupedDigits } from '@/mcp-server/tools/format-usd.js';
 import { resolvedAsField } from '@/mcp-server/tools/resolved-as.js';
@@ -25,6 +26,7 @@ import {
   resolveConceptTarget,
 } from '@/services/edgar/concept-map.js';
 import {
+  annualReportGapCaveat,
   conceptLineCaveats,
   describingTag,
   type FramedUnit,
@@ -32,13 +34,16 @@ import {
   filerFiscalYearEndsWithComparatives,
   isQuarterlyForm,
   matchesPeriodType,
+  newestReportedPeriod,
   type RelatedTagReading,
   rankSeriesUnits,
   relatedTagReadings,
   relatedTagsFor,
   resolveFrameSeriesByUnit,
+  type StalenessReference,
   seriesStalenessCaveats,
   type TagPrioritizedUnit,
+  taxonomyRetry,
 } from '@/services/edgar/concept-series.js';
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 import { missingQuarterCaveats } from '@/services/edgar/fiscal-periods.js';
@@ -54,37 +59,22 @@ import type {
 /** The taxonomies the `taxonomy` input accepts — the only ones a retry hint may name. */
 const TAXONOMIES = ['us-gaap', 'ifrs-full', 'dei'] as const satisfies readonly ConceptTaxonomy[];
 
-/** Whether a companyfacts concept carries any frame-aligned value (#141: non-array units skipped). */
-function hasFramedValue(concept: CompanyFactsConcept | undefined): boolean {
-  return Object.values(concept?.units ?? {}).some(
-    (values) => Array.isArray(values) && values.some((value) => value.frame),
-  );
-}
-
 /**
- * The retry that answers a concept missing under the taxonomy tried, read from
- * the filer's companyfacts (#164): the first other accepted taxonomy where a
- * friendly name resolves to a tag carrying framed values, or where a raw tag
- * itself does. `undefined` when none does.
+ * The `no_concept_data` hint's lead when another taxonomy answers the concept
+ * (#164). It names the namespace the concept resolves to, which this tool's
+ * `taxonomy` accepts as given (`dei` for `shares_outstanding`).
  */
-function taxonomyRetry(
+function taxonomyRetryHint(
   concept: string,
-  tried: ConceptTaxonomy,
+  requested: ConceptTaxonomy,
   namespaces: CompanyFactsResponse['facts'],
 ): string | undefined {
   const name = concept.trim();
-  if (resolveConcept(name)) {
-    for (const requested of TAXONOMIES) {
-      const target = resolveConceptTarget(name, requested);
-      if (target.taxonomy === tried) continue;
-      const tag = target.tags.find((t) => hasFramedValue(namespaces[target.taxonomy]?.[t]));
-      if (tag)
-        return `Retry with taxonomy: "${target.taxonomy}" — ${name} resolves there to ${tag}.`;
-    }
-    return undefined;
-  }
-  const taxonomy = TAXONOMIES.find((t) => t !== tried && hasFramedValue(namespaces[t]?.[name]));
-  return taxonomy && `${name} is reported under ${taxonomy} — retry with taxonomy: "${taxonomy}".`;
+  const retry = taxonomyRetry(name, requested, namespaces, TAXONOMIES);
+  if (!retry) return;
+  return resolveConcept(name)
+    ? `Retry with taxonomy: "${retry.taxonomy}" — ${name} resolves there to ${retry.tag}.`
+    : `${name} is reported under ${retry.taxonomy} — retry with taxonomy: "${retry.taxonomy}".`;
 }
 
 /**
@@ -344,7 +334,7 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       .array(z.string())
       .optional()
       .describe(
-        'Completeness warnings, absent when none apply: other units reported, with counts and spans (pass unit to read one); quarters missing every recent year (fiscal Q4 is only in the 10-K); a series ending well before today (a retired or dropped tag) or a related tag the filer reports.',
+        "Warnings, absent when none: an annual report SEC's XBRL data lacks statements for; other units, with counts and spans (pass unit to read one); quarters missing every recent year (fiscal Q4 is 10-K only); a series 2+ years stale (a retired or dropped tag) or a related tag.",
       ),
   }),
 
@@ -436,19 +426,26 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
      * one after another could sum past the client's request timeout. They settle together,
      * and a failure fails the call as the first in tag order once none is left running.
      * Each related tag (#258) is read beside them, so a concept the filer reports only
-     * under one already has its pointer when its own reads come back empty.
+     * under one already has its pointer when its own reads come back empty. Under
+     * `ifrs-full` the filer's newest XBRL annual report is read from its submissions feed
+     * behind them, best-effort (#269).
      */
     const related = relatedTagsFor(input.concept, input.taxonomy);
-    const [settled, relatedFacts] = await Promise.all([
+    const ownReads = Promise.all([
       Promise.allSettled(
         tags.map((tag) => api.tryGetCompanyConcept(match.cik, taxonomy, tag, scope)),
       ),
       readRelatedFacts(match.cik, related, ctx),
-    ]);
-    const conceptReads = settled.map((read) => {
-      if (read.status === 'rejected') throw read.reason;
-      return read.value;
+    ]).then(([settled, relatedRead]) => {
+      const reads = settled.map((read) => {
+        if (read.status === 'rejected') throw read.reason;
+        return read.value;
+      });
+      return [reads, relatedRead] as const;
     });
+    const reportReads = new AnnualReportReads([match.cik], input.taxonomy, ctx);
+    const [[conceptReads, relatedFacts], reports] = await reportReads.settle(ownReads);
+    const report = reports.get(match.cik);
     for (const [tagIndex, tag] of tags.entries()) {
       tagsTried.push(tag);
       const resp = conceptReads[tagIndex];
@@ -582,7 +579,7 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
           })
           .join('; ');
         summary = `This filer reports under: ${namespaceSummary}. Try a raw XBRL tag from one of these namespaces, or switch taxonomy to match.`;
-        retry = taxonomyRetry(input.concept, taxonomy, namespaces);
+        retry = taxonomyRetryHint(input.concept, input.taxonomy, namespaces);
       } else {
         summary =
           taxonomy === 'ifrs-full'
@@ -710,10 +707,34 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
     const newestAcrossUnits = [...byUnit.values()]
       .flatMap((frames) => [...frames.values()])
       .reduce((newest, unit) => (unit.end > newest.end ? unit : newest), newestFramed);
-    const stalenessReference = {
+
+    /**
+     * The filer's newest XBRL annual report may be one SEC's XBRL data holds none of the
+     * statement facts of (#269). Only a series ending before that report's period, with
+     * no value from it, can be missing it, and only companyfacts can say whether the
+     * filer's other statements are too: it is read for that alone, reusing a payload in
+     * hand and never retrying one that found nothing. Where the caveat fires, that
+     * payload's newest period is the staleness reference, so the gap is named once, by
+     * its cause, rather than also measured against today.
+     */
+    let reportGap: string | undefined;
+    let stalenessReference: StalenessReference = {
       date: new Date().toISOString().slice(0, 10),
       kind: 'current-date',
-    } as const;
+    };
+    if (
+      report &&
+      newestAcrossUnits.end < report.reportDate &&
+      !allUnits.some((unit) => unit.accn === report.accessionNumber)
+    ) {
+      const payload =
+        facts === undefined ? await reportReads.companyFacts(match.cik) : (facts ?? undefined);
+      if (payload) {
+        const reported = newestReportedPeriod(payload, input.taxonomy);
+        reportGap = annualReportGapCaveat(payload, report, reported);
+        if (reportGap) stalenessReference = { date: reported, kind: 'reported-period' };
+      }
+    }
     const conceptStopped =
       seriesStalenessCaveats(
         conceptTag,
@@ -742,6 +763,7 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
      * runs over the full deduped set rather than the period-filtered slice.
      */
     const caveats = [
+      ...(reportGap ? [reportGap] : []),
       ...(resolvedPeriodType === 'annual' ? [] : missingQuarterCaveats(byFrameClean.keys())),
       /**
        * The tag that won the walk can be one SEC retired years ago, which
@@ -749,7 +771,8 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
        * look ordinary and the taxonomy label is the only tell (#98). A current
        * tag whose series simply stops carries no tell at all, so the gap to
        * today is the signal — the concept's companyconcept payloads hold no
-       * filer-wide period to compare against (#102). A related tag the filer
+       * filer-wide period to compare against (#102), unless the #269 read above
+       * brought one. A related tag the filer
        * reports past the concept's own newest value is named in their place
        * (#258).
        */

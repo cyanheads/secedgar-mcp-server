@@ -11,23 +11,31 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { ambiguousMatches } from '@/mcp-server/tools/ambiguous-matches.js';
+import { AnnualReportReads } from '@/mcp-server/tools/annual-report-reads.js';
 import { resolvedAsField } from '@/mcp-server/tools/resolved-as.js';
 import { SEC_UPSTREAM_ERRORS } from '@/mcp-server/tools/sec-upstream-errors.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
 import { listConcepts, resolveConceptTarget } from '@/services/edgar/concept-map.js';
 import {
+  annualReportGapCaveat,
   conceptLineCaveats,
   type FramedUnit,
+  newerTaxonomy,
   newestReportedPeriod,
   type RelatedTagReading,
   relatedTagReadings,
   relatedTagsFor,
   seriesFromCompanyFacts,
   seriesStalenessCaveats,
+  taxonomyRetry,
 } from '@/services/edgar/concept-series.js';
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 import { missingQuarterCaveats } from '@/services/edgar/fiscal-periods.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
+import type { ConceptTaxonomy } from '@/services/edgar/types.js';
+
+/** The taxonomies the `taxonomy` input accepts — the only ones a retry may name. */
+const TAXONOMIES = ['us-gaap', 'ifrs-full'] as const satisfies readonly ConceptTaxonomy[];
 
 /** Full-year duration frame — `CY2024`. */
 const ANNUAL = /^CY\d{4}$/;
@@ -105,7 +113,7 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
       .min(1)
       .describe('Ticker symbol (e.g. "AAPL") or CIK number. Ticker is preferred.'),
     taxonomy: z
-      .enum(['us-gaap', 'ifrs-full'])
+      .enum(TAXONOMIES)
       .default('us-gaap')
       .describe(
         'XBRL taxonomy every concept resolves under. ifrs-full covers only concepts with confirmed IFRS tags, and the rest, the dei entity-info concepts included, come back under gaps. Leave us-gaap for domestic filers, where each concept uses its own preferred taxonomy.',
@@ -164,6 +172,16 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
             tags_tried: z
               .array(z.string())
               .describe('XBRL tags attempted, in priority order, before giving up.'),
+            retry_taxonomy: z
+              .enum(TAXONOMIES)
+              .optional()
+              .describe(
+                'Taxonomy this filer reports the concept under; pass it when the requested one holds no value.',
+              ),
+            retry_tag: z
+              .string()
+              .optional()
+              .describe('Tag the concept resolves to under retry_taxonomy.'),
           })
           .describe('One concept the filer does not report.'),
       )
@@ -171,7 +189,7 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
     caveats: z
       .array(z.string())
       .describe(
-        "Completeness warnings, else empty: quarters missing every recent year (fiscal Q4 is only in the 10-K) and, prefixed with the concept name, lines 2+ years behind the filer's newest period or a related tag it reports.",
+        "Warnings, else empty: a taxonomy to retry, where its statements run later; an annual report SEC's XBRL data lacks statements for; quarters missing every recent year (fiscal Q4 is 10-K only); concept-prefixed lines 2+ years behind the filer's newest period or a related tag.",
       ),
   }),
 
@@ -198,7 +216,11 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
     }
     if (match.reading) ctx.enrich({ resolvedAs: match.reading });
 
-    const facts = await api.tryGetCompanyFacts(match.cik, scope);
+    // The filer's newest XBRL annual report is read beside its facts under ifrs-full (#269).
+    const factsRead = api.tryGetCompanyFacts(match.cik, scope);
+    const [facts, reports] = await new AnnualReportReads([match.cik], input.taxonomy, ctx).settle(
+      factsRead,
+    );
     if (!facts || Object.keys(facts.facts).length === 0) {
       throw ctx.fail('no_company_facts', `No XBRL facts on file for CIK ${match.cik}.`, {
         cik: match.cik,
@@ -219,7 +241,29 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
       quarterly?: ReturnType<typeof latest>;
       instant?: ReturnType<typeof latest>;
     }> = [];
-    const gaps: Array<{ concept: string; label: string; group: string; tags_tried: string[] }> = [];
+    const gaps: Array<{
+      concept: string;
+      label: string;
+      group: string;
+      tags_tried: string[];
+      retry_taxonomy?: (typeof TAXONOMIES)[number];
+      retry_tag?: string;
+    }> = [];
+    /**
+     * A gap the other taxonomy answers names it (#271): read from this payload, and
+     * only for a concept with no framed value under the requested taxonomy, so a gap
+     * `period_type` emptied names nothing.
+     */
+    const gap = (concept: string, label: string, group: string, tagsTried: string[]) => {
+      const retry = taxonomyRetry(concept, input.taxonomy, facts.facts, TAXONOMIES);
+      gaps.push({
+        concept,
+        label,
+        group,
+        tags_tried: tagsTried,
+        ...(retry ? { retry_taxonomy: retry.input, retry_tag: retry.tag } : {}),
+      });
+    };
     const quarterFrames: string[] = [];
     /**
      * One entry per concept, held until every concept is read: a resolved line's
@@ -251,12 +295,7 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
       };
 
       if (!series) {
-        gaps.push({
-          concept: entry.name,
-          label: target.label,
-          group: entry.group,
-          tags_tried: target.tags,
-        });
+        gap(entry.name, target.label, entry.group, target.tags);
         checkedLines.push(checked);
         continue;
       }
@@ -265,12 +304,7 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
       const quarterly = wantQuarterly ? latest(series.series, QUARTER) : undefined;
       const instant = latest(series.series, INSTANT);
       if (!annual && !quarterly && !instant) {
-        gaps.push({
-          concept: entry.name,
-          label: target.label,
-          group: entry.group,
-          tags_tried: series.tagsTried,
-        });
+        gap(entry.name, target.label, entry.group, series.tagsTried);
         checkedLines.push(checked);
         continue;
       }
@@ -301,7 +335,21 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
      */
     const reference = newestReportedPeriod(facts, input.taxonomy);
 
+    /**
+     * The profile the other taxonomy carries further (#271): a per-gap retry misses a
+     * filer whose stale namespace still answers most concepts (Toyota under us-gaap).
+     */
+    const newer = newerTaxonomy(facts, input.taxonomy, TAXONOMIES);
+    const report = reports.get(match.cik);
+    const reportGap = report && annualReportGapCaveat(facts, report, reference);
+
     const caveats = [
+      ...(newer
+        ? [
+            `Retry with taxonomy: "${newer.input}" — this filer's financial statements run through a period ending ${newer.newest} under ${newer.input}, against ${newer.requestedNewest || 'none'} under ${input.taxonomy}.`,
+          ]
+        : []),
+      ...(reportGap ? [reportGap] : []),
       ...(wantQuarterly ? missingQuarterCaveats(quarterFrames) : []),
       ...checkedLines.flatMap(({ concept, newest, related, resolved }) =>
         conceptLineCaveats(
@@ -370,7 +418,9 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
       out.push('', `### Not reported (${result.gaps.length})`);
       for (const gap of result.gaps) {
         out.push(
-          `- ${gap.label} [${gap.concept}, ${gap.group}] — tried: ${gap.tags_tried.join(', ')}`,
+          `- ${gap.label} [${gap.concept}, ${gap.group}] — tried: ${gap.tags_tried.join(', ')}${
+            gap.retry_taxonomy ? ` — resolves under ${gap.retry_taxonomy}` : ''
+          }${gap.retry_tag ? ` to ${gap.retry_tag}` : ''}`,
         );
       }
     }
