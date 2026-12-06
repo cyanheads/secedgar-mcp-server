@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.22.0](changelog/0.22.x/0.22.0.md) — 2026-12-06 · ⚠️ Breaking
+
+secedgar_search_concepts adds filer-scoped XBRL tag discovery, intangible_assets and notes_payable drop mismatched fallback tags (breaking), single-word TitleCase tags read raw-first, and search_filings, ownership, and XBRL tools fix paging, archive disclosure, and caveat accuracy.
+
 ## [0.21.1](changelog/0.21.x/0.21.1.md) — 2026-12-05
 
 get_financials returns year-to-date facts with period_type ytd, insider rows carry the Rule 10b5-1 flag and footnotes, get_beneficial_owners takes a filed_after / filed_before window, and a search_filings forms list naming a base form and another form's amendment returns rows.
