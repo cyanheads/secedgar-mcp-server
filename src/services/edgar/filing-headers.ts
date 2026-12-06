@@ -52,6 +52,82 @@ const DOCUMENT_FIELDS = (['TYPE', 'SEQUENCE', 'FILENAME', 'DESCRIPTION'] as cons
 );
 type DocumentField = (typeof DOCUMENT_FIELDS)[number][0];
 
+/** Named HTML entities SEC emits inside `<PRE>` submission headers. */
+const NAMED_ENTITIES: ReadonlyMap<string, string> = new Map([
+  ['amp', '&'],
+  ['quot', '"'],
+  ['lt', '<'],
+  ['gt', '>'],
+  ['apos', "'"],
+]);
+
+/**
+ * Decode named (`&amp;`, `&quot;`, `&lt;`, `&gt;`, `&apos;`) and numeric
+ * (`&#123;`, `&#x1F;`) HTML entities in a single forward pass, linear in
+ * `text.length`. Leaves unrecognized, malformed, zero, surrogate, and
+ * out-of-range code points intact, and never double-decodes.
+ */
+function decodeHtmlEntities(text: string): string {
+  let amp = text.indexOf('&');
+  if (amp < 0) return text;
+  let out = '';
+  let cursor = 0;
+  while (amp >= 0) {
+    let decoded: string | undefined;
+    let end = amp + 1;
+    if (text.charCodeAt(end) === 35 /* # */) {
+      end++;
+      const ch = text.charCodeAt(end);
+      const isHex = ch === 120 /* x */ || ch === 88 /* X */;
+      if (isHex) end++;
+      const digitStart = end;
+      let cp = 0;
+      const base = isHex ? 16 : 10;
+      while (end < text.length) {
+        const c = text.charCodeAt(end);
+        let d = -1;
+        if (c >= 48 && c <= 57) d = c - 48;
+        else if (isHex && c >= 65 && c <= 70) d = c - 55;
+        else if (isHex && c >= 97 && c <= 102) d = c - 87;
+        else break;
+        if (cp <= 0x10ffff) cp = cp * base + d;
+        end++;
+      }
+      if (
+        end > digitStart &&
+        text.charCodeAt(end) === 59 /* ; */ &&
+        cp > 0 &&
+        cp <= 0x10ffff &&
+        (cp < 0xd800 || cp > 0xdfff)
+      ) {
+        decoded = String.fromCodePoint(cp);
+        end++;
+      }
+    } else {
+      const nameStart = end;
+      while (end < text.length) {
+        const c = text.charCodeAt(end);
+        if ((c >= 97 && c <= 122) || (c >= 65 && c <= 90)) end++;
+        else break;
+      }
+      if (end > nameStart && text.charCodeAt(end) === 59 /* ; */) {
+        const value = NAMED_ENTITIES.get(text.slice(nameStart, end));
+        if (value !== undefined) {
+          decoded = value;
+          end++;
+        }
+      }
+    }
+    if (decoded !== undefined) {
+      out += text.slice(cursor, amp) + decoded;
+      cursor = end;
+    }
+    amp = text.indexOf('&', end);
+  }
+  if (cursor === 0) return text;
+  return out + text.slice(cursor);
+}
+
 /**
  * Parse `index-headers.html` into the `filename → document header` map and the
  * submission-level header. Each `<DOCUMENT>` block is HTML-encoded inside `<PRE>`
@@ -70,7 +146,7 @@ export function parseFilingHeaders(text: string): FilingHeaders {
     const fields: Partial<Record<DocumentField, string>> = {};
     for (const [tag, pattern] of DOCUMENT_FIELDS) {
       const m = block.match(pattern);
-      if (m?.[1]) fields[tag] = m[1].trim();
+      if (m?.[1]) fields[tag] = decodeHtmlEntities(m[1].trim());
     }
     if (fields.FILENAME) {
       documents.set(fields.FILENAME, {

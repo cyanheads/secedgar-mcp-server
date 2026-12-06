@@ -926,9 +926,10 @@ export const getFilingTool = tool('secedgar_get_filing', {
           .join(', ')}`
       : '';
 
+    const primaryDoc = escapeMarkdownInline(result.primary_document);
     const docLabel = result.requested_document
-      ? `Primary: ${result.primary_document} | Requested: ${result.requested_document}`
-      : `Primary: ${result.primary_document}`;
+      ? `Primary: ${primaryDoc} | Requested: ${escapeMarkdownInline(result.requested_document)}`
+      : `Primary: ${primaryDoc}`;
     const truncatedNote = result.content_truncated
       ? ` (truncated, next_offset: ${result.next_offset ?? '?'})`
       : '';
@@ -2286,48 +2287,43 @@ function formatDocumentSection(docs: CategorizedDocuments): string {
     sections.push(`Exhibits (${docs.exhibits.length}): ${formatDocList(docs.exhibits)}`);
   }
   if (docs.auxiliary.length) {
-    sections.push(`Auxiliary (${docs.auxiliary.length}): ${formatDocList(docs.auxiliary)}`);
+    sections.push(
+      `Auxiliary (${docs.auxiliary.length}): ${formatDocList(docs.auxiliary, MAX_DOCUMENTS_IN_FORMAT)}`,
+    );
   }
   if (docs.xbrl?.length) {
-    sections.push(`XBRL (${docs.xbrl.length}): ${formatDocList(docs.xbrl)}`);
+    sections.push(
+      `XBRL (${docs.xbrl.length}): ${formatDocList(docs.xbrl, MAX_DOCUMENTS_IN_FORMAT)}`,
+    );
   }
   return sections.length ? `\n${sections.join('\n')}` : '';
 }
 
 /**
- * Render one document category: the first {@link MAX_DOCUMENTS_IN_FORMAT} entries
- * with type/size/description, then every remaining filename bare. Filenames are the
- * selectable keys for the `document` input, so all of them must reach `content[]` —
- * `structuredContent.documents` is uncapped and the two surfaces have to carry the
- * same catalog (#88). The tail drops metadata to hold that cost down but is
- * deliberately unbounded, and a filing index can be large: State Street's FY2024
- * 10-K (0000093751-25-000111) indexes 624 entries — 451 auxiliary, 448 of them
- * per-page `.jpg` scans of signed exhibits — and renders a 15.8 KB catalog by
- * default (17.8 KB with `include_xbrl=true`) against 1.2 KB / 1.7 KB for the same
- * filing under a metadata-capped list. The overflow is scan images at least as
- * often as it is XBRL viewer fragments, and `include_xbrl` gates only the `xbrl`
- * bucket, so the auxiliary bulk lands on every plain call. That cost is
- * proportionate here: `structuredContent.documents` already ships the same entries
- * with full metadata, so this render is the smaller half of a response that
- * carries the catalog either way. Error messages take the opposite tradeoff —
+ * Render one document category: every entry with `[type, binary?, size?, "description"?]`
+ * when `detailCap` is omitted (`Primary` and `Exhibits`, #298), or the first `detailCap`
+ * entries with metadata followed by every remaining filename bare (`Auxiliary` and `XBRL`,
+ * where hundreds of scan images or XBRL viewer fragments would otherwise bloat `content[]`,
+ * #88). Every filename, type, and description goes through `escapeMarkdownInline` so
+ * CommonMark round-trips them unchanged. Error messages take the opposite tradeoff —
  * see {@link renderDocumentCatalog}.
  */
-function formatDocList(entries: DocumentEntry[]): string {
-  const detailed = entries.slice(0, MAX_DOCUMENTS_IN_FORMAT);
-  const rest = entries.slice(MAX_DOCUMENTS_IN_FORMAT);
+function formatDocList(entries: DocumentEntry[], detailCap?: number): string {
+  const detailed = detailCap === undefined ? entries : entries.slice(0, detailCap);
+  const rest = detailCap === undefined ? [] : entries.slice(detailCap);
   const list = detailed
     .map((d) => {
       const tail = [
-        d.type,
+        escapeMarkdownInline(d.type),
         d.binary ? 'binary' : null,
         d.size !== undefined ? `${d.size}B` : null,
         d.description ? `"${escapeMarkdownInline(d.description)}"` : null,
       ]
         .filter(Boolean)
         .join(', ');
-      return `${d.name} [${tail}]`;
+      return `${escapeMarkdownInline(d.name)} [${tail}]`;
     })
     .join(', ');
   if (rest.length === 0) return list;
-  return `${list}, +${rest.length} more: ${rest.map((d) => d.name).join(', ')}`;
+  return `${list}, +${rest.length} more: ${rest.map((d) => escapeMarkdownInline(d.name)).join(', ')}`;
 }

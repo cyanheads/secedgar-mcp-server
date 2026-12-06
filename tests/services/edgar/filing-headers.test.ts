@@ -109,6 +109,51 @@ describe('parseFilingHeaders', () => {
       submission: {},
     });
   });
+
+  it('decodes named and numeric HTML entities across TYPE, SEQUENCE, FILENAME, and DESCRIPTION (#298)', () => {
+    const html = `<HTML><BODY><PRE>
+&lt;DOCUMENT&gt;
+&lt;TYPE&gt;10-K &amp; EX
+&lt;SEQUENCE&gt;1&#38;2
+&lt;FILENAME&gt;att&amp;co_2025.htm
+&lt;DESCRIPTION&gt;10-K AT&amp;T INC. &quot;2025&quot; &lt;FINAL&gt; &apos;A&#39; &#x27;B&#x2014;C&#x1F600;
+&lt;TEXT&gt;
+&lt;/DOCUMENT&gt;
+&lt;DOCUMENT&gt;
+&lt;TYPE&gt;EX-23
+&lt;SEQUENCE&gt;2
+&lt;FILENAME&gt;ex23.htm
+&lt;DESCRIPTION&gt;EX-23 CONSENT OF ERNST &amp; YOUNG LLP
+&lt;TEXT&gt;
+&lt;/DOCUMENT&gt;
+</PRE></BODY></HTML>`;
+    const { documents } = parseFilingHeaders(html);
+    expect(documents.get('att&co_2025.htm')).toEqual({
+      type: '10-K & EX',
+      sequence: '1&2',
+      description: "10-K AT&T INC. \"2025\" <FINAL> 'A' 'B—C😀",
+    });
+    expect(documents.get('ex23.htm')).toEqual({
+      type: 'EX-23',
+      sequence: '2',
+      description: 'EX-23 CONSENT OF ERNST & YOUNG LLP',
+    });
+  });
+
+  it('decodes entities in a single pass and leaves invalid, zero, surrogate, and out-of-range entities intact (#298)', () => {
+    const html = `<PRE>
+&lt;DOCUMENT&gt;
+&lt;TYPE&gt;EX-99
+&lt;SEQUENCE&gt;1
+&lt;FILENAME&gt;edge.htm
+&lt;DESCRIPTION&gt;&amp;lt; &amp;amp; &#0; &#x0; &#55296; &#xD800; &#xDFFF; &#x110000; &#99999999999999999999; &unknown; &amp &#; &#x; &&amp;
+&lt;/DOCUMENT&gt;
+</PRE>`;
+    const { documents } = parseFilingHeaders(html);
+    expect(documents.get('edge.htm')?.description).toBe(
+      '&lt; &amp; &#0; &#x0; &#55296; &#xD800; &#xDFFF; &#x110000; &#99999999999999999999; &unknown; &amp &#; &#x; &&',
+    );
+  });
 });
 
 describe('parseSubmissionHeader', () => {

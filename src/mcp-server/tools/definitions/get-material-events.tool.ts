@@ -257,7 +257,7 @@ export const getMaterialEventsTool = tool('secedgar_get_material_events', {
       .boolean()
       .optional()
       .describe(
-        "Present with history_scanned_through: true when filings older than it went unexamined, so older 8-Ks may exist; false when the scan reached the company's first filing.",
+        'Present with history_scanned_through: true when older filings in the requested range went unexamined; false when none did.',
       ),
     filings: z
       .array(
@@ -312,7 +312,7 @@ export const getMaterialEventsTool = tool('secedgar_get_material_events', {
       .string()
       .optional()
       .describe(
-        'Why nothing matched (no 8-K in range, with any 6-K reports read and a call listing them; or an items filter excluding everything); when the page cap left pages unread short of limit, how far the scan reached and a window going further.',
+        'Why nothing matched (no 8-K in range, with any 6-K reports read; or an items filter excluding everything); when the 10-page archive cap left pages in range unread, how far the scan reached and a filed_before window going further.',
       ),
     truncated: z.boolean().optional().describe('True when the inline filings list was capped.'),
     shown: z.number().optional().describe('Number of filings shown inline.'),
@@ -430,8 +430,7 @@ export const getMaterialEventsTool = tool('secedgar_get_material_events', {
     // Oldest date reached — the deepest archive page read, else the recent window's tail.
     const historyScannedThrough =
       walk.scannedThrough ?? submissions.filings.recent.filingDate.at(-1);
-    // Not `truncated`, which sees only selected pages: a date window, or an archive never
-    // walked, leaves older pages unselected (#248).
+    // Window-aware: true only when selected pages overlapping the range went unread (#300).
     const olderFilingsUnexamined =
       historyScannedThrough === undefined ? undefined : walk.olderPagesUnread;
     const archiveTruncated = walk.truncated;
@@ -485,18 +484,18 @@ export const getMaterialEventsTool = tool('secedgar_get_material_events', {
             ? `on or before ${filedBefore}`
             : 'in the scanned history';
 
-    // Fewer than `limit` matches while selected archive pages went unread — only the
-    // page cap ends a walk that short — so say how far the scan reached and how to go
-    // further. `ctx.enrich.notice` is last-wins, so it rides on the zero-hit notices.
-    // The walk runs newest first, so only an earlier upper bound reaches older filings.
-    const depthNote =
-      matched.length < limit && archiveTruncated
-        ? ` The archive scan stopped after ${walk.pagesRead} pages, at filings from ${historyScannedThrough}; ${
-            hasDateFilter
-              ? `narrow the window with filed_before=${historyScannedThrough} to reach older ones.`
-              : `pass filed_before=${historyScannedThrough}, or a filed_after / filed_before window, to reach older 8-K filings.`
-          }`
-        : '';
+    // Whenever the 10-page archive cap ends the walk with selected pages unread (at any
+    // match count, without firing on undated early stops below the cap), say how far the
+    // scan reached and how to go further (#300). `ctx.enrich.notice` is last-wins, so it
+    // rides on the zero-hit and inline-truncation notices alike. The walk runs newest
+    // first, so only an earlier upper bound reaches older filings.
+    const depthNote = walk.hitScanCap
+      ? ` The archive scan stopped after ${walk.pagesRead} pages, at filings from ${historyScannedThrough}; ${
+          hasDateFilter
+            ? `narrow the window with filed_before=${historyScannedThrough} to reach older ones.`
+            : `pass filed_before=${historyScannedThrough}, or a filed_after / filed_before window, to reach older 8-K filings.`
+        }`
+      : '';
 
     if (scanned.length === 0) {
       // Cut short by the cap, the empty result covers only the span scanned, and a
@@ -521,16 +520,17 @@ export const getMaterialEventsTool = tool('secedgar_get_material_events', {
       ctx.enrich.notice(
         `${scanned.length} 8-K filings found ${windowText}, none reporting items [${(itemsFilter ?? []).join(', ')}]. Items actually reported in this window: ${present}. Filings before ${EIGHT_K_RENUMBERING_DATE} use single-integer item codes, so a dotted filter never matches them.${depthNote}`,
       );
-    } else if (depthNote) {
-      ctx.enrich.notice(depthNote.trimStart());
     } else if (matched.length > limit) {
+      const guidance = dataset
+        ? dataframeGuidance(dataset)
+        : 'Narrow the date range or the items filter to see the rest.';
       ctx.enrich.truncated({
         shown: limit,
         cap: limit,
-        guidance: dataset
-          ? dataframeGuidance(dataset)
-          : 'Narrow the date range or the items filter to see the rest.',
+        guidance: `${guidance}${depthNote}`,
       });
+    } else if (depthNote) {
+      ctx.enrich.notice(depthNote.trimStart());
     }
 
     ctx.log.info('Material events retrieved', {
@@ -588,10 +588,10 @@ export const getMaterialEventsTool = tool('secedgar_get_material_events', {
       lines.push(`\nItem distribution across the scanned window: ${dist}`);
     }
     if (result.history_scanned_through) {
-      // Only a known false claims the history complete.
+      // Only a known false claims the requested range complete (#300).
       const older =
         result.older_filings_unexamined === false
-          ? 'no older filings on EDGAR'
+          ? 'no unexamined filings in range'
           : 'older filings not examined';
       lines.push(`History scanned through: ${result.history_scanned_through} (${older}).`);
     }

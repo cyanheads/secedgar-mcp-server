@@ -63,6 +63,16 @@ describe('decodeEightKItem', () => {
     }
   });
 
+  it('decodes Item 6.10 against the current regime and includes it in the input enum (#312)', () => {
+    expect(CURRENT_EIGHT_K_ITEMS['6.10']).toBe('Alternative Filings of Asset-Backed Issuers');
+    expect(decodeEightKItem('6.10')).toEqual({
+      code: '6.10',
+      label: 'Alternative Filings of Asset-Backed Issuers',
+      regime: 'current',
+    });
+    expect(EIGHT_K_ITEM_CODES).toContain('6.10');
+  });
+
   it('exposes both regimes in the enum with no overlap', () => {
     expect(EIGHT_K_ITEM_CODES).toHaveLength(
       Object.keys(CURRENT_EIGHT_K_ITEMS).length + Object.keys(LEGACY_EIGHT_K_ITEMS).length,

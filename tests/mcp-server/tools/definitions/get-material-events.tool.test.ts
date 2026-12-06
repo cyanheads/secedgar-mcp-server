@@ -971,7 +971,8 @@ describe('getMaterialEventsTool — under-filled archive walk (#134)', () => {
       );
     });
 
-    it('adds no depth sentence when a dated call fills limit despite unread pages', async () => {
+    it('composes the depth sentence with inline/dataframe guidance when a dated call exceeds limit at the 10-page cap (#300)', async () => {
+      vi.mocked(getCanvasBridge).mockReturnValue(stubBridge() as never);
       const result = await runToolContract(getMaterialEventsTool, {
         company: 'AAPL',
         filed_after: '1990-01-01',
@@ -980,8 +981,63 @@ describe('getMaterialEventsTool — under-filled archive walk (#134)', () => {
       });
 
       expect(mockApi.fetchArchivePage).toHaveBeenCalledTimes(10);
-      expect(result.structuredContent).toMatchObject({ total_matched: 100 });
-      expect(notice(result)).not.toContain('archive scan stopped');
+      expect(result.structuredContent).toMatchObject({
+        total_matched: 100,
+        history_scanned_through: '2005-01-01',
+        older_filings_unexamined: true,
+        truncated: true,
+        dataset: { row_count: 100, truncated: true },
+      });
+      const text = notice(result);
+      expect(text).toContain('df_TEST0_TEST1');
+      expect(text).toContain(
+        'The archive scan stopped after 10 pages, at filings from 2005-01-01; narrow the window with filed_before=2005-01-01 to reach older ones.',
+      );
+      const rendered = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+      expect(rendered).toContain('filed_before=2005-01-01');
+    });
+
+    it('composes the depth sentence with inline guidance when canvas is unavailable and a dated call exceeds limit at the 10-page cap (#300)', async () => {
+      const result = await runToolContract(getMaterialEventsTool, {
+        company: 'AAPL',
+        filed_after: '1990-01-01',
+        filed_before: '2014-12-31',
+        limit: 5,
+      });
+
+      expect(mockApi.fetchArchivePage).toHaveBeenCalledTimes(10);
+      expect(result.structuredContent).toMatchObject({
+        total_matched: 100,
+        truncated: true,
+        shown: 5,
+        cap: 5,
+      });
+      expect(notice(result)).toBe(
+        'Narrow the date range or the items filter to see the rest. The archive scan stopped after 10 pages, at filings from 2005-01-01; narrow the window with filed_before=2005-01-01 to reach older ones.',
+      );
+    });
+
+    it('emits the depth sentence when a dated call matches exactly limit at the 10-page cap (#300)', async () => {
+      mockApi.fetchArchivePage.mockImplementation(async (name: string) => {
+        const year = 2014 - (Number(name.slice(-8, -5)) - 1);
+        return block([{ accession: `${name}-0`, date: `${year}-06-01`, items: '8.01' }]);
+      });
+      const result = await runToolContract(getMaterialEventsTool, {
+        company: 'AAPL',
+        filed_after: '1990-01-01',
+        filed_before: '2014-12-31',
+        limit: 10,
+      });
+
+      expect(mockApi.fetchArchivePage).toHaveBeenCalledTimes(10);
+      expect(result.structuredContent).toMatchObject({
+        total_matched: 10,
+        history_scanned_through: '2005-01-01',
+        older_filings_unexamined: true,
+      });
+      expect(notice(result)).toBe(
+        'The archive scan stopped after 10 pages, at filings from 2005-01-01; narrow the window with filed_before=2005-01-01 to reach older ones.',
+      );
     });
   });
 
@@ -1064,13 +1120,22 @@ describe('getMaterialEventsTool — under-filled archive walk (#134)', () => {
         true,
       ],
       [
-        'true when filed_after leaves older pages unselected',
+        'false when filed_after leaves older pages unselected and every selected page is read (#300)',
         FILES,
         undefined,
         { company: 'AAPL', filed_after: '2010-01-01' },
         6,
         '2009-01-01',
-        true,
+        false,
+      ],
+      [
+        'false when recent covers a bounded window with no archive pages selected (#300)',
+        FILES,
+        undefined,
+        { company: 'AAPL', filed_after: '2026-01-01', filed_before: '2026-01-01' },
+        0,
+        '2025-10-30',
+        false,
       ],
     ] as const)('%s', async (_case, files, page, args, pagesRead, through, older) => {
       mockApi.getSubmissions.mockResolvedValue(
@@ -1087,8 +1152,9 @@ describe('getMaterialEventsTool — under-filled archive walk (#134)', () => {
         older_filings_unexamined: older,
       });
       expect(blockText(result.content)).toContain(
-        `History scanned through: ${through} (${older ? 'older filings not examined' : 'no older filings on EDGAR'}).`,
+        `History scanned through: ${through} (${older ? 'older filings not examined' : 'no unexamined filings in range'}).`,
       );
+      expect(blockText(result.content)).not.toContain('no older filings on EDGAR');
     });
 
     it('carries neither field for a filer whose submissions list no filing', async () => {
@@ -1105,7 +1171,7 @@ describe('getMaterialEventsTool — under-filled archive walk (#134)', () => {
       expect(blockText(result.content)).not.toContain('History scanned through');
     });
 
-    it('format() claims no older filings only for an explicit false', () => {
+    it('format() claims no unexamined filings only for an explicit false', () => {
       const text = blockText(
         getMaterialEventsTool.format!({
           cik: '0000320193',
@@ -1119,6 +1185,7 @@ describe('getMaterialEventsTool — under-filled archive walk (#134)', () => {
       );
 
       expect(text).toContain('History scanned through: 2001-01-02 (older filings not examined).');
+      expect(text).not.toContain('no unexamined filings');
       expect(text).not.toContain('no older filings');
     });
   });
@@ -1590,5 +1657,54 @@ describe('getMaterialEventsTool — items across companies (#277)', () => {
       "secedgar_search_filings returns each 8-K's decoded items across companies",
     );
     expect(getMaterialEventsTool.description).not.toContain('neither of which can see items');
+  });
+});
+
+describe('getMaterialEventsTool — Item 6.10 (#312)', () => {
+  it('accepts items: ["6.10"], filters matching 8-Ks, and decodes it in structuredContent and content[]', async () => {
+    mockApi.resolveCik.mockResolvedValue({ cik: '0000320193', name: 'Apple Inc.', ticker: 'AAPL' });
+    mockApi.getSubmissions.mockResolvedValue(
+      buildSubmissions({
+        filings: [
+          { accession: '0000320193-26-000010', date: '2026-03-01', items: '6.10,9.01' },
+          { accession: '0000320193-26-000009', date: '2026-02-01', items: '2.02' },
+        ],
+      }),
+    );
+
+    const parsed = getMaterialEventsTool.input.parse({ company: 'AAPL', items: ['6.10'] });
+    expect(parsed.items).toEqual(['6.10']);
+
+    const result = await runToolContract(getMaterialEventsTool, {
+      company: 'AAPL',
+      items: ['6.10'],
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      total_matched: 1,
+      total_8k_scanned: 2,
+      items_filter: ['6.10'],
+      filings: [
+        {
+          accession_number: '0000320193-26-000010',
+          items: [
+            {
+              code: '6.10',
+              label: 'Alternative Filings of Asset-Backed Issuers',
+              regime: 'current',
+            },
+            {
+              code: '9.01',
+              label: 'Financial Statements and Exhibits',
+              regime: 'current',
+            },
+          ],
+        },
+      ],
+    });
+    expect(blockText(result.content)).toContain(
+      '- 6.10 Alternative Filings of Asset-Backed Issuers [current]',
+    );
   });
 });

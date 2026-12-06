@@ -16,7 +16,7 @@ import {
   limitClamp,
   withLimitClamps,
 } from '@/mcp-server/tools/limit-clamp.js';
-import { resolvedAsField } from '@/mcp-server/tools/resolved-as.js';
+import { entityIndexMatch, resolvedAsField } from '@/mcp-server/tools/resolved-as.js';
 import {
   EFTS_DEGRADED_ERROR,
   SEC_UPSTREAM_ERRORS,
@@ -146,13 +146,6 @@ function partialIndexTotal({ matches, total }: EntityNameResolution): MatchTotal
     : undefined;
 }
 
-/** `resolvedAs` for a match the entity index made (#236). */
-function entityIndexReading(query: string, hit: EntityNameMatch): string {
-  return hit.ticker === undefined
-    ? `'${query}' matched ${hit.name} (CIK ${hit.cik}) in EDGAR's entity index, with no listed ticker`
-    : `'${query}' matched ${hit.name} (${hit.ticker}, CIK ${hit.cik}) in EDGAR's entity index`;
-}
-
 /** What the subsidiaries-exhibit search returned, or why it did not run (#236). */
 type ParentSearch =
   | { ran: true; parents: SubsidiaryParent[] }
@@ -245,12 +238,14 @@ export const companySearchTool = tool('secedgar_company_search', {
       .string()
       .optional()
       .describe(
-        'Guidance when no filings matched the forms filter, or when the inline list withheld some: the dataframe, a larger filing_limit, or a secedgar_search_filings call for the rest.',
+        'Guidance when no filings matched, the inline list withheld some (dataframe, filing_limit, or secedgar_search_filings), or the 10-page archive cap left older pages in range unread.',
       ),
     truncated: z
       .boolean()
       .optional()
-      .describe('True when more filings matched than the inline list holds.'),
+      .describe(
+        'True when more filings matched than the inline list holds, or the 10-page archive cap left pages in range unread.',
+      ),
     shown: z.number().optional().describe('Number of filings returned inline.'),
     cap: z.number().optional().describe('The inline limit applied: `filing_limit`, at most 50.'),
     resolvedAs: resolvedAsField,
@@ -400,7 +395,7 @@ export const companySearchTool = tool('secedgar_company_search', {
       .boolean()
       .optional()
       .describe(
-        "Present with history_scanned_through: true when filings older than it went unexamined; false when the scan reached the company's first filing.",
+        'Present with history_scanned_through: true when older filings in the requested range went unexamined; false when none did.',
       ),
     dataset: datasetSchema
       .extend({
@@ -451,12 +446,7 @@ export const companySearchTool = tool('secedgar_company_search', {
       }
       const [hit] = best?.hits ?? [];
       if (hit && best && best.tier <= LAST_EXACT_TIER) {
-        match = {
-          cik: hit.cik,
-          name: hit.name,
-          ...(hit.ticker !== undefined && { ticker: hit.ticker }),
-          reading: entityIndexReading(input.query, hit),
-        };
+        match = entityIndexMatch(input.query, hit);
       } else {
         // A lone hit at the prefix or substring tier is a near match, never a resolution (#41);
         // only a name the index has no tiered hit for reaches the exhibits.
@@ -536,18 +526,19 @@ export const companySearchTool = tool('secedgar_company_search', {
       | undefined;
     // Oldest filing date among every match — the lower edge of what `total_filings` counted.
     let oldestMatched: string | undefined;
+    let archiveCapHit = false;
+    let archivePagesRead = 0;
 
     // Every read of the limit takes the applied value, so a call above the cap answers
     // exactly as the same call at the cap does (#168).
     const filingLimit = filingLimitClamp.apply(input.filing_limit, ctx);
     const filedAfter = input.filed_after || undefined;
     const filedBefore = input.filed_before || undefined;
+    const hasDateFilter = Boolean(filedAfter || filedBefore);
     // Blank elements are no filter: they must not trigger the under-fill archive walk (#194).
     const formTypes = normalizeFormFilter(input.forms);
 
     if (input.include_filings) {
-      const hasDateFilter = Boolean(filedAfter || filedBefore);
-
       const matches = (f: FilingEntry) =>
         (!formTypes || formTypes.includes(f.form.toUpperCase())) &&
         (!filedAfter || f.filing_date >= filedAfter) &&
@@ -586,10 +577,11 @@ export const companySearchTool = tool('secedgar_company_search', {
         }
       }
       const scannedBeyondRecent = walk.pagesRead > 0;
+      archivePagesRead = walk.pagesRead;
+      archiveCapHit = walk.hitScanCap;
       // Oldest date reached — the deepest archive page read, else the recent window's tail.
       historyScannedThrough = walk.scannedThrough ?? recentRows.at(-1)?.filing_date;
-      // Not `truncated`, which sees only selected pages: a date filter, or an archive never
-      // walked, leaves older pages unselected (#248).
+      // Window-aware: true only when selected pages overlapping the range went unread (#300).
       olderFilingsUnexamined =
         historyScannedThrough === undefined ? undefined : walk.olderPagesUnread;
       const archiveTruncated = walk.truncated;
@@ -629,10 +621,25 @@ export const companySearchTool = tool('secedgar_company_search', {
       }
     }
 
+    // When the 10-page archive cap ends the walk with window-overlapping pages unread,
+    // disclose truncation and how to continue at every match count (#300).
+    const depthNote =
+      archiveCapHit && historyScannedThrough
+        ? ` The archive scan stopped after ${archivePagesRead} pages, at filings from ${historyScannedThrough}; ${
+            hasDateFilter
+              ? `narrow the window with filed_before=${historyScannedThrough} to reach older ones.`
+              : `pass filed_before=${historyScannedThrough}, or a filed_after / filed_before window, to reach older filings.`
+          }`
+        : '';
+
     if (input.include_filings && formTypes && totalFilings === 0) {
       // The notice is authored Markdown, so the caller's form types are escaped.
+      const escapedForms = escapeMarkdownInline(formTypes.join(', '));
+      if (archiveCapHit) ctx.enrich({ truncated: true });
       ctx.enrich.notice(
-        `No filings matched form types [${escapeMarkdownInline(formTypes.join(', '))}] for this entity. Try different form types or remove the filter.`,
+        depthNote
+          ? `No filings matched form types [${escapedForms}] as far back as the scan reached.${depthNote} Try different form types or remove the filter.`
+          : `No filings matched form types [${escapedForms}] for this entity. Try different form types or remove the filter.`,
       );
     } else if (
       filings !== undefined &&
@@ -663,8 +670,11 @@ export const companySearchTool = tool('secedgar_company_search', {
       ctx.enrich.truncated({
         shown: filings.length,
         cap: filingLimit,
-        guidance: `Showing ${filings.length} of ${totalFilings} matching filings. ${route}`,
+        guidance: `Showing ${filings.length} of ${totalFilings} matching filings. ${route}${depthNote}`,
       });
+    } else if (depthNote) {
+      ctx.enrich({ truncated: true });
+      ctx.enrich.notice(depthNote.trimStart());
     }
 
     return {
@@ -723,10 +733,10 @@ export const companySearchTool = tool('secedgar_company_search', {
       }
     }
     if (result.history_scanned_through) {
-      // Only a known false claims the history complete.
+      // Only a known false claims the requested range complete (#300).
       const older =
         result.older_filings_unexamined === false
-          ? 'no older filings on EDGAR'
+          ? 'no unexamined filings in range'
           : 'older filings not examined';
       lines.push(`\nHistory scanned through: ${result.history_scanned_through} (${older}).`);
     }

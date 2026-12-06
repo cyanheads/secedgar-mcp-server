@@ -94,8 +94,6 @@ export function selectArchivePages(
  * walk (#179).
  */
 export class SubmissionsArchiveWalk implements AsyncIterable<ArchivePageRead> {
-  /** The whole manifest, selected or not — `olderPagesUnread` reads past the selection. */
-  private readonly files: readonly ArchivePageEntry[];
   private readonly pages: ArchivePageEntry[];
   private read = 0;
   private oldestRead: string | undefined;
@@ -106,12 +104,12 @@ export class SubmissionsArchiveWalk implements AsyncIterable<ArchivePageRead> {
     options: ArchiveWalkOptions,
     private readonly scope: CallScope,
   ) {
-    this.files = submissions.filings.files;
+    const files = submissions.filings.files;
     const recentOldest = submissions.filings.recent.filingDate.at(-1);
     const coveredByRecent = Boolean(
       options.filedAfter && recentOldest && options.filedAfter >= recentOldest,
     );
-    this.pages = coveredByRecent ? [] : selectArchivePages(this.files, options);
+    this.pages = coveredByRecent ? [] : selectArchivePages(files, options);
   }
 
   /** Pages read so far. */
@@ -129,18 +127,22 @@ export class SubmissionsArchiveWalk implements AsyncIterable<ArchivePageRead> {
     return this.read < this.pages.length;
   }
 
+  /** True when the scan cap ended the walk with selected pages still unread (#300). */
+  get hitScanCap(): boolean {
+    return this.read >= ARCHIVE_PAGE_SCAN_CAP && this.read < this.pages.length;
+  }
+
   /**
-   * True when the manifest lists a page that starts before every page read (an earlier
-   * `filingFrom` than `scannedThrough`), or any page at all before the first read, since
-   * every archive page predates `recent`. Unlike `truncated` it counts pages the date
-   * bounds never selected, and ignores unread pages newer than the scan reached; false
-   * means the scan reached the filer's oldest filing (#248).
+   * True when selected pages overlapping the requested window include one starting before
+   * every page read (an earlier `filingFrom` than `scannedThrough`), or any selected page
+   * at all before the first read. False when `recent` covers `filedAfter` or every selected
+   * page was read, and ignores unread pages newer than the scan reached (#300).
    */
   get olderPagesUnread(): boolean {
     const through = this.oldestRead;
     return through === undefined
-      ? this.files.length > 0
-      : this.files.some((page) => page.filingFrom < through);
+      ? this.pages.length > 0
+      : this.pages.some((page) => page.filingFrom < through);
   }
 
   async *[Symbol.asyncIterator](): AsyncGenerator<ArchivePageRead> {

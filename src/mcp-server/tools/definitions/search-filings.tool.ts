@@ -465,21 +465,75 @@ interface EntityToken {
   start: number;
   /** The term as typed, its `+`, `-`, or `NOT ` included. */
   text: string;
-  /** What follows the colon, up to the next whitespace, punctuation included. */
+  /** What follows the colon, up to the next whitespace, `)`, or `"`. */
   value: string;
 }
 
-/** A word boundary, then `ticker:` or `cik:` and a value; `\S+` ends at whitespace, never backtracks. */
-const ENTITY_TOKEN_RE = /\b(ticker|cik):(\S+)/gi;
+/** A word boundary, then `ticker:` or `cik:` and a value stopping before whitespace, `)`, or `"`; never backtracks. */
+const ENTITY_TOKEN_RE = /\b(ticker|cik):([^\s)"]+)/gi;
+
+/**
+ * Expand `[start, end)` outward across immediately enclosing empty `()` or `""`
+ * wrappers, given the number of `"` characters strictly before `start`. Quote
+ * parity ensures a token between two quoted phrases (`"Apple" ticker:AAPL "Inc"`)
+ * never steals their quotes (#299).
+ */
+function enclosingWrapperSpan(
+  query: string,
+  start: number,
+  end: number,
+  quotesBefore: number,
+): { lo: number; hi: number } {
+  let lo = start;
+  let hi = end;
+  let qb = quotesBefore;
+  while (lo > 0 && hi < query.length) {
+    let left = lo;
+    while (left > 0 && /\s/.test(query[left - 1] ?? '')) left--;
+    let right = hi;
+    while (right < query.length && /\s/.test(query[right] ?? '')) right++;
+    const open = query[left - 1];
+    const close = query[right];
+    if (open === '(' && close === ')') {
+      lo = left - 1;
+      hi = right + 1;
+    } else if (open === '"' && close === '"' && (qb - 1) % 2 === 0) {
+      lo = left - 1;
+      hi = right + 1;
+      qb--;
+    } else {
+      break;
+    }
+  }
+  return { lo, hi };
+}
+
+/** Return the start index of a standalone uppercase `NOT` immediately preceding `pos` (across whitespace), or `-1`. */
+function precedingNotIndex(query: string, pos: number): number {
+  let gap = pos;
+  while (gap > 0 && /\s/.test(query[gap - 1] ?? '')) gap--;
+  const notStart = gap - 3;
+  if (
+    gap < pos &&
+    notStart >= 0 &&
+    query.slice(notStart, gap) === 'NOT' &&
+    (notStart === 0 || /[\s(]/.test(query[notStart - 1] ?? ''))
+  ) {
+    return notStart;
+  }
+  return -1;
+}
 
 /**
  * Every entity token in the query, in order. A `-` or `+` touching the token is part of it, and
- * so is an uppercase `NOT` term before it (EDGAR full-text search reads `NOT` as exclusion);
- * the token is found inside a quoted phrase too. One forward scan over the query, plus a walk
- * back over the whitespace before each token, so linear in the query's length.
+ * so is an uppercase `NOT` term before it (EDGAR full-text search reads `NOT` as exclusion) —
+ * including `-` or `NOT` immediately before an enclosing `()` or `""` wrapper that
+ * `stripEntityToken` peels (#299). One forward scan over the query, so linear in its length.
  */
 function entityTokens(query: string): EntityToken[] {
   const tokens: EntityToken[] = [];
+  let quoteScan = 0;
+  let quotesBefore = 0;
   for (const match of query.matchAll(ENTITY_TOKEN_RE)) {
     const at = match.index;
     const end = at + match[0].length;
@@ -499,21 +553,54 @@ function entityTokens(query: string): EntityToken[] {
     }
     // A `+` is part of the token; a NOT term before it still negates it.
     const lead = sign === '+' ? at - 1 : at;
-    let gap = lead;
-    while (gap > 0 && /\s/.test(query[gap - 1] ?? '')) gap--;
-    const notStart = gap - 3;
-    const negated =
-      gap < lead &&
-      notStart >= 0 &&
-      query.slice(notStart, gap) === 'NOT' &&
-      (notStart === 0 || /[\s(]/.test(query[notStart - 1] ?? ''));
-    const term = query.slice(lead, end);
+    const bareNot = precedingNotIndex(query, lead);
+    if (bareNot >= 0) {
+      const term = query.slice(lead, end);
+      tokens.push({
+        kind,
+        value,
+        negated: true,
+        text: `NOT ${term}`,
+        start: bareNot,
+        end,
+      });
+      continue;
+    }
+    while (quoteScan < lead) {
+      if (query[quoteScan++] === '"') quotesBefore++;
+    }
+    const wrap = enclosingWrapperSpan(query, lead, end, quotesBefore);
+    if (wrap.lo < lead) {
+      if (query[wrap.lo - 1] === '-') {
+        tokens.push({
+          kind,
+          value,
+          negated: true,
+          text: query.slice(wrap.lo - 1, wrap.hi),
+          start: wrap.lo - 1,
+          end: wrap.hi,
+        });
+        continue;
+      }
+      const wrappedNot = precedingNotIndex(query, wrap.lo);
+      if (wrappedNot >= 0) {
+        tokens.push({
+          kind,
+          value,
+          negated: true,
+          text: `NOT ${query.slice(wrap.lo, wrap.hi)}`,
+          start: wrappedNot,
+          end: wrap.hi,
+        });
+        continue;
+      }
+    }
     tokens.push({
       kind,
       value,
-      negated,
-      text: negated ? `NOT ${term}` : term,
-      start: negated ? notStart : lead,
+      negated: false,
+      text: query.slice(lead, end),
+      start: lead,
       end,
     });
   }
@@ -542,6 +629,21 @@ function entityTokens(query: string): EntityToken[] {
  * caller to name beside the CIK in `effectiveQuery`; every page of a search resolves the token
  * again, so it reads the same each time.
  */
+/**
+ * Remove `[start, end)` from `query`, peeling any immediately enclosing empty
+ * `()` or `""` wrappers left behind so EFTS never receives empty parens or quotes
+ * (#299). Tracks quote parity in one linear pass so a token between two quoted
+ * phrases (`"Apple" ticker:AAPL "Inc"`) never steals their quotes.
+ */
+function stripEntityToken(query: string, start: number, end: number): string {
+  let quotesBefore = 0;
+  for (let i = 0; i < start; i++) {
+    if (query[i] === '"') quotesBefore++;
+  }
+  const { lo, hi } = enclosingWrapperSpan(query, start, end, quotesBefore);
+  return `${query.slice(0, lo)}${query.slice(hi)}`.replace(/\s+/g, ' ').trim();
+}
+
 async function resolveEntityTargeting(
   query: string,
   ctx: Context,
@@ -571,14 +673,12 @@ async function resolveEntityTargeting(
   }
   const [token] = tokens;
   if (!token) return { query };
-  const rest = `${query.slice(0, token.start)}${query.slice(token.end)}`
-    .replace(/\s+/g, ' ')
-    .trim();
+  const rest = stripEntityToken(query, token.start, token.end);
 
   if (token.kind === 'ticker') {
     const resolved = await getEdgarApiService().resolveCik(token.value, scope);
     if (Array.isArray(resolved) && resolved.length > 1) {
-      // The token is `\S+`, so a fuller name with spaces cannot be retried through it.
+      // The token stops at whitespace, so a fuller name with spaces cannot be retried through it.
       const { list, showing, data } = ambiguousMatches(resolved, { singleToken: true });
       throw validationError(
         `Entity targeting token 'ticker:${token.value}' matches multiple companies: ${list}. Retry with ticker: or cik: and one of these tickers or 10-digit CIKs.${showing}`,
@@ -715,6 +815,7 @@ async function finishAssembledResult(
     queryParams: Record<string, unknown>;
     effectiveQuery: string;
     coverageNote: string;
+    floorNote?: string | undefined;
     zeroHitCriteria: string;
     scan?: ScanSummary | undefined;
   },
@@ -752,6 +853,7 @@ async function finishAssembledResult(
       `Offset (${args.offset}) exceeds the ${total} filings this search assembled — lower the offset.`,
     ];
     if (truncated) notice.push(args.coverageNote, MORE_MATCHES_BEYOND_ROWS);
+    else if (args.floorNote) notice.push(args.floorNote);
     if (dataset) notice.push(dataframeGuidance(dataset));
     ctx.enrich.notice(notice.join(' '));
   } else if (nextOffset !== undefined || truncated) {
@@ -770,6 +872,8 @@ async function finishAssembledResult(
     });
   } else if (dataset) {
     ctx.enrich.notice(`${args.coverageNote} ${dataframeGuidance(dataset)}`);
+  } else if (args.floorNote) {
+    ctx.enrich.notice(args.floorNote);
   }
 
   return {
@@ -896,7 +1000,12 @@ async function collectFullIndexRows(
   },
 ): Promise<ArchiveRows> {
   const api = getEdgarApiService();
-  const quarters = quartersInRange(args.startDate, args.endDate);
+  // EDGAR full-index quarters start on EDGAR_ARCHIVE_START (1993-01-01); earlier
+  // quarters return HTTP 403 and must not count toward FULL_INDEX_QUARTER_SCAN_CAP (#299).
+  const effectiveStart =
+    args.startDate < EDGAR_ARCHIVE_START ? EDGAR_ARCHIVE_START : args.startDate;
+  const quarters =
+    effectiveStart <= args.endDate ? quartersInRange(effectiveStart, args.endDate) : [];
   const quarterLimit = Math.min(quarters.length, FULL_INDEX_QUARTER_SCAN_CAP);
   const scanTruncated = quarters.length > quarterLimit;
 
@@ -907,7 +1016,7 @@ async function collectFullIndexRows(
     if (!quarter) break;
     const entries = await api.fetchFullIndexQuarter(quarter.year, quarter.quarter, scope);
     for (const entry of entries) {
-      if (entry.filingDate < args.startDate || entry.filingDate > args.endDate) continue;
+      if (entry.filingDate < effectiveStart || entry.filingDate > args.endDate) continue;
       if (!formMatches(entry.form, args.forms)) continue;
       if (seen.has(entry.accessionNumber)) continue;
       seen.add(entry.accessionNumber);
@@ -1140,7 +1249,7 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
     {
       reason: 'offset_out_of_range',
       code: JsonRpcErrorCode.ValidationError,
-      when: `A sort=relevance search with no ticker:/cik: scope and no date range reaching before 2001 asks for an offset above ${MAX_RELEVANCE_OFFSET}, past the deepest page EDGAR full-text search serves`,
+      when: `A sort=relevance search with no date range reaching before 2001 and no base form beside another form's /A asks for an offset above ${MAX_RELEVANCE_OFFSET}, past the deepest page EDGAR full-text search serves`,
       recovery: `Use an offset of ${MAX_RELEVANCE_OFFSET} or less — a page there with limit 100 reaches EDGAR's 10,000-document cap — or narrow the search with a shorter filed_after/filed_before window, a forms filter, or more specific terms so fewer documents match.`,
       retryable: false,
     },
@@ -1185,7 +1294,7 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
         .max(9999)
         .default(0)
         .describe(
-          `Where the page starts; pass next_offset to page on. It counts documents (a filing can recur; max ${MAX_RELEVANCE_OFFSET}) under sort=relevance on a 2001-onward search with no ticker:/cik: scope and no base form beside another form's /A, else this call's filings. The notice says when only narrowing reaches more.`,
+          `Where the page starts; pass next_offset to page on. It counts documents (a filing can recur; max ${MAX_RELEVANCE_OFFSET}) under sort=relevance on a 2001-onward search with no base form beside another form's /A, else this call's filings. The notice says when only narrowing reaches more.`,
         ),
       sort: z
         .enum(['filing_date_desc', 'filing_date_asc', 'relevance'])
@@ -1367,6 +1476,35 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
       );
     }
 
+    // Date-based routing at the EFTS full-text floor (2001-01-01). EFTS only
+    // indexes filings from 2001, so a range reaching earlier is served from the
+    // archives — entirely, or (when it also reaches 2001 onward) as the older half
+    // of a two-source merge split at the floor (#77, #87). A lone bound is paired
+    // first, so it routes exactly as the equivalent explicit pair would (#185).
+    const dates = dateWindow(input.filed_after, input.filed_before);
+    const split = formGroups.length > 1;
+    // EFTS scores by relevance and exposes no sort param. Date sorts over-fetch one
+    // 100-document window and reorder client-side; split forms groups also fetch each
+    // from 0 because a document offset counts one ranked list (#286). Non-split
+    // sort=relevance (including entity-scoped via server-side `ciks`) passes `from`
+    // directly up to MAX_RELEVANCE_OFFSET (#308).
+    const wideFetch = split || input.sort !== 'relevance';
+
+    // The one path that sends `offset` to EDGAR as `from`, which it refuses past
+    // MAX_RELEVANCE_OFFSET whatever the query — fail here before resolving any ticker
+    // or sending any SEC request (#214, #308).
+    if (
+      (!dates || dates.startDate >= EFTS_FULLTEXT_FLOOR) &&
+      !wideFetch &&
+      input.offset > MAX_RELEVANCE_OFFSET
+    ) {
+      throw ctx.fail(
+        'offset_out_of_range',
+        `Offset ${input.offset} is past the deepest sort=relevance page EDGAR full-text search serves, offset ${MAX_RELEVANCE_OFFSET}.`,
+        { offset: input.offset, max_offset: MAX_RELEVANCE_OFFSET },
+      );
+    }
+
     // Resolve ticker:/cik: entity targeting → stripped query + CIK for the
     // server-side ciks param. Throws typed validation errors on bad tokens (#61).
     // Default to '' so a browse request (undefined query) resolves cleanly.
@@ -1380,12 +1518,6 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
     // EDGAR does not list was read (#235).
     const entityNote = entityCik && `CIK ${entityCik}${reading ? `, ${reading}` : ''}`;
 
-    // Date-based routing at the EFTS full-text floor (2001-01-01). EFTS only
-    // indexes filings from 2001, so a range reaching earlier is served from the
-    // archives — entirely, or (when it also reaches 2001 onward) as the older half
-    // of a two-source merge split at the floor (#77, #87). A lone bound is paired
-    // first, so it routes exactly as the equivalent explicit pair would (#185).
-    const dates = dateWindow(input.filed_after, input.filed_before);
     const hasFreeText = query.trim().length > 0;
     if (dates && dates.startDate < EFTS_FULLTEXT_FLOOR) {
       const { startDate, endDate } = dates;
@@ -1476,6 +1608,11 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
           : efts.windows.length > 1
             ? ` The ${EFTS_FULLTEXT_FLOOR}-onward side contributed the ${efts.rows.length} filings of the first 100-document window of each forms group, ${SPLIT_SEARCH_NOTE} (${windowsCoverage(efts.windows)}), so the merged rows jump from the end of those windows straight to ${ARCHIVE_ERA_END} — search ${EFTS_FULLTEXT_FLOOR} to ${endDate} on its own, one forms group per call, to page through the rest.`
             : ` The ${EFTS_FULLTEXT_FLOOR}-onward side contributed the ${efts.rows.length} filings of one 100-document window of its ${efts.totalDocuments} matching documents, so the merged rows jump from the end of that window straight to ${ARCHIVE_ERA_END} — search ${EFTS_FULLTEXT_FLOOR} to ${endDate} on its own to page through the rest.`;
+      const floorNote =
+        !entityCik && startDate < EDGAR_ARCHIVE_START
+          ? `EDGAR full-index archives start on ${EDGAR_ARCHIVE_START}; dates before ${EDGAR_ARCHIVE_START} were not scanned.`
+          : undefined;
+      const floorClause = floorNote ? ` ${floorNote}` : '';
       // A capped full-index browse covers only the newest quarters of its range, which
       // the stated dates alone would hide.
       const { quarterCap } = archive;
@@ -1505,8 +1642,9 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
           ? `${hasFreeText ? `${query} ` : ''}(split at ${EFTS_FULLTEXT_FLOOR}: ${scopeNote}${formsNote}, ${startDate} to ${endDate}${quarterRead})`
           : `${hasFreeText ? `${query} ` : ''}(pre-2001 archive: ${scopeNote}${formsNote}, ${startDate} to ${endDate}${quarterRead})`,
         coverageNote: straddles
-          ? `Merged across the ${EFTS_FULLTEXT_FLOOR} boundary — filings from ${EFTS_FULLTEXT_FLOOR} on come from the full-text index, earlier ones from ${archiveSource}. Read each row's source; the EFTS-only fields (period_ending, ticker, file_description, matched_documents, sic, location) are null on archive rows.${windowNote}${quarterNote}${scanNote}`
-          : `Served from ${archiveSource} — full-text search covers 2001-present only.${quarterNote}${scanNote}`,
+          ? `Merged across the ${EFTS_FULLTEXT_FLOOR} boundary — filings from ${EFTS_FULLTEXT_FLOOR} on come from the full-text index, earlier ones from ${archiveSource}. Read each row's source; the EFTS-only fields (period_ending, ticker, file_description, matched_documents, sic, location) are null on archive rows.${windowNote}${floorClause}${quarterNote}${scanNote}`
+          : `Served from ${archiveSource} — full-text search covers 2001-present only.${floorClause}${quarterNote}${scanNote}`,
+        floorNote,
         zeroHitCriteria: [
           // The notice is authored Markdown, so the caller's text inside it is escaped.
           ...(hasFreeText ? [`"${escapeMarkdownInline(query)}"`] : []),
@@ -1518,26 +1656,8 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
       });
     }
 
-    // EFTS scores by relevance and exposes no sort param. When the caller wants
-    // a date sort (the default) or entity filtering, we over-fetch the EFTS
-    // window and reorder/slice client-side. Pure relevance mode keeps the
-    // existing pass-through behavior so callers paying for relevance get it. A forms list
-    // searched as two groups fetches each from 0 too: a document offset counts one ranked
-    // list, and no bounded set of requests splits it across two (#286).
-    const split = formGroups.length > 1;
-    const wideFetch = split || entityCik !== undefined || input.sort !== 'relevance';
     const fetchFrom = wideFetch ? 0 : input.offset;
     const fetchSize = wideFetch ? 100 : limit;
-
-    // The one path that sends `offset` to EDGAR as `from`, which it refuses past
-    // MAX_RELEVANCE_OFFSET whatever the query — so a deeper page fails here, unsent (#214).
-    if (fetchFrom > MAX_RELEVANCE_OFFSET) {
-      throw ctx.fail(
-        'offset_out_of_range',
-        `Offset ${input.offset} is past the deepest sort=relevance page EDGAR full-text search serves, offset ${MAX_RELEVANCE_OFFSET}.`,
-        { offset: input.offset, max_offset: MAX_RELEVANCE_OFFSET },
-      );
-    }
 
     const windows = await searchFormGroups(scope, formGroups, {
       query,
@@ -1650,6 +1770,11 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
       ? `${searched} (filed ${dates.startDate} to ${dates.endDate})`
       : searched;
     ctx.enrich.echo(effectiveQuery);
+    const narrowBy = (): string => {
+      if (entityCik) return split ? 'dates' : 'forms or dates';
+      return split ? 'dates or entity targeting' : 'forms, dates, or entity targeting';
+    };
+
     // EDGAR caps its count at 10,000 and calls it `gte` there: a floor, not the count.
     const documentCount = `${totalDocuments}${documentsExact ? '' : '+'}`;
     if (totalDocuments === 0) {
@@ -1675,20 +1800,17 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
       );
     } else if (results.length === 0) {
       // The offset exceeded the client-side window (wideFetch fetches one 100-document
-      // window). The materialized dataframe holds the same window, so SQL paging reaches
-      // no further. Entity targeting forces wideFetch regardless of sort (see `wideFetch`
-      // above), so switching to sort=relevance does NOT unlock deeper EDGAR-side
-      // pagination on that path — only the non-entity path pages server-side via relevance.
-      // A split search pages deeper only one forms group per call, each a search of its own.
-      const deeperPaging = entityCik
-        ? 'narrow the search with forms or dates'
-        : split
-          ? 'search one forms group per call for EDGAR-side pagination under sort=relevance, or narrow the search with dates or entity targeting'
-          : 'switch to sort=relevance for EDGAR-side pagination up to 10,000 matching documents, or narrow the search with forms, dates, or entity targeting';
+      // window for date sorts, or one per forms group for split searches). The
+      // materialized dataframe holds the same window, so SQL paging reaches no further.
+      // Non-split date sorts (with or without entity scope) can switch to sort=relevance
+      // for EDGAR-side pagination (#308); a split search pages deeper one forms group per call.
+      const deeperPaging = split
+        ? `search one forms group per call for EDGAR-side pagination under sort=relevance, or narrow the search with ${narrowBy()}`
+        : `switch to sort=relevance for EDGAR-side pagination up to 10,000 matching documents, or narrow the search with ${narrowBy()}`;
       const unit = countsFilings ? 'filings' : 'documents';
       const fetchedWindow = split
         ? `the fetched windows (the first of each forms group, ${SPLIT_SEARCH_NOTE}: ${windowsCoverage(windows)} matching ${unit})`
-        : `the fetched window (the first ${fetchedDocuments} of ${documentCount} matching ${unit} — date sorts and entity targeting fetch a single window)`;
+        : `the fetched window (the first ${fetchedDocuments} of ${documentCount} matching ${unit} — date sorts fetch a single window)`;
       ctx.enrich.notice(
         (windowComplete
           ? `Offset (${input.offset}) exceeds the ${rows.length} matching filings — lower the offset.`
@@ -1704,11 +1826,9 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
       if (wideFetch) {
         if (nextOffset !== undefined) guidance.push(`Page on with offset ${nextOffset}.`);
         if (unreachable) {
-          const reach = entityCik
-            ? 'narrow with forms or dates'
-            : split
-              ? 'search one forms group per call to page deeper under sort=relevance, or narrow with dates or entity targeting'
-              : 'switch to sort=relevance to page deeper, or narrow with forms, dates, or entity targeting';
+          const reach = split
+            ? `search one forms group per call to page deeper under sort=relevance, or narrow with ${narrowBy()}`
+            : `switch to sort=relevance to page deeper, or narrow with ${narrowBy()}`;
           const of = countsFilings
             ? `${rows.length} of ${ofTotal}`
             : `${fetchedDocuments} of ${ofDocuments}`;

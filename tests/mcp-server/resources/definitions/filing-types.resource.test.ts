@@ -65,6 +65,18 @@ describe('filingTypesResource', () => {
     expect(text).toContain('per fund series');
   });
 
+  it('lists Item 6.10 under Section 6 in the 8-K item table (#312)', () => {
+    const ctx = createMockContext();
+    const text = filingTypesResource.handler({}, ctx) as string;
+    const section6Start = text.indexOf('Section 6 — Asset-Backed Securities');
+    const section7Start = text.indexOf('Section 7 — Regulation FD');
+    expect(section6Start).toBeGreaterThan(-1);
+    expect(section7Start).toBeGreaterThan(section6Start);
+    expect(text.slice(section6Start, section7Start)).toContain(
+      '| `6.10` | Alternative Filings of Asset-Backed Issuers |',
+    );
+  });
+
   it('lists resources correctly', async () => {
     const listing = await listResources(filingTypesResource.list!);
     expect(listing.resources).toHaveLength(1);

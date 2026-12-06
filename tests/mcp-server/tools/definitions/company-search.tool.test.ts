@@ -1262,13 +1262,22 @@ describe('companySearchTool — older filings left unexamined (#248)', () => {
       true,
     ],
     [
-      'true when filed_after leaves older pages unselected',
+      'false when filed_after leaves older pages unselected and every selected page is read (#300)',
       threePages,
       { query: 'AAPL', filed_after: '2005-01-01' },
       false,
       ['p1'],
       '2005-01-03',
-      true,
+      false,
+    ],
+    [
+      'false when recent covers a bounded window with no archive pages selected (#300)',
+      mockPagedSubmissions,
+      { query: 'AAPL', filed_after: '2026-01-01', filed_before: '2026-01-01' },
+      false,
+      [],
+      '2023-11-03',
+      false,
     ],
     [
       'true when the 10-page cap leaves older pages unread',
@@ -1300,8 +1309,9 @@ describe('companySearchTool — older filings left unexamined (#248)', () => {
       older_filings_unexamined: older,
     });
     expect(blockText(result.content)).toContain(
-      `\nHistory scanned through: ${through} (${older ? 'older filings not examined' : 'no older filings on EDGAR'}).`,
+      `\nHistory scanned through: ${through} (${older ? 'older filings not examined' : 'no unexamined filings in range'}).`,
     );
+    expect(blockText(result.content)).not.toContain('no older filings on EDGAR');
   });
 
   it('carries neither field, and no history line, without filings', async () => {
@@ -1348,7 +1358,7 @@ describe('companySearchTool — older filings left unexamined (#248)', () => {
     expect(blockText(result.content)).not.toContain('History scanned through');
   });
 
-  it('format() claims no older filings only for an explicit false', () => {
+  it('format() claims no unexamined filings only for an explicit false', () => {
     const text = blockText(
       companySearchTool.format!({
         cik: '0000320193',
@@ -1362,7 +1372,121 @@ describe('companySearchTool — older filings left unexamined (#248)', () => {
     );
 
     expect(text).toContain('History scanned through: 2001-01-02 (older filings not examined).');
+    expect(text).not.toContain('no unexamined filings');
     expect(text).not.toContain('no older filings');
+  });
+
+  it('discloses 10-page archive-cap truncation and filed_before continuation when matches fit filing_limit (#300)', async () => {
+    mockApi.getSubmissions.mockResolvedValue(fourteenPages);
+    mockApi.fetchArchivePage.mockImplementation(async (name: string) => ({
+      accessionNumber: [`${name}-1`],
+      filingDate: [`${name.slice(1)}-02-15`],
+      reportDate: [`${name.slice(1)}-12-31`],
+      form: [name === 'y2014' || name === 'y2013' ? '10-K' : '8-K'],
+      primaryDocument: [`${name}.htm`],
+      primaryDocDescription: [''],
+    }));
+
+    const result = await runToolContract(companySearchTool, {
+      query: 'AAPL',
+      forms: ['10-K'],
+      filed_after: '2001-01-01',
+      filed_before: '2014-12-31',
+      filing_limit: 20,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const structured = bag(result.structuredContent);
+    expect(structured).toMatchObject({
+      total_filings: 2,
+      history_scanned_through: '2005-01-01',
+      older_filings_unexamined: true,
+      truncated: true,
+    });
+    expect(structured.shown).toBeUndefined();
+    expect(structured.cap).toBeUndefined();
+    expect(structured.notice).toBe(
+      'The archive scan stopped after 10 pages, at filings from 2005-01-01; narrow the window with filed_before=2005-01-01 to reach older ones.',
+    );
+    const allContent = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+    expect(allContent).toContain('filed_before=2005-01-01');
+  });
+
+  it('sets truncated and composes filed_before into notice when forms filter matches 0 filings at the 10-page cap (#300)', async () => {
+    mockApi.getSubmissions.mockResolvedValue(fourteenPages);
+
+    const result = await runToolContract(companySearchTool, {
+      query: 'AAPL',
+      forms: ['13F-HR'],
+      filed_after: '2001-01-01',
+      filed_before: '2014-12-31',
+      filing_limit: 20,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const structured = bag(result.structuredContent);
+    expect(structured).toMatchObject({
+      total_filings: 0,
+      history_scanned_through: '2005-01-01',
+      older_filings_unexamined: true,
+      truncated: true,
+    });
+    expect(String(structured.notice)).toContain('13F-HR');
+    expect(String(structured.notice)).toContain('filed_before=2005-01-01');
+  });
+
+  it('composes filed_before into notice when matches exceed filing_limit at the 10-page cap (#300)', async () => {
+    mockApi.getSubmissions.mockResolvedValue(fourteenPages);
+    mockApi.fetchArchivePage.mockImplementation(async (name: string) => ({
+      accessionNumber: [`${name}-1`, `${name}-2`],
+      filingDate: [`${name.slice(1)}-02-15`, `${name.slice(1)}-08-15`],
+      reportDate: [`${name.slice(1)}-12-31`, `${name.slice(1)}-06-30`],
+      form: ['10-K', '10-Q'],
+      primaryDocument: [`${name}-1.htm`, `${name}-2.htm`],
+      primaryDocDescription: ['', ''],
+    }));
+
+    const result = await runToolContract(companySearchTool, {
+      query: 'AAPL',
+      filed_after: '2001-01-01',
+      filed_before: '2014-12-31',
+      filing_limit: 5,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const structured = bag(result.structuredContent);
+    expect(structured).toMatchObject({
+      total_filings: 20,
+      truncated: true,
+      shown: 5,
+      cap: 5,
+    });
+    expect(String(structured.notice)).toContain('Showing 5 of 20 matching filings.');
+    expect(String(structured.notice)).toContain('filed_before=2005-01-01');
+  });
+
+  it('does not emit a 10-page archive-cap notice when an undated forms walk stops early below the cap (#300)', async () => {
+    mockApi.getSubmissions.mockResolvedValue(fourteenPages);
+    mockApi.fetchArchivePage.mockImplementation(async (name: string) => ({
+      accessionNumber: [`${name}-1`, `${name}-2`],
+      filingDate: [`${name.slice(1)}-02-15`, `${name.slice(1)}-08-15`],
+      reportDate: [`${name.slice(1)}-12-31`, `${name.slice(1)}-06-30`],
+      form: ['10-K', '10-K'],
+      primaryDocument: [`${name}-1.htm`, `${name}-2.htm`],
+      primaryDocDescription: ['', ''],
+    }));
+
+    const result = await runToolContract(companySearchTool, {
+      query: 'AAPL',
+      forms: ['10-K'],
+      filing_limit: 3,
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockApi.fetchArchivePage).toHaveBeenCalledTimes(1);
+    const structured = bag(result.structuredContent);
+    expect(structured.truncated).toBeUndefined();
+    expect(structured.notice).toBeUndefined();
   });
 });
 

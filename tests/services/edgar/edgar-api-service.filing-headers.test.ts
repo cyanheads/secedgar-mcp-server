@@ -880,6 +880,41 @@ describe('parseFilingHeaders — linear in the page’s length', () => {
     [10, (n: number) => fill('  \r\n', n)],
     [11, (n: number) => `${open}${fill('§1 x', n)}\ny${close}`],
     [12, (n: number) => `${open}${fill('  \r\n', n)}${close}`],
+    [
+      13,
+      (n: number) =>
+        `${open}\n&lt;TYPE&gt;EX-1\n&lt;FILENAME&gt;a.htm\n&lt;DESCRIPTION&gt;${fill('&', n)}\n${close}`,
+    ],
+    [
+      14,
+      (n: number) =>
+        `${open}\n&lt;TYPE&gt;EX-1\n&lt;FILENAME&gt;a.htm\n&lt;DESCRIPTION&gt;${fill('&amp', n)}\n${close}`,
+    ],
+    [
+      15,
+      (n: number) =>
+        `${open}\n&lt;TYPE&gt;EX-1\n&lt;FILENAME&gt;a.htm\n&lt;DESCRIPTION&gt;${fill('&#x', n)}\n${close}`,
+    ],
+    [
+      16,
+      (n: number) =>
+        `${open}\n&lt;TYPE&gt;EX-1\n&lt;FILENAME&gt;a.htm\n&lt;DESCRIPTION&gt;&amp;${fill('a', n)}\n${close}`,
+    ],
+    [
+      17,
+      (n: number) =>
+        `${open}\n&lt;TYPE&gt;EX-1\n&lt;FILENAME&gt;a.htm\n&lt;DESCRIPTION&gt;&#${fill('0', n)};\n${close}`,
+    ],
+    [
+      18,
+      (n: number) =>
+        `${open}\n&lt;TYPE&gt;EX-1\n&lt;FILENAME&gt;a.htm\n&lt;DESCRIPTION&gt;${fill('&amp;', n)}\n${close}`,
+    ],
+    [
+      19,
+      (n: number) =>
+        `${open}\n&lt;TYPE&gt;EX-1\n&lt;FILENAME&gt;a.htm\n&lt;DESCRIPTION&gt;${fill('&#x26;', n)}\n${close}`,
+    ],
   ])(
     'case %i (5k → 320k)',
     (_case, build) => {

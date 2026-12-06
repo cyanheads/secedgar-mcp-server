@@ -3085,6 +3085,64 @@ describe('format()', () => {
     expect(text).not.toContain('more of 450');
   });
 
+  it('renders full metadata past entry 10 for Primary and Exhibits while keeping the compact tail on Auxiliary and XBRL (#298)', () => {
+    const primary = Array.from({ length: 12 }, (_, i) => ({
+      name: `primary-${i + 1}.htm`,
+      type: '10-K',
+      size: 1000 + i,
+      description: `Primary doc ${i + 1}`,
+    }));
+    const exhibits = Array.from({ length: 11 }, (_, i) =>
+      i === 10
+        ? {
+            name: 'corp10k2025exhibit97.htm',
+            type: 'EX-97',
+            size: 35716,
+            description: 'EX-97',
+          }
+        : {
+            name: `corp10k2025exhibit${i + 1}.htm`,
+            type: `EX-4.${i + 1}`,
+            size: 10000 + i,
+            description: `EX-4.${i + 1}`,
+          },
+    );
+    const output = {
+      accession_number: ACCN,
+      cik: CIK,
+      primary_document: 'primary-1.htm',
+      documents: {
+        primary,
+        exhibits,
+        auxiliary: Array.from({ length: 12 }, (_, i) => ({
+          name: `aux-${i + 1}.jpg`,
+          type: 'GRAPHIC',
+          binary: true,
+          size: 5000,
+        })),
+        xbrl: Array.from({ length: 12 }, (_, i) => ({
+          name: `R${i + 1}.htm`,
+          type: 'XBRL-VIEWER',
+          size: 2000,
+        })),
+      },
+      content: 'page content',
+      content_truncated: false,
+      content_total_length: 12,
+      filing_url: 'https://example.com',
+    };
+    const text = blockText(getFilingTool.format!(output)) as string;
+
+    expect(text).toContain('Primary (12):');
+    expect(text).toContain('primary-12.htm [10-K, 1011B, "Primary doc 12"]');
+    expect(text).toContain('Exhibits (11):');
+    expect(text).toContain('corp10k2025exhibit97.htm [EX-97, 35716B, "EX-97"]');
+    expect(text).not.toContain('+1 more: corp10k2025exhibit97.htm');
+    expect(text).not.toContain('+2 more: primary-11.htm');
+    expect(text).toContain('+2 more: aux-11.jpg, aux-12.jpg');
+    expect(text).toContain('+2 more: R11.htm, R12.htm');
+  });
+
   it('format omits outline section when outline is absent', () => {
     const output = {
       accession_number: ACCN,
@@ -3355,6 +3413,41 @@ describe('SEC strings in content[] (#221)', () => {
     expect(text).toContain(
       `Outline:\n[0] ${headings[0]?.heading}\n[54] ${headings[1]?.heading}\nURL: https://`,
     );
+  });
+
+  it('escapes filenames and document types with Markdown punctuation so CommonMark round-trips (#298)', () => {
+    const primaryName = '_primary_*[1]\\doc.htm';
+    const requestedName = 'ex_*[2]_req\\.htm';
+    const exhibitType = 'EX-*[2]_\\A';
+    const auxOverflowName = '_aux_*[11]\\.jpg';
+    const output = {
+      accession_number: ACCN,
+      cik: CIK,
+      primary_document: primaryName,
+      requested_document: requestedName,
+      documents: {
+        primary: [{ name: primaryName, type: '10-K_*[0]\\', size: 100 }],
+        exhibits: [{ name: requestedName, type: exhibitType, size: 200, description: 'A & B' }],
+        auxiliary: [
+          ...Array.from({ length: 10 }, (_, i) => ({
+            name: `aux-${i + 1}.jpg`,
+            type: 'GRAPHIC',
+            binary: true,
+          })),
+          { name: auxOverflowName, type: 'GRAPHIC', binary: true },
+        ],
+      },
+      content: 'page content',
+      content_truncated: false,
+      content_total_length: 12,
+      filing_url: 'https://example.com',
+    };
+    const parsed = readCommonMark(blockText(getFilingTool.format!(output)) as string);
+
+    expect(parsed).toContain(`Primary: ${primaryName} | Requested: ${requestedName} | 12 chars`);
+    expect(parsed).toContain(`Primary (1): ${primaryName} [10-K_*[0]\\, 100B]`);
+    expect(parsed).toContain(`Exhibits (1): ${requestedName} [${exhibitType}, 200B, "A & B"]`);
+    expect(parsed).toContain(`+1 more: ${auxOverflowName}`);
   });
 
   it('renders the section_not_found outline raw into the message, which reads back once escaped', async () => {

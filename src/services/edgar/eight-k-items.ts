@@ -75,6 +75,7 @@ export const CURRENT_EIGHT_K_ITEMS: Record<string, string> = {
   '6.04': 'Failure to Make a Required Distribution',
   '6.05': 'Securities Act Updating Disclosure',
   '6.06': 'Static Pool',
+  '6.10': 'Alternative Filings of Asset-Backed Issuers',
   '7.01': 'Regulation FD Disclosure',
   '8.01': 'Other Events',
   '9.01': 'Financial Statements and Exhibits',

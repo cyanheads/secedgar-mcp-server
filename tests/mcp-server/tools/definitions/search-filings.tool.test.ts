@@ -3474,6 +3474,127 @@ describe('searchFilingsTool date window (#185)', () => {
       );
     });
   });
+
+  describe('pre-1993 full-index floor clamping (#299)', () => {
+    const oneFilingPerQuarter = () =>
+      mockApi.fetchFullIndexQuarter.mockImplementation(async (year: number, quarter: number) => [
+        {
+          cik: '0000320193',
+          companyName: 'APPLE COMPUTER INC',
+          form: '10-K',
+          filingDate: `${year}-${String(quarter * 3 - 1).padStart(2, '0')}-15`,
+          accessionNumber: `IDX-${year}Q${quarter}`,
+        },
+      ]);
+    const quartersFetched = () =>
+      mockApi.fetchFullIndexQuarter.mock.calls.map(([y, q]) => `${y}Q${q}`);
+    const FLOOR_NOTICE =
+      'EDGAR full-index archives start on 1993-01-01; dates before 1993-01-01 were not scanned.';
+
+    it('clamps 1992-01-01..1993-12-31 to 1993Q4–1993Q1 and emits the floor notice on both surfaces', async () => {
+      oneFilingPerQuarter();
+      const result = await call({
+        forms: ['10-K'],
+        filed_after: '1992-01-01',
+        filed_before: '1993-12-31',
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(quartersFetched()).toEqual(['1993Q4', '1993Q3', '1993Q2', '1993Q1']);
+      const structured = bag(result.structuredContent);
+      expect(structured.total).toBe(4);
+      expect(structured.total_is_exact).toBe(true);
+      expect(structured.truncated).toBeUndefined();
+      expect(String(structured.notice)).toContain(FLOOR_NOTICE);
+      expect(allText(result)).toContain('Found 4 filings (exact)');
+      expect(allText(result)).toContain(FLOOR_NOTICE);
+    });
+
+    it('sends zero quarter requests for 1991-01-01..1992-12-31, returning 0 exact filings with the floor notice', async () => {
+      oneFilingPerQuarter();
+      const result = await call({
+        forms: ['10-K'],
+        filed_after: '1991-01-01',
+        filed_before: '1992-12-31',
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(mockApi.fetchFullIndexQuarter).not.toHaveBeenCalled();
+      const structured = bag(result.structuredContent);
+      expect(structured.total).toBe(0);
+      expect(structured.total_is_exact).toBe(true);
+      expect(structured.results).toEqual([]);
+      expect(String(structured.notice)).toContain(FLOOR_NOTICE);
+      expect(allText(result)).toContain('Found 0 filings (exact)');
+      expect(allText(result)).toContain(FLOOR_NOTICE);
+    });
+
+    it('does not count nonexistent pre-1993 quarters toward FULL_INDEX_QUARTER_SCAN_CAP', async () => {
+      oneFilingPerQuarter();
+      // 1990..1994 spans 20 calendar quarters, but only 8 exist (1993Q1..1994Q4) — must not cap.
+      const result = await call({
+        forms: ['10-K'],
+        filed_after: '1990-01-01',
+        filed_before: '1994-12-31',
+      });
+
+      expect(quartersFetched()).toEqual([
+        '1994Q4',
+        '1994Q3',
+        '1994Q2',
+        '1994Q1',
+        '1993Q4',
+        '1993Q3',
+        '1993Q2',
+        '1993Q1',
+      ]);
+      const structured = bag(result.structuredContent);
+      expect(structured.total).toBe(8);
+      expect(structured.total_is_exact).toBe(true);
+      expect(structured.truncated).toBeUndefined();
+      expect(String(structured.notice)).toContain(FLOOR_NOTICE);
+      expect(String(structured.notice)).not.toContain('newest 8');
+    });
+
+    it('counts only 1993+ quarters when a pre-1993 range still exceeds the quarter cap', async () => {
+      oneFilingPerQuarter();
+      // 1990..1995 has 12 real quarters (1993Q1..1995Q4), capped at 8 (1994Q1..1995Q4).
+      const result = await call({
+        forms: ['10-K'],
+        filed_after: '1990-01-01',
+        filed_before: '1995-12-31',
+      });
+
+      expect(quartersFetched()).toHaveLength(8);
+      expect(quartersFetched()[0]).toBe('1995Q4');
+      expect(quartersFetched().at(-1)).toBe('1994Q1');
+      const structured = bag(result.structuredContent);
+      expect(structured.total_is_exact).toBe(false);
+      expect(structured.effectiveQuery).toBe(
+        '(pre-2001 archive: full-index browse, forms 10-K, 1990-01-01 to 1995-12-31; quarters read 1994Q1–1995Q4 of 1993Q1–1995Q4)',
+      );
+      expect(String(structured.notice)).toContain(FLOOR_NOTICE);
+      expect(String(structured.notice)).toContain(
+        'The full-index browse read the newest 8 of the 12 quarters in range, 1994Q1–1995Q4; end the range at 1993-12-31 to read the older ones.',
+      );
+    });
+
+    it('keeps the floor notice when offset exceeds assembled rows', async () => {
+      oneFilingPerQuarter();
+      const result = await call({
+        forms: ['10-K'],
+        filed_after: '1992-01-01',
+        filed_before: '1993-03-31',
+        offset: 10,
+      });
+
+      expect(quartersFetched()).toEqual(['1993Q1']);
+      const structured = bag(result.structuredContent);
+      expect(structured.results).toEqual([]);
+      expect(String(structured.notice)).toContain('Offset (10) exceeds the 1 filings');
+      expect(String(structured.notice)).toContain(FLOOR_NOTICE);
+    });
+  });
 });
 
 // Wiring only, in both clamp modes: the calendar and window rules are tabled in
@@ -4142,7 +4263,7 @@ describe('searchFilingsTool — a form listed beside an amendment (#286)', () =>
       expect(out(result).results).toHaveLength(1);
       expect(out(result).next_offset).toBeUndefined();
       expect(out(result).notice).toBe(
-        `total counts the filings among 101 of 151 matching documents, from the first window of each forms group, ${split}: [10-K] 100 of 150, [8-K/A] 1 of 1 — narrow with forms or dates to reach the rest.`,
+        `total counts the filings among 101 of 151 matching documents, from the first window of each forms group, ${split}: [10-K] 100 of 150, [8-K/A] 1 of 1 — search one forms group per call to page deeper under sort=relevance, or narrow with dates to reach the rest.`,
       );
     });
 
@@ -4161,8 +4282,9 @@ describe('searchFilingsTool — a form listed beside an amendment (#286)', () =>
     it('says offset counts this call’s filings, with no 9900 bound, on a search split this way', () => {
       const description = searchFilingsTool.input.shape.offset.description ?? '';
       expect(description).toContain(
-        "with no ticker:/cik: scope and no base form beside another form's /A, else this call's filings",
+        "with no base form beside another form's /A, else this call's filings",
       );
+      expect(description).not.toContain('no ticker:/cik: scope');
     });
 
     it('tells an offset past windows that held every match to lower it', async () => {
@@ -4487,12 +4609,29 @@ describe('searchFilingsTool — relevance offsets past what EDGAR serves (#214)'
       );
     });
 
-    it('fetches from 0 for an entity-scoped relevance search at offset 9950', async () => {
+    it('sends offset 9900 as EDGAR from for an entity-scoped relevance search (#308)', async () => {
       mockApi.searchFilings.mockResolvedValue(window(100));
 
       const result = await call({
         query: 'revenue cik:1318605',
         sort: 'relevance',
+        offset: 9900,
+        limit: 50,
+      });
+
+      expect(mockApi.searchFilings).toHaveBeenCalledWith(
+        expect.objectContaining({ from: 9900, size: 50, ciks: ['0001318605'] }),
+        expect.any(CallScope),
+      );
+      expect(result.isError).toBeFalsy();
+      expect((result.structuredContent as SearchContent).results).toHaveLength(50);
+    });
+
+    it('fetches from 0 for an entity-scoped date sort at offset 9950 (#308)', async () => {
+      mockApi.searchFilings.mockResolvedValue(window(100));
+
+      const result = await call({
+        query: 'revenue cik:1318605',
         offset: 9950,
         limit: 50,
       });
@@ -4581,6 +4720,25 @@ describe('searchFilingsTool — relevance offsets past what EDGAR serves (#214)'
       expect(wireError(result).data).toMatchObject({ reason: 'offset_out_of_range', offset: 9901 });
       expect(blockText(result.content)).toContain(message(9901));
     });
+
+    it.each([
+      ['ticker-scoped search', 'ticker:AAPL revenue'],
+      ['entity-only browse', 'ticker:AAPL'],
+      ['cik-scoped search', 'revenue cik:1318605'],
+    ])(
+      'fails %s under sort=relevance at offset 9901, sending nothing (#308)',
+      async (_label, query) => {
+        const result = await call({ query, sort: 'relevance', offset: 9901, limit: 50 });
+
+        expect(mockApi.resolveCik).not.toHaveBeenCalled();
+        expect(mockApi.searchFilings).not.toHaveBeenCalled();
+        expect(wireError(result).data).toMatchObject({
+          reason: 'offset_out_of_range',
+          offset: 9901,
+        });
+        expect(blockText(result.content)).toContain(message(9901));
+      },
+    );
   });
 
   it('names 9900 as the deepest relevance offset in the offset description', () => {
@@ -4721,8 +4879,25 @@ describe('searchFilingsTool — the last page and next_offset (#259)', () => {
       expect(out(result).results).toEqual([]);
       expect(out(result).next_offset).toBeUndefined();
       expect(out(result).notice).toBe(
-        'Offset (40) exceeds the 30 filings in the fetched window (the first 30 of 10000+ matching documents — date sorts and entity targeting fetch a single window): switch to sort=relevance for EDGAR-side pagination up to 10,000 matching documents, or narrow the search with forms, dates, or entity targeting.',
+        'Offset (40) exceeds the 30 filings in the fetched window (the first 30 of 10000+ matching documents — date sorts fetch a single window): switch to sort=relevance for EDGAR-side pagination up to 10,000 matching documents, or narrow the search with forms, dates, or entity targeting.',
       );
+    });
+
+    it('recommends sort=relevance (without entity targeting) on an entity-scoped date-sort window (#308)', async () => {
+      mockApi.resolveCik.mockResolvedValue(tsla);
+      mockApi.searchFilings.mockResolvedValue(shortWindow());
+
+      const atEnd = await call({ query: 'revenue ticker:TSLA', limit: 10, offset: 20 });
+      expect(out(atEnd).notice).toBe(
+        'total counts the filings among the first 30 of 200 matching documents — switch to sort=relevance to page deeper, or narrow with forms or dates to reach the rest.',
+      );
+      expect(allText(atEnd)).not.toContain('entity targeting');
+
+      const pastEnd = await call({ query: 'revenue ticker:TSLA', limit: 10, offset: 40 });
+      expect(out(pastEnd).notice).toBe(
+        'Offset (40) exceeds the 30 filings in the fetched window (the first 30 of 200 matching documents — date sorts fetch a single window): switch to sort=relevance for EDGAR-side pagination up to 10,000 matching documents, or narrow the search with forms or dates.',
+      );
+      expect(allText(pastEnd)).not.toContain('entity targeting');
     });
 
     it('names next_offset beside the window guidance on an earlier page', async () => {
@@ -5032,9 +5207,27 @@ describe('searchFilingsTool — the shapes an entity token takes (#243)', () => 
       ['ticker:AAPL revenue', 'revenue', 'AAPL'],
       ['cik:320193', '', undefined],
       ['ticker:BRK.B', '', 'BRK.B'],
+      ['ticker:UEC.N revenue', 'revenue', 'UEC.N'],
       // A token inside a quoted phrase scopes the search, the phrase read without it.
       ['"Apple ticker:AAPL Inc"', '"Apple Inc"', 'AAPL'],
       ['"Apple Inc" ticker:AAPL', '"Apple Inc"', 'AAPL'],
+      // Adjacent quoted phrases stay intact when a bare or quoted entity token sits between them (#299).
+      ['"Apple" ticker:AAPL "Inc"', '"Apple" "Inc"', 'AAPL'],
+      ['"Apple" "ticker:AAPL" "Inc"', '"Apple" "Inc"', 'AAPL'],
+      // Wrapped tokens strip immediately enclosing empty () / "" so EFTS never receives them (#299).
+      ['(ticker:AAPL) revenue', 'revenue', 'AAPL'],
+      ['"ticker:AAPL" revenue', 'revenue', 'AAPL'],
+      ['(cik:320193) revenue', 'revenue', undefined],
+      ['"cik:320193" revenue', 'revenue', undefined],
+      ['(ticker:AAPL)', '', 'AAPL'],
+      ['"ticker:AAPL"', '', 'AAPL'],
+      ['(cik:320193)', '', undefined],
+      ['"cik:320193"', '', undefined],
+      ['(+ticker:AAPL) revenue', 'revenue', 'AAPL'],
+      ['"+ticker:AAPL" revenue', 'revenue', 'AAPL'],
+      ['"Apple Inc" "ticker:AAPL"', '"Apple Inc"', 'AAPL'],
+      ['(ticker:BRK.B) revenue', 'revenue', 'BRK.B'],
+      ['(ticker:UEC.N) revenue', 'revenue', 'UEC.N'],
       // Case-insensitive, as it always was.
       ['TICKER:AAPL revenue', 'revenue', 'AAPL'],
       // A word that only ends in NOT is no NOT term, before a +-signed token too.
@@ -5056,22 +5249,54 @@ describe('searchFilingsTool — the shapes an entity token takes (#243)', () => 
       else expect(mockApi.resolveCik).not.toHaveBeenCalled();
     });
 
+    it.each([['(ticker:AAPL)'], ['"ticker:AAPL"'], ['(cik:320193)'], ['"cik:320193"']])(
+      'runs bare wrapped %s without forms as an entity-only browse (#299)',
+      async (query) => {
+        const result = await runToolContract(searchFilingsTool, { query, ...WINDOW });
+
+        expect(result.isError).toBeFalsy();
+        expect(mockApi.searchFilings).toHaveBeenCalledWith(
+          expect.objectContaining({ query: '', ciks: ['0000320193'] }),
+          expect.any(CallScope),
+        );
+        const structured = bag(result.structuredContent);
+        expect(structured.effectiveQuery).toBe('(entity scope: CIK 0000320193)');
+        expect(allText(result)).toContain('Found 0 filings');
+      },
+    );
+
     it.each([
-      ['(ticker:AAPL)', 'AAPL)'],
-      ['"Apple Inc" "ticker:AAPL"', 'AAPL"'],
-    ])('fails %s, punctuation attached, as unresolved_ticker naming it', async (query, value) => {
-      mockApi.resolveCik.mockResolvedValue([]);
+      ['(ticker:ZZZZ)', 'ZZZZ'],
+      ['"Apple Inc" "ticker:ZZZZ"', 'ZZZZ'],
+    ])(
+      'fails wrapped unresolved %s without trailing ) or " in the token (#299)',
+      async (query, value) => {
+        mockApi.resolveCik.mockResolvedValue([]);
 
-      const error = wireError(await runToolContract(searchFilingsTool, { query, ...WINDOW }));
+        const error = wireError(await runToolContract(searchFilingsTool, { query, ...WINDOW }));
 
-      expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
-      expect(error.data.reason).toBe('unresolved_ticker');
-      expect(error.message).toBe(
-        `Entity targeting token 'ticker:${value}' does not resolve to a known company.`,
-      );
-      expect(mockApi.resolveCik).toHaveBeenCalledWith(value, expect.any(CallScope));
-      expect(mockApi.searchFilings).not.toHaveBeenCalled();
-    });
+        expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+        expect(error.data.reason).toBe('unresolved_ticker');
+        expect(error.message).toBe(
+          `Entity targeting token 'ticker:${value}' does not resolve to a known company.`,
+        );
+        expect(mockApi.resolveCik).toHaveBeenCalledWith(value, expect.any(CallScope));
+        expect(mockApi.searchFilings).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([['(cik:ABC123)'], ['"cik:ABC123"']])(
+      'fails wrapped invalid %s without trailing ) or " in the token (#299)',
+      async (query) => {
+        const error = wireError(await runToolContract(searchFilingsTool, { query, ...WINDOW }));
+
+        expect(error.data.reason).toBe('invalid_cik');
+        expect(error.message).toBe(
+          "Entity targeting token 'cik:ABC123' is not a valid CIK — expected 1-10 digits.",
+        );
+        noRequestSent();
+      },
+    );
 
     it('fails cik:ABC123 as invalid_cik', async () => {
       const error = wireError(
@@ -5129,7 +5354,13 @@ describe('searchFilingsTool — the shapes an entity token takes (#243)', () => 
       ['"Apple Inc" NOT ticker:AAPL', 'NOT ticker:AAPL'],
       // A + is part of the token, and a NOT term before it still negates it.
       ['"Apple Inc" NOT +ticker:AAPL', 'NOT +ticker:AAPL'],
-      ['revenue (NOT ticker:AAPL)', 'NOT ticker:AAPL)'],
+      ['revenue (NOT ticker:AAPL)', 'NOT ticker:AAPL'],
+      ['(-ticker:AAPL) revenue', '-ticker:AAPL'],
+      ['NOT (ticker:AAPL) revenue', 'NOT (ticker:AAPL)'],
+      ['-(ticker:AAPL) revenue', '-(ticker:AAPL)'],
+      ['NOT "ticker:AAPL" revenue', 'NOT "ticker:AAPL"'],
+      ['-"ticker:AAPL" revenue', '-"ticker:AAPL"'],
+      ['NOT ((ticker:AAPL)) revenue', 'NOT ((ticker:AAPL))'],
       ['-ticker:AAPL', '-ticker:AAPL'],
       // A negation counts wherever it sits, a second token beside it included.
       ['ticker:MSFT revenue -ticker:AAPL', '-ticker:AAPL'],
@@ -5424,6 +5655,32 @@ describe('searchFilingsTool — entity tokens read in time linear in the query�
       'breaks throughout, a negated token',
       (n: number) => `x${fill('  \r\n', n)}-ticker:A`,
       REJECTED,
+    ],
+    // #299 worst-case paren and quote shapes (unclosed runs, nested wrappers, empty openers).
+    [
+      'repeated unclosed parens before a token',
+      (n: number) => `${'('.repeat(n)}ticker:A`,
+      'scoped',
+    ],
+    [
+      'repeated unclosed quotes before a token',
+      (n: number) => `${'"'.repeat(n)}ticker:A`,
+      'scoped',
+    ],
+    [
+      'deeply nested parens around a token',
+      (n: number) => `${'('.repeat(n / 2)}ticker:A${')'.repeat(n / 2)}`,
+      'scoped',
+    ],
+    [
+      'repeated paren-closed openers with no value before a token',
+      (n: number) => `${fill('ticker:) ', n)}ticker:A`,
+      'scoped',
+    ],
+    [
+      'repeated quote-closed openers with no value before a token',
+      (n: number) => `${fill('ticker:" ', n)}ticker:A`,
+      'scoped',
     ],
   ])(
     '%s (5k → 320k)',

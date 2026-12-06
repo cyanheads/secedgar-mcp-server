@@ -326,3 +326,211 @@ describe('searchFilingsTool — the last relevance page and next_offset (#259)',
     );
   });
 });
+
+describe('searchFilingsTool — entity-scoped sort=relevance pages (#308)', () => {
+  const AAPL = { cik: '0000320193', name: 'Apple Inc.', ticker: 'AAPL' };
+
+  const entityHit = (id: string, form = '10-K', date = '2025-11-14') => {
+    const [accession = ''] = id.split(':');
+    return {
+      _id: id,
+      _source: {
+        adsh: accession,
+        form,
+        file_type: id.endsWith('ex99.htm') ? 'EX-99.1' : form,
+        file_date: date,
+        display_names: ['Apple Inc.  (AAPL)  (CIK 0000320193)'],
+        ciks: ['0000320193'],
+      },
+    };
+  };
+
+  it('pages an entity-scoped term search past offset 100 and collapses multi-doc filings', async () => {
+    const resolveCik = vi.fn().mockResolvedValue(AAPL);
+    const hits = [
+      entityHit('0000320193-25-000101:a10k.htm'),
+      entityHit('0000320193-25-000101:ex99.htm'),
+      entityHit('0000320193-25-000102:b10k.htm'),
+      entityHit('0000320193-25-000103:c10k.htm'),
+      entityHit('0000320193-25-000104:d10k.htm'),
+      entityHit('0000320193-25-000105:e10k.htm'),
+    ];
+    const search = vi.fn().mockResolvedValue({
+      hits: { total: { value: 521, relation: 'eq' }, hits },
+    });
+    vi.mocked(getEdgarApiService).mockReturnValue({
+      resolveCik,
+      searchFilings: search,
+    } as never);
+
+    const result = await runToolContract(searchFilingsTool, {
+      query: 'ticker:AAPL revenue',
+      sort: 'relevance',
+      offset: 100,
+      limit: 5,
+    } as never);
+    const out = result.structuredContent as PageContent;
+    const text = allText(result);
+
+    expect(search).toHaveBeenCalledWith(
+      expect.objectContaining({
+        query: 'revenue',
+        ciks: ['0000320193'],
+        from: 100,
+        size: 5,
+      }),
+      expect.any(CallScope),
+    );
+    // First 5 documents collapse to 4 filings (accession 101 has body + exhibit); 6th doc is outside limit.
+    expect(out.results.map((r) => r.accession_number)).toEqual([
+      '0000320193-25-000101',
+      '0000320193-25-000102',
+      '0000320193-25-000103',
+      '0000320193-25-000104',
+    ]);
+    expect(out.results[0]?.matched_documents).toEqual([
+      { name: 'a10k.htm', type: '10-K' },
+      { name: 'ex99.htm', type: 'EX-99.1' },
+    ]);
+    expect(out.total).toBe(5);
+    expect(out.total_is_exact).toBe(false);
+    expect(out.total_documents).toBe(521);
+    expect(out.next_offset).toBe(105);
+    expect(out.truncated).toBe(true);
+    expect(out.notice).toBe(
+      'total counts the filings among the 6 documents fetched from offset 100 of 521 matching documents — page on with offset 105, which counts documents under sort=relevance, so a filing can recur on the next page.',
+    );
+    expect(text).toContain('Found 5 filings (lower bound');
+    expect(text).toContain('Next offset: 105 — pass as offset to read the next page.');
+    expect(text).toContain(String(out.notice));
+  });
+
+  it('pages an entity-only browse past offset 100 with exact filing count', async () => {
+    const resolveCik = vi.fn().mockResolvedValue(AAPL);
+    const browseHits = Array.from({ length: 100 }, (_, i) =>
+      entityHit(`0000320193-25-${String(101 + i).padStart(6, '0')}:f${i}.htm`, '8-K'),
+    );
+    const search = vi.fn().mockResolvedValue({
+      hits: { total: { value: 2176, relation: 'eq' }, hits: browseHits },
+    });
+    vi.mocked(getEdgarApiService).mockReturnValue({
+      resolveCik,
+      searchFilings: search,
+    } as never);
+
+    const result = await runToolContract(searchFilingsTool, {
+      query: 'ticker:AAPL',
+      sort: 'relevance',
+      offset: 100,
+      limit: 20,
+    } as never);
+    const out = result.structuredContent as PageContent;
+    const text = allText(result);
+
+    expect(search).toHaveBeenCalledWith(
+      expect.objectContaining({
+        query: '',
+        ciks: ['0000320193'],
+        from: 100,
+        size: 20,
+      }),
+      expect.any(CallScope),
+    );
+    expect(out.results).toHaveLength(20);
+    expect(out.total).toBe(2176);
+    expect(out.total_is_exact).toBe(true);
+    expect(out.total_documents).toBe(2176);
+    expect(out.next_offset).toBe(120);
+    expect(out.truncated).toBe(true);
+    expect(out.notice).toBe(
+      'The rows fetched are the 100 filings from offset 100 of 2176 matching filings — page on with offset 120.',
+    );
+    expect(text).toContain('Found 2176 filings (exact)');
+    expect(text).toContain('Next offset: 120 — pass as offset to read the next page.');
+    expect(text).toContain(String(out.notice));
+  });
+
+  it('walks an entity-scoped term search past 100 documents to the last page', async () => {
+    const resolveCik = vi.fn().mockResolvedValue(AAPL);
+    const edgar = serving(160, 160, 'eq', 2);
+    vi.mocked(getEdgarApiService).mockReturnValue({
+      resolveCik,
+      searchFilings: edgar,
+    } as never);
+
+    const pages: PageContent[] = [];
+    let next: number | undefined = 0;
+    while (next !== undefined && pages.length < 10) {
+      const result = await runToolContract(searchFilingsTool, {
+        query: 'ticker:AAPL revenue',
+        sort: 'relevance',
+        offset: next,
+        limit: 50,
+      } as never);
+      const out = result.structuredContent as PageContent;
+      pages.push(out);
+      next = out.next_offset;
+    }
+
+    expect(edgar.mock.calls.map(([params]) => params.from)).toEqual([0, 50, 100, 150]);
+    expect(pages.map((p) => p.next_offset)).toEqual([50, 100, 150, undefined]);
+    expect(pages.at(-1)?.results).toHaveLength(5);
+    expect(pages.at(-1)?.truncated).toBeUndefined();
+  });
+
+  it('emits lower-offset notice when an entity-scoped relevance page runs past the end', async () => {
+    const resolveCik = vi.fn().mockResolvedValue(AAPL);
+    const search = vi.fn().mockResolvedValue({
+      hits: { total: { value: 521, relation: 'eq' }, hits: [] },
+    });
+    vi.mocked(getEdgarApiService).mockReturnValue({
+      resolveCik,
+      searchFilings: search,
+    } as never);
+
+    const result = await runToolContract(searchFilingsTool, {
+      query: 'ticker:AAPL revenue',
+      sort: 'relevance',
+      offset: 600,
+      limit: 20,
+    } as never);
+    const out = result.structuredContent as PageContent;
+
+    expect(out.results).toEqual([]);
+    expect(out.next_offset).toBeUndefined();
+    expect(out.notice).toBe(
+      'Offset (600) is past the 521 matching documents — under sort=relevance offset counts documents, not filings, so lower it.',
+    );
+  });
+
+  it.each([
+    ['entity-scoped term search', 'ticker:AAPL revenue'],
+    ['entity-only browse', 'ticker:AAPL'],
+    ['cik-scoped search', 'cik:320193 revenue'],
+  ])(
+    'rejects %s at offset 9901 as offset_out_of_range before any SEC request',
+    async (_label, query) => {
+      const resolveCik = vi.fn().mockResolvedValue(AAPL);
+      const search = vi.fn();
+      vi.mocked(getEdgarApiService).mockReturnValue({
+        resolveCik,
+        searchFilings: search,
+      } as never);
+
+      const result = await runToolContract(searchFilingsTool, {
+        query,
+        sort: 'relevance',
+        offset: 9901,
+        limit: 20,
+      } as never);
+
+      expect(result.isError).toBe(true);
+      expect(resolveCik).not.toHaveBeenCalled();
+      expect(search).not.toHaveBeenCalled();
+      expect(blockText(result.content)).toContain(
+        'Offset 9901 is past the deepest sort=relevance page EDGAR full-text search serves, offset 9900.',
+      );
+      expect(blockText(result.content)).toContain('(reason offset_out_of_range · not retryable)');
+    },
+  );
+});

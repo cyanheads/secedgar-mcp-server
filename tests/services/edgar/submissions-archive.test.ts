@@ -399,20 +399,20 @@ describe('SubmissionsArchiveWalk.olderPagesUnread (#248)', () => {
     expect(walk.olderPagesUnread).toBe(true);
   });
 
-  it('is true when filed_after leaves older pages unselected, every selected page read', async () => {
+  it('is false when filed_after leaves older pages unselected and every selected page is read (#300)', async () => {
     const walk = walkOver({ filedAfter: '2011-01-01', order: 'newest-first' });
 
     expect(await drain(walk)).toHaveLength(5);
     expect(walk.truncated).toBe(false);
-    expect(walk.olderPagesUnread).toBe(true);
+    expect(walk.olderPagesUnread).toBe(false);
   });
 
-  it('is true when recent covers filed_after and no page is selected', async () => {
+  it('is false when recent covers filed_after and no page is selected (#300)', async () => {
     const walk = walkOver({ filedAfter: '2015-06-01', order: 'newest-first' });
 
     expect(await drain(walk)).toEqual([]);
     expect(walk.truncated).toBe(false);
-    expect(walk.olderPagesUnread).toBe(true);
+    expect(walk.olderPagesUnread).toBe(false);
   });
 
   it('ignores unread pages newer than the scan reached: filed_before read to the oldest page', async () => {
@@ -429,5 +429,38 @@ describe('SubmissionsArchiveWalk.olderPagesUnread (#248)', () => {
     expect(await drain(walk, 1)).toEqual(['page-014']);
     expect(walk.truncated).toBe(true);
     expect(walk.olderPagesUnread).toBe(false);
+  });
+});
+
+describe('SubmissionsArchiveWalk.hitScanCap (#300)', () => {
+  const walkOver = (
+    options: Parameters<typeof selectArchivePages>[1],
+    files = FILES,
+    recent = RECENT,
+  ) => new SubmissionsArchiveWalk(recordingSource(), submissions(recent, files), options, scope());
+
+  it('is true only when the cap ends the walk with selected pages unread', async () => {
+    const walk = walkOver({ order: 'newest-first' });
+    expect(walk.hitScanCap).toBe(false);
+
+    expect(await drain(walk)).toHaveLength(ARCHIVE_PAGE_SCAN_CAP);
+    expect(walk.truncated).toBe(true);
+    expect(walk.hitScanCap).toBe(true);
+  });
+
+  it('is false when the walk stops early below the cap', async () => {
+    const walk = walkOver({ order: 'newest-first' });
+
+    expect(await drain(walk, 2)).toHaveLength(2);
+    expect(walk.truncated).toBe(true);
+    expect(walk.hitScanCap).toBe(false);
+  });
+
+  it('is false when exactly the cap number of pages are selected and all are read', async () => {
+    const walk = walkOver({ order: 'newest-first' }, FILES.slice(0, ARCHIVE_PAGE_SCAN_CAP));
+
+    expect(await drain(walk)).toHaveLength(ARCHIVE_PAGE_SCAN_CAP);
+    expect(walk.truncated).toBe(false);
+    expect(walk.hitScanCap).toBe(false);
   });
 });
