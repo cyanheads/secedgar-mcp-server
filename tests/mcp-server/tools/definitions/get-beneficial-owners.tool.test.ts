@@ -2326,6 +2326,25 @@ describe('getBeneficialOwnersTool — date window and offset continuation (#279)
       expect(steps).toHaveLength(2);
     });
 
+    it('continues past the pages it read when it examined every schedule they held', async () => {
+      // Two schedules on page 1, none of the issuer side on pages 2–10, two each on 11 and 12.
+      const pages = twelvePages().map((page, p) =>
+        p === 0 || p >= 10
+          ? page
+          : { ...page, rows: page.rows.map((row) => ({ ...row, fileNumber: '' })) },
+      );
+      serveFeed('Apple Inc.', day('2026-01-02', 1, 'filer'), pages);
+
+      const steps = await follow({ issuer: 'AAPL', filed_before: '2025-12-31', limit: 20 });
+
+      expect(at(steps).examined).toHaveLength(2);
+      expect(at(steps).next).toEqual({ filed_before: '2025-08-14', offset: 0 });
+      expect(steps.flatMap((step) => step.examined)).toEqual(
+        [0, 10, 11].flatMap((p) => pages[p]?.rows.map((row) => row.accessionNumber) ?? []),
+      );
+      expect(steps).toHaveLength(2);
+    });
+
     it('continues from an offset past every schedule the capped scan reached', async () => {
       const steps = await follow({
         issuer: 'AAPL',

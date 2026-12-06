@@ -710,14 +710,15 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
     );
     const truncated = notExamined > 0 || capped;
 
-    // The call continuing this one: from the date of the last schedule examined — or, when a
-    // capped walk examined none, where the blocks read end — skipping that date's schedules this
-    // call and earlier ones examined or skipped. Same-day schedules on unread pages follow them
-    // in the order, so no schedule is skipped or read twice (#279).
+    // The call continuing this one: from the date of the last schedule examined while schedules
+    // remain past it in the blocks read — or, when a capped walk left none unexamined, where the
+    // blocks read end, so the next call's walk starts past the pages this one read — skipping
+    // that date's schedules this call and earlier ones examined or skipped. Same-day schedules on
+    // unread pages follow them in the order, so no schedule is skipped or read twice (#279).
     let continuation: string | undefined;
     if (truncated) {
       const anchor =
-        pending[examined - 1]?.filingDate ??
+        (notExamined > 0 ? pending[examined - 1]?.filingDate : undefined) ??
         (filedBefore && filedBefore < oldestRead ? filedBefore : oldestRead);
       const skip = offset + examined - roleRows.filter((r) => r.filingDate > anchor).length;
       continuation = `To continue, repeat the call with filed_before=${anchor} and offset=${skip}, its other arguments unchanged.`;
