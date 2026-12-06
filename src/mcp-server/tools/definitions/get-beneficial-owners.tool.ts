@@ -12,7 +12,7 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { ambiguousMatches } from '@/mcp-server/tools/ambiguous-matches.js';
 import { blockquote } from '@/mcp-server/tools/blockquote.js';
@@ -27,8 +27,11 @@ import {
   limitClamp,
   withLimitClamps,
 } from '@/mcp-server/tools/limit-clamp.js';
-import { resolvedAsField } from '@/mcp-server/tools/resolved-as.js';
-import { SEC_UPSTREAM_ERRORS } from '@/mcp-server/tools/sec-upstream-errors.js';
+import { entityIndexMatch, resolvedAsField } from '@/mcp-server/tools/resolved-as.js';
+import {
+  EFTS_DEGRADED_ERROR,
+  SEC_UPSTREAM_ERRORS,
+} from '@/mcp-server/tools/sec-upstream-errors.js';
 import {
   dataframeGuidance,
   getCanvasBridge,
@@ -41,14 +44,19 @@ import {
   parseBeneficialOwnershipXml,
 } from '@/services/edgar/beneficial-ownership-parser.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
-import { getEdgarApiService, rawDocumentName } from '@/services/edgar/edgar-api-service.js';
+import {
+  getEdgarApiService,
+  NAME_WORD_CHAR,
+  rawDocumentName,
+} from '@/services/edgar/edgar-api-service.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
 import { sameCik } from '@/services/edgar/same-cik.js';
 import {
   ARCHIVE_PAGE_SCAN_CAP,
   SubmissionsArchiveWalk,
+  selectArchivePages,
 } from '@/services/edgar/submissions-archive.js';
-import type { FilingsRecent } from '@/services/edgar/types.js';
+import type { CikMatch, FilingsRecent } from '@/services/edgar/types.js';
 
 /**
  * First filing date on which every beneficial-ownership filing arrived in the structured
@@ -193,6 +201,7 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
         'Use secedgar_search_filings with forms ["SC 13D","SC 13G"] to reach the pre-2024-12-18 text filings, then read them with secedgar_get_filing.',
     },
     ...SEC_UPSTREAM_ERRORS,
+    EFTS_DEGRADED_ERROR,
   ],
 
   input: z
@@ -202,7 +211,7 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
         .trim()
         .min(1, 'Issuer cannot be blank')
         .describe(
-          'The company whose blockholders you want, or under role filer the holder whose own schedules to read: a ticker ("AAPL"), a 10-digit CIK ("0000320193"), or a company name. A holder with no ticker resolves only by CIK.',
+          'The company whose blockholders you want, or under role filer the holder whose own schedules to read: a ticker ("AAPL"), 10-digit CIK ("0000320193"), or name; role filer also searches EDGAR by unlisted holder name.',
         ),
       role: z
         .enum(['issuer', 'filer'])
@@ -470,17 +479,57 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
         data,
       );
     }
-    const match = candidates[0];
+    let match: CikMatch | undefined = candidates[0];
     if (!match) {
-      const note = nonUsListingNote(input.issuer.trim());
-      throw ctx.fail(
-        'issuer_not_found',
-        `Issuer '${input.issuer}' not found in EDGAR.${note ? ` ${note}` : ''}`,
-      );
+      const trimmed = input.issuer.trim();
+      const note = nonUsListingNote(trimmed);
+      if (input.role === 'filer' && !note && NAME_WORD_CHAR.test(trimmed)) {
+        const index = await api.resolveEntityByName(trimmed, scope);
+        if (index.matches.length > 1) {
+          const { shown, showing, data } = ambiguousMatches(index.matches, {
+            total: index.total && {
+              count: index.total.value,
+              lowerBound: index.total.relation === 'gte',
+            },
+          });
+          const list = shown.map((c) => `${c.ticker ?? c.cik} (${c.name ?? 'Unknown'})`).join(', ');
+          throw ctx.fail(
+            'ambiguous_issuer',
+            `'${input.issuer}' matches multiple EDGAR companies: ${list}.${showing}`,
+            data,
+          );
+        }
+        const [hit] = index.matches;
+        if (hit) {
+          match = entityIndexMatch(trimmed, hit);
+        }
+      }
+      if (!match) {
+        throw ctx.fail(
+          'issuer_not_found',
+          `Issuer '${input.issuer}' not found in EDGAR.${note ? ` ${note}` : ''}`,
+        );
+      }
     }
     if (match.reading) ctx.enrich({ resolvedAs: match.reading });
 
-    const submissions = await api.getSubmissions(match.cik, scope);
+    // Bare-CIK fallback: convert a non-existent CIK's submissions 404 to issuer_not_found
+    // instead of leaking the raw SEC URL (#296); cache-hit 404s propagate unchanged.
+    const isBareCikFallback = !match.name && !match.ticker;
+    let submissions: Awaited<ReturnType<typeof api.getSubmissions>>;
+    try {
+      submissions = await api.getSubmissions(match.cik, scope);
+    } catch (err) {
+      if (isBareCikFallback && err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
+        ctx.log.debug('CIK has no submissions feed', { cik: match.cik });
+        throw ctx.fail(
+          'issuer_not_found',
+          `No EDGAR filer found for CIK ${match.cik}. If this looks like an accession-number prefix, it's the filing agent, not the issuer — use secedgar_company_search to find the company.`,
+          { ...ctx.recoveryFor('issuer_not_found') },
+        );
+      }
+      throw err;
+    }
     const filer = input.role === 'filer';
     const filedAfter = input.filed_after || undefined;
     const filedBefore = input.filed_before || undefined;
@@ -551,6 +600,16 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
       }
     }
 
+    // Undated calls read `recent` only (#279); check manifest coverage with zero fetches so
+    // heavy filers whose archive pages still overlap structured coverage (>= 2024-12-18) say so (#296).
+    const hasPostCoverageArchive =
+      !dated &&
+      !(oldestRead && oldestRead <= STRUCTURED_FROM) &&
+      selectArchivePages(submissions.filings.files ?? [], {
+        filedAfter: STRUCTURED_FROM,
+        order: 'newest-first',
+      }).length > 0;
+
     roleRows.sort(newestFirst);
     const pending = roleRows.slice(offset);
     const selected = pending.slice(0, FILING_SCAN_CAP);
@@ -560,13 +619,16 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
       input.form_kind === 'all' ? 'SCHEDULE 13D/13G' : `SCHEDULE ${input.form_kind}`;
 
     if (!dated && roleRows.length === 0 && otherSide === 0) {
+      const archiveHint = hasPostCoverageArchive
+        ? ` Its recent submissions window${oldestRead ? ` ends at ${oldestRead}` : ' holds no dated filings'}, and older archive pages back to ${STRUCTURED_FROM} were not read; pass filed_after or filed_before to search them.`
+        : '';
       const legacyHint =
         legacyCount > 0
           ? `Its submissions window does hold ${legacyCount} legacy SC 13D/SC 13G filings ${filer ? 'it filed ' : ''}from before ${STRUCTURED_FROM}; those are text filings with no XML to parse — read them with secedgar_get_filing.`
           : `Blockholder filings from before ${STRUCTURED_FROM} use the legacy SC 13D / SC 13G names and are not parseable into this schema — search for them with secedgar_search_filings.`;
       throw ctx.fail(
         'no_filings_found',
-        `No structured ${kindLabel} filings found for ${submissions.name} (CIK ${match.cik}). ${legacyHint}`,
+        `No structured ${kindLabel} filings found for ${submissions.name} (CIK ${match.cik}).${archiveHint} ${legacyHint}`,
         {
           issuer_cik: match.cik,
           issuer_name: submissions.name,
@@ -724,6 +786,7 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
       continuation = `To continue, repeat the call with filed_before=${anchor} and offset=${skip}, its other arguments unchanged.`;
     }
 
+    const datasetTruncated = truncated || hasPostCoverageArchive;
     let dataset:
       | { name: string; row_count: number; expires_at: string; truncated: boolean }
       | undefined;
@@ -743,9 +806,9 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
           ...(filedBefore && { filed_before: filedBefore }),
           ...(offset > 0 && { offset }),
         },
-        truncated,
+        truncated: datasetTruncated,
       });
-      if (registered) dataset = { ...toDatasetField(registered), truncated };
+      if (registered) dataset = { ...toDatasetField(registered), truncated: datasetTruncated };
     }
 
     const scopeText = dated
@@ -830,6 +893,12 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
     if (capped && walk) {
       guidance.push(
         `The archive scan stopped after ${walk.pagesRead} pages, at filings from ${walk.scannedThrough}; older schedules in the window were not read.`,
+      );
+    }
+    if (hasPostCoverageArchive) {
+      const end = oldestRead ? ` ends at ${oldestRead}` : ' holds no dated filings';
+      guidance.push(
+        `This undated call read only the recent submissions window (which${end}); older archive pages back to ${STRUCTURED_FROM} were not read. Pass filed_after or filed_before to search them.`,
       );
     }
     if (continuation) guidance.push(continuation);

@@ -77,6 +77,16 @@ function realValue(value: string | undefined): string | undefined {
   return value === undefined || value.toUpperCase() === 'N/A' ? undefined : value;
 }
 
+/**
+ * Drop "N/A" and all-zero placeholders (`000000000`) NPORT-P filers write into `<cusip>`
+ * for foreign, private, or unlisted securities without a CUSIP (#294), while preserving
+ * real CUSIPs with leading or internal zeros (`037833100`).
+ */
+function realCusip(value: string | undefined): string | undefined {
+  const real = realValue(value);
+  return real === undefined || /^0+$/.test(real) ? undefined : real;
+}
+
 function readHeader(root: AnyNode[]): NportHeader {
   const seriesClass = findTag(root, 'seriesClassInfo');
   const genInfo = findTag(root, 'genInfo');
@@ -127,7 +137,7 @@ function parseHolding(el: Element): NportHolding {
   return {
     name: childText(el, 'name') ?? '',
     title: childText(el, 'title'),
-    cusip: realValue(childText(el, 'cusip')),
+    cusip: realCusip(childText(el, 'cusip')),
     isin: realValue(childAttr(identifiers, 'isin', 'value')),
     lei: realValue(childText(el, 'lei')),
     balance: parseNumber(childText(el, 'balance')),

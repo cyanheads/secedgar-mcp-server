@@ -21,15 +21,18 @@ import {
   limitClamp,
   withLimitClamps,
 } from '@/mcp-server/tools/limit-clamp.js';
-import { resolvedAsField } from '@/mcp-server/tools/resolved-as.js';
-import { SEC_UPSTREAM_ERRORS } from '@/mcp-server/tools/sec-upstream-errors.js';
+import { entityIndexMatch, resolvedAsField } from '@/mcp-server/tools/resolved-as.js';
+import {
+  EFTS_DEGRADED_ERROR,
+  SEC_UPSTREAM_ERRORS,
+} from '@/mcp-server/tools/sec-upstream-errors.js';
 import {
   dataframeGuidance,
   getCanvasBridge,
   toDatasetField,
 } from '@/services/canvas-bridge/canvas-bridge.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
-import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
+import { getEdgarApiService, NAME_WORD_CHAR } from '@/services/edgar/edgar-api-service.js';
 import {
   type Form4Amendments,
   pairAmendments,
@@ -45,7 +48,7 @@ import {
 } from '@/services/edgar/ownership-parser.js';
 import { sameCik } from '@/services/edgar/same-cik.js';
 import { SubmissionsArchiveWalk } from '@/services/edgar/submissions-archive.js';
-import type { FilingsRecent } from '@/services/edgar/types.js';
+import type { CikMatch, FilingsRecent } from '@/services/edgar/types.js';
 
 /** Transaction type filter → SEC transaction codes. */
 const PURCHASE_CODES = new Set(['P']);
@@ -87,7 +90,7 @@ interface Form4Filing {
 const OWNERSHIP_FORMS = new Set(['3', '3/A', '4', '4/A', '5', '5/A']);
 
 /**
- * The Form 4 / 4-A rows of a submissions block filed inside the window, in block order
+ * The Form 4 / 4/A rows of a submissions block filed inside the window, in block order
  * (newest first), and the file numbers the block shows to be the filer's own. Only rows
  * whose primary document is ownership XML — EDGAR's structured Form 4 began in mid-2003,
  * and an earlier HTML or text filing has nothing this tool can parse, so fetching it
@@ -404,7 +407,7 @@ const transactionsLimit = limitClamp({
 export const getInsiderTransactionsTool = tool('secedgar_get_insider_transactions', {
   title: 'Get Insider Transactions',
   description:
-    'Fetch Form 4 and 4/A insider transactions (purchases, sales, grants, exercises) for a company by parsing SEC EDGAR ownership XML: nonDerivative transactions (open-market buys/sells, gifts) and derivative ones (option exercises, RSU vests). With role "reporting_owner", company is instead the insider who filed (a person by CIK, or a fund or company holding 10%), and the result is that filer\'s own trades across every issuer, each transaction naming its issuer. Without a date window it reads the newest Form 4 filings; filed_after / filed_before read any period since mid-2003, past the recent submissions window into the archive. When a canvas is available, every transaction parsed from the scanned filings is materialized as df_<id> (the inline list is a preview capped at limit) — inspect it with secedgar_dataframe_describe, then aggregate net buy/sell by insider with secedgar_dataframe_query: SUM(CASE WHEN direction=\'dispose\' THEN -shares_traded ELSE shares_traded END) ... WHERE amended_by IS NULL, leaving out rows a 4/A in the scan restates. Use secedgar_search_filings with forms=["4"] to search Form 4 filings across all companies.',
+    'Fetch Form 4 and 4/A insider transactions (purchases, sales, grants, exercises) for a company by parsing SEC EDGAR ownership XML: nonDerivative transactions (open-market buys/sells, gifts) and derivative ones (option exercises, RSU vests). With role "reporting_owner", company is instead the insider who filed (a person, fund, or 10% holder by name or CIK), and the result is that filer\'s own trades across every issuer, each transaction naming its issuer. Without a date window it reads the newest Form 4 filings; filed_after / filed_before read any period since mid-2003, past the recent submissions window into the archive. When a canvas is available, every transaction parsed from the scanned filings is materialized as df_<id> (the inline list is a preview capped at limit) — inspect it with secedgar_dataframe_describe, then aggregate net buy/sell by insider with secedgar_dataframe_query: SUM(CASE WHEN direction=\'dispose\' THEN -shares_traded ELSE shares_traded END) ... WHERE amended_by IS NULL, leaving out rows a 4/A in the scan restates. Use secedgar_search_filings with forms=["4"] to search Form 4 filings across all companies.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   errors: [
@@ -428,6 +431,7 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
         'Pass filed_after / filed_before to read an older period, or use secedgar_search_filings with forms=["4"] to find the filings.',
     },
     ...SEC_UPSTREAM_ERRORS,
+    EFTS_DEGRADED_ERROR,
   ],
 
   input: z
@@ -436,7 +440,7 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
         .string()
         .min(1)
         .describe(
-          'The issuer whose Form 4 filings to read, or under role reporting_owner the insider who filed them. A ticker (e.g., "AAPL"), a CIK with or without zero-padding (e.g., "320193"), or a current or former company name; a person only by CIK. A name matching several companies fails and lists them.',
+          'The issuer whose Form 4s to read, or under role reporting_owner the insider who filed them: a ticker ("AAPL"), CIK ("320193"), or name; reporting_owner also searches EDGAR for unlisted filers and people. Ambiguous names fail and list matches.',
         ),
       role: z
         .enum(['issuer', 'reporting_owner'])
@@ -694,13 +698,36 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
         data,
       );
     }
-    const match = Array.isArray(resolved) ? resolved[0] : resolved;
+    let match: CikMatch | undefined = Array.isArray(resolved) ? resolved[0] : resolved;
     if (!match) {
-      const note = nonUsListingNote(input.company.trim());
-      throw ctx.fail(
-        'company_not_found',
-        `Company '${input.company}' not found.${note ? ` ${note}` : ''}`,
-      );
+      const trimmed = input.company.trim();
+      const note = nonUsListingNote(trimmed);
+      if (input.role === 'reporting_owner' && !note && NAME_WORD_CHAR.test(trimmed)) {
+        const index = await api.resolveEntityByName(trimmed, scope);
+        if (index.matches.length > 1) {
+          const { list, showing, data } = ambiguousMatches(index.matches, {
+            total: index.total && {
+              count: index.total.value,
+              lowerBound: index.total.relation === 'gte',
+            },
+          });
+          throw ctx.fail(
+            'ambiguous_company',
+            `'${input.company}' matches multiple companies: ${list}. Retry with one of these tickers or 10-digit CIKs.${showing}`,
+            data,
+          );
+        }
+        const [hit] = index.matches;
+        if (hit) {
+          match = entityIndexMatch(trimmed, hit);
+        }
+      }
+      if (!match) {
+        throw ctx.fail(
+          'company_not_found',
+          `Company '${input.company}' not found.${note ? ` ${note}` : ''}`,
+        );
+      }
     }
     if (match.reading) ctx.enrich({ resolvedAs: match.reading });
 

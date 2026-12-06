@@ -10,7 +10,7 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { ambiguousMatches } from '@/mcp-server/tools/ambiguous-matches.js';
 import { datasetSchema } from '@/mcp-server/tools/dataset-schema.js';
@@ -227,6 +227,16 @@ function distinctSeries(
 /** Whole days between two YYYY-MM-DD dates. */
 function daysBetween(from: string, to: string): number {
   return Math.round((Date.parse(to) - Date.parse(from)) / 86_400_000);
+}
+
+/**
+ * Descending numeric comparator placing missing values last — below any negative short
+ * weight or negative market value — and treating two missing values as equal (#294).
+ */
+function descendingMissingLast(a: number | undefined, b: number | undefined): number {
+  if (a === undefined) return b === undefined ? 0 : 1;
+  if (b === undefined) return -1;
+  return b - a;
 }
 
 /** `limit`: a page holds at most 100 positions (#197). */
@@ -489,6 +499,7 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
     const fundIsSeries = SERIES_ID_PATTERN.test(input.fund);
     let targetSeries = (input.series_id ?? (fundIsSeries ? input.fund : undefined))?.toUpperCase();
     let registrantCik: string | undefined;
+    let isBareCikFallback = false;
 
     if (fundIsSeries) {
       registrantCik = (await api.resolveFundSeries(input.fund, scope))?.cik;
@@ -515,6 +526,7 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
       if (match.reading) ctx.enrich({ resolvedAs: match.reading });
       registrantCik = match.cik;
       targetSeries ??= match.seriesId?.toUpperCase();
+      isBareCikFallback = !match.name && !match.ticker && !input.series_id;
     }
 
     // A registrant naming no series is only answerable when it runs exactly one fund. The
@@ -522,8 +534,10 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
     // ticker returns nothing here and falls through to the header scan below.
     if (!targetSeries && registrantCik) {
       const listed = await api.listFundSeries(registrantCik, scope);
-      if (listed.length === 1 && listed[0]) targetSeries = listed[0].seriesId;
-      else if (listed.length > 1) {
+      if (listed.length === 1 && listed[0]) {
+        targetSeries = listed[0].seriesId;
+        isBareCikFallback = false;
+      } else if (listed.length > 1) {
         const shown = listed.slice(0, SERIES_HINT_LIMIT);
         const list = shown
           .map((s) => `${s.seriesId}${s.ticker ? ` (${s.ticker})` : ''}`)
@@ -567,7 +581,23 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
       );
     }
 
-    const submissions = await api.getSubmissions(registrantCik, scope);
+    // Bare-CIK fallback: a numeric CIK absent from the ticker cache resolves to { cik }
+    // with no name/ticker. Convert its submissions 404 to fund_not_found instead of leaking
+    // the raw SEC URL (#296); ticker, name, and series-resolved 404s propagate unchanged.
+    let submissions: Awaited<ReturnType<typeof api.getSubmissions>>;
+    try {
+      submissions = await api.getSubmissions(registrantCik, scope);
+    } catch (err) {
+      if (isBareCikFallback && err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
+        ctx.log.debug('CIK has no submissions feed', { cik: registrantCik });
+        throw ctx.fail(
+          'fund_not_found',
+          `No EDGAR filer found for CIK ${registrantCik}. Use secedgar_company_search with the fund ticker to find its CIK and series ID.`,
+          { ...ctx.recoveryFor('fund_not_found') },
+        );
+      }
+      throw err;
+    }
 
     if (candidates.length === 0) {
       const rows = nportRows(submissions.filings.recent);
@@ -697,8 +727,8 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
     // Largest position first, so a small limit returns the positions that carry the fund.
     const positions = [...report.holdings].sort(
       (a, b) =>
-        (b.percent_of_net_assets ?? -1) - (a.percent_of_net_assets ?? -1) ||
-        (b.value_usd ?? -1) - (a.value_usd ?? -1),
+        descendingMissingLast(a.percent_of_net_assets, b.percent_of_net_assets) ||
+        descendingMissingLast(a.value_usd, b.value_usd),
     );
 
     let dataset: { name: string; row_count: number; expires_at: string } | undefined;

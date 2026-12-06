@@ -4,7 +4,7 @@
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, notFound } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError, notFound } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -14,10 +14,10 @@ import {
 import { buildToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
 
-vi.mock('@/services/edgar/edgar-api-service.js', () => ({
-  getEdgarApiService: vi.fn(),
-  initEdgarApiService: vi.fn(),
-}));
+vi.mock('@/services/edgar/edgar-api-service.js', async (importActual) => {
+  const actual = await importActual<typeof import('@/services/edgar/edgar-api-service.js')>();
+  return { ...actual, getEdgarApiService: vi.fn(), initEdgarApiService: vi.fn() };
+});
 
 // The caller-cancellation suite runs the real service over a stubbed `fetch`; these
 // are the only config fields and the mirror accessor it reads.
@@ -176,6 +176,7 @@ const PURCHASE_XML = `<?xml version="1.0"?>
 
 const mockApi = {
   resolveCik: vi.fn(),
+  resolveEntityByName: vi.fn(),
   tryGetFilingDocument: vi.fn(),
   getSubmissions: vi.fn(),
   fetchArchivePage: vi.fn(),
@@ -183,6 +184,9 @@ const mockApi = {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mockApi.resolveEntityByName.mockReset();
+  // Only role: "reporting_owner" on a local miss with a real name calls EFTS (#309).
+  mockApi.resolveEntityByName.mockRejectedValue(new Error('unexpected entity search'));
   // Default to no canvas — individual tests opt in by returning a stub bridge.
   vi.mocked(getCanvasBridge).mockReturnValue(undefined as never);
   vi.mocked(getEdgarApiService).mockReturnValue(mockApi as any);
@@ -4682,5 +4686,177 @@ describe('getInsiderTransactionsTool — Rule 10b5-1 flag and footnotes (#285)',
       },
       0,
     );
+  });
+});
+
+describe('getInsiderTransactionsTool — EFTS entity fallback under role reporting_owner (#309)', () => {
+  it('declares efts_degraded_response in errors[]', () => {
+    expect(getInsiderTransactionsTool.errors?.map((e) => e.reason)).toContain(
+      'efts_degraded_response',
+    );
+  });
+
+  it('resolves an individual reporting owner via EFTS with resolvedAs on both surfaces', async () => {
+    mockApi.resolveCik.mockResolvedValue([]);
+    mockApi.resolveEntityByName.mockResolvedValue({
+      matches: [{ cik: '0000921669', name: 'ICAHN CARL C' }],
+      total: { value: 1, relation: 'eq' },
+    });
+    const icahn = { cik: '0000921669', name: 'ICAHN CARL C' };
+    const issuer = { cik: '0000813762', name: 'Icahn Enterprises L.P.', ticker: 'IEP' };
+    mockApi.getSubmissions.mockResolvedValue(
+      feedOf(icahn, [
+        {
+          accession: '0000921669-26-000001',
+          date: '2026-03-15',
+          doc: 'form4.xml',
+          fileNumber: '001-09516',
+        },
+      ]),
+    );
+    mockApi.tryGetFilingDocument.mockResolvedValue(
+      ownerForm4Xml(issuer, [{ ...icahn, relationship: TEN_PERCENT }]),
+    );
+
+    const result = await runToolContract(getInsiderTransactionsTool, {
+      company: 'Carl Icahn',
+      role: 'reporting_owner',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(mockApi.resolveEntityByName).toHaveBeenCalledWith('Carl Icahn', expect.any(CallScope));
+    const expectedReading =
+      "'Carl Icahn' matched ICAHN CARL C (CIK 0000921669) in EDGAR's entity index, with no listed ticker";
+    expect(bag(result.structuredContent)).toMatchObject({
+      issuer_cik: '0000921669',
+      issuer_name: 'ICAHN CARL C',
+      role: 'reporting_owner',
+      resolvedAs: expectedReading,
+    });
+    expect(allText(result)).toContain(`**Resolved as:** \`${expectedReading}\``);
+  });
+
+  it('formats resolvedAs with ticker when the single EFTS hit carries a ticker', async () => {
+    mockApi.resolveCik.mockResolvedValue([]);
+    mockApi.resolveEntityByName.mockResolvedValue({
+      matches: [{ cik: '0001067983', name: 'BERKSHIRE HATHAWAY INC', ticker: 'BRK-B' }],
+      total: { value: 1, relation: 'eq' },
+    });
+    const berkshire = { cik: '0001067983', name: 'BERKSHIRE HATHAWAY INC' };
+    const issuer = { cik: '0000797468', name: 'OCCIDENTAL PETROLEUM CORP', ticker: 'OXY' };
+    mockApi.getSubmissions.mockResolvedValue(
+      feedOf(berkshire, [
+        {
+          accession: '0001067983-26-000001',
+          date: '2026-03-15',
+          doc: 'form4.xml',
+          fileNumber: '001-09210',
+        },
+      ]),
+    );
+    mockApi.tryGetFilingDocument.mockResolvedValue(
+      ownerForm4Xml(issuer, [{ ...berkshire, relationship: TEN_PERCENT }]),
+    );
+
+    const result = await runToolContract(getInsiderTransactionsTool, {
+      company: 'Berkshire Hathaway',
+      role: 'reporting_owner',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(bag(result.structuredContent).resolvedAs).toBe(
+      "'Berkshire Hathaway' matched BERKSHIRE HATHAWAY INC (BRK-B, CIK 0001067983) in EDGAR's entity index",
+    );
+  });
+
+  it('fails ambiguous_company with total_matches and lower-bound flag on multi-hit EFTS results', async () => {
+    mockApi.resolveCik.mockResolvedValue([]);
+    mockApi.resolveEntityByName.mockResolvedValue({
+      matches: [
+        { cik: '0001494730', name: 'Musk Elon' },
+        { cik: '0002045807', name: 'Nucleus SPV Elon Musks xAI a Series of CGF2021 LLC' },
+      ],
+      total: { value: 10_000, relation: 'gte' },
+    });
+
+    const result = await runToolContract(getInsiderTransactionsTool, {
+      company: 'Elon Musk',
+      role: 'reporting_owner',
+    });
+    const error = wireError(result);
+    expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(error.data).toMatchObject({
+      reason: 'ambiguous_company',
+      total_matches: 10_000,
+      total_matches_is_lower_bound: true,
+      matches: [
+        { cik: '0001494730', name: 'Musk Elon', ticker: undefined },
+        {
+          cik: '0002045807',
+          name: 'Nucleus SPV Elon Musks xAI a Series of CGF2021 LLC',
+          ticker: undefined,
+        },
+      ],
+    });
+    expect(error.message).toContain('Showing 2 of at least 10,000 matches');
+    expect(mockApi.getSubmissions).not.toHaveBeenCalled();
+  });
+
+  it('fails company_not_found when EFTS returns zero hits', async () => {
+    mockApi.resolveCik.mockResolvedValue([]);
+    mockApi.resolveEntityByName.mockResolvedValue({
+      matches: [],
+      total: { value: 0, relation: 'eq' },
+    });
+
+    const result = await runToolContract(getInsiderTransactionsTool, {
+      company: 'Nonexistent Person XYZ',
+      role: 'reporting_owner',
+    });
+    const error = wireError(result);
+    expect(error.code).toBe(JsonRpcErrorCode.NotFound);
+    expect(error.data.reason).toBe('company_not_found');
+    expect(mockApi.resolveEntityByName).toHaveBeenCalledTimes(1);
+    expect(mockApi.getSubmissions).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['role issuer miss', { company: 'Carl Icahn' }],
+    [
+      'non-US listing code under role reporting_owner',
+      { company: '7203.T', role: 'reporting_owner' },
+    ],
+    [
+      'punctuation-only input under role reporting_owner',
+      { company: '...', role: 'reporting_owner' },
+    ],
+  ] as const)('sends zero EFTS requests for %s', async (_label, args) => {
+    mockApi.resolveCik.mockResolvedValue([]);
+
+    const result = await runToolContract(getInsiderTransactionsTool, args as never);
+    const error = wireError(result);
+    expect(error.code).toBe(JsonRpcErrorCode.NotFound);
+    expect(error.data.reason).toBe('company_not_found');
+    expect(mockApi.resolveEntityByName).not.toHaveBeenCalled();
+    if (args.company === '7203.T') {
+      expect(error.message).toContain('The .T suffix marks a non-US listing');
+    }
+  });
+
+  it.each([
+    ['efts_degraded_response', JsonRpcErrorCode.ServiceUnavailable],
+    ['sec_unavailable', JsonRpcErrorCode.ServiceUnavailable],
+    ['rate_limited', JsonRpcErrorCode.RateLimited],
+  ] as const)('propagates %s from resolveEntityByName', async (reason, code) => {
+    mockApi.resolveCik.mockResolvedValue([]);
+    mockApi.resolveEntityByName.mockRejectedValue(
+      new McpError(code, `upstream ${reason}`, { reason, retryable: true }),
+    );
+
+    const result = await runToolContract(getInsiderTransactionsTool, {
+      company: 'Carl Icahn',
+      role: 'reporting_owner',
+    });
+    const error = wireError(result);
+    expect(error.code).toBe(code);
+    expect(error.data.reason).toBe(reason);
   });
 });

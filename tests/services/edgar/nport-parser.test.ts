@@ -278,4 +278,23 @@ describe('parseNportXml', () => {
     expect(swap?.asset_category).toBe('DCO');
     expect(swap?.issuer_category).toBe('OTHER');
   });
+
+  it('drops all-zero placeholder CUSIPs while preserving real CUSIPs with leading or internal zeros (#294)', () => {
+    const xml = `${HEADER}
+    <invstOrSecs>
+      <invstOrSec><name>Spotify Technology SA</name><cusip>000000000</cusip><valUSD>100</valUSD></invstOrSec>
+      <invstOrSec><name>Short Zero Placeholder</name><cusip>0</cusip><valUSD>50</valUSD></invstOrSec>
+      <invstOrSec><name>Apple Inc</name><cusip>037833100</cusip><valUSD>200</valUSD></invstOrSec>
+      <invstOrSec><name>AT&amp;T Inc</name><cusip>00206R102</cusip><valUSD>150</valUSD></invstOrSec>
+    </invstOrSecs>
+  </formData>
+</edgarSubmission>`;
+    const { holdings } = parseNportXml(xml);
+    expect(holdings.map((h) => ({ name: h.name, cusip: h.cusip }))).toEqual([
+      { name: 'Spotify Technology SA', cusip: undefined },
+      { name: 'Short Zero Placeholder', cusip: undefined },
+      { name: 'Apple Inc', cusip: '037833100' },
+      { name: 'AT&T Inc', cusip: '00206R102' },
+    ]);
+  });
 });

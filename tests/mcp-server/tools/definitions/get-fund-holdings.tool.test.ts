@@ -9,7 +9,7 @@
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, notFound } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -1325,5 +1325,144 @@ describe('getFundHoldingsTool — an impossible report_date (#272)', () => {
     const text = blockText(result.content);
     expect(text).toContain('Report date must be YYYY-MM-DD');
     expect(text).not.toContain('not a calendar date');
+  });
+});
+
+describe('getFundHoldingsTool — placeholder CUSIPs and missing-last sort (#294)', () => {
+  it('sorts negative shorts above missing weights and negative values above missing values on a tie', async () => {
+    const bridge = stubBridge();
+    vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<edgarSubmission xmlns="http://www.sec.gov/edgar/nport">
+  <headerData><submissionType>NPORT-P</submissionType><filerInfo/></headerData>
+  <formData>
+    <genInfo><regName>Vanguard Index Funds</regName><regCik>0000036405</regCik><seriesId>S000002839</seriesId><seriesName>VANGUARD 500 INDEX FUND</seriesName><repPdDate>2026-03-31</repPdDate></genInfo>
+    <invstOrSecs>
+      <invstOrSec><name>Missing Both A</name><cusip>000000000</cusip></invstOrSec>
+      <invstOrSec><name>Missing Weight Negative Value</name><valUSD>-50000</valUSD></invstOrSec>
+      <invstOrSec><name>Missing Both B</name></invstOrSec>
+      <invstOrSec><name>Deep Short</name><pctVal>-3.25</pctVal><valUSD>-325000</valUSD><cusip>037833100</cusip></invstOrSec>
+      <invstOrSec><name>Tied Weight Missing Value</name><pctVal>-1.5</pctVal></invstOrSec>
+      <invstOrSec><name>Tied Weight Negative Value</name><pctVal>-1.5</pctVal><valUSD>-150000</valUSD></invstOrSec>
+      <invstOrSec><name>Long Position</name><pctVal>5.0</pctVal><valUSD>500000</valUSD></invstOrSec>
+    </invstOrSecs>
+  </formData>
+</edgarSubmission>`;
+    mockApi.tryGetFilingDocument.mockResolvedValue(xml);
+
+    const result = await runToolContract(getFundHoldingsTool, { fund: 'VOO', limit: 10 });
+    expect(result.isError).toBeFalsy();
+    const holdings = bag(result.structuredContent).holdings as Array<{
+      name: string;
+      cusip?: string;
+      percent_of_net_assets?: number;
+      value_usd?: number;
+    }>;
+    expect(holdings.map((h) => h.name)).toEqual([
+      'Long Position',
+      'Tied Weight Negative Value',
+      'Tied Weight Missing Value',
+      'Deep Short',
+      'Missing Weight Negative Value',
+      'Missing Both A',
+      'Missing Both B',
+    ]);
+    // Placeholder 000000000 CUSIP is omitted while real leading-zero CUSIP survives.
+    expect(holdings.find((h) => h.name === 'Missing Both A')?.cusip).toBeUndefined();
+    expect(holdings.find((h) => h.name === 'Deep Short')?.cusip).toBe('037833100');
+    const text = blockText(result.content);
+    expect(text).not.toContain('000000000');
+    expect(text).toContain('CUSIP 037833100');
+    expect(text.indexOf('Deep Short')).toBeLessThan(text.indexOf('Missing Weight Negative Value'));
+    expect(text.indexOf('Tied Weight Negative Value')).toBeLessThan(
+      text.indexOf('Tied Weight Missing Value'),
+    );
+    const rows = bridge.registerDataframe.mock.calls[0]?.[1].rows as Array<Record<string, unknown>>;
+    expect(rows.map((r) => r.name)).toEqual(holdings.map((h) => h.name));
+    expect(rows.find((r) => r.name === 'Missing Both A')?.cusip).toBeNull();
+    expect(rows.find((r) => r.name === 'Deep Short')?.cusip).toBe('037833100');
+  });
+});
+
+describe('getFundHoldingsTool — bare-CIK 404 mapping (#296)', () => {
+  const sec404 = (cik: string) =>
+    notFound(`SEC EDGAR API returned 404 for https://data.sec.gov/submissions/CIK${cik}.json`, {
+      url: `https://data.sec.gov/submissions/CIK${cik}.json`,
+      status: 404,
+    });
+
+  it('maps a bare-CIK getSubmissions 404 to fund_not_found without leaking the SEC URL', async () => {
+    mockApi.resolveCik.mockResolvedValue({ cik: '9999999999' });
+    mockApi.listFundSeries.mockResolvedValue([]);
+    mockApi.getSubmissions.mockRejectedValue(sec404('9999999999'));
+
+    const result = await runToolContract(getFundHoldingsTool, { fund: '9999999999' });
+    const error = wireError(result);
+    expect(error.code).toBe(JsonRpcErrorCode.NotFound);
+    expect(error.data.reason).toBe('fund_not_found');
+    expect(error.message).toContain('9999999999');
+    expect(error.message).not.toContain('data.sec.gov');
+    expect(error.message).not.toContain('https://');
+    expect(JSON.stringify(error.data)).not.toContain('data.sec.gov');
+    expect(blockText(result.content)).not.toContain('data.sec.gov');
+  });
+
+  it.each([
+    [
+      'ticker match',
+      { fund: 'VOO' },
+      () => {
+        mockApi.resolveCik.mockResolvedValue({
+          cik: '0000036405',
+          ticker: 'VOO',
+          seriesId: 'S000002839',
+        });
+        mockApi.getFundSeriesFilings.mockResolvedValue({
+          registrantCik: '0000036405',
+          filings: [],
+        });
+      },
+    ],
+    [
+      'named registrant match',
+      { fund: 'Vanguard Index Funds' },
+      () => {
+        mockApi.resolveCik.mockResolvedValue({
+          cik: '0000036405',
+          name: 'Vanguard Index Funds',
+        });
+      },
+    ],
+    [
+      'bare series ID input',
+      { fund: 'S000002839' },
+      () => {
+        mockApi.resolveFundSeries.mockResolvedValue({ cik: '0000036405' });
+        mockApi.getFundSeriesFilings.mockResolvedValue({
+          registrantCik: '0000036405',
+          filings: [],
+        });
+      },
+    ],
+    [
+      'bare CIK paired with explicit series_id',
+      { fund: '9999999999', series_id: 'S000002839' },
+      () => {
+        mockApi.resolveCik.mockResolvedValue({ cik: '9999999999' });
+        mockApi.getFundSeriesFilings.mockResolvedValue({
+          registrantCik: undefined,
+          filings: [],
+        });
+      },
+    ],
+  ] as const)('propagates getSubmissions 404 unchanged for a %s', async (_label, args, setup) => {
+    setup();
+    mockApi.getSubmissions.mockRejectedValue(sec404('0000036405'));
+
+    const result = await runToolContract(getFundHoldingsTool, args as never);
+    const error = wireError(result);
+    expect(error.code).toBe(JsonRpcErrorCode.NotFound);
+    expect(error.data.reason).toBeUndefined();
+    expect(error.message).toContain('data.sec.gov');
   });
 });

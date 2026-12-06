@@ -8,7 +8,7 @@
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError, notFound } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -175,6 +175,7 @@ function stubBridge() {
 
 const mockApi = {
   resolveCik: vi.fn(),
+  resolveEntityByName: vi.fn(),
   getSubmissions: vi.fn(),
   tryGetFilingDocument: vi.fn(),
   fetchArchivePage: vi.fn(),
@@ -184,8 +185,11 @@ beforeEach(() => {
   vi.clearAllMocks();
   mockApi.tryGetFilingDocument.mockReset();
   mockApi.fetchArchivePage.mockReset();
+  mockApi.resolveEntityByName.mockReset();
   // A call with no date window reads the recent block alone (#279).
   mockApi.fetchArchivePage.mockRejectedValue(new Error('unexpected archive page read'));
+  // Only role: "filer" on a local miss with a real name calls EFTS (#309).
+  mockApi.resolveEntityByName.mockRejectedValue(new Error('unexpected entity search'));
   vi.mocked(getCanvasBridge).mockReturnValue(undefined as never);
   vi.mocked(getEdgarApiService).mockReturnValue(mockApi as never);
   mockApi.resolveCik.mockResolvedValue({ cik: '0000320193', name: 'Apple Inc.', ticker: 'AAPL' });
@@ -2722,5 +2726,358 @@ describe('getBeneficialOwnersTool — date window and offset continuation (#279)
       signal: controller.signal,
     });
     await expect(getBeneficialOwnersTool.handler(input, cancelled)).rejects.toBe(reason);
+  });
+});
+
+describe('getBeneficialOwnersTool — undated archive notice & bare-CIK 404 (#296)', () => {
+  it('emits a filed_after/filed_before notice and marks dataset truncated when undated call leaves post-coverage archive pages unread', async () => {
+    const bridge = stubBridge();
+    vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+    mockApi.getSubmissions.mockResolvedValue({
+      name: 'JPMORGAN CHASE & CO',
+      filings: {
+        recent: recent([
+          {
+            form: 'SCHEDULE 13G/A',
+            accessionNumber: '0000019617-26-000001',
+            filingDate: '2026-02-10',
+          },
+          { form: '10-K', accessionNumber: '0000019617-25-000002', filingDate: '2025-12-05' },
+        ]),
+        files: [
+          {
+            name: 'CIK0000019617-submissions-001.json',
+            filingCount: 1000,
+            filingFrom: '2024-11-01',
+            filingTo: '2025-12-05',
+          },
+        ],
+      },
+    });
+    mockApi.resolveCik.mockResolvedValue({
+      cik: '0000019617',
+      name: 'JPMORGAN CHASE & CO',
+      ticker: 'JPM',
+    });
+    mockApi.tryGetFilingDocument.mockResolvedValue(
+      thirteenG('BlackRock, Inc.', 6.5).replace('0000320193', '0000019617'),
+    );
+
+    const result = await runToolContract(getBeneficialOwnersTool, { issuer: 'JPM' });
+    expect(result.isError).toBeFalsy();
+    expect(mockApi.fetchArchivePage).not.toHaveBeenCalled();
+    const structured = bag(result.structuredContent);
+    expect(structured.truncated).toBeUndefined();
+    expect(structured.dataset).toMatchObject({ truncated: true });
+    expect(bridge.registerDataframe.mock.calls[0]?.[1]).toMatchObject({ truncated: true });
+    const notice = String(structured.notice);
+    expect(notice).toContain('2025-12-05');
+    expect(notice).toContain('2024-12-18');
+    expect(notice).toContain('filed_after');
+    expect(notice).toContain('filed_before');
+    expect(readCommonMark(allText(result))).toContain('filed_after');
+    expect(readCommonMark(allText(result))).toContain('filed_before');
+  });
+
+  it('inherits #137 one-day manifest slack (filingTo 2024-12-17) without fetching archive pages', async () => {
+    mockApi.getSubmissions.mockResolvedValue({
+      name: 'Apple Inc.',
+      filings: {
+        recent: recent([
+          {
+            form: 'SCHEDULE 13G',
+            accessionNumber: '0000000001-26-000001',
+            filingDate: '2025-06-01',
+          },
+        ]),
+        files: [
+          {
+            name: 'CIK0000320193-submissions-001.json',
+            filingCount: 100,
+            filingFrom: '2024-01-01',
+            filingTo: '2024-12-17',
+          },
+        ],
+      },
+    });
+
+    const result = await runToolContract(getBeneficialOwnersTool, { issuer: 'AAPL' });
+    expect(result.isError).toBeFalsy();
+    expect(mockApi.fetchArchivePage).not.toHaveBeenCalled();
+    expect(String(bag(result.structuredContent).notice)).toContain('filed_after');
+  });
+
+  it.each([
+    [
+      'recent already covers 2024-12-18',
+      '2024-12-18',
+      [{ name: 'p001.json', filingCount: 500, filingFrom: '2023-01-01', filingTo: '2024-12-18' }],
+    ],
+    [
+      'archive pages end before structured coverage even with slack',
+      '2025-06-01',
+      [{ name: 'p001.json', filingCount: 500, filingFrom: '2023-01-01', filingTo: '2024-12-16' }],
+    ],
+  ] as const)(
+    'omits the archive notice and leaves dataset.truncated false when %s',
+    async (_label, oldestRecent, files) => {
+      const bridge = stubBridge();
+      vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+      mockApi.getSubmissions.mockResolvedValue({
+        name: 'Apple Inc.',
+        filings: {
+          recent: recent([
+            {
+              form: 'SCHEDULE 13G',
+              accessionNumber: '0000000001-26-000001',
+              filingDate: '2026-04-29',
+            },
+            { form: '10-K', accessionNumber: '0000000002-24-000002', filingDate: oldestRecent },
+          ]),
+          files: [...files],
+        },
+      });
+
+      const result = await runToolContract(getBeneficialOwnersTool, { issuer: 'AAPL' });
+      expect(result.isError).toBeFalsy();
+      expect(mockApi.fetchArchivePage).not.toHaveBeenCalled();
+      expect(bag(result.structuredContent).dataset).toMatchObject({ truncated: false });
+      expect(String(bag(result.structuredContent).notice ?? '')).not.toContain('filed_after');
+    },
+  );
+
+  it('mentions filed_after / filed_before on undated no_filings_found when post-coverage archive pages exist', async () => {
+    mockApi.getSubmissions.mockResolvedValue({
+      name: 'HEAVY FILER',
+      filings: {
+        recent: recent([
+          { form: '10-K', accessionNumber: '0000000001-25-000001', filingDate: '2025-11-01' },
+        ]),
+        files: [
+          {
+            name: 'CIK0000320193-submissions-001.json',
+            filingCount: 1000,
+            filingFrom: '2024-12-01',
+            filingTo: '2025-10-31',
+          },
+        ],
+      },
+    });
+
+    const result = await runToolContract(getBeneficialOwnersTool, { issuer: 'AAPL' });
+    const error = wireError(result);
+    expect(error.code).toBe(JsonRpcErrorCode.NotFound);
+    expect(error.data.reason).toBe('no_filings_found');
+    expect(error.message).toContain('filed_after');
+    expect(error.message).toContain('filed_before');
+    expect(error.message).toContain('2025-11-01');
+    expect(mockApi.fetchArchivePage).not.toHaveBeenCalled();
+  });
+
+  it('maps a bare-CIK getSubmissions 404 to issuer_not_found without leaking the SEC URL', async () => {
+    mockApi.resolveCik.mockResolvedValue({ cik: '9999999999' });
+    mockApi.getSubmissions.mockRejectedValue(
+      notFound(
+        'SEC EDGAR API returned 404 for https://data.sec.gov/submissions/CIK9999999999.json',
+        {
+          url: 'https://data.sec.gov/submissions/CIK9999999999.json',
+          status: 404,
+        },
+      ),
+    );
+
+    const result = await runToolContract(getBeneficialOwnersTool, { issuer: '9999999999' });
+    const error = wireError(result);
+    expect(error.code).toBe(JsonRpcErrorCode.NotFound);
+    expect(error.data.reason).toBe('issuer_not_found');
+    expect(error.message).toContain('9999999999');
+    expect(error.message).not.toContain('data.sec.gov');
+    expect(error.message).not.toContain('https://');
+    expect(JSON.stringify(error.data)).not.toContain('data.sec.gov');
+  });
+
+  it('propagates a getSubmissions 404 unchanged for a ticker-cache match', async () => {
+    mockApi.getSubmissions.mockRejectedValue(
+      notFound(
+        'SEC EDGAR API returned 404 for https://data.sec.gov/submissions/CIK0000320193.json',
+        {
+          url: 'https://data.sec.gov/submissions/CIK0000320193.json',
+          status: 404,
+        },
+      ),
+    );
+
+    const result = await runToolContract(getBeneficialOwnersTool, { issuer: 'AAPL' });
+    const error = wireError(result);
+    expect(error.code).toBe(JsonRpcErrorCode.NotFound);
+    expect(error.data.reason).toBeUndefined();
+    expect(error.message).toContain('data.sec.gov');
+  });
+});
+
+describe('getBeneficialOwnersTool — EFTS entity fallback under role filer (#309)', () => {
+  it('declares efts_degraded_response in errors[]', () => {
+    expect(getBeneficialOwnersTool.errors?.map((e) => e.reason)).toContain(
+      'efts_degraded_response',
+    );
+  });
+
+  it('resolves an unlisted filer via EFTS with resolvedAs on both surfaces', async () => {
+    mockApi.resolveCik.mockResolvedValue([]);
+    mockApi.resolveEntityByName.mockResolvedValue({
+      matches: [{ cik: '0001791786', name: 'Elliott Investment Management L.P.' }],
+      total: { value: 1, relation: 'eq' },
+    });
+    mockApi.getSubmissions.mockResolvedValue({
+      name: 'Elliott Investment Management L.P.',
+      filings: {
+        recent: recent([
+          {
+            form: 'SCHEDULE 13D',
+            accessionNumber: '0001791786-26-000001',
+            filingDate: '2026-03-10',
+            fileNumber: '',
+          },
+        ]),
+        files: [],
+      },
+    });
+    mockApi.tryGetFilingDocument.mockResolvedValue(
+      thirteenD('Active engagement').replace('0000320193', '0000789019'),
+    );
+
+    const result = await runToolContract(getBeneficialOwnersTool, {
+      issuer: 'Elliott Investment Management',
+      role: 'filer',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(mockApi.resolveEntityByName).toHaveBeenCalledWith(
+      'Elliott Investment Management',
+      expect.any(CallScope),
+    );
+    const expectedReading =
+      "'Elliott Investment Management' matched Elliott Investment Management L.P. (CIK 0001791786) in EDGAR's entity index, with no listed ticker";
+    expect(bag(result.structuredContent)).toMatchObject({
+      issuer_cik: '0001791786',
+      issuer_name: 'Elliott Investment Management L.P.',
+      role: 'filer',
+      resolvedAs: expectedReading,
+    });
+    expect(allText(result)).toContain(`**Resolved as:** \`${expectedReading}\``);
+  });
+
+  it('formats resolvedAs with ticker when the single EFTS hit carries a ticker', async () => {
+    mockApi.resolveCik.mockResolvedValue([]);
+    mockApi.resolveEntityByName.mockResolvedValue({
+      matches: [{ cik: '0001067983', name: 'BERKSHIRE HATHAWAY INC', ticker: 'BRK-B' }],
+      total: { value: 1, relation: 'eq' },
+    });
+    mockApi.getSubmissions.mockResolvedValue({
+      name: 'BERKSHIRE HATHAWAY INC',
+      filings: {
+        recent: recent([
+          {
+            form: 'SCHEDULE 13G',
+            accessionNumber: '0001067983-26-000001',
+            filingDate: '2026-03-10',
+            fileNumber: '',
+          },
+        ]),
+        files: [],
+      },
+    });
+    mockApi.tryGetFilingDocument.mockResolvedValue(thirteenG('Berkshire Hathaway Inc.', 9.1));
+
+    const result = await runToolContract(getBeneficialOwnersTool, {
+      issuer: 'Berkshire Hathaway',
+      role: 'filer',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(bag(result.structuredContent).resolvedAs).toBe(
+      "'Berkshire Hathaway' matched BERKSHIRE HATHAWAY INC (BRK-B, CIK 0001067983) in EDGAR's entity index",
+    );
+  });
+
+  it('fails ambiguous_issuer with total_matches and lower-bound flag on multi-hit EFTS results', async () => {
+    mockApi.resolveCik.mockResolvedValue([]);
+    mockApi.resolveEntityByName.mockResolvedValue({
+      matches: [
+        { cik: '0001494730', name: 'Musk Elon' },
+        { cik: '0002045807', name: 'Nucleus SPV Elon Musks xAI' },
+      ],
+      total: { value: 10_000, relation: 'gte' },
+    });
+
+    const result = await runToolContract(getBeneficialOwnersTool, {
+      issuer: 'Elon Musk',
+      role: 'filer',
+    });
+    const error = wireError(result);
+    expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(error.data).toMatchObject({
+      reason: 'ambiguous_issuer',
+      total_matches: 10_000,
+      total_matches_is_lower_bound: true,
+      matches: [
+        { cik: '0001494730', name: 'Musk Elon', ticker: undefined },
+        { cik: '0002045807', name: 'Nucleus SPV Elon Musks xAI', ticker: undefined },
+      ],
+    });
+    expect(error.message).toContain('Showing 2 of at least 10,000 matches');
+    expect(mockApi.getSubmissions).not.toHaveBeenCalled();
+  });
+
+  it('fails issuer_not_found when EFTS returns zero hits', async () => {
+    mockApi.resolveCik.mockResolvedValue([]);
+    mockApi.resolveEntityByName.mockResolvedValue({
+      matches: [],
+      total: { value: 0, relation: 'eq' },
+    });
+
+    const result = await runToolContract(getBeneficialOwnersTool, {
+      issuer: 'Nonexistent Activist Fund XYZ',
+      role: 'filer',
+    });
+    const error = wireError(result);
+    expect(error.code).toBe(JsonRpcErrorCode.NotFound);
+    expect(error.data.reason).toBe('issuer_not_found');
+    expect(mockApi.resolveEntityByName).toHaveBeenCalledTimes(1);
+    expect(mockApi.getSubmissions).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['role issuer miss', { issuer: 'Elliott Investment Management' }],
+    ['non-US listing code under role filer', { issuer: '7203.T', role: 'filer' }],
+    ['punctuation-only input under role filer', { issuer: '...', role: 'filer' }],
+  ] as const)('sends zero EFTS requests for %s', async (_label, args) => {
+    mockApi.resolveCik.mockResolvedValue([]);
+
+    const result = await runToolContract(getBeneficialOwnersTool, args as never);
+    const error = wireError(result);
+    expect(error.code).toBe(JsonRpcErrorCode.NotFound);
+    expect(error.data.reason).toBe('issuer_not_found');
+    expect(mockApi.resolveEntityByName).not.toHaveBeenCalled();
+    if (args.issuer === '7203.T') {
+      expect(error.message).toContain('The .T suffix marks a non-US listing');
+    }
+  });
+
+  it.each([
+    ['efts_degraded_response', JsonRpcErrorCode.ServiceUnavailable],
+    ['sec_unavailable', JsonRpcErrorCode.ServiceUnavailable],
+    ['rate_limited', JsonRpcErrorCode.RateLimited],
+  ] as const)('propagates %s from resolveEntityByName', async (reason, code) => {
+    mockApi.resolveCik.mockResolvedValue([]);
+    mockApi.resolveEntityByName.mockRejectedValue(
+      new McpError(code, `upstream ${reason}`, { reason, retryable: true }),
+    );
+
+    const result = await runToolContract(getBeneficialOwnersTool, {
+      issuer: 'Elliott Investment Management',
+      role: 'filer',
+    });
+    const error = wireError(result);
+    expect(error.code).toBe(code);
+    expect(error.data.reason).toBe(reason);
   });
 });
