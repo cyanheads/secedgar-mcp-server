@@ -4,7 +4,7 @@
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, notFound } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError, notFound } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getMaterialEventsTool } from '@/mcp-server/tools/definitions/get-material-events.tool.js';
@@ -2164,7 +2164,7 @@ describe('searchFilingsTool', () => {
     expect(total).toContain("A forms- or entity-only browse from 2001 on gives EDGAR's own count");
     expect(total).not.toContain("A forms- or entity-only browse gives EDGAR's own count");
     expect(String(shape.results.element.shape.source.description)).toContain(
-      'total sums its archive rows and the filings of one 100-document full-text window',
+      'total sums its archive rows and the filings of a 100-document full-text window per forms group',
     );
   });
 });
@@ -2753,7 +2753,7 @@ describe('searchFilingsTool — one row per filing (#124)', () => {
 
   it('says offset counts documents under sort=relevance, so a filing can recur', () => {
     const description = searchFilingsTool.input.shape.offset.description ?? '';
-    expect(description).toMatch(/sort=relevance[^.]*counts (matching )?documents/);
+    expect(description).toMatch(/counts documents[^.]*under sort=relevance/);
     expect(description).toContain('recur');
   });
 });
@@ -3739,6 +3739,573 @@ describe('searchFilingsTool form filter (#194)', () => {
   });
 });
 
+/** One document as EDGAR full-text search indexes it; `score` is its rank for the query's terms. */
+type CorpusDocument = { id: string; form: string; date: string; score?: number };
+
+/**
+ * EDGAR full-text search over `corpus`, reading `forms` as it was measured to (#286): a
+ * listed base form matches by root form, its amendments included; a listed `/A` form
+ * matches by exact form; and a list naming both kinds requires both. A search with terms
+ * matches the scored documents, ranked by score; a browse matches every document, newest
+ * first and unscored. It answers up to 100 documents from `from`, whatever `size` asks.
+ */
+function fakeEfts(corpus: readonly CorpusDocument[]) {
+  return vi.fn(
+    async (params: {
+      query?: string;
+      forms?: string[];
+      startDate?: string;
+      endDate?: string;
+      from?: number;
+    }) => {
+      const bases = params.forms?.filter((form) => !form.endsWith('/A')) ?? [];
+      const amendments = params.forms?.filter((form) => form.endsWith('/A')) ?? [];
+      const rootOf = (form: string) => form.replace(/\/A$/, '');
+      const { startDate = '0000', endDate = '9999' } = params;
+      const matched = corpus
+        .filter((doc) => !params.query || doc.score !== undefined)
+        .filter((doc) => bases.length === 0 || bases.includes(rootOf(doc.form)))
+        .filter((doc) => amendments.length === 0 || amendments.includes(doc.form))
+        .filter((doc) => doc.date >= startDate && doc.date <= endDate)
+        .sort((a, b) =>
+          params.query ? (b.score ?? 0) - (a.score ?? 0) : b.date.localeCompare(a.date),
+        );
+      const from = params.from ?? 0;
+      return {
+        hits: {
+          total: { value: matched.length, relation: 'eq' },
+          hits: matched.slice(from, from + 100).map((doc) => ({
+            _id: doc.id,
+            _score: params.query ? (doc.score ?? null) : null,
+            _source: {
+              adsh: doc.id.split(':')[0] ?? '',
+              form: doc.form,
+              root_forms: [rootOf(doc.form)],
+              file_date: doc.date,
+              file_type: doc.form,
+              display_names: ['SOUTHWEST AIRLINES CO  (LUV)  (CIK 0000092380)'],
+              ciks: ['0000092380'],
+            },
+          })),
+        },
+        query: { from, size: 100, query: params.query ?? '' },
+      };
+    },
+  );
+}
+
+/** Southwest Airlines' filings (CIK 92380) as EDGAR full-text search answers for them. */
+const LUV_CORPUS: CorpusDocument[] = [
+  { id: '0000092380-24-000174:luv-20241205.htm', form: '8-K', date: '2024-12-05' },
+  { id: '0001193125-24-253187:d864896d8ka.htm', form: '8-K/A', date: '2024-11-07' },
+  { id: '0001193125-24-243459:d861396d8k.htm', form: '8-K', date: '2024-10-25' },
+  { id: '0000092380-24-000027:luv-20231231.htm', form: '10-K', date: '2024-02-06' },
+  { id: '0000092380-24-000026:luv-20240206.htm', form: '8-K', date: '2024-02-06' },
+  { id: '0000950134-02-000776:d93658e10-k.txt', form: '10-K', date: '2002-02-04' },
+  { id: '0000950134-01-000502:d83557e10-k.txt', form: '10-K', date: '2001-01-26' },
+  // Elliott's Schedule 13D and its amendment, each document scored as EDGAR scores it for "Elliott".
+  ...(
+    [
+      ['0000902664-24-005096:p24-2596exhibit995.htm', 'SC 13D/A', 12.144981],
+      ['0000902664-24-005096:p24-2596exhibit994.htm', 'SC 13D/A', 12.043178],
+      ['0000902664-24-005096:p24-2596sc13da.htm', 'SC 13D/A', 11.89025],
+      ['0000902664-24-004970:p24-2469sc13d.htm', 'SC 13D', 11.803476],
+      ['0000902664-24-005096:p24-2596exhibit996.htm', 'SC 13D/A', 11.778015],
+      ['0000902664-24-004970:exhibit992.htm', 'SC 13D', 11.517505],
+      ['0000902664-24-004970:exhibit991.htm', 'SC 13D', 10.552174],
+      ['0000902664-24-005096:p24-2596exhibit993.htm', 'SC 13D/A', 9.296403],
+    ] as const
+  ).map(([id, form, score]) => ({
+    id,
+    form,
+    date: form === 'SC 13D' ? '2024-08-05' : '2024-08-13',
+    score,
+  })),
+];
+
+/** A listed base form beside an `/A` form, on every full-text route (#286). */
+describe('searchFilingsTool — a form listed beside an amendment (#286)', () => {
+  const call = (args: Record<string, unknown>) => runToolContract(searchFilingsTool, args as never);
+  const out = (result: Awaited<ReturnType<typeof call>>) =>
+    result.structuredContent as SearchContent;
+  const accessions = (result: Awaited<ReturnType<typeof call>>) =>
+    out(result).results.map((r) => r.accession_number);
+  /** The `forms` of each full-text request, in the order they were sent. */
+  const sentForms = () => mockApi.searchFilings.mock.calls.map(([params]) => params.forms);
+  const luv2024 = { query: 'cik:92380', filed_after: '2024-01-01', filed_before: '2024-12-31' };
+  const luvSubmissions = (filings: Array<{ accession: string; date: string; form?: string }>) =>
+    mockApi.getSubmissions.mockResolvedValue(submissionsWith(filings, 'SOUTHWEST AIRLINES CO'));
+
+  beforeEach(() => {
+    mockApi.searchFilings.mockImplementation(fakeEfts(LUV_CORPUS));
+  });
+
+  describe('a list of one kind', () => {
+    it('sends an /A form listed alone as listed, and gets amendments only', async () => {
+      const result = await call({ ...luv2024, forms: ['8-K/A'] });
+
+      expect(sentForms()).toEqual([['8-K/A']]);
+      expect(accessions(result)).toEqual(['0001193125-24-253187']);
+      expect(out(result)).toMatchObject({ total: 1, total_is_exact: true });
+    });
+
+    it('sends base forms in one request, each matching its amendments', async () => {
+      const result = await call({ ...luv2024, forms: ['10-K', '8-K'] });
+
+      expect(sentForms()).toEqual([['10-K', '8-K']]);
+      expect(out(result).form_distribution).toEqual({ '8-K': 3, '8-K/A': 1, '10-K': 1 });
+      expect(out(result)).toMatchObject({ total: 5, total_is_exact: true });
+    });
+
+    it('sends /A forms in one request', async () => {
+      const result = await call({ ...luv2024, forms: ['10-K/A', '8-K/A'] });
+
+      expect(sentForms()).toEqual([['10-K/A', '8-K/A']]);
+      expect(accessions(result)).toEqual(['0001193125-24-253187']);
+    });
+  });
+
+  describe('before 2001, where the archives read the list as either form', () => {
+    it('returns the 10-K and the 10-K/A of an entity history', async () => {
+      luvSubmissions([
+        { accession: 'SUB-1999-10KA', date: '1999-06-01', form: '10-K/A' },
+        { accession: 'SUB-1999-10Q', date: '1999-05-01', form: '10-Q' },
+        { accession: 'SUB-1999-10K', date: '1999-03-26', form: '10-K' },
+      ]);
+
+      const result = await call({
+        query: 'cik:92380',
+        forms: ['10-K', '10-K/A'],
+        filed_after: '1999-01-01',
+        filed_before: '2000-12-31',
+      });
+
+      expect(accessions(result)).toEqual(['SUB-1999-10KA', 'SUB-1999-10K']);
+      expect(mockApi.searchFilings).not.toHaveBeenCalled();
+    });
+
+    it('returns the 10-K and the 10-K/A of a full-index browse', async () => {
+      mockApi.fetchFullIndexQuarter.mockResolvedValue(
+        [
+          ['IDX-10K', '10-K'],
+          ['IDX-10KA', '10-K/A'],
+          ['IDX-10Q', '10-Q'],
+        ].map(([accessionNumber, form]) => ({
+          cik: '0000092380',
+          companyName: 'SOUTHWEST AIRLINES CO',
+          form,
+          filingDate: '1996-11-01',
+          accessionNumber,
+        })),
+      );
+
+      const result = await call({
+        forms: ['10-K/A', '10-K'],
+        filed_after: '1996-11-01',
+        filed_before: '1996-11-01',
+      });
+
+      expect(accessions(result)).toEqual(['IDX-10K', 'IDX-10KA']);
+    });
+  });
+
+  describe('a base form beside its own amendment', () => {
+    it.each([
+      [['10-K', '10-K/A']],
+      [['10-K/A', '10-K']],
+      [[' 10-k ', '10-k/a']],
+      [['10-K', '10-K/A', '10-K']],
+    ])('answers %j as ["10-K"] does, in one request for 10-K', async (forms) => {
+      const listed = await call({ ...luv2024, forms });
+      const listedForms = sentForms();
+      mockApi.searchFilings.mockClear();
+      const alone = await call({ ...luv2024, forms: ['10-K'] });
+
+      expect(listedForms).toEqual([['10-K']]);
+      expect(listed.structuredContent).toEqual(alone.structuredContent);
+      expect(listed.content).toEqual(alone.content);
+      expect(accessions(listed)).toEqual(['0000092380-24-000027']);
+      expect(out(listed)).toMatchObject({ total: 1, total_is_exact: true });
+    });
+
+    it('labels a forms browse with the forms it searched, on both surfaces', async () => {
+      const result = await call({
+        forms: ['10-K', '10-K/A'],
+        filed_after: '2024-01-01',
+        filed_before: '2024-12-31',
+      });
+
+      expect(bag(result.structuredContent).effectiveQuery).toBe('(browse: forms 10-K)');
+      expect(readCommonMark(allText(result))).toContain('(browse: forms 10-K)');
+    });
+
+    it('returns both of Elliott’s schedules for ["SC 13D", "SC 13D/A"]', async () => {
+      const result = await call({
+        query: 'Elliott cik:92380',
+        forms: ['SC 13D', 'SC 13D/A'],
+        filed_after: '2024-06-01',
+        filed_before: '2024-08-13',
+      });
+
+      expect(sentForms()).toEqual([['SC 13D']]);
+      expect(accessions(result)).toEqual(['0000902664-24-005096', '0000902664-24-004970']);
+      expect(out(result)).toMatchObject({ total: 2, total_is_exact: true, total_documents: 8 });
+    });
+
+    it('returns every 10-K of a range crossing 2001-01-01', async () => {
+      luvSubmissions([
+        { accession: '0000950134-00-002530', date: '2000-03-28' },
+        { accession: '0000950134-99-002046', date: '1999-03-26' },
+      ]);
+
+      const result = await call({
+        query: 'cik:92380',
+        forms: ['10-K', '10-K/A'],
+        filed_after: '1999-01-01',
+        filed_before: '2002-12-31',
+      });
+
+      expect(sentForms()).toEqual([['10-K']]);
+      expect(out(result).results.map((r) => [r.filing_date, r.source])).toEqual([
+        ['2002-02-04', 'efts'],
+        ['2001-01-26', 'efts'],
+        ['2000-03-28', 'submissions'],
+        ['1999-03-26', 'submissions'],
+      ]);
+      expect(out(result)).toMatchObject({ total: 4, total_is_exact: true, total_documents: 2 });
+    });
+  });
+
+  describe('base forms beside an /A form whose base is not listed', () => {
+    const split =
+      'searched apart, since EDGAR full-text search cannot match base forms and /A forms in one request';
+
+    it.each([[['10-K', '8-K/A']], [['8-K/A', '10-K/A', '10-K']]])(
+      'searches %j as 10-K and 8-K/A apart and returns both',
+      async (forms) => {
+        const result = await call({ ...luv2024, forms });
+
+        expect(sentForms()).toEqual([['10-K'], ['8-K/A']]);
+        expect(out(result).results.map((r) => [r.form, r.filing_date])).toEqual([
+          ['8-K/A', '2024-11-07'],
+          ['10-K', '2024-02-06'],
+        ]);
+        expect(out(result)).toMatchObject({ total: 2, total_is_exact: true, total_documents: 2 });
+        expect(out(result).form_distribution).toEqual({ '8-K/A': 1, '10-K': 1 });
+        const text = blockText(result.content);
+        expect(text).toContain('Found 2 filings (exact)');
+        expect(text).toContain('[0001193125-24-253187]');
+        expect(text).toContain('[0000092380-24-000027]');
+      },
+    );
+
+    it('labels the browse with both groups', async () => {
+      const result = await call({
+        forms: ['8-K/A', '10-K'],
+        filed_after: '2024-01-01',
+        filed_before: '2024-12-31',
+      });
+
+      expect(bag(result.structuredContent).effectiveQuery).toBe('(browse: forms 10-K, 8-K/A)');
+    });
+
+    it('searches each group apart on the 2001-onward side of a range crossing 2001-01-01', async () => {
+      luvSubmissions([
+        { accession: 'SUB-2000-8KA', date: '2000-05-01', form: '8-K/A' },
+        { accession: 'SUB-2000-8K', date: '2000-04-01', form: '8-K' },
+        { accession: 'SUB-1999-10K', date: '1999-03-26', form: '10-K' },
+      ]);
+
+      const result = await call({
+        query: 'cik:92380',
+        forms: ['10-K', '8-K/A'],
+        filed_after: '1999-01-01',
+        filed_before: '2024-12-31',
+      });
+
+      expect(sentForms()).toEqual([['10-K'], ['8-K/A']]);
+      expect(out(result).results.map((r) => [r.form, r.filing_date, r.source])).toEqual([
+        ['8-K/A', '2024-11-07', 'efts'],
+        ['10-K', '2024-02-06', 'efts'],
+        ['10-K', '2002-02-04', 'efts'],
+        ['10-K', '2001-01-26', 'efts'],
+        ['8-K/A', '2000-05-01', 'submissions'],
+        ['10-K', '1999-03-26', 'submissions'],
+      ]);
+      expect(out(result)).toMatchObject({ total: 6, total_is_exact: true, total_documents: 4 });
+    });
+
+    /** Four filings, one document each, scored for "tariff": two per group, plus an 8-K neither group matches. */
+    const scored: CorpusDocument[] = [
+      { id: '0000000001-24-000001:a.htm', form: '10-K', date: '2024-02-01', score: 9 },
+      { id: '0000000002-24-000001:b.htm', form: '8-K/A', date: '2024-03-01', score: 7 },
+      { id: '0000000003-24-000001:c.htm', form: '10-K/A', date: '2024-04-01', score: 5 },
+      { id: '0000000004-24-000001:d.htm', form: '8-K/A', date: '2024-05-01', score: 3 },
+      { id: '0000000005-24-000001:e.htm', form: '8-K', date: '2024-06-01', score: 8 },
+    ];
+    const ranked = ['0000000001', '0000000002', '0000000003', '0000000004'].map(
+      (cik) => `${cik}-24-000001`,
+    );
+
+    it('interleaves the two searches by score under sort=relevance, each fetched from 0', async () => {
+      mockApi.searchFilings.mockImplementation(fakeEfts(scored));
+
+      const result = await call({
+        query: 'tariff',
+        forms: ['10-K', '8-K/A'],
+        sort: 'relevance',
+        limit: 3,
+      });
+
+      expect(mockApi.searchFilings.mock.calls.map(([p]) => [p.forms, p.from, p.size])).toEqual([
+        [['10-K'], 0, 100],
+        [['8-K/A'], 0, 100],
+      ]);
+      expect(accessions(result)).toEqual(ranked.slice(0, 3));
+      expect(out(result)).toMatchObject({ total: 4, total_is_exact: true, next_offset: 3 });
+      expect(out(result).notice).toBe('Page on with offset 3.');
+    });
+
+    it.each([
+      ['a relevance browse, newest first', { sort: 'relevance' }, [...ranked].reverse()],
+      ['a date sort, oldest first', { sort: 'filing_date_asc', query: 'tariff' }, ranked],
+    ])('orders %s', async (_label, args, expected) => {
+      mockApi.searchFilings.mockImplementation(fakeEfts(scored));
+
+      const result = await call({ forms: ['10-K', '8-K/A'], ...args });
+
+      expect(accessions(result)).toEqual(expected);
+    });
+
+    /** `n` one-document 10-K filings, newest first, beside one 8-K/A. */
+    const manyTenKs = (n: number, score?: number): CorpusDocument[] => [
+      ...Array.from({ length: n }, (_, i) => ({
+        id: `0000000001-24-${String(i).padStart(6, '0')}:k.htm`,
+        form: '10-K',
+        date: new Date(Date.UTC(2024, 11, 31) - i * 86_400_000).toISOString().slice(0, 10),
+        ...(score !== undefined && { score: score - i / 1000 }),
+      })),
+      {
+        id: '0000000002-24-000001:a.htm',
+        form: '8-K/A',
+        date: '2024-06-15',
+        ...(score !== undefined && { score }),
+      },
+    ];
+
+    it('sums the two browses’ filing counts when a window falls short, and says how to reach the rest', async () => {
+      mockApi.searchFilings.mockImplementation(fakeEfts(manyTenKs(150)));
+      const registerDataframe = vi.fn().mockResolvedValue({
+        tableName: 'df_SPLIT_BRWS1',
+        rowCount: 101,
+        expiresAt: '2026-12-06T00:00:00.000Z',
+        columnSchema: [],
+      });
+      vi.mocked(getCanvasBridge).mockReturnValue({ registerDataframe } as any);
+
+      const result = await call({ forms: ['10-K', '8-K/A'], filed_after: '2024-01-01' });
+
+      expect(out(result)).toMatchObject({
+        total: 151,
+        total_is_exact: true,
+        total_documents: 151,
+        next_offset: 20,
+        truncated: true,
+      });
+      expect(out(result).results).toHaveLength(20);
+      const staged = registerDataframe.mock.calls[0]![1];
+      expect(staged.rows).toHaveLength(101);
+      expect(staged.truncated).toBe(true);
+      expect(out(result).dataset?.truncated).toBe(true);
+      expect(out(result).notice).toBe(
+        `Page on with offset 20. The rows fetched are 101 of 151 matching filings, from the first window of each forms group, ${split}: [10-K] 100 of 150, [8-K/A] 1 of 1 — search one forms group per call to page deeper under sort=relevance, or narrow with dates or entity targeting to reach the rest. The rows fetched are staged as df_SPLIT_BRWS1 (101 rows), not the full set — use secedgar_dataframe_describe to inspect its columns, then secedgar_dataframe_query to analyze it with SQL.`,
+      );
+      expect(allText(result)).toContain(String(out(result).notice));
+    });
+
+    it('counts a search’s filings in hand as a lower bound when a window falls short', async () => {
+      mockApi.searchFilings.mockImplementation(fakeEfts(manyTenKs(150, 5)));
+
+      const result = await call({
+        query: 'tariff cik:92380',
+        forms: ['10-K', '8-K/A'],
+        limit: 100,
+        offset: 100,
+      });
+
+      expect(out(result)).toMatchObject({
+        total: 101,
+        total_is_exact: false,
+        total_documents: 151,
+        truncated: true,
+      });
+      expect(out(result).results).toHaveLength(1);
+      expect(out(result).next_offset).toBeUndefined();
+      expect(out(result).notice).toBe(
+        `total counts the filings among 101 of 151 matching documents, from the first window of each forms group, ${split}: [10-K] 100 of 150, [8-K/A] 1 of 1 — narrow with forms or dates to reach the rest.`,
+      );
+    });
+
+    it('names both windows when an offset passes the rows they held', async () => {
+      mockApi.searchFilings.mockImplementation(fakeEfts(manyTenKs(150)));
+
+      const result = await call({ forms: ['10-K', '8-K/A'], sort: 'relevance', offset: 9950 });
+
+      expect(mockApi.searchFilings.mock.calls.map(([p]) => p.from)).toEqual([0, 0]);
+      expect(out(result).results).toEqual([]);
+      expect(out(result).notice).toBe(
+        `Offset (9950) exceeds the 101 filings in the fetched windows (the first of each forms group, ${split}: [10-K] 100 of 150, [8-K/A] 1 of 1 matching filings): search one forms group per call for EDGAR-side pagination under sort=relevance, or narrow the search with dates or entity targeting.`,
+      );
+    });
+
+    it('says offset counts this call’s filings, with no 9900 bound, on a search split this way', () => {
+      const description = searchFilingsTool.input.shape.offset.description ?? '';
+      expect(description).toContain(
+        "with no ticker:/cik: scope and no base form beside another form's /A, else this call's filings",
+      );
+    });
+
+    it('tells an offset past windows that held every match to lower it', async () => {
+      const result = await call({ ...luv2024, forms: ['10-K', '8-K/A'], offset: 5 });
+
+      expect(out(result).notice).toBe(
+        'Offset (5) exceeds the 2 matching filings — lower the offset.',
+      );
+    });
+
+    it('names the listed forms when neither search matched', async () => {
+      const result = await call({
+        ...luv2024,
+        forms: ['10-Q', '8-K/A'],
+        filed_after: '2024-12-01',
+      });
+
+      expect(sentForms()).toEqual([['10-Q'], ['8-K/A']]);
+      expect(out(result)).toMatchObject({ total: 0, total_is_exact: true, total_documents: 0 });
+      expect(out(result).notice).toBe(
+        'No filings matched entity CIK 0000092380, forms [10-Q, 8-K/A], dates 2024-12-01 to 2024-12-31. Broaden the query, remove the form filter, or widen the date range.',
+      );
+    });
+
+    it('names the windows a range crossing 2001-01-01 read when one falls short', async () => {
+      mockApi.searchFilings.mockImplementation(fakeEfts(manyTenKs(150)));
+      mockApi.fetchFullIndexQuarter.mockResolvedValue([]);
+
+      const result = await call({
+        forms: ['10-K', '8-K/A'],
+        filed_after: '2000-10-01',
+        filed_before: '2024-12-31',
+        offset: 200,
+      });
+
+      expect(sentForms()).toEqual([['10-K'], ['8-K/A']]);
+      expect(out(result)).toMatchObject({ total: 101, total_is_exact: false });
+      expect(out(result).notice).toContain(
+        ` The 2001-01-01-onward side contributed the 101 filings of the first 100-document window of each forms group, ${split} ([10-K] 100 of 150, [8-K/A] 1 of 1), so the merged rows jump from the end of those windows straight to 2000-12-31 — search 2001-01-01 to 2024-12-31 on its own, one forms group per call, to page through the rest.`,
+      );
+    });
+
+    it.each([
+      ['the /A search', '8-K/A'],
+      ['the base-form search', '10-K'],
+    ])('fails the call when %s fails, as one request’s failure does', async (_label, failing) => {
+      const fake = fakeEfts(LUV_CORPUS);
+      mockApi.searchFilings.mockImplementation(async (params: { forms?: string[] }) => {
+        if (params.forms?.[0] === failing) {
+          throw new McpError(JsonRpcErrorCode.RateLimited, 'SEC EDGAR rate limit', {
+            reason: 'rate_limited',
+            retryAfter: 600,
+          });
+        }
+        return fake(params);
+      });
+
+      const result = await call({ ...luv2024, forms: ['10-K', '8-K/A'] });
+
+      expect(wireError(result).data.reason).toBe('rate_limited');
+    });
+
+    it('ends the other search the moment one fails, failing the call with that failure', async () => {
+      vi.useFakeTimers();
+      /** Fake-clock times the base-form search sent a full-text request at. */
+      const sent: number[] = [];
+      mockApi.searchFilings.mockImplementation(
+        (params: { forms?: string[] }, scope: CallScope): Promise<EftsResponse> => {
+          if (params.forms?.[0] === '8-K/A') {
+            return Promise.reject(
+              notFound(
+                'SEC EDGAR API returned 404 for https://efts.sec.gov/LATEST/search-index?forms=8-K%2FA',
+              ),
+            );
+          }
+          // No answer: the service resends on its retry ladder until the scope's signal ends it.
+          return new Promise((_resolve, reject) => {
+            let retry: ReturnType<typeof setTimeout> | undefined;
+            const send = () => {
+              sent.push(Date.now());
+              if (sent.length < 3) retry = setTimeout(send, 7_000);
+            };
+            send();
+            scope.signal.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(retry);
+                reject(scope.signal.reason);
+              },
+              { once: true },
+            );
+          });
+        },
+      );
+
+      try {
+        const result = await call({ ...luv2024, forms: ['10-K', '8-K/A'] });
+        const sentByReturn = sent.length;
+        await vi.advanceTimersByTimeAsync(60_000);
+
+        expect(sent.length).toBe(sentByReturn);
+        expect(result.isError).toBe(true);
+        expect(bag(result.structuredContent).error).toMatchObject({
+          code: JsonRpcErrorCode.NotFound,
+          message: expect.stringContaining('SEC EDGAR API returned 404'),
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('ends both searches with the caller’s cancel', async () => {
+      const cancel = new AbortController();
+      const endedWith: unknown[] = [];
+      mockApi.searchFilings.mockImplementation(
+        (_params: unknown, scope: CallScope) =>
+          new Promise((_resolve, reject) => {
+            scope.signal.addEventListener(
+              'abort',
+              () => {
+                endedWith.push(scope.signal.reason);
+                reject(scope.signal.reason);
+              },
+              { once: true },
+            );
+          }),
+      );
+      const ctx = createMockContext({ errors: searchFilingsTool.errors, signal: cancel.signal });
+      const handled = searchFilingsTool.handler(
+        searchFilingsTool.input.parse({ ...luv2024, forms: ['10-K', '8-K/A'] }),
+        ctx,
+      );
+      await vi.waitFor(() => expect(mockApi.searchFilings).toHaveBeenCalledTimes(2));
+
+      const reason = new DOMException('The caller cancelled', 'AbortError');
+      cancel.abort(reason);
+
+      await expect(handled).rejects.toBe(reason);
+      expect(endedWith).toEqual([reason, reason]);
+    });
+  });
+});
+
 // Wiring only: every read of `limit` takes the applied value when the switch is on — the
 // date-sorted page, the relevance fetch size, the pre-2001 archive page, and dataframe
 // staging. The mechanism itself is tabled in tests/mcp-server/tools/limit-clamp.test.ts (#197).
@@ -4018,8 +4585,7 @@ describe('searchFilingsTool — relevance offsets past what EDGAR serves (#214)'
 
   it('names 9900 as the deepest relevance offset in the offset description', () => {
     const description = searchFilingsTool.input.shape.offset.description ?? '';
-    expect(description).toContain('EDGAR serves offsets up to 9900 there');
-    expect(description).toContain('a deeper offset is rejected');
+    expect(description).toContain('max 9900) under sort=relevance');
   });
 
   // The schema keeps its 9999 bound for every path; 9900 binds only where offset is sent as from (#214).

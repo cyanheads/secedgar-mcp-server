@@ -107,6 +107,8 @@ export interface EftsResponse {
 
 export interface EftsHit {
   _id: string;
+  /** Relevance on a search with terms; null on a browse. */
+  _score?: number | null;
   _source: {
     adsh: string;
     ciks?: string[];

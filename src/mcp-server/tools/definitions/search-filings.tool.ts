@@ -270,6 +270,89 @@ function windowHoldsEveryMatch(response: EftsResponse, from: number): boolean {
   );
 }
 
+/** One forms group's full-text window: the forms it searched and EDGAR's answer. */
+type FormWindow = { forms: string[] | undefined; response: EftsResponse };
+
+/**
+ * Search each group of {@link fullTextFormGroups} with the same parameters. Every answer is
+ * a primary read, so either failing fails the call, as one request's failure does. Two
+ * groups run side by side under a scope of their own: the call's signal, plus one the first
+ * failure fires with that same error, so the other request ends at once instead of running
+ * on after the call returns, and the call fails with the first failure, never a cancellation
+ * (#286). That scope starts at the call's spent failure budget and charges the call what it
+ * spends, so both requests draw on the call's one budget.
+ */
+async function searchFormGroups(
+  scope: CallScope,
+  groups: Array<string[] | undefined>,
+  params: {
+    query: string;
+    ciks: string[] | undefined;
+    startDate: string | undefined;
+    endDate: string | undefined;
+    from: number;
+    size: number;
+  },
+): Promise<FormWindow[]> {
+  const api = getEdgarApiService();
+  const search = (forms: string[] | undefined, under: CallScope): Promise<FormWindow> =>
+    api.searchFilings({ ...params, forms }, under).then((response) => ({ forms, response }));
+  if (groups.length < 2) return Promise.all(groups.map((forms) => search(forms, scope)));
+
+  const firstFailure = new AbortController();
+  const groupScope = new CallScope(AbortSignal.any([scope.signal, firstFailure.signal]), {
+    singleAttempt: scope.singleAttempt,
+    sideRead: scope.sideRead,
+  });
+  const spentBefore = scope.spentMs;
+  groupScope.charge(spentBefore);
+  try {
+    return await Promise.all(
+      groups.map((forms) =>
+        search(forms, groupScope).catch((err: unknown) => {
+          // The other request ends with this same error, so whichever rejection lands first is it.
+          firstFailure.abort(err);
+          throw err;
+        }),
+      ),
+    );
+  } finally {
+    scope.charge(groupScope.spentMs - spentBefore);
+  }
+}
+
+/** A hit's relevance score: EDGAR sends `_score` on a search with terms and null on a browse. */
+function hitScore(hit: EftsHit): number {
+  return hit._score ?? Number.NEGATIVE_INFINITY;
+}
+
+/**
+ * Every hit of a search's windows as one list. Two windows of a search with terms interleave
+ * by score, highest first, when `byScore`: EDGAR scores a document the same whichever group's
+ * filter it passed, so the two lists' scores compare. Otherwise the windows follow each other,
+ * for the date sort to reorder.
+ */
+function windowHits(windows: FormWindow[], byScore: boolean): EftsHit[] {
+  const hits = windows.flatMap((window) => window.response.hits.hits);
+  return byScore && windows.length > 1 ? hits.sort((a, b) => hitScore(b) - hitScore(a) || 0) : hits;
+}
+
+/** Why a forms list naming base and `/A` forms runs as two searches, for the notices naming both windows. */
+const SPLIT_SEARCH_NOTE =
+  'searched apart, since EDGAR full-text search cannot match base forms and /A forms in one request';
+
+/** How far each window of a split search reached, as `[10-K] 100 of 150, [8-K/A] 1 of 1`. */
+function windowsCoverage(windows: FormWindow[]): string {
+  return windows
+    .map(({ forms, response }) => {
+      const { value, relation } = response.hits.total;
+      // The forms are caller text inside authored Markdown.
+      const named = escapeMarkdownInline((forms ?? []).join(', '));
+      return `[${named}] ${response.hits.hits.length} of ${value}${relation === 'eq' ? '' : '+'}`;
+    })
+    .join(', ');
+}
+
 /** Map a fully-keyed {@link SearchRow} to an inline output row (nulls → omitted optionals). */
 function toInlineResult(row: SearchRow): SearchFilingsResult['results'][number] {
   return {
@@ -320,6 +403,28 @@ function toCanvasRow(row: SearchRow): Record<string, unknown> {
 function formMatches(filingForm: string, requestedForms: string[]): boolean {
   const f = filingForm.toUpperCase();
   return requestedForms.some((r) => f === r || f.startsWith(`${r}/`));
+}
+
+/**
+ * The form lists a search sends EDGAR full-text search, one request each (#286). Full-text
+ * search matches a listed base form by root form, its amendments included, and a listed `/A`
+ * form by exact form, and when a list names both kinds it requires both: `10-K` beside
+ * `10-K/A` returns only the amendments, and `10-K` beside `8-K/A` returns nothing. So an `/A`
+ * form whose base is listed is dropped, since the base already matches it, and a list still
+ * naming both kinds becomes two lists, its base forms and its `/A` forms, whose matches are
+ * disjoint: no `/A` form left has its base listed. Duplicates drop too; `[undefined]` searches
+ * every form. The archive arms read the whole list through {@link formMatches}, which already
+ * matches either kind.
+ */
+function fullTextFormGroups(forms: string[] | undefined): Array<string[] | undefined> {
+  if (!forms) return [undefined];
+  const listed = new Set(forms);
+  const bases = [...listed].filter((form) => !form.endsWith('/A'));
+  const amendments = [...listed].filter(
+    (form) => form.endsWith('/A') && !listed.has(form.slice(0, -2)),
+  );
+  if (bases.length > 0 && amendments.length > 0) return [bases, amendments];
+  return [bases.length > 0 ? bases : amendments];
 }
 
 /** Count filings by form, dropping the field when nothing carried a form. */
@@ -897,38 +1002,41 @@ async function scanFilingText(
 }
 
 /**
- * Fetch one 100-document EFTS window, collapsed to its filings, plus the index's
- * own document total. Used by the straddling merge for the ≥2001 side, where the
- * rows join an archive row set and are sorted and sliced together — so the window
- * is always fetched from offset 0 regardless of the caller's `offset`, which
- * addresses the merged list instead.
+ * Fetch one 100-document EFTS window per forms group, collapsed to its filings, plus
+ * the index's own document total. Used by the straddling merge for the ≥2001 side,
+ * where the rows join an archive row set and are sorted and sliced together — so each
+ * window is always fetched from offset 0 regardless of the caller's `offset`, which
+ * addresses the merged list instead. The groups' matches are disjoint, so their
+ * document totals sum, and the rows are every match only when every window held its own.
  */
 async function fetchEftsRows(
   scope: CallScope,
   args: {
     query: string;
-    forms: string[] | undefined;
+    formGroups: Array<string[] | undefined>;
     entityCik: string | undefined;
     startDate: string;
     endDate: string;
   },
-): Promise<{ rows: SearchRow[]; totalIsExact: boolean; totalDocuments: number }> {
-  const response = await getEdgarApiService().searchFilings(
-    {
-      query: args.query,
-      forms: args.forms,
-      ciks: args.entityCik ? [args.entityCik] : undefined,
-      startDate: args.startDate,
-      endDate: args.endDate,
-      from: 0,
-      size: 100,
-    },
-    scope,
-  );
+): Promise<{
+  rows: SearchRow[];
+  totalIsExact: boolean;
+  totalDocuments: number;
+  windows: FormWindow[];
+}> {
+  const windows = await searchFormGroups(scope, args.formGroups, {
+    query: args.query,
+    ciks: args.entityCik ? [args.entityCik] : undefined,
+    startDate: args.startDate,
+    endDate: args.endDate,
+    from: 0,
+    size: 100,
+  });
   return {
-    rows: collapseEftsHits(response.hits.hits),
-    totalIsExact: windowHoldsEveryMatch(response, 0),
-    totalDocuments: response.hits.total.value,
+    rows: collapseEftsHits(windowHits(windows, false)),
+    totalIsExact: windows.every((window) => windowHoldsEveryMatch(window.response, 0)),
+    totalDocuments: windows.reduce((sum, window) => sum + window.response.hits.total.value, 0),
+    windows,
   };
 }
 
@@ -1077,7 +1185,7 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
         .max(9999)
         .default(0)
         .describe(
-          `Where the page starts; pass next_offset to page on. Under sort=relevance on a 2001-onward search it counts documents (a filing can recur); EDGAR serves offsets up to ${MAX_RELEVANCE_OFFSET} there, and a deeper offset is rejected. Elsewhere it indexes this call's rows; the notice says when only narrowing reaches more.`,
+          `Where the page starts; pass next_offset to page on. It counts documents (a filing can recur; max ${MAX_RELEVANCE_OFFSET}) under sort=relevance on a 2001-onward search with no ticker:/cik: scope and no base form beside another form's /A, else this call's filings. The notice says when only narrowing reaches more.`,
         ),
       sort: z
         .enum(['filing_date_desc', 'filing_date_asc', 'relevance'])
@@ -1119,7 +1227,7 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
       .number()
       .optional()
       .describe(
-        "The next page's offset (documents under sort=relevance). Absent on the last page or when only narrowing reaches more.",
+        "The next page's offset, in offset's unit. Absent on the last page or when only narrowing reaches more.",
       ),
     results: z
       .array(
@@ -1193,7 +1301,7 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
               .enum(['efts', 'submissions', 'full-index'])
               .optional()
               .describe(
-                '"efts" (2001+ full-text), "submissions" (pre-2001 entity history), or "full-index" (pre-2001 quarterly index). A range crossing 2001-01-01 mixes sources; total sums its archive rows and the filings of one 100-document full-text window.',
+                '"efts" (2001+ full-text), "submissions" (pre-2001 entity history), or "full-index" (pre-2001 quarterly index). A range crossing 2001-01-01 mixes sources; total sums its archive rows and the filings of a 100-document full-text window per forms group.',
               ),
           })
           .describe(
@@ -1237,8 +1345,11 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
   }),
 
   async handler(input, ctx): Promise<SearchFilingsResult> {
-    // Every route below reads this one list, never `input.forms` (#194).
+    // Every route below reads this one list, never `input.forms` (#194), and every
+    // full-text request takes one of its groups, so a base form beside an /A form keeps
+    // both (#286).
     const forms = normalizeFormFilter(input.forms);
+    const formGroups = fullTextFormGroups(forms);
     // ...and this applied limit, never the requested one, so a call above the cap answers
     // exactly as the same call at the cap does, the relevance fetch size included (#197).
     const limit = resultsLimit.apply(input.limit, ctx);
@@ -1268,8 +1379,6 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
     // The scope as effectiveQuery names it on every path: the CIK, and how a ticker spelling
     // EDGAR does not list was read (#235).
     const entityNote = entityCik && `CIK ${entityCik}${reading ? `, ${reading}` : ''}`;
-
-    const api = getEdgarApiService();
 
     // Date-based routing at the EFTS full-text floor (2001-01-01). EFTS only
     // indexes filings from 2001, so a range reaching earlier is served from the
@@ -1335,7 +1444,7 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
       const efts = straddles
         ? await fetchEftsRows(scope, {
             query,
-            forms,
+            formGroups,
             entityCik,
             startDate: EFTS_FULLTEXT_FLOOR,
             endDate,
@@ -1362,9 +1471,11 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
       // a gap in the middle of the date order that neither offset nor the dataframe reaches,
       // since both address the rows this call assembled.
       const windowNote =
-        efts && eftsWindowIncomplete
-          ? ` The ${EFTS_FULLTEXT_FLOOR}-onward side contributed the ${efts.rows.length} filings of one 100-document window of its ${efts.totalDocuments} matching documents, so the merged rows jump from the end of that window straight to ${ARCHIVE_ERA_END} — search ${EFTS_FULLTEXT_FLOOR} to ${endDate} on its own to page through the rest.`
-          : '';
+        !efts || !eftsWindowIncomplete
+          ? ''
+          : efts.windows.length > 1
+            ? ` The ${EFTS_FULLTEXT_FLOOR}-onward side contributed the ${efts.rows.length} filings of the first 100-document window of each forms group, ${SPLIT_SEARCH_NOTE} (${windowsCoverage(efts.windows)}), so the merged rows jump from the end of those windows straight to ${ARCHIVE_ERA_END} — search ${EFTS_FULLTEXT_FLOOR} to ${endDate} on its own, one forms group per call, to page through the rest.`
+            : ` The ${EFTS_FULLTEXT_FLOOR}-onward side contributed the ${efts.rows.length} filings of one 100-document window of its ${efts.totalDocuments} matching documents, so the merged rows jump from the end of that window straight to ${ARCHIVE_ERA_END} — search ${EFTS_FULLTEXT_FLOOR} to ${endDate} on its own to page through the rest.`;
       // A capped full-index browse covers only the newest quarters of its range, which
       // the stated dates alone would hide.
       const { quarterCap } = archive;
@@ -1410,8 +1521,11 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
     // EFTS scores by relevance and exposes no sort param. When the caller wants
     // a date sort (the default) or entity filtering, we over-fetch the EFTS
     // window and reorder/slice client-side. Pure relevance mode keeps the
-    // existing pass-through behavior so callers paying for relevance get it.
-    const wideFetch = entityCik !== undefined || input.sort !== 'relevance';
+    // existing pass-through behavior so callers paying for relevance get it. A forms list
+    // searched as two groups fetches each from 0 too: a document offset counts one ranked
+    // list, and no bounded set of requests splits it across two (#286).
+    const split = formGroups.length > 1;
+    const wideFetch = split || entityCik !== undefined || input.sort !== 'relevance';
     const fetchFrom = wideFetch ? 0 : input.offset;
     const fetchSize = wideFetch ? 100 : limit;
 
@@ -1425,18 +1539,14 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
       );
     }
 
-    const response = await api.searchFilings(
-      {
-        query,
-        forms,
-        ciks: entityCik ? [entityCik] : undefined,
-        startDate: dates?.startDate,
-        endDate: dates?.endDate,
-        from: fetchFrom,
-        size: fetchSize,
-      },
-      scope,
-    );
+    const windows = await searchFormGroups(scope, formGroups, {
+      query,
+      ciks: entityCik ? [entityCik] : undefined,
+      startDate: dates?.startDate,
+      endDate: dates?.endDate,
+      from: fetchFrom,
+      size: fetchSize,
+    });
 
     // EFTS scopes by the server-side `ciks` param (set above when entity targeting
     // was used), so no client-side CIK post-filter is involved. A search with terms
@@ -1445,16 +1555,24 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
     // document, else a lower bound — beside EFTS's own document count (#124). A forms-
     // or entity-only browse matches each filing's primary document alone, so there
     // EFTS's count is the filing count, trusted while the window bears it out with one
-    // document per accession.
-    const totalDocuments = response.hits.total.value;
-    const fetchedDocuments = response.hits.hits.length;
-    const windowComplete = windowHoldsEveryMatch(response, fetchFrom);
-    const collapsed = collapseEftsHits(response.hits.hits);
+    // document per accession. A split search's windows read as one: their matches are
+    // disjoint, so their counts sum, and a filing both windows hold collapses to one row,
+    // which leaves the browse count untrusted (#286).
+    const hits = windowHits(windows, input.sort === 'relevance' && query !== '');
+    const totalDocuments = windows.reduce((sum, w) => sum + w.response.hits.total.value, 0);
+    const documentsExact = windows.every((w) => w.response.hits.total.relation === 'eq');
+    const fetchedDocuments = hits.length;
+    const windowComplete = windows.every((w) => windowHoldsEveryMatch(w.response, fetchFrom));
+    const collapsed = collapseEftsHits(hits);
     const countsFilings = !query && collapsed.length === fetchedDocuments;
-    // Filings of one date keep their rank order (the sort is stable).
-    const rows = input.sort === 'relevance' ? collapsed : sortRows(collapsed, input.sort);
+    // Filings of one date keep their rank order (the sort is stable). A split browse has no
+    // score to interleave by, so its relevance order is newest first, as one browse's is.
+    const rows =
+      input.sort === 'relevance' && (query !== '' || !split)
+        ? collapsed
+        : sortRows(collapsed, input.sort);
     const total = countsFilings ? totalDocuments : rows.length;
-    const totalIsExact = countsFilings ? response.hits.total.relation === 'eq' : windowComplete;
+    const totalIsExact = countsFilings ? documentsExact : windowComplete;
 
     // EDGAR pages sort=relevance by document, and the window runs past the page, so a
     // page lists the filings among its own `limit` documents — the window's first rows,
@@ -1462,7 +1580,7 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
     // window would reappear on the next page, `limit` documents on (#124).
     const pageRows = wideFetch
       ? rows.slice(input.offset, input.offset + limit)
-      : rows.slice(0, collapseEftsHits(response.hits.hits.slice(0, limit)).length);
+      : rows.slice(0, collapseEftsHits(hits.slice(0, limit)).length);
     const results = pageRows.map(toInlineResult);
 
     // The next page in this path's `offset` unit, named only when that offset returns rows
@@ -1472,7 +1590,7 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
     // `unreachable` marks matches no offset reaches: past that one window, or past the
     // deepest relevance page EDGAR serves.
     const pageEnd = input.offset + limit;
-    const documentsPastPage = response.hits.total.relation !== 'eq' || pageEnd < totalDocuments;
+    const documentsPastPage = !documentsExact || pageEnd < totalDocuments;
     const nextOffset = wideFetch
       ? pageEnd < rows.length
         ? pageEnd
@@ -1525,14 +1643,15 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
 
     const searched = entityNote
       ? `${query ? `${query} ` : ''}(entity scope: ${entityNote})`
-      : query || (forms ? `(browse: forms ${forms.join(', ')})` : '');
+      : query ||
+        (forms ? `(browse: forms ${formGroups.flatMap((group) => group ?? []).join(', ')})` : '');
     // A window the caller spelled out is already in their arguments; a filled one is not.
     const effectiveQuery = dates?.filled
       ? `${searched} (filed ${dates.startDate} to ${dates.endDate})`
       : searched;
     ctx.enrich.echo(effectiveQuery);
     // EDGAR caps its count at 10,000 and calls it `gte` there: a floor, not the count.
-    const documentCount = `${totalDocuments}${response.hits.total.relation === 'eq' ? '' : '+'}`;
+    const documentCount = `${totalDocuments}${documentsExact ? '' : '+'}`;
     if (totalDocuments === 0) {
       // Genuine no-match — EFTS returned zero hits. Echo all active criteria; on the
       // browse path (no query text) lead with the form/entity criteria instead of an
@@ -1560,13 +1679,20 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
       // no further. Entity targeting forces wideFetch regardless of sort (see `wideFetch`
       // above), so switching to sort=relevance does NOT unlock deeper EDGAR-side
       // pagination on that path — only the non-entity path pages server-side via relevance.
+      // A split search pages deeper only one forms group per call, each a search of its own.
       const deeperPaging = entityCik
         ? 'narrow the search with forms or dates'
-        : 'switch to sort=relevance for EDGAR-side pagination up to 10,000 matching documents, or narrow the search with forms, dates, or entity targeting';
+        : split
+          ? 'search one forms group per call for EDGAR-side pagination under sort=relevance, or narrow the search with dates or entity targeting'
+          : 'switch to sort=relevance for EDGAR-side pagination up to 10,000 matching documents, or narrow the search with forms, dates, or entity targeting';
+      const unit = countsFilings ? 'filings' : 'documents';
+      const fetchedWindow = split
+        ? `the fetched windows (the first of each forms group, ${SPLIT_SEARCH_NOTE}: ${windowsCoverage(windows)} matching ${unit})`
+        : `the fetched window (the first ${fetchedDocuments} of ${documentCount} matching ${unit} — date sorts and entity targeting fetch a single window)`;
       ctx.enrich.notice(
         (windowComplete
           ? `Offset (${input.offset}) exceeds the ${rows.length} matching filings — lower the offset.`
-          : `Offset (${input.offset}) exceeds the ${rows.length} filings in the fetched window (the first ${fetchedDocuments} of ${documentCount} matching ${countsFilings ? 'filings' : 'documents'} — date sorts and entity targeting fetch a single window): ${deeperPaging}.`) +
+          : `Offset (${input.offset}) exceeds the ${rows.length} filings in ${fetchedWindow}: ${deeperPaging}.`) +
           (dataset ? ` ${dataframeGuidance(dataset)}` : ''),
       );
     } else if (nextOffset !== undefined || unreachable) {
@@ -1580,11 +1706,19 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
         if (unreachable) {
           const reach = entityCik
             ? 'narrow with forms or dates'
-            : 'switch to sort=relevance to page deeper, or narrow with forms, dates, or entity targeting';
+            : split
+              ? 'search one forms group per call to page deeper under sort=relevance, or narrow with dates or entity targeting'
+              : 'switch to sort=relevance to page deeper, or narrow with forms, dates, or entity targeting';
+          const of = countsFilings
+            ? `${rows.length} of ${ofTotal}`
+            : `${fetchedDocuments} of ${ofDocuments}`;
+          const fetched = split
+            ? `${of}, from the first window of each forms group, ${SPLIT_SEARCH_NOTE}: ${windowsCoverage(windows)}`
+            : `the first ${of}`;
           guidance.push(
             countsFilings
-              ? `The rows fetched are the first ${rows.length} of ${ofTotal} — ${reach} to reach the rest.`
-              : `total counts the filings among the first ${fetchedDocuments} of ${ofDocuments} — ${reach} to reach the rest.`,
+              ? `The rows fetched are ${fetched} — ${reach} to reach the rest.`
+              : `total counts the filings among ${fetched} — ${reach} to reach the rest.`,
           );
         }
       } else {
