@@ -6,7 +6,9 @@
  * directions: `fetch_frames` sees it from the period side (which filers are
  * missing from a `CY####Q#` frame), the per-company tools see it from the series
  * side (which calendar quarter is missing from one filer's series). Both read
- * from this module so the explanation stays identical.
+ * from this module so the explanation stays identical. A filer whose interim
+ * reports give the later quarters only year to date keeps one framed quarter a
+ * year, and its caveat points `get_financials` at `period_type: "ytd"` (#284).
  * @module services/edgar/fiscal-periods
  */
 
@@ -92,23 +94,9 @@ export function fiscalQ4Caveats(period: string): string[] {
  * further durations match no `CY####Q#` frame.
  */
 export function missingQuarterCaveats(frames: Iterable<string>): string[] {
-  const quartersByYear = new Map<string, Set<string>>();
-  for (const frame of frames) {
-    const match = DURATION_QUARTER_FRAME.exec(frame);
-    if (!match?.[1] || !match[2]) continue;
-    let quarters = quartersByYear.get(match[1]);
-    if (!quarters) {
-      quarters = new Set();
-      quartersByYear.set(match[1], quarters);
-    }
-    quarters.add(match[2]);
-  }
-
-  const reportedYears = [...quartersByYear.entries()]
-    .sort(([a], [b]) => b.localeCompare(a))
-    .slice(0, RECENT_YEARS)
-    .filter(([, quarters]) => quarters.size >= MIN_QUARTERS_PER_YEAR)
-    .map(([, quarters]) => quarters);
+  const reportedYears = recentQuarterYears(frames).filter(
+    (quarters) => quarters.size >= MIN_QUARTERS_PER_YEAR,
+  );
   if (reportedYears.length < MIN_YEARS) return [];
 
   const absent = new Set(['1', '2', '3', '4']);
@@ -133,5 +121,47 @@ export function missingQuarterCaveats(frames: Iterable<string>): string[] {
 
   return [
     `${subject} no frame-tagged value in any of this filer's recent qualifying years. ${cause} ${recovery}`,
+  ];
+}
+
+/**
+ * The calendar quarters each of the newest {@link RECENT_YEARS} years carrying a
+ * duration quarterly frame reports, newest year first — the window both quarterly
+ * caveats read.
+ */
+function recentQuarterYears(frames: Iterable<string>): Set<string>[] {
+  const quartersByYear = new Map<string, Set<string>>();
+  for (const frame of frames) {
+    const match = DURATION_QUARTER_FRAME.exec(frame);
+    if (!match?.[1] || !match[2]) continue;
+    let quarters = quartersByYear.get(match[1]);
+    if (!quarters) {
+      quarters = new Set();
+      quartersByYear.set(match[1], quarters);
+    }
+    quarters.add(match[2]);
+  }
+  return [...quartersByYear.entries()]
+    .sort(([a], [b]) => b.localeCompare(a))
+    .slice(0, RECENT_YEARS)
+    .map(([, quarters]) => quarters);
+}
+
+/**
+ * Caveat for a quarterly series that frame-tags one quarter a year while the
+ * concept has year-to-date values (#284): most filers' 10-Q cash-flow statements
+ * report only year to date, so Q2 and Q3 exist as six- and nine-month durations
+ * SEC never frames, and the series holds Q1 alone with nothing to say why. Fires
+ * when every year in the {@link recentQuarterYears} window — at least
+ * {@link MIN_YEARS} of them — carries a single quarter; a year with two or more is
+ * {@link missingQuarterCaveats}' shape, so the two never fire together.
+ * `hasYearToDate` says whether `period_type: "ytd"` would return anything.
+ */
+export function singleQuarterCaveats(frames: Iterable<string>, hasYearToDate: boolean): string[] {
+  if (!hasYearToDate) return [];
+  const years = recentQuarterYears(frames);
+  if (years.length < MIN_YEARS || years.some((quarters) => quarters.size > 1)) return [];
+  return [
+    'Only one quarter a year carries a frame-tagged value in this filer’s recent years: its interim reports give the later quarters only cumulatively, as year-to-date durations SEC does not frame. Pass period_type: "ytd" for them, then derive each fiscal quarter by subtraction — Q2 as the first year-to-date value minus Q1, Q3 as the second minus the first, Q4 as the annual value minus the second.',
   ];
 }

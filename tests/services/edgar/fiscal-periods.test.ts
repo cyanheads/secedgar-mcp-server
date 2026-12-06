@@ -1,12 +1,18 @@
 /**
  * @fileoverview Tests for the shared fiscal-period caveats — the cross-company
- * frame warning `fetch_frames` emits, and the per-filer missing-quarter
- * detection `get_financials` / `get_snapshot` / `compare_companies` emit (#95).
+ * frame warning `fetch_frames` emits, the per-filer missing-quarter
+ * detection `get_financials` / `get_snapshot` / `compare_companies` emit (#95),
+ * and the one-quarter-a-year caveat pointing `get_financials` at its year-to-date
+ * values (#284).
  * @module tests/services/edgar/fiscal-periods
  */
 
 import { describe, expect, it } from 'vitest';
-import { fiscalQ4Caveats, missingQuarterCaveats } from '@/services/edgar/fiscal-periods.js';
+import {
+  fiscalQ4Caveats,
+  missingQuarterCaveats,
+  singleQuarterCaveats,
+} from '@/services/edgar/fiscal-periods.js';
 
 /** Frames for a filer reporting `quarters` each year across `years`. */
 function frames(years: number[], quarters: number[]): string[] {
@@ -148,5 +154,55 @@ describe('missingQuarterCaveats (#95)', () => {
 
   it('ignores annual and instant frames entirely', () => {
     expect(missingQuarterCaveats(['CY2023', 'CY2024', 'CY2023Q3I', 'CY2024Q3I'])).toEqual([]);
+  });
+});
+
+describe('singleQuarterCaveats (#284)', () => {
+  /** Tesla's operating cash flow: only the Q1 three months is a quarterly fact. */
+  const tesla = [...frames([2023, 2024, 2025, 2026], [1]), 'CY2023', 'CY2024', 'CY2025'];
+
+  it('points a one-quarter-a-year series with year-to-date facts at period_type "ytd"', () => {
+    expect(singleQuarterCaveats(tesla, true)).toEqual([
+      'Only one quarter a year carries a frame-tagged value in this filer’s recent years: its interim reports give the later quarters only cumulatively, as year-to-date durations SEC does not frame. Pass period_type: "ytd" for them, then derive each fiscal quarter by subtraction — Q2 as the first year-to-date value minus Q1, Q3 as the second minus the first, Q4 as the annual value minus the second.',
+    ]);
+  });
+
+  it('stays silent when the concept has no year-to-date facts to point at', () => {
+    expect(singleQuarterCaveats(tesla, false)).toEqual([]);
+  });
+
+  it('reads the calendar quarter a September filer’s fiscal Q1 falls in the same way', () => {
+    // Apple frame-tags only fiscal Q1, which SEC frames as calendar Q4.
+    expect(singleQuarterCaveats(frames([2023, 2024, 2025], [4]), true)).toHaveLength(1);
+  });
+
+  it('stays silent with a single year of data', () => {
+    expect(singleQuarterCaveats(frames([2026], [1]), true)).toEqual([]);
+  });
+
+  it('stays silent when a recent year carries two quarters', () => {
+    expect(
+      singleQuarterCaveats([...frames([2024], [1, 3]), ...frames([2025, 2026], [1])], true),
+    ).toEqual([]);
+  });
+
+  it('reads the current tagging regime, not the whole history', () => {
+    // Three quarters a year before the window, one a year inside it.
+    const shifted = [
+      ...frames([2016, 2017, 2018], [1, 2, 3]),
+      ...frames([2023, 2024, 2025, 2026], [1]),
+    ];
+    expect(singleQuarterCaveats(shifted, true)).toHaveLength(1);
+  });
+
+  it('ignores annual and instant frames entirely', () => {
+    expect(singleQuarterCaveats(['CY2024', 'CY2025', 'CY2024Q3I', 'CY2025Q3I'], true)).toEqual([]);
+  });
+
+  it('never fires on a series the missing-quarter caveat describes, nor the reverse', () => {
+    const microsoft = frames([2024, 2025], [1, 3, 4]);
+    expect(missingQuarterCaveats(microsoft)).toHaveLength(1);
+    expect(singleQuarterCaveats(microsoft, true)).toEqual([]);
+    expect(missingQuarterCaveats(tesla)).toEqual([]);
   });
 });

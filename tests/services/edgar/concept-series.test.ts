@@ -16,6 +16,7 @@ import {
   hasFramedValue,
   isProxyForm,
   isQuarterlyForm,
+  isYearToDate,
   matchesPeriodType,
   newerTaxonomy,
   newestReportedPeriod,
@@ -28,10 +29,12 @@ import {
   relatedTagsFor,
   resolveFrameSeries,
   resolveFrameSeriesByUnit,
+  resolveYtdSeriesByUnit,
   seriesFromCompanyFacts,
   seriesStalenessCaveats,
   type TagPrioritizedUnit,
   taxonomyRetry,
+  type YtdUnit,
 } from '@/services/edgar/concept-series.js';
 import type {
   CompanyConceptUnit,
@@ -1089,6 +1092,153 @@ describe('rankSeriesUnits (#146)', () => {
   it('returns no unit when nothing carried a frame', () => {
     expect(rankSeriesUnits(new Map([['USD', new Map()]]))).toEqual([]);
   });
+
+  it('ranks year-to-date series by the same rule (#284)', () => {
+    const byUnit = resolveYtdSeriesByUnit([
+      unit({ ...span('2024-01-01', 181), form: '10-Q', unit: 'USD' }),
+      unit({ ...span('2025-01-01', 180), form: '10-Q', unit: 'EUR' }),
+    ]);
+    expect(rankSeriesUnits(byUnit)).toEqual(['EUR', 'USD']);
+  });
+});
+
+/** `{ start, end }` for a duration of `days` from `start`. */
+function span(start: string, days: number): { start: string; end: string } {
+  const end = new Date(Date.parse(start) + days * 86_400_000).toISOString().slice(0, 10);
+  return { start, end };
+}
+
+describe('isYearToDate (#284)', () => {
+  /**
+   * SEC frames 91 ± 30 days as a quarter and 365 ± 30 as a year, so the band is
+   * what neither can be. Inside it sit every fiscal calendar's year-to-date
+   * lengths: Costco's 24 and 36 weeks (167, 251, 252), calendar halves and nine
+   * months (180, 181, 272, 273), June-year-end Microsoft's (183, 274), and the
+   * 53-week years of Apple and Intel (188, 279); 205 is a lone mis-tagged fact.
+   */
+  it.each([122, 167, 180, 181, 183, 188, 205, 251, 252, 272, 273, 274, 279, 334])(
+    'takes a %i-day interim duration',
+    (days) => {
+      expect(isYearToDate({ ...unit({ form: '10-Q' }), ...span('2024-09-01', days) })).toBe(true);
+    },
+  );
+
+  it.each([61, 89, 109, 121, 335, 364, 371])(
+    'leaves out a %i-day duration, one SEC would frame as a quarter or a year or none',
+    (days) => {
+      expect(isYearToDate({ ...unit({ form: '10-Q' }), ...span('2024-09-01', days) })).toBe(false);
+    },
+  );
+
+  it.each(['10-Q', '10-Q/A', '10-QT', '10-QT/A', '6-K', '6-K/A'])(
+    'takes a half-year from a %s',
+    (form) => {
+      expect(isYearToDate({ ...unit({ form }), ...span('2025-01-01', 180) })).toBe(true);
+    },
+  );
+
+  it.each(['10-K', '10-K/A', '10-KT', '20-F', '40-F', '8-K', 'DEF 14A', 'S-1'])(
+    'leaves out a half-year from a %s',
+    (form) => {
+      expect(isYearToDate({ ...unit({ form }), ...span('2025-01-01', 180) })).toBe(false);
+    },
+  );
+
+  it('leaves out an instant', () => {
+    expect(isYearToDate(unit({ form: '10-Q', end: '2025-06-30' }))).toBe(false);
+  });
+});
+
+describe('resolveYtdSeriesByUnit (#284)', () => {
+  const H1_2025 = { start: '2025-01-01', end: '2025-06-30' };
+  const NINE_2025 = { start: '2025-01-01', end: '2025-09-30' };
+  const q = (overrides: Partial<TagPrioritizedUnit>) =>
+    unit({ form: '10-Q', fp: 'Q2', ...overrides });
+
+  it('keys each value by its interval, the latest filing of one tag winning', () => {
+    const byUnit = resolveYtdSeriesByUnit([
+      q({ ...H1_2025, val: 4_696, fy: 2025, filed: '2025-07-24', accn: 'fy25' }),
+      q({ ...H1_2025, val: 4_696, fy: 2026, filed: '2026-07-23', accn: 'fy26' }),
+      q({ ...NINE_2025, val: 10_934, fp: 'Q3', filed: '2025-10-23', accn: 'q3' }),
+    ]);
+    const usd = byUnit.get('USD');
+    expect([...(usd?.keys() ?? [])]).toEqual(['2025-01-01/2025-06-30', '2025-01-01/2025-09-30']);
+    expect(usd?.get('2025-01-01/2025-06-30')).toEqual({
+      ...H1_2025,
+      accn: 'fy26',
+      filed: '2026-07-23',
+      form: '10-Q',
+      fp: 'Q2',
+      fy: 2026,
+      period: '2025-01-01/2025-06-30',
+      tag: 'Tag0',
+      unit: 'USD',
+      val: 4_696,
+    });
+  });
+
+  it('keeps a restatement’s later value, not the original', () => {
+    const byUnit = resolveYtdSeriesByUnit([
+      q({ ...H1_2025, val: 100, filed: '2025-07-24' }),
+      q({ ...H1_2025, val: 120, filed: '2026-07-23' }),
+    ]);
+    expect(byUnit.get('USD')?.get('2025-01-01/2025-06-30')?.val).toBe(120);
+  });
+
+  it('reads the ladder per interval: the leader wins a shared one, a lower tag fills the rest', () => {
+    // Apple's capex: two intervals under both tags, one only under the successor.
+    const byUnit = resolveYtdSeriesByUnit([
+      q({ start: '2013-09-29', end: '2014-03-29', val: 3_367, tagIndex: 0, filed: '2014-04-24' }),
+      q({ start: '2013-09-29', end: '2014-03-29', val: 3_400, tagIndex: 1, filed: '2015-04-28' }),
+      q({ start: '2013-09-29', end: '2014-06-28', val: 5_745, tagIndex: 1, filed: '2014-07-23' }),
+      q({ start: '2013-09-29', end: '2014-06-28', val: 5_745, tagIndex: 0, filed: '2014-07-23' }),
+      q({ start: '2016-09-25', end: '2017-04-01', val: 6_300, tagIndex: 1, filed: '2017-05-03' }),
+    ]);
+    expect([...(byUnit.get('USD')?.values() ?? [])].map((u) => [u.period, u.val, u.tag])).toEqual([
+      ['2013-09-29/2014-03-29', 3_367, 'Tag0'],
+      ['2013-09-29/2014-06-28', 5_745, 'Tag0'],
+      ['2016-09-25/2017-04-01', 6_300, 'Tag1'],
+    ]);
+  });
+
+  it('reads only the frame-ranked winner under coverage, whatever the losers hold', () => {
+    const byUnit = resolveYtdSeriesByUnit(
+      [
+        // Tag1 covers more standard periods; Tag0 holds more year-to-date intervals.
+        unit({ frame: 'CY2024', end: '2024-12-31', tagIndex: 1 }),
+        unit({ frame: 'CY2023', end: '2023-12-31', tagIndex: 1 }),
+        unit({ frame: 'CY2024', end: '2024-12-31', tagIndex: 0 }),
+        q({ ...H1_2025, val: 1, tagIndex: 0 }),
+        q({ ...NINE_2025, val: 2, tagIndex: 0 }),
+        q({ ...H1_2025, val: 3, tagIndex: 1 }),
+      ],
+      'coverage',
+    );
+    expect([...(byUnit.get('USD')?.values() ?? [])].map((u) => [u.period, u.val])).toEqual([
+      ['2025-01-01/2025-06-30', 3],
+    ]);
+  });
+
+  it('resolves every unit key on its own, a unit with no year-to-date value included', () => {
+    const byUnit = resolveYtdSeriesByUnit([
+      q({ ...H1_2025, unit: 'USD', val: 1 }),
+      q({ ...H1_2025, unit: 'EUR', val: 2 }),
+      unit({ frame: 'CY2024', end: '2024-12-31', unit: 'JPY' }),
+    ]);
+    expect([...byUnit.keys()]).toEqual(['USD', 'EUR', 'JPY']);
+    expect(byUnit.get('EUR')?.get('2025-01-01/2025-06-30')?.val).toBe(2);
+    expect(byUnit.get('JPY')?.size).toBe(0);
+  });
+
+  it('leaves out quarter- and year-long copies, annual-report durations, and instants', () => {
+    const byUnit = resolveYtdSeriesByUnit([
+      q({ start: '2025-01-01', end: '2025-03-31' }),
+      q({ start: '2025-04-01', end: '2026-03-31' }),
+      unit({ ...H1_2025, form: '10-K' }),
+      q({ end: '2025-06-30' }),
+    ]);
+    expect(byUnit.get('USD')?.size).toBe(0);
+  });
 });
 
 describe('isQuarterlyForm (#142)', () => {
@@ -1451,6 +1601,13 @@ describe('newestReportedPeriod (#102)', () => {
 
 const framed = (frame: string, end: string): FramedUnit => ({ ...unit({ end }), frame });
 
+/** A nine-month year-to-date value, which SEC frames under no period (#284). */
+const ytdNewest: YtdUnit = {
+  ...unit({ start: '2026-01-01', end: '2026-09-30', form: '10-Q', fp: 'Q3' }),
+  start: '2026-01-01',
+  period: '2026-01-01/2026-09-30',
+};
+
 /** A period end that is current relative to any reference used below. */
 const CURRENT = framed('CY2024', '2024-12-31');
 
@@ -1580,6 +1737,16 @@ describe('seriesStalenessCaveats — current tag whose series stops (#102)', () 
         kind: 'current-date',
       }),
     ).toEqual([]);
+  });
+
+  it('names a year-to-date newest value by its interval (#284)', () => {
+    const [caveat] = seriesStalenessCaveats('Revenues', 'Revenues', ytdNewest, {
+      date: '2030-01-01',
+      kind: 'current-date',
+    });
+    expect(caveat).toContain(
+      'This series ends at 2026-01-01/2026-09-30, period ending 2026-09-30 — 3.3 years before today (2030-01-01).',
+    );
   });
 
   it('reports a retired tag once, not twice in different words', () => {
@@ -1754,6 +1921,17 @@ describe('conceptLineCaveats (#258)', () => {
     expect(
       conceptLineCaveats(framed('CY2024Q4I', '2024-12-31'), [PROFIT_LOSS])[0]?.endsWith(tail),
     ).toBe(true);
+  });
+
+  it('names a year-to-date newest value by its interval, and drops the pointer once it reaches the tag (#284)', () => {
+    expect(
+      conceptLineCaveats(ytdNewest, [reading('ProfitLoss', 'CY2026Q4', '2026-12-31')]),
+    ).toEqual([
+      `This series ends at 2026-01-01/2026-09-30 (period ending 2026-09-30), but this filer reports ProfitLoss through CY2026Q4 (period ending 2026-12-31). ${close('CY2026Q4')}`,
+    ]);
+    expect(conceptLineCaveats(ytdNewest, [PROFIT_LOSS], ['generic staleness'])).toEqual([
+      'generic staleness',
+    ]);
   });
 
   it('names the related tag reaching furthest', () => {

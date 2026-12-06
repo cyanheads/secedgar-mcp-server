@@ -40,13 +40,16 @@ import {
   relatedTagReadings,
   relatedTagsFor,
   resolveFrameSeriesByUnit,
+  resolveYtdSeriesByUnit,
+  type SourcedUnit,
   type StalenessReference,
   seriesStalenessCaveats,
   type TagPrioritizedUnit,
   taxonomyRetry,
+  type YtdUnit,
 } from '@/services/edgar/concept-series.js';
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
-import { missingQuarterCaveats } from '@/services/edgar/fiscal-periods.js';
+import { missingQuarterCaveats, singleQuarterCaveats } from '@/services/edgar/fiscal-periods.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
 import type {
   CompanyConceptUnit,
@@ -89,12 +92,19 @@ function matchUnitKey(requested: string, reported: readonly string[]): string | 
   return folded.length === 1 ? folded[0] : undefined;
 }
 
-/** `USD (3 periods, CY2016–CY2018)` — a unit's frames, oldest to newest. */
-function describeUnitFrames(unitKey: string, frames: Iterable<FramedUnit>): string {
-  const ordered = [...frames].sort((a, b) => a.end.localeCompare(b.end));
-  const first = ordered[0]?.frame;
-  const last = ordered.at(-1)?.frame;
-  const span = first === last ? first : `${first}–${last}`;
+/**
+ * `USD (3 periods, CY2016–CY2018)` — a unit's periods, oldest to newest, each named by
+ * its key: a frame, or a year-to-date interval, whose span `joiner` reads ` to `.
+ */
+function describeUnitPeriods(
+  unitKey: string,
+  periods: ReadonlyMap<string, SourcedUnit>,
+  joiner: '–' | ' to ',
+): string {
+  const ordered = [...periods].sort(([, a], [, b]) => a.end.localeCompare(b.end));
+  const first = ordered[0]?.[0];
+  const last = ordered.at(-1)?.[0];
+  const span = first === last ? first : `${first}${joiner}${last}`;
   return `${unitKey} (${ordered.length} period${ordered.length === 1 ? '' : 's'}, ${span})`;
 }
 
@@ -104,9 +114,10 @@ const RELATED_READ_DEADLINE_MS = 3_000;
 /**
  * The filer's related-tag facts (#258), one companyconcept read per tag gathered
  * under `facts['us-gaap']` as companyfacts holds them. Best-effort: each read gets
- * one attempt, under its own deadline beside the caller's signal, so a 404, a
- * failure, or a stall only leaves that tag out — a cancelled call still fails.
- * `undefined` when the concept has no related tags.
+ * one attempt as a side read, yielding its pacer slot to primary reads (#283), under
+ * its own deadline beside the caller's signal, so a 404, a failure, a stall, or a
+ * wait for a slot that outlasts the deadline only leaves that tag out — a cancelled
+ * call still fails. `undefined` when the concept has no related tags.
  */
 async function readRelatedFacts(
   cik: string,
@@ -121,6 +132,7 @@ async function readRelatedFacts(
   );
   const scope = new CallScope(AbortSignal.any([ctx.signal, deadline.signal]), {
     singleAttempt: true,
+    sideRead: true,
   });
   try {
     const reads = await Promise.allSettled(
@@ -241,10 +253,10 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
         'XBRL taxonomy. us-gaap for US companies, ifrs-full for foreign filers, dei for entity info (shares outstanding).',
       ),
     period_type: z
-      .enum(['annual', 'quarterly', 'all'])
+      .enum(['annual', 'quarterly', 'all', 'ytd'])
       .optional()
       .describe(
-        'Filter to annual (FY) or quarterly (Q1-Q4) data. "all" returns both. For an instant (balance-sheet) concept, "annual" returns the values dated on the filer\'s fiscal-year ends. When omitted, defaults to "annual", except that an instant concept returns its full series.',
+        'Annual (FY) or quarterly (Q1-Q4) periods; "all" returns both. "ytd" returns only year-to-date values: 10-Q/6-K durations longer than a quarter, keyed by start/end. An instant concept\'s "annual" is its fiscal-year-end values. Omitted: "annual", or an instant concept\'s full series.',
       ),
     unit: z
       .string()
@@ -286,7 +298,11 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       .array(
         z
           .object({
-            period: z.string().describe('Calendar period label (e.g., "CY2023", "CY2023Q3").'),
+            period: z
+              .string()
+              .describe(
+                'Calendar period label (e.g., "CY2023", "CY2023Q3"), or under ytd the start/end interval.',
+              ),
             value: z.number().describe('Reported value.'),
             start: z
               .string()
@@ -319,7 +335,7 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
           .describe('One reported value with its period, source filing, and tag.'),
       )
       .describe(
-        "Deduplicated series, newest first, one value per calendar period. A proxy-framed period takes the filer's own report; an annual frame held by a 10-Q trailing-twelve-month figure is left out. An instant's annual values are its fiscal-year-end values (CY2025Q2I for a June year end).",
+        "Deduplicated series, newest first, one value per period. A proxy-framed period takes the filer's own report; an annual frame held by a 10-Q trailing-twelve-month figure is left out. An instant's annual values are its fiscal-year-end values (CY2025Q2I for a June year end).",
       ),
     tags_tried: z
       .array(z.string())
@@ -388,6 +404,8 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
 
     // Default to "annual" for unset period_type; post-fetch fallback handles instant concepts (#48).
     const effectivePeriodType = input.period_type ?? 'annual';
+    /** Year-to-date values are a series of their own, never mixed with frames (#284). */
+    const ytd = effectivePeriodType === 'ytd';
 
     // Read every tag. `tryGetCompanyConcept` returns null for 404 (tag not reported
     // by this company); other errors fail the call.
@@ -526,13 +544,15 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
      * against the filer's fiscal-year ends, which only companyfacts carries
      * (#148). The first pass records whether any frame needs them; only then is
      * companyfacts read — reusing the payload a served-empty tag already read —
-     * and the series resolved again, so no other series pays the request.
+     * and the series resolved again, so no other series pays the request. A
+     * year-to-date series shows no frame, so it skips that read; its caveats
+     * keep the first pass.
      */
     let needsYearEnds = false;
     let byUnit = resolveFrameSeriesByUnit(allUnits, tagSelection, () => {
       needsYearEnds = true;
     });
-    if (needsYearEnds) {
+    if (needsYearEnds && !ytd) {
       // A failed read keeps those frames untested, and a caveat names them.
       await readFactsForYearEnds();
       if (!yearEndsUnread) {
@@ -540,17 +560,34 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
         byUnit = resolveFrameSeriesByUnit(allUnits, tagSelection, () => yearEnds);
       }
     }
-    const rankedUnits = rankSeriesUnits(byUnit);
+    /**
+     * Year-to-date values (#284) — interim-report durations longer than a quarter,
+     * one per `start`/`end` interval within each unit key, by the frame series'
+     * tag rule. They are the rows under `ytd`; elsewhere they say whether the
+     * one-quarter-a-year caveat has anything to point at. Both maps hold the same
+     * unit keys, and the series shown ranks its own.
+     */
+    const ytdByUnit = resolveYtdSeriesByUnit(allUnits, tagSelection);
+    const shownByUnit: ReadonlyMap<string, ReadonlyMap<string, SourcedUnit>> = ytd
+      ? ytdByUnit
+      : byUnit;
+    const rankedUnits = rankSeriesUnits(shownByUnit);
     const unitKey =
       input.unit === undefined ? rankedUnits[0] : matchUnitKey(input.unit, [...byUnit.keys()]);
     const byFrameClean =
       (unitKey === undefined ? undefined : byUnit.get(unitKey)) ?? new Map<string, FramedUnit>();
+    const ytdClean =
+      (unitKey === undefined ? undefined : ytdByUnit.get(unitKey)) ?? new Map<string, YtdUnit>();
     /**
      * The concept is described by the tag behind its newest value: a successor
      * behind an older leader answers the recent frames (#125), and under a
      * `coverage` selection only the winner contributes at all (#101).
      */
-    const conceptTag = describingTag([...byFrameClean.values()], allUnits, tagSelection);
+    const conceptTag = describingTag(
+      [...(ytd ? ytdClean : byFrameClean).values()],
+      allUnits,
+      tagSelection,
+    );
     const conceptResponse = conceptTag !== undefined ? responses.get(conceptTag) : undefined;
 
     if (conceptTag === undefined || !conceptResponse) {
@@ -628,75 +665,118 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       (newest, unit) => (!newest || unit.end > newest.end ? unit : newest),
       undefined,
     );
-    if (!newestFramed) {
-      const pointer = conceptLineCaveats(undefined, relatedReadings())[0];
-      throw ctx.fail(
-        'no_frame_data',
-        `'${conceptTag}' exists for this company but has no standard-period data.`,
-        { ...(pointer ? { recovery: { hint: pointer } } : {}), tag: conceptTag },
-      );
-    }
 
-    // Filter by period type using frame pattern (fp reflects the filing, not the data point)
+    /** The rows shown, newest first, each named by its period: a frame, or a year-to-date interval. */
+    let shown: Array<SourcedUnit & { period: string }>;
+    /** The unit of every shown value. */
+    let shownUnit: string;
     // resolvedPeriodType tracks the actual period type after the instant fallback (#48).
     let resolvedPeriodType = effectivePeriodType;
-    let filtered = Array.from(byFrameClean.values()).filter((u) =>
-      matchesPeriodType(u.frame, effectivePeriodType),
-    );
+    /** The 10-Q-held years shown that a failed companyfacts read may have left untested (#148). */
+    let untestedYears: string[] = [];
+    /** Under `ytd`, the newest row shown. */
+    let newestYtd: YtdUnit | undefined;
+    if (ytd) {
+      const ytdRows = [...ytdClean.values()].sort(
+        (a, b) => b.end.localeCompare(a.end) || b.start.localeCompare(a.start),
+      );
+      const [newest] = ytdRows;
+      newestYtd = newest;
+      if (!newest) {
+        // Only an instant concept has no value with a start: it accumulates nothing.
+        const hint = allUnits.some((unit) => unit.start)
+          ? 'No 10-Q, 10-QT, or 6-K value of this concept spans more than a quarter and less than a year. Try period_type: "quarterly" or "annual".'
+          : `${conceptTag} is an instant (balance-sheet) concept: its values are dated, not accumulated over a period, so it has no year-to-date values. Try period_type: "quarterly" or "all" for every reported date.`;
+        throw ctx.fail('no_period_data', `No year-to-date data for '${conceptTag}'.`, {
+          recovery: { hint },
+          tag: conceptTag,
+          period_type: effectivePeriodType,
+        });
+      }
+      shown = ytdRows;
+      shownUnit = newest.unit;
+    } else {
+      if (!newestFramed) {
+        const pointer = conceptLineCaveats(undefined, relatedReadings())[0];
+        throw ctx.fail(
+          'no_frame_data',
+          `'${conceptTag}' exists for this company but has no standard-period data.`,
+          { ...(pointer ? { recovery: { hint: pointer } } : {}), tag: conceptTag },
+        );
+      }
 
-    // If period_type filter removed everything, check for instant-concept fallback (#48)
-    if (filtered.length === 0 && byFrameClean.size > 0) {
-      const sample = byFrameClean.values().next().value;
-      const hasInstant = sample && /I$/.test(sample.frame);
+      // Filter by period type using frame pattern (fp reflects the filing, not the data point)
+      let filtered = Array.from(byFrameClean.values()).filter((u) =>
+        matchesPeriodType(u.frame, effectivePeriodType),
+      );
 
-      /**
-       * Post-fetch instant fallback (#48): when `period_type` was NOT explicitly set
-       * and the annual filter emptied a non-empty series whose frames are all instant
-       * (CY####Q#I), return the full set. The caller asked for the concept's default
-       * period — the right answer is the series that actually exists, not an error.
-       */
-      if (hasInstant && input.period_type === undefined) {
-        filtered = Array.from(byFrameClean.values());
-        resolvedPeriodType = 'all';
-      } else {
-        let hint: string;
-        if (hasInstant) {
-          /**
-           * An explicit annual view of an instant concept is its values dated on
-           * the filer's fiscal-year ends (#167) — each annual report's own year
-           * and the comparative years it restates, the same set
-           * `compare_companies` aligns on, read from companyfacts only here, where
-           * the call otherwise fails, and reusing a payload already read. Keyed
-           * on the framed value's `end`, never its holder's form or quarter: a
-           * year end SEC framed on a later 10-Q keeps that holder's provenance,
-           * and a June year end lands on `Q2I`.
-           */
-          await readFactsForYearEnds();
-          const yearEnds = facts ? new Set(filerFiscalYearEndsWithComparatives(facts)) : undefined;
-          filtered = yearEnds
-            ? [...byFrameClean.values()].filter((u) => /I$/.test(u.frame) && yearEnds.has(u.end))
-            : [];
-          hint = yearEnds
-            ? 'No value is dated on one of the filer\'s fiscal-year ends — a cover-page figure such as shares outstanding is dated after the year closes. Try period_type: "quarterly" or "all" for every reported date.'
-            : 'The filer\'s fiscal-year ends could not be read from companyfacts, so its year-end values cannot be picked out — try period_type: "quarterly" or "all" for every reported date.';
+      // If period_type filter removed everything, check for instant-concept fallback (#48)
+      if (filtered.length === 0 && byFrameClean.size > 0) {
+        const sample = byFrameClean.values().next().value;
+        const hasInstant = sample && /I$/.test(sample.frame);
+
+        /**
+         * Post-fetch instant fallback (#48): when `period_type` was NOT explicitly set
+         * and the annual filter emptied a non-empty series whose frames are all instant
+         * (CY####Q#I), return the full set. The caller asked for the concept's default
+         * period — the right answer is the series that actually exists, not an error.
+         */
+        if (hasInstant && input.period_type === undefined) {
+          filtered = Array.from(byFrameClean.values());
+          resolvedPeriodType = 'all';
         } else {
-          hint =
-            effectivePeriodType === 'annual'
-              ? 'No annual data found — try period_type: "quarterly" or "all".'
-              : 'No quarterly data found — try period_type: "annual" or "all".';
-        }
-        if (filtered.length === 0) {
-          throw ctx.fail('no_period_data', `No ${effectivePeriodType} data for '${conceptTag}'.`, {
-            recovery: { hint },
-            tag: conceptTag,
-            period_type: effectivePeriodType,
-          });
+          let hint: string;
+          if (hasInstant) {
+            /**
+             * An explicit annual view of an instant concept is its values dated on
+             * the filer's fiscal-year ends (#167) — each annual report's own year
+             * and the comparative years it restates, the same set
+             * `compare_companies` aligns on, read from companyfacts only here, where
+             * the call otherwise fails, and reusing a payload already read. Keyed
+             * on the framed value's `end`, never its holder's form or quarter: a
+             * year end SEC framed on a later 10-Q keeps that holder's provenance,
+             * and a June year end lands on `Q2I`.
+             */
+            await readFactsForYearEnds();
+            const yearEnds = facts
+              ? new Set(filerFiscalYearEndsWithComparatives(facts))
+              : undefined;
+            filtered = yearEnds
+              ? [...byFrameClean.values()].filter((u) => /I$/.test(u.frame) && yearEnds.has(u.end))
+              : [];
+            hint = yearEnds
+              ? 'No value is dated on one of the filer\'s fiscal-year ends — a cover-page figure such as shares outstanding is dated after the year closes. Try period_type: "quarterly" or "all" for every reported date.'
+              : 'The filer\'s fiscal-year ends could not be read from companyfacts, so its year-end values cannot be picked out — try period_type: "quarterly" or "all" for every reported date.';
+          } else {
+            hint =
+              effectivePeriodType === 'annual'
+                ? 'No annual data found — try period_type: "quarterly" or "all".'
+                : 'No quarterly data found — try period_type: "annual" or "all".';
+          }
+          if (filtered.length === 0) {
+            throw ctx.fail(
+              'no_period_data',
+              `No ${effectivePeriodType} data for '${conceptTag}'.`,
+              {
+                recovery: { hint },
+                tag: conceptTag,
+                period_type: effectivePeriodType,
+              },
+            );
+          }
         }
       }
-    }
 
-    // Sort newest first
-    filtered.sort((a, b) => b.end.localeCompare(a.end));
+      // Sort newest first
+      filtered.sort((a, b) => b.end.localeCompare(a.end));
+      if (yearEndsUnread) {
+        untestedYears = filtered
+          .filter((u) => isQuarterlyForm(u.form) && matchesPeriodType(u.frame, 'annual'))
+          .map((u) => u.frame);
+      }
+      shown = filtered.map((u) => ({ ...u, period: u.frame }));
+      shownUnit = newestFramed.unit;
+    }
 
     /**
      * Staleness reads the concept across units, so a convenience translation
@@ -706,7 +786,19 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
      */
     const newestAcrossUnits = [...byUnit.values()]
       .flatMap((frames) => [...frames.values()])
-      .reduce((newest, unit) => (unit.end > newest.end ? unit : newest), newestFramed);
+      .reduce<FramedUnit | undefined>(
+        (newest, unit) => (!newest || unit.end > newest.end ? unit : newest),
+        newestFramed,
+      );
+    /**
+     * A year-to-date series is the same concept line, so it reads the frames too, but
+     * its rows can end after every frame (a 10-Q's nine months close a quarter SEC
+     * frames under no period): the newest row shown then measures the line, named by
+     * its interval (#284). Off `ytd` this is the frame passed in.
+     */
+    const throughYtd = (framed: FramedUnit | undefined): FramedUnit | YtdUnit | undefined =>
+      newestYtd && (!framed || newestYtd.end > framed.end) ? newestYtd : framed;
+    const seriesNewest = throughYtd(newestAcrossUnits);
 
     /**
      * The filer's newest XBRL annual report may be one SEC's XBRL data holds none of the
@@ -724,6 +816,7 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
     };
     if (
       report &&
+      newestAcrossUnits &&
       newestAcrossUnits.end < report.reportDate &&
       !allUnits.some((unit) => unit.accn === report.accessionNumber)
     ) {
@@ -736,22 +829,12 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       }
     }
     const conceptStopped =
-      seriesStalenessCaveats(
-        conceptTag,
-        conceptResponse.label,
-        newestAcrossUnits,
-        stalenessReference,
-      ).length > 0;
-    const otherUnits = rankedUnits.filter((key) => key !== newestFramed.unit);
+      seriesStalenessCaveats(conceptTag, conceptResponse.label, seriesNewest, stalenessReference)
+        .length > 0;
+    const otherUnits = rankedUnits.filter((key) => key !== shownUnit);
     const otherUnitSpans = otherUnits
-      .map((key) => describeUnitFrames(key, byUnit.get(key)?.values() ?? []))
+      .map((key) => describeUnitPeriods(key, shownByUnit.get(key) ?? new Map(), ytd ? ' to ' : '–'))
       .join('; ');
-    /** The 10-Q-held years shown that a failed companyfacts read may have left untested (#148). */
-    const untestedYears = yearEndsUnread
-      ? filtered
-          .filter((u) => isQuarterlyForm(u.form) && matchesPeriodType(u.frame, 'annual'))
-          .map((u) => u.frame)
-      : [];
 
     /**
      * Off-calendar filers lose a whole calendar quarter from the frame-tagged
@@ -759,12 +842,19 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
      * quarterly fact — so a caller sees a gap with no way to tell "did not
      * report" from "frame tagging does not expose it". `fetch_frames` already
      * flags the same hazard from the period side; this names the specific
-     * quarter for this filer (#95). Detection reads the resolved frames, so it
+     * quarter for this filer (#95). A filer whose interim reports give the later
+     * quarters only as year-to-date values keeps one quarter a year, and that
+     * caveat points at `ytd` (#284). Detection reads the resolved frames, so it
      * runs over the full deduped set rather than the period-filtered slice.
      */
     const caveats = [
       ...(reportGap ? [reportGap] : []),
-      ...(resolvedPeriodType === 'annual' ? [] : missingQuarterCaveats(byFrameClean.keys())),
+      ...(resolvedPeriodType === 'quarterly' || resolvedPeriodType === 'all'
+        ? [
+            ...missingQuarterCaveats(byFrameClean.keys()),
+            ...singleQuarterCaveats(byFrameClean.keys(), (ytdByUnit.get(shownUnit)?.size ?? 0) > 0),
+          ]
+        : []),
       /**
        * The tag that won the walk can be one SEC retired years ago, which
        * happens exactly when no current tag reports for this filer; the values
@@ -777,20 +867,20 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
        * (#258).
        */
       ...conceptLineCaveats(
-        newestAcrossUnits,
+        seriesNewest,
         relatedReadings(),
         conceptStopped
           ? seriesStalenessCaveats(
               conceptTag,
               conceptResponse.label,
-              newestFramed,
+              throughYtd(newestFramed),
               stalenessReference,
             )
           : [],
       ),
       ...(otherUnits.length > 0
         ? [
-            `Also reported in ${otherUnitSpans}. This series holds ${newestFramed.unit} values only — values in different units never share a series; pass unit: "${otherUnits[0]}" to read another.`,
+            `Also reported in ${otherUnitSpans}. This series holds ${shownUnit} values only — values in different units never share a series; pass unit: "${otherUnits[0]}" to read another.`,
           ]
         : []),
       ...(untestedYears.length > 0
@@ -800,8 +890,8 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
         : []),
     ];
 
-    const data = filtered.map((u) => ({
-      period: u.frame,
+    const data = shown.map((u) => ({
+      period: u.period,
       value: u.val,
       start: u.start || undefined,
       end: u.end,
@@ -816,14 +906,14 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
     let dataset: { name: string; row_count: number; expires_at: string } | undefined;
     const bridge = getCanvasBridge();
     if (bridge && data.length > 0) {
-      const rows = filtered.map((u) => ({
+      const rows = shown.map((u) => ({
         cik: match.cik,
         entity_name: match.name ?? null,
         concept: conceptTag,
         tag: u.tag,
         taxonomy,
         unit: u.unit,
-        period: u.frame,
+        period: u.period,
         value: u.val,
         period_start: u.start || null,
         period_end: u.end,
@@ -845,7 +935,7 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
           concept: conceptTag,
           taxonomy,
           period_type: resolvedPeriodType,
-          unit: newestFramed.unit,
+          unit: shownUnit,
         },
       });
       if (registered) dataset = toDatasetField(registered);
@@ -879,7 +969,7 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       concept: conceptTag,
       label: conceptResponse.label || label,
       description: conceptResponse.description || undefined,
-      unit: newestFramed.unit,
+      unit: shownUnit,
       data: inlineData,
       tags_tried: tagsTried.length > 1 ? tagsTried : undefined,
       dataset,
@@ -913,13 +1003,15 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       const fy = d.fiscal_year != null ? `FY${d.fiscal_year}` : null;
       const fp = d.fiscal_period ?? null;
       const fiscalCtx = [fy, fp].filter(Boolean).join(' ');
-      const range = d.start ? `${d.start} → ${d.end}` : d.end;
+      // A year-to-date row's period is already its start/end interval.
+      const range =
+        d.period === `${d.start}/${d.end}` ? '' : ` | ${d.start ? `${d.start} → ${d.end}` : d.end}`;
       const filingCtx = fiscalCtx
         ? `${d.form} (${fiscalCtx}) filed ${d.filed} [${d.accession_number}]`
         : `${d.form} filed ${d.filed} [${d.accession_number}]`;
       // Rows from the concept tag carry it in the header line above.
       const tagCtx = d.tag === result.concept ? '' : ` | tag ${d.tag}`;
-      lines.push(`${d.period}: ${formatted} (raw ${d.value}) | ${range} | ${filingCtx}${tagCtx}`);
+      lines.push(`${d.period}: ${formatted} (raw ${d.value})${range} | ${filingCtx}${tagCtx}`);
     }
     if (result.dataset) {
       const sliceNote =

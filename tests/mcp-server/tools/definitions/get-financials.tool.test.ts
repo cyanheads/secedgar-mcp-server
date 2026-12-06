@@ -52,6 +52,7 @@ import {
 } from '../../../support/assertions.js';
 import { readCommonMark } from '../../../support/commonmark.js';
 import { feed } from '../../../support/submissions-feed.js';
+import { TSLA_OCF_FACTS } from '../../../support/tsla-ocf-facts.js';
 
 const mockConceptResponse: CompanyConceptResponse = {
   cik: 320193,
@@ -4652,5 +4653,645 @@ describe('annual report missing from SEC’s XBRL data (#269)', () => {
     expect(blockText(result.content)).toContain('SEC EDGAR answered HTTP 403');
     expect(mockApi.getSubmissions).toHaveBeenCalledTimes(1);
     expect(mockApi.tryGetCompanyFacts).not.toHaveBeenCalled();
+  });
+});
+
+/** One companyfacts fact from a row of `[start, end, val, fy, fp, form, filed, accn, frame?]`. */
+function ocfFact([start, end, val, fy, fp, form, filed, accn, frame]: readonly [
+  string,
+  string,
+  number,
+  number | null,
+  string | null,
+  string,
+  string,
+  string,
+  string?,
+]): CompanyConceptUnit {
+  return { start, end, val, fy, fp, form, filed, accn, ...(frame ? { frame } : {}) };
+}
+
+const OCF_TAG = 'NetCashProvidedByUsedInOperatingActivities';
+
+describe('year-to-date facts (#284)', () => {
+  /**
+   * Tesla's payload plus three facts the year-to-date selection must leave out: a
+   * 10-Q's unframed trailing twelve months (year-long), a 10-K's unframed second half
+   * (half-year, but not from an interim report), and a 10-Q's 61-day stub.
+   */
+  const tesla = conceptPayload(OCF_TAG, 'Net Cash Provided by (Used in) Operating Activities', {
+    USD: [
+      ...TSLA_OCF_FACTS,
+      ocfFact(['2025-04-01', '2026-03-31', 16_478e6, 2026, 'Q1', '10-Q', '2026-04-23', 'ttm']),
+      ocfFact(['2025-07-01', '2025-12-31', 10_051e6, 2025, 'FY', '10-K', '2026-01-29', 'h2']),
+      ocfFact(['2026-01-01', '2026-03-03', 1e6, 2026, 'Q1', '10-Q', '2026-04-23', 'stub']),
+    ],
+  });
+  const ROW_KEYS = [
+    'accession_number',
+    'end',
+    'filed',
+    'fiscal_period',
+    'fiscal_year',
+    'form',
+    'period',
+    'start',
+    'tag',
+    'value',
+  ];
+  const run = (input: Record<string, unknown>) =>
+    runToolContract(getFinancialsTool, {
+      company: 'TSLA',
+      concept: 'operating_cash_flow',
+      ...input,
+    });
+
+  beforeEach(() => {
+    vi.setSystemTime(new Date('2026-12-05T00:00:00.000Z'));
+    mockApi.resolveCik.mockResolvedValue({
+      cik: '0001318605',
+      name: 'Tesla, Inc.',
+      ticker: 'TSLA',
+    });
+    mockApi.tryGetCompanyConcept.mockImplementation(
+      async (_cik: string, _tax: string, tag: string) => (tag === OCF_TAG ? tesla : null),
+    );
+  });
+  afterAll(() => {
+    vi.setSystemTime(new Date(NOW));
+    vi.mocked(getCanvasBridge).mockReturnValue(undefined);
+  });
+
+  describe('annual, quarterly, and all keep their frame-only rows', () => {
+    it.each([
+      ['annual', ['CY2025', 'CY2024']],
+      ['quarterly', ['CY2026Q1', 'CY2025Q1', 'CY2024Q1']],
+      ['all', ['CY2026Q1', 'CY2025', 'CY2025Q1', 'CY2024', 'CY2024Q1']],
+    ] as const)(
+      '%s returns framed rows only, each with today’s keys',
+      async (periodType, periods) => {
+        const output = getFinancialsTool.output.parse(
+          (await run({ period_type: periodType })).structuredContent,
+        );
+
+        expect(output.data.map((d) => d.period)).toEqual(periods);
+        for (const row of output.data) expect(Object.keys(row).sort()).toEqual(ROW_KEYS);
+      },
+    );
+
+    it('stages the same frame-only rows with today’s columns', async () => {
+      const registerDataframe = vi.fn().mockResolvedValue({
+        name: 'df_ABCDE_FGHIJ',
+        rowCount: 5,
+        expiresAt: '2027-01-01T00:00:00.000Z',
+      });
+      vi.mocked(getCanvasBridge).mockReturnValue({ registerDataframe } as any);
+      vi.mocked(toDatasetField).mockReturnValue({
+        name: 'df_ABCDE_FGHIJ',
+        row_count: 5,
+        expires_at: '2027-01-01T00:00:00.000Z',
+      });
+
+      await run({ period_type: 'all' });
+
+      const [, { rows, queryParams }] = at(registerDataframe.mock.calls, 0);
+      expect(rows.map((r: { period: string }) => r.period)).toEqual([
+        'CY2026Q1',
+        'CY2025',
+        'CY2025Q1',
+        'CY2024',
+        'CY2024Q1',
+      ]);
+      expect(Object.keys(at(rows)).sort()).toEqual([
+        'accession_number',
+        'cik',
+        'concept',
+        'entity_name',
+        'filed',
+        'form',
+        'period',
+        'period_end',
+        'period_start',
+        'source_filing_fp',
+        'source_filing_fy',
+        'tag',
+        'taxonomy',
+        'unit',
+        'value',
+      ]);
+      expect(queryParams).toMatchObject({ period_type: 'all', unit: 'USD' });
+    });
+  });
+
+  /** A Tesla row, inline as `data[]` carries it, for an interval's latest-filed fact. */
+  const ytdRow = (
+    start: string,
+    end: string,
+    value: number,
+    fiscal_year: number,
+    fiscal_period: string,
+    filed: string,
+    accession_number: string,
+  ) => ({
+    period: `${start}/${end}`,
+    value,
+    start,
+    end,
+    fiscal_year,
+    fiscal_period,
+    form: '10-Q',
+    filed,
+    accession_number,
+    tag: OCF_TAG,
+  });
+  const TSLA_YTD = [
+    ytdRow('2026-01-01', '2026-09-30', 14_897e6, 2026, 'Q3', '2026-10-22', '0001628280-26-066775'),
+    ytdRow('2026-01-01', '2026-06-30', 8_634e6, 2026, 'Q2', '2026-07-23', '0001628280-26-049270'),
+    ytdRow('2025-01-01', '2025-09-30', 10_934e6, 2026, 'Q3', '2026-10-22', '0001628280-26-066775'),
+    ytdRow('2025-01-01', '2025-06-30', 4_696e6, 2026, 'Q2', '2026-07-23', '0001628280-26-049270'),
+    ytdRow('2024-01-01', '2024-09-30', 10_109e6, 2025, 'Q3', '2025-10-23', '0001628280-25-045968'),
+    ytdRow('2024-01-01', '2024-06-30', 3_854e6, 2025, 'Q2', '2025-07-24', '0001628280-25-035806'),
+  ];
+
+  describe('period_type "ytd"', () => {
+    it('returns each year-to-date interval once, from its latest filing, on both surfaces', async () => {
+      const result = await run({ period_type: 'ytd' });
+      const output = getFinancialsTool.output.parse(result.structuredContent);
+
+      // No Q1 or annual row, no unframed quarter- or year-long copy, no 10-K half-year.
+      expect(output.data).toEqual(TSLA_YTD);
+      expect(output).toMatchObject({ concept: OCF_TAG, unit: 'USD' });
+      expect(output.caveats).toBeUndefined();
+      const text = blockText(result.content);
+      expect(text).toContain(
+        '2025-01-01/2025-06-30: $4.70B (raw 4696000000) | 10-Q (FY2026 Q2) filed 2026-07-23 [0001628280-26-049270]',
+      );
+      expect(text).toContain(
+        '2025-01-01/2025-09-30: $10.93B (raw 10934000000) | 10-Q (FY2026 Q3) filed 2026-10-22 [0001628280-26-066775]',
+      );
+      expect(text).not.toContain('CY2025');
+    });
+
+    it('stages the same rows with the interval as period, capping only the inline list', async () => {
+      const registerDataframe = vi.fn().mockResolvedValue({
+        name: 'df_ABCDE_FGHIJ',
+        rowCount: 6,
+        expiresAt: '2027-01-01T00:00:00.000Z',
+      });
+      vi.mocked(getCanvasBridge).mockReturnValue({ registerDataframe } as any);
+      vi.mocked(toDatasetField).mockReturnValue({
+        name: 'df_ABCDE_FGHIJ',
+        row_count: 6,
+        expires_at: '2027-01-01T00:00:00.000Z',
+      });
+
+      const result = await run({ period_type: 'ytd', limit: 2 });
+      const output = getFinancialsTool.output.parse(result.structuredContent);
+
+      expect(output.data).toEqual(TSLA_YTD.slice(0, 2));
+      expect(bag(result.structuredContent).truncated).toBe(true);
+      const [, { rows, queryParams }] = at(registerDataframe.mock.calls, 0);
+      expect(
+        rows.map((r: Record<string, unknown>) => [r.period, r.period_start, r.period_end, r.value]),
+      ).toEqual(TSLA_YTD.map((r) => [r.period, r.start, r.end, r.value]));
+      expect(at(rows, 3)).toMatchObject({
+        cik: '0001318605',
+        concept: OCF_TAG,
+        tag: OCF_TAG,
+        unit: 'USD',
+        source_filing_fy: 2026,
+        source_filing_fp: 'Q2',
+        form: '10-Q',
+        filed: '2026-07-23',
+        accession_number: '0001628280-26-049270',
+      });
+      expect(queryParams).toMatchObject({ period_type: 'ytd', unit: 'USD' });
+      expect(blockText(result.content)).toContain('showing the 2 most-recent of 6 periods inline');
+    });
+
+    it('reads a ladder concept once per interval, the leader winning a shared one', async () => {
+      const ppe = conceptPayload('PaymentsToAcquirePropertyPlantAndEquipment', 'PP&E', {
+        USD: [
+          ocfFact(['2013-09-29', '2014-03-29', 3_367e6, 2014, 'Q2', '10-Q', '2014-04-24', 'a']),
+          ocfFact(['2013-09-29', '2014-06-28', 5_745e6, 2014, 'Q3', '10-Q', '2014-07-23', 'b']),
+        ],
+      });
+      const productive = conceptPayload('PaymentsToAcquireProductiveAssets', 'Productive', {
+        USD: [
+          ocfFact(['2013-09-29', '2014-03-29', 3_367e6, 2015, 'Q2', '10-Q', '2015-04-22', 'c']),
+          ocfFact(['2013-09-29', '2014-06-28', 5_745e6, 2014, 'Q3', '10-Q', '2014-07-23', 'b']),
+          ocfFact(['2016-09-25', '2017-04-01', 6_300e6, 2017, 'Q2', '10-Q', '2017-05-03', 'd']),
+        ],
+      });
+      mockApi.tryGetCompanyConcept.mockImplementation(
+        async (_cik: string, _tax: string, tag: string) =>
+          ({ [ppe.tag]: ppe, [productive.tag]: productive })[tag] ?? null,
+      );
+
+      const output = getFinancialsTool.output.parse(
+        (await run({ concept: 'capex', period_type: 'ytd' })).structuredContent,
+      );
+
+      expect(output.data.map((d) => [d.period, d.tag])).toEqual([
+        ['2016-09-25/2017-04-01', 'PaymentsToAcquireProductiveAssets'],
+        ['2013-09-29/2014-06-28', 'PaymentsToAcquirePropertyPlantAndEquipment'],
+        ['2013-09-29/2014-03-29', 'PaymentsToAcquirePropertyPlantAndEquipment'],
+      ]);
+      expect(output.concept).toBe('PaymentsToAcquireProductiveAssets');
+    });
+
+    it('reads only the alternate that wins a coverage concept’s frames', async () => {
+      const halfYear = (start: string, end: string, val: number, accn: string) =>
+        ocfFact([start, end, val, null, null, '6-K', `${end.slice(0, 4)}-07-28`, accn]);
+      const byTag: Record<string, CompanyConceptResponse> = {
+        // Index 0, one framed year: under the ladder it would win the shared half-year.
+        [EMPLOYEE_TAG]: conceptPayload(EMPLOYEE_TAG, 'Employee scheme expense', {
+          EUR: [
+            ocfFact([
+              '2019-01-01',
+              '2019-12-31',
+              79e6,
+              2019,
+              'FY',
+              '20-F',
+              '2020-02-26',
+              'e',
+              'CY2019',
+            ]),
+            halfYear('2025-01-01', '2025-06-30', 40e6, 'e-2025'),
+            halfYear('2024-01-01', '2024-06-30', 30e6, 'e-2024'),
+          ],
+        }),
+        [BROAD_TAG]: conceptPayload(BROAD_TAG, 'Share-based payment expense', {
+          EUR: [
+            ocfFact([
+              '2023-01-01',
+              '2023-12-31',
+              2_220e6,
+              2023,
+              'FY',
+              '20-F',
+              '2024-02-22',
+              'b',
+              'CY2023',
+            ]),
+            ocfFact([
+              '2024-01-01',
+              '2024-12-31',
+              2_385e6,
+              2024,
+              'FY',
+              '20-F',
+              '2025-02-27',
+              'c',
+              'CY2024',
+            ]),
+            halfYear('2025-01-01', '2025-06-30', 900e6, 'b-2025'),
+          ],
+        }),
+      };
+      mockApi.tryGetCompanyConcept.mockImplementation(
+        async (_cik: string, _tax: string, tag: string) => byTag[tag] ?? null,
+      );
+
+      const output = getFinancialsTool.output.parse(
+        (
+          await run({
+            concept: 'stock_based_compensation',
+            taxonomy: 'ifrs-full',
+            period_type: 'ytd',
+          })
+        ).structuredContent,
+      );
+
+      expect(output.data.map((d) => [d.period, d.value, d.tag])).toEqual([
+        ['2025-01-01/2025-06-30', 900e6, BROAD_TAG],
+      ]);
+    });
+
+    it('reads a 52/53-week filer’s 24- and 36-week durations', async () => {
+      // Costco: 12-week fiscal quarters, so year to date runs 167 and 251 days.
+      mockApi.tryGetCompanyConcept.mockResolvedValue(
+        conceptPayload(OCF_TAG, 'OCF', {
+          USD: [
+            ocfFact([
+              '2024-09-02',
+              '2024-11-24',
+              3_260e6,
+              2025,
+              'Q1',
+              '10-Q',
+              '2024-12-19',
+              'q1',
+              'CY2024Q4',
+            ]),
+            ocfFact(['2024-09-02', '2025-02-16', 6_301e6, 2025, 'Q2', '10-Q', '2025-03-13', 'q2']),
+            ocfFact(['2024-09-02', '2025-05-11', 9_496e6, 2025, 'Q3', '10-Q', '2025-06-05', 'q3']),
+          ],
+        }),
+      );
+
+      const output = getFinancialsTool.output.parse(
+        (await run({ period_type: 'ytd' })).structuredContent,
+      );
+
+      expect(output.data.map((d) => d.period)).toEqual([
+        '2024-09-02/2025-05-11',
+        '2024-09-02/2025-02-16',
+      ]);
+    });
+
+    it('reads a 6-K half-year under ifrs-full, its fiscal keys null as filed', async () => {
+      mockApi.tryGetCompanyConcept.mockImplementation(
+        async (_cik: string, tax: string, tag: string) =>
+          tax === 'ifrs-full' && tag === 'CashFlowsFromUsedInOperatingActivities'
+            ? conceptPayload(tag, 'Cash flows from (used in) operating activities', {
+                USD: [
+                  ocfFact([
+                    '2025-01-01',
+                    '2025-06-30',
+                    7_421e6,
+                    null,
+                    null,
+                    '6-K',
+                    '2025-07-17',
+                    'h1',
+                  ]),
+                  ocfFact([
+                    '2024-01-01',
+                    '2024-12-31',
+                    17_619e6,
+                    2024,
+                    'FY',
+                    '20-F',
+                    '2025-01-30',
+                    'fy',
+                    'CY2024',
+                  ]),
+                ],
+              })
+            : null,
+      );
+
+      const output = getFinancialsTool.output.parse(
+        (await run({ company: 'NVS', taxonomy: 'ifrs-full', period_type: 'ytd' }))
+          .structuredContent,
+      );
+
+      expect(output.data).toEqual([
+        {
+          period: '2025-01-01/2025-06-30',
+          value: 7_421e6,
+          start: '2025-01-01',
+          end: '2025-06-30',
+          fiscal_year: null,
+          fiscal_period: null,
+          form: '6-K',
+          filed: '2025-07-17',
+          accession_number: 'h1',
+          tag: 'CashFlowsFromUsedInOperatingActivities',
+        },
+      ]);
+    });
+
+    it('reads the unit asked for, naming the other unit with year-to-date values', async () => {
+      const eur = (val: number, filed: string) =>
+        ocfFact(['2025-01-01', '2025-06-30', val, 2025, 'Q2', '10-Q', filed, `eur-${val}`]);
+      mockApi.tryGetCompanyConcept.mockImplementation(
+        async (_cik: string, _tax: string, tag: string) =>
+          tag === OCF_TAG
+            ? conceptPayload(OCF_TAG, 'OCF', { ...tesla.units, EUR: [eur(4_000e6, '2025-07-24')] })
+            : null,
+      );
+
+      const byDefault = getFinancialsTool.output.parse(
+        (await run({ period_type: 'ytd' })).structuredContent,
+      );
+      expect(byDefault.unit).toBe('USD');
+      expect(byDefault.caveats).toEqual([
+        'Also reported in EUR (1 period, 2025-01-01/2025-06-30). This series holds USD values only — values in different units never share a series; pass unit: "EUR" to read another.',
+      ]);
+
+      const inEuros = getFinancialsTool.output.parse(
+        (await run({ period_type: 'ytd', unit: 'eur' })).structuredContent,
+      );
+      expect(inEuros.unit).toBe('EUR');
+      expect(inEuros.data.map((d) => [d.period, d.value])).toEqual([
+        ['2025-01-01/2025-06-30', 4_000e6],
+      ]);
+      expect(at(inEuros.caveats)).toContain(
+        'Also reported in USD (6 periods, 2024-01-01/2024-06-30 to 2026-01-01/2026-09-30).',
+      );
+    });
+
+    it('fails as no_unit_data for a unit the concept is not reported in', async () => {
+      const error = wireError(await run({ period_type: 'ytd', unit: 'GBP' }));
+      expect(error.data).toMatchObject({ reason: 'no_unit_data', units: ['USD'] });
+    });
+
+    it('fails an instant concept as no_period_data, saying why, on both surfaces', async () => {
+      mockApi.tryGetCompanyConcept.mockResolvedValue(
+        conceptPayload('AssetsCurrent', 'Assets, Current', {
+          USD: [
+            {
+              end: '2025-06-30',
+              val: 1,
+              accn: 'q2',
+              fy: 2025,
+              fp: 'Q2',
+              form: '10-Q',
+              filed: '2025-07-24',
+              frame: 'CY2025Q2I',
+            },
+            {
+              end: '2025-12-31',
+              val: 2,
+              accn: 'fy',
+              fy: 2025,
+              fp: 'FY',
+              form: '10-K',
+              filed: '2026-01-29',
+              frame: 'CY2025Q4I',
+            },
+          ],
+        }),
+      );
+
+      const result = await run({ concept: 'AssetsCurrent', period_type: 'ytd' });
+      const error = wireError(result);
+
+      expect(error.code).toBe(JsonRpcErrorCode.NotFound);
+      expect(error.data).toMatchObject({
+        reason: 'no_period_data',
+        tag: 'AssetsCurrent',
+        period_type: 'ytd',
+      });
+      const hint =
+        'AssetsCurrent is an instant (balance-sheet) concept: its values are dated, not accumulated over a period, so it has no year-to-date values. Try period_type: "quarterly" or "all" for every reported date.';
+      expect(bag(error.data.recovery).hint).toBe(hint);
+      expect(blockText(result.content)).toContain(hint);
+    });
+
+    it('fails a duration concept with no interim year-to-date value as no_period_data', async () => {
+      mockApi.tryGetCompanyConcept.mockResolvedValue(mockConceptResponse);
+
+      const result = await run({ concept: 'revenue', period_type: 'ytd' });
+      const error = wireError(result);
+
+      expect(error.data).toMatchObject({ reason: 'no_period_data', period_type: 'ytd' });
+      expect(bag(error.data.recovery).hint).toBe(
+        'No 10-Q, 10-QT, or 6-K value of this concept spans more than a quarter and less than a year. Try period_type: "quarterly" or "annual".',
+      );
+    });
+
+    it('reads no companyfacts for a 10-Q-held annual frame, which no ytd row shows', async () => {
+      // An April–March trailing year a 10-Q holds as CY2025, with nothing in its own series to test it (#148).
+      mockApi.tryGetCompanyConcept.mockImplementation(
+        async (_cik: string, _tax: string, tag: string) =>
+          tag === OCF_TAG
+            ? conceptPayload(OCF_TAG, 'OCF', {
+                USD: [
+                  ...TSLA_OCF_FACTS.filter((f) => f.form === '10-Q'),
+                  ocfFact([
+                    '2025-04-01',
+                    '2026-03-31',
+                    16_478e6,
+                    2026,
+                    'Q1',
+                    '10-Q',
+                    '2026-04-23',
+                    'ttm',
+                    'CY2025',
+                  ]),
+                ],
+              })
+            : null,
+      );
+
+      const ytd = await run({ period_type: 'ytd' });
+      expect(getFinancialsTool.output.parse(ytd.structuredContent).data).toEqual(TSLA_YTD);
+      expect(mockApi.tryGetCompanyFacts).not.toHaveBeenCalled();
+
+      await run({ period_type: 'annual' });
+      expect(mockApi.tryGetCompanyFacts).toHaveBeenCalledTimes(1);
+    });
+
+    it('measures the staleness caveat from the newest row shown, naming its interval when no frame reaches it', async () => {
+      // The nine months to 2026-09-30 end after the newest frame, CY2026Q1.
+      vi.setSystemTime(new Date('2030-01-01T00:00:00.000Z'));
+
+      const output = getFinancialsTool.output.parse(
+        (await run({ period_type: 'ytd' })).structuredContent,
+      );
+
+      expect(output.data).toEqual(TSLA_YTD);
+      expect(output.caveats).toEqual([
+        expect.stringContaining(
+          'This series ends at 2026-01-01/2026-09-30, period ending 2026-09-30 — 3.3 years before today (2030-01-01).',
+        ),
+      ]);
+    });
+
+    it('stays silent while the newest row shown is inside the two-year floor, though every frame is past it', async () => {
+      // CY2026Q1 ends 793 days before 2028-06-01; the nine months to 2026-09-30 end 610 days before.
+      vi.setSystemTime(new Date('2028-06-01T00:00:00.000Z'));
+
+      const ytd = getFinancialsTool.output.parse(
+        (await run({ period_type: 'ytd' })).structuredContent,
+      );
+      expect(ytd.caveats).toBeUndefined();
+
+      // The framed series is measured by its own newest frame.
+      const annual = getFinancialsTool.output.parse(
+        (await run({ period_type: 'annual' })).structuredContent,
+      );
+      expect(annual.caveats).toEqual([
+        expect.stringContaining(
+          'This series ends at CY2026Q1, period ending 2026-03-31 — 2.2 years before today (2028-06-01).',
+        ),
+      ]);
+    });
+
+    it('measures the related-tag pointer from the newest row shown, naming its interval', async () => {
+      const income = conceptPayload('NetIncomeLoss', 'Net Income (Loss) Attributable to Parent', {
+        USD: [
+          ocfFact([
+            '2026-01-01',
+            '2026-03-31',
+            409e6,
+            2026,
+            'Q1',
+            '10-Q',
+            '2026-04-23',
+            'q1',
+            'CY2026Q1',
+          ]),
+          ocfFact(['2026-01-01', '2026-06-30', 1_576e6, 2026, 'Q2', '10-Q', '2026-07-23', 'q2']),
+        ],
+      });
+      const profitLossThrough = (frame: string, start: string, end: string) =>
+        conceptPayload('ProfitLoss', 'Profit Loss', {
+          USD: [ocfFact([start, end, 900e6, 2026, 'Q3', '10-Q', '2026-10-22', 'pl', frame])],
+        });
+      let profitLoss = profitLossThrough('CY2026Q2', '2026-04-01', '2026-06-30');
+      mockApi.tryGetCompanyConcept.mockImplementation(
+        async (_cik: string, _tax: string, tag: string) =>
+          ({ NetIncomeLoss: income, ProfitLoss: profitLoss })[tag] ?? null,
+      );
+      const caveats = async () =>
+        getFinancialsTool.output.parse(
+          (await run({ concept: 'net_income', period_type: 'ytd' })).structuredContent,
+        ).caveats;
+
+      // The six months reach ProfitLoss's newest quarter, so the concept's own tags cover it.
+      expect(await caveats()).toBeUndefined();
+
+      profitLoss = profitLossThrough('CY2026Q3', '2026-07-01', '2026-09-30');
+      expect(await caveats()).toEqual([
+        expect.stringContaining(
+          'This series ends at 2026-01-01/2026-06-30 (period ending 2026-06-30), but this filer reports ProfitLoss through CY2026Q3 (period ending 2026-09-30).',
+        ),
+      ]);
+    });
+  });
+
+  describe('the one-quarter-a-year caveat', () => {
+    const CAVEAT = 'Pass period_type: "ytd" for them';
+
+    it.each(['quarterly', 'all'] as const)(
+      'names period_type "ytd" on a %s series that frame-tags one quarter a year, on both surfaces',
+      async (periodType) => {
+        const result = await run({ period_type: periodType });
+        const output = getFinancialsTool.output.parse(result.structuredContent);
+
+        expect(output.caveats).toEqual([expect.stringContaining(CAVEAT)]);
+        expect(blockText(result.content)).toContain(`Caveat: Only one quarter a year carries`);
+      },
+    );
+
+    it.each(['annual', 'ytd'] as const)('stays off a %s series', async (periodType) => {
+      const output = getFinancialsTool.output.parse(
+        (await run({ period_type: periodType })).structuredContent,
+      );
+      expect(output.caveats).toBeUndefined();
+    });
+
+    it('stays off when the concept has no year-to-date facts to point at', async () => {
+      mockApi.tryGetCompanyConcept.mockImplementation(
+        async (_cik: string, _tax: string, tag: string) =>
+          tag === OCF_TAG
+            ? conceptPayload(OCF_TAG, 'OCF', {
+                USD: TSLA_OCF_FACTS.filter((f) => f.frame !== undefined),
+              })
+            : null,
+      );
+
+      const output = getFinancialsTool.output.parse(
+        (await run({ period_type: 'quarterly' })).structuredContent,
+      );
+
+      expect(output.data.map((d) => d.period)).toEqual(['CY2026Q1', 'CY2025Q1', 'CY2024Q1']);
+      expect(output.caveats).toBeUndefined();
+    });
   });
 });

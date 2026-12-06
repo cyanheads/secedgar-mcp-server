@@ -4,7 +4,7 @@ description: Route SEC EDGAR research across the secedgar_* tools — which owne
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.2"
+  version: "1.3"
 ---
 
 ## Scope
@@ -37,19 +37,20 @@ Not here: market prices, quotes, or returns (the only prices are the per-share p
 - **Structured coverage has start dates.** Form 4 XML starts in mid-2003. SCHEDULE 13D/13G XML starts 2024-12-18; earlier stakes are legacy `SC 13D` / `SC 13G` text filings, so a forms filter spanning that date must list both spellings.
 - **Ownership filings lag their period.** A 13F-HR is due 45 days after its quarter ends, so a quarter still inside that window holds only the managers that filed early. An NPORT-P publishes about two months after its period. Managers under $100M in 13(f) securities file no 13F, and a 13F-NT means another manager reported the holdings.
 - **Without a quarter, secedgar_get_institutional_holdings reads only the recent submissions window**: the filer's last year or 1,000 filings, whichever holds more. Name the quarter for a manager whose latest 13F-HR is older.
-- **Fiscal Q4 is not a quarterly fact.** A quarterly series skips the calendar quarter a filer's fiscal Q4 spans. Derive that quarter as the annual total minus the three reported quarters, as the caveat says, instead of reporting it missing.
+- **Fiscal Q4 is not a quarterly fact.** A quarterly series skips the calendar quarter a filer's fiscal Q4 spans. Derive that quarter as the annual total minus the three reported quarters, as the caveat says, instead of reporting it missing. For a concept with one framed quarter a year (most 10-Q cash-flow lines), read it with `period_type: "ytd"` and subtract: Q2 = H1 − Q1, Q3 = 9M − H1, Q4 = FY − 9M, joining on `start` (`period_start` in dataframes). A YTD row's fiscal keys name its latest filing.
 
 ### Before stating a number
 
 - **Label each value by its period end, never by `fiscal_year`.** On secedgar_get_financials rows, `fiscal_year` and `fiscal_period` (`source_filing_fy` / `source_filing_fp` in the dataframe) belong to the filing that reported the value, and a restated comparative carries the later filing's year. Key time on `end` (`period_end` in the dataframe). That dataframe also names `company` as `entity_name` and `start` as `period_start`.
 - **A `CY` key is SEC's calendar frame, not a fiscal-year label.** One column of secedgar_compare_companies holds fiscal years that end on different dates. Name each company's fiscal year from the cell's `period_end`.
 - **Derived metrics are not concepts.** Free cash flow is `operating_cash_flow` − `capex`, EBITDA is `operating_income` + `depreciation_amortization`, and working capital is `current_assets` − `current_liabilities`. `debt` is long-term debt excluding current maturities, and no concept gives total debt; a bank's or other filer's total-only line is `LongTermDebt`, passed as a raw tag.
-- **An amendment can supersede the figure.** Before quoting from a 10-K, 10-Q, or 20-F, check the `later_filings` secedgar_get_filing lists: the `/A` filings for that period, or the `/A` or `RW` of a registration statement, found in the filer's recent submissions only. An absent `later_filings` is not proof of none: read the notice for what was not looked for.
+- **An amendment can supersede the figure.** Before quoting from a 10-K, 10-Q, or 20-F, check the `later_filings` secedgar_get_filing lists: the `/A` filings for that period, or the `/A` or `RW` of a registration statement, found in the filer's recent submissions; past that window a registration statement is matched on the `333-` number in its SEC header, unread when the filer has none. An absent `later_filings` is not proof of none: read the notice for what was not looked for.
 - **Search totals are lower bounds** unless `total_is_exact` is true. Full-text search stops at 10,000 hits, so count a large set by splitting the date range.
 - **Check whether a dataframe is complete** before presenting an aggregate as the whole population: secedgar_dataframe_describe reports `truncated`. secedgar_find_holders reads at most 500 13F filings, and secedgar_get_insider_transactions parses at most 100 Form 4 filings.
 - **Insider "sale" and "purchase" are open-market trades only** (codes S and P). Tax withholding (F), gifts (G), awards, and exercises appear only under `all`; total every disposal with `direction`. The date bounds filter filing dates, and a Form 4 is filed after its trade, so filter on `transaction_date` for when trades happened and let the window run past the period end.
 - **Insider rows report a trade once.** A joint filing is one row per transaction, with the other owners in `joint_filers`. A row a Form 4/A restates carries `amended_by`, so total with `amended_by IS NULL`, and check the 4/A pairs the notice flags, which it leaves unmarked.
-- **Forms filters differ between tools.** secedgar_company_search matches forms exactly, so `10-K` leaves out `10-K/A`. secedgar_search_filings's `10-K` also returns `10-K/A`. Check a row's form before reading it as the annual report.
+- **Rule 10b5-1 plans.** `rule10b5_1` is the filing's `aff10b5One` box, one value for every row of the filing, tax-withholding rows included. The box exists from April 2023 filings; earlier schemas carry none, yet their footnotes can still state a plan. A `false` box does not rule out a plan, since a sale can cite a footnote saying it was made under one, so read each row's `footnotes`: plan adoption dates live in that prose. Footnotes cited only by holding entries are not returned.
+- **Forms filters differ between tools.** secedgar_company_search matches forms exactly, so `10-K` leaves out `10-K/A`. secedgar_search_filings's `10-K` also returns `10-K/A`, and listing `10-K/A` beside `10-K` (as secedgar_company_search tells callers) loses neither. A list pairing base forms with another form's amendment (`["10-K", "8-K/A"]`) runs as two searches, base forms and amendments, and pages only within the first window of each; to page deeper, search one group per call. Check a row's form before reading it as the annual report.
 
 ## Workflows
 
@@ -60,7 +61,7 @@ Not here: market prices, quotes, or returns (the only prices are the per-share p
 | What did officers, directors, or 10% owners trade? | secedgar_get_insider_transactions, the issuer | Form 4 and 4-A. Forms 3 and 5 only through secedgar_search_filings plus secedgar_get_filing |
 | What did one person or fund trade as an insider, across companies? | secedgar_get_insider_transactions with `role` `reporting_owner`, the filer's CIK | A person resolves only by CIK. Each row names its issuer; the default role reads a company's own insiders |
 | Who holds 5% or more, and with what intent? | secedgar_get_beneficial_owners, the issuer | A 13D states a purpose; a 13G is passive and has none. Percent of class is per reporting person and never sums across a joint filing |
-| What 5% stakes has one holder filed? | secedgar_get_beneficial_owners with `role: "filer"`, the holder's CIK | Each filing names its subject. A co-reporting person on another filer's cover page is found by secedgar_search_filings on its quoted 10-digit CIK |
+| What 5% stakes has one holder filed? | secedgar_get_beneficial_owners with `role: "filer"`, the holder's CIK | Each filing names its subject. Either role takes `filed_after` / `filed_before` and `offset`; a truncated result names the `filed_before` and `offset` that continue it, with the other arguments unchanged. A co-reporting person on another filer's cover page is found by secedgar_search_filings on its quoted 10-digit CIK |
 | Which institutional managers hold it? | secedgar_find_holders, the issuer and its CUSIP | Unranked; open a position with secedgar_get_institutional_holdings and the filer CIK for size |
 | What does one manager hold? | secedgar_get_institutional_holdings, the manager | Never the issuer: an operating company files no 13F |
 | What does one fund hold? | secedgar_get_fund_holdings, the fund ticker or series ID | One series per report; a multi-fund trust needs the series |

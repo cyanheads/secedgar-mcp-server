@@ -8,7 +8,9 @@
  * Frames compete only within one unit key, and a series is read in one unit.
  * Every resolved value names the tag and unit key it was read under. Extracted
  * from `get_financials` so the snapshot and comparison tools produce numbers
- * identical to it rather than re-implementing the rules.
+ * identical to it rather than re-implementing the rules. Year-to-date values —
+ * interim-report durations SEC frames as neither a quarter nor a year — resolve
+ * to a series of their own, one per interval under the same tag rule.
  * @module services/edgar/concept-series
  */
 
@@ -44,6 +46,21 @@ export interface FramedUnit extends SourcedUnit {
 }
 
 /**
+ * A year-to-date value ({@link isYearToDate}). SEC frames no such duration, so its
+ * period key is the ISO 8601 interval of its own dates.
+ */
+export interface YtdUnit extends SourcedUnit {
+  /** `start/end` — e.g. `2025-01-01/2025-06-30`. */
+  period: string;
+  start: string;
+}
+
+/** The period a caveat names a value by: its frame, or a year-to-date value's interval (#284). */
+function periodName(unit: FramedUnit | YtdUnit): string {
+  return 'period' in unit ? unit.period : unit.frame;
+}
+
+/**
  * Schedule 14A and 14C forms — proxy and information statements in every
  * variant EDGAR names (`DEF 14A`, `PRE 14A`, `DEFA14A`, `DEFM14A`, `PRER14A`,
  * `DEF 14C`, …).
@@ -74,7 +91,37 @@ export function isQuarterlyForm(form: string): boolean {
   return QUARTERLY_FORM.test(form);
 }
 
-/** Period filter applied to a resolved series. */
+/**
+ * Interim reports — `10-Q`, `10-QT`, and a foreign private issuer's `6-K`, with
+ * amendments: the forms whose cumulative durations are year to date.
+ */
+const INTERIM_FORM = /^(10-QT?|6-K)(\/A)?$/;
+
+/**
+ * SEC frames a duration of 91 ± 30 days as a quarter and 365 ± 30 days as a year
+ * (its EDGAR API documentation), so a year-to-date duration is one longer than the
+ * first and shorter than the second.
+ */
+const MAX_QUARTER_DAYS = 121;
+const MIN_YEAR_DAYS = 335;
+
+/**
+ * Whether a fact is a year-to-date value: a duration from an interim report longer
+ * than any quarter and shorter than any year SEC frames. Its length follows the
+ * filer's fiscal calendar — Costco's 24 and 36 weeks run 167 and 251 days, a 53-week
+ * year's halves 188 and 279 — so no six- and nine-month band is used. The band also
+ * keeps out every unframed copy of a quarter- or year-long fact (#284).
+ */
+export function isYearToDate<T extends CompanyConceptUnit>(fact: T): fact is T & { start: string } {
+  if (!fact.start || !INTERIM_FORM.test(fact.form)) return false;
+  const days = (Date.parse(fact.end) - Date.parse(fact.start)) / 86_400_000;
+  return days > MAX_QUARTER_DAYS && days < MIN_YEAR_DAYS;
+}
+
+/**
+ * Period filter applied to a frame series. Year-to-date values carry no frame and
+ * are a series of their own ({@link resolveYtdSeriesByUnit}), never filtered here.
+ */
 export type PeriodType = 'annual' | 'quarterly' | 'all';
 
 /**
@@ -400,14 +447,64 @@ export function resolveFrameSeriesByUnit(
   selection: TagSelection = 'priority',
   filerYearEnds?: FiscalYearEndsSource,
 ): Map<string, Map<string, FramedUnit>> {
-  const winner = selection === 'coverage' ? preferredTagIndex(units, selection) : undefined;
-  const considered =
-    winner === undefined ? units : units.filter((unit) => unit.tagIndex === winner);
   return new Map(
-    [...Map.groupBy(considered, (unit) => unit.unit)].map(([unitKey, series]) => [
+    [...unitsByKey(units, selection)].map(([unitKey, series]) => [
       unitKey,
       resolveUnitFrames(series, filerYearEnds),
     ]),
+  );
+}
+
+/**
+ * The values a selection lets contribute, grouped by unit key: every tag under
+ * `priority`, only the winner under `coverage` ({@link resolveFrameSeriesByUnit}).
+ */
+function unitsByKey(
+  units: readonly TagPrioritizedUnit[],
+  selection: TagSelection,
+): Map<string, TagPrioritizedUnit[]> {
+  const winner = selection === 'coverage' ? preferredTagIndex(units, selection) : undefined;
+  const considered =
+    winner === undefined ? units : units.filter((unit) => unit.tagIndex === winner);
+  return Map.groupBy(considered, (unit) => unit.unit);
+}
+
+/**
+ * A company's year-to-date values ({@link isYearToDate}), one per `start`/`end`
+ * interval, separately for every unit key the considered tags report (an empty map
+ * when it holds none), keyed by the interval (#284). The tag rule is the frame
+ * series' ({@link resolveFrameSeriesByUnit}): under `priority` a shared interval goes
+ * to the lower tag index and a lower tag fills the intervals the leader lacks, under
+ * `coverage` only the tag the frame series reads contributes — so a year-to-date
+ * value and the discrete period it is subtracted from share a tag. Within one tag
+ * the latest `filed` wins, usually the next year's comparative. The holder-form
+ * rules are frame rules and never apply: no year-to-date value holds a frame.
+ */
+export function resolveYtdSeriesByUnit(
+  units: readonly TagPrioritizedUnit[],
+  selection: TagSelection = 'priority',
+): Map<string, Map<string, YtdUnit>> {
+  return new Map(
+    [...unitsByKey(units, selection)].map(([unitKey, series]) => {
+      const byPeriod = new Map<string, TagPrioritizedUnit & YtdUnit>();
+      for (const unit of series) {
+        if (!isYearToDate(unit)) continue;
+        const period = `${unit.start}/${unit.end}`;
+        const existing = byPeriod.get(period);
+        if (
+          !existing ||
+          unit.tagIndex < existing.tagIndex ||
+          (unit.tagIndex === existing.tagIndex && unit.filed > existing.filed)
+        ) {
+          byPeriod.set(period, { ...unit, period });
+        }
+      }
+      const resolved = new Map<string, YtdUnit>();
+      for (const [period, { tagIndex: _tagIndex, ...value }] of byPeriod) {
+        resolved.set(period, value);
+      }
+      return [unitKey, resolved];
+    }),
   );
 }
 
@@ -452,17 +549,18 @@ function resolveUnitFrames(
   return resolved;
 }
 
-/** End date of the newest value in one unit's frames; empty when it has none. */
-function newestEnd(frames: ReadonlyMap<string, FramedUnit>): string {
+/** End date of the newest value in one unit's periods; empty when it has none. */
+function newestEnd(periods: ReadonlyMap<string, SourcedUnit>): string {
   let newest = '';
-  for (const unit of frames.values()) if (unit.end > newest) newest = unit.end;
+  for (const unit of periods.values()) if (unit.end > newest) newest = unit.end;
   return newest;
 }
 
 /**
  * The unit keys that carried a frame, best first: the unit of the newest value,
  * then the unit with more framed periods, then the alphabetically first key.
- * The first entry is the unit a series is read in by default.
+ * The first entry is the unit a series is read in by default. A year-to-date
+ * series ({@link resolveYtdSeriesByUnit}) is ranked by the same rule.
  *
  * Newest first follows a presentation-currency change (Prudential plc's GBP
  * runs to 2018, its USD from 2017) instead of answering in the abandoned
@@ -473,7 +571,7 @@ function newestEnd(frames: ReadonlyMap<string, FramedUnit>): string {
  * too, and would hand a 20-F filer's series to its translation (#146).
  */
 export function rankSeriesUnits(
-  byUnit: ReadonlyMap<string, ReadonlyMap<string, FramedUnit>>,
+  byUnit: ReadonlyMap<string, ReadonlyMap<string, SourcedUnit>>,
 ): string[] {
   return [...byUnit]
     .filter(([, frames]) => frames.size > 0)
@@ -769,7 +867,7 @@ export function annualReportGapCaveat(
 export function seriesStalenessCaveats(
   tag: string,
   label: string,
-  newest: FramedUnit | undefined,
+  newest: FramedUnit | YtdUnit | undefined,
   reference: StalenessReference,
 ): string[] {
   const retired = DEPRECATED_LABEL.exec(label);
@@ -796,7 +894,7 @@ export function seriesStalenessCaveats(
     ? 'Check secedgar_search_concepts for this concept’s other tags and pass the one this filer reports today.'
     : 'Check secedgar_search_concepts for this concept’s other tags, or secedgar_get_snapshot for what this filer reports today.';
   return [
-    `This series ends at ${newest.frame}, period ending ${newest.end} — ${(gapDays / 365.25).toFixed(1)} years before ${behind}. ${tag} is a current tag, so nothing in the payload marks the gap: a filer that migrates to a different XBRL element, or stops disclosing the line, leaves a series that looks complete and simply stops. ${next}`,
+    `This series ends at ${periodName(newest)}, period ending ${newest.end} — ${(gapDays / 365.25).toFixed(1)} years before ${behind}. ${tag} is a current tag, so nothing in the payload marks the gap: a filer that migrates to a different XBRL element, or stops disclosing the line, leaves a series that looks complete and simply stops. ${next}`,
   ];
 }
 
@@ -842,7 +940,7 @@ export function relatedTagReadings(
  * only it (Illinois Tool Works).
  */
 export function relatedTagAhead(
-  newest: FramedUnit | undefined,
+  newest: FramedUnit | YtdUnit | undefined,
   related: readonly RelatedTagReading[],
 ): RelatedTagReading | undefined {
   let ahead: RelatedTagReading | undefined;
@@ -861,7 +959,7 @@ export function relatedTagAhead(
  * it (Ford's `NetIncomeLoss` ends at a quarter too).
  */
 function relatedTagCaveat(
-  newest: FramedUnit | undefined,
+  newest: FramedUnit | YtdUnit | undefined,
   related: readonly RelatedTagReading[],
 ): string | undefined {
   const ahead = relatedTagAhead(newest, related);
@@ -869,7 +967,7 @@ function relatedTagCaveat(
   const { tag, note } = ahead;
   const reach = `${ahead.newest.frame} (period ending ${ahead.newest.end})`;
   const lead = newest
-    ? `This series ends at ${newest.frame} (period ending ${newest.end}), but this filer reports ${tag} through ${reach}.`
+    ? `This series ends at ${periodName(newest)} (period ending ${newest.end}), but this filer reports ${tag} through ${reach}.`
     : `None of this concept’s tags carries a standard-period value for this filer, but it reports ${tag} through ${reach}.`;
   const quarterly = DURATION_QUARTER_FRAME.test(ahead.newest.frame)
     ? ` (period_type "quarterly" reaches ${ahead.newest.frame})`
@@ -888,7 +986,7 @@ function relatedTagCaveat(
  * without it.
  */
 export function conceptLineCaveats(
-  newest: FramedUnit | undefined,
+  newest: FramedUnit | YtdUnit | undefined,
   related: readonly RelatedTagReading[],
   staleness: readonly string[] = [],
 ): string[] {
@@ -937,14 +1035,15 @@ export interface ConceptSeries {
  * while the leader answers the old ones, so the leader — or whichever tag
  * `preferredTagIndex` picks — would describe the series by a tag that produced
  * none of its current values. Under `coverage` only the winner contributes, so
- * the two agree. Falls back to `preferredTagIndex` when nothing carried a frame.
+ * the two agree. Falls back to `preferredTagIndex` when the series is empty. A
+ * year-to-date series is described the same way.
  */
 export function describingTag(
-  series: readonly FramedUnit[],
+  series: readonly SourcedUnit[],
   units: readonly TagPrioritizedUnit[],
   selection: TagSelection,
 ): string | undefined {
-  const newest = series.reduce<FramedUnit | undefined>(
+  const newest = series.reduce<SourcedUnit | undefined>(
     (latest, unit) => (!latest || unit.end > latest.end ? unit : latest),
     undefined,
   );

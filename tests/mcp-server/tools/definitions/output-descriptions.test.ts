@@ -14,18 +14,22 @@ import { buildToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
 /**
  * Combined UTF-8 bytes of every output and enrichment description, across all tools.
  * Raised from 40,000 for the 0.21.0 output fields (`items`, `later_filings`,
- * `retry_taxonomy`/`retry_tag`, reporting-owner and joint-filer rows, the `role` echo).
+ * `retry_taxonomy`/`retry_tag`, reporting-owner and joint-filer rows, the `role` echo),
+ * then for the insider `rule10b5_1`, `footnotes`, and `footnote_texts` fields, the
+ * `ytd` period, and the beneficial-owner window and continuation.
  */
-const TOTAL_BYTE_BUDGET = 41_428;
+const TOTAL_BYTE_BUDGET = 41_896;
 /**
  * Combined UTF-8 bytes, across every definition, of the tool description plus the
  * serialized `z.toJSONSchema` of its input schema (as clients see it, `io: 'input'`)
  * and of `output.extend(enrichment)` — the whole surface this repo writes into
  * `tools/list`, short of the error envelope the framework adds (#262). Set at the size
- * after the 0.21.0 output fields and inputs, trimmed. A change that adds bytes pays for
- * itself in the same change: trim elsewhere, or raise this constant deliberately.
+ * after the 0.21.0 output fields and inputs, trimmed, then raised for the insider footnote
+ * fields, the `ytd` period, and the beneficial-owner `filed_after`, `filed_before`, and
+ * `offset` inputs. A change that adds bytes pays for itself in the same change: trim
+ * elsewhere, or raise this constant deliberately.
  */
-const SURFACE_BYTE_BUDGET = 126_501;
+const SURFACE_BYTE_BUDGET = 128_472;
 /** UTF-8 bytes any one description may take, input and output alike. */
 const DESCRIPTION_BYTE_LIMIT = 300;
 /** Sentences at least this long may appear in only one description string per tool. */
