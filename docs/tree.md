@@ -1,6 +1,6 @@
 # secedgar-mcp-server - Directory Structure
 
-Generated on: 2026-12-06 03:26:13
+Generated on: 2026-12-06 10:51:56
 
 ```text
 secedgar-mcp-server/
@@ -225,6 +225,7 @@ secedgar-mcp-server/
 │   │       ├── beneficial-ownership-parser.ts
 │   │       ├── body-text-decoder.ts
 │   │       ├── call-scope.ts
+│   │       ├── company-tags.ts
 │   │       ├── concept-map.ts
 │   │       ├── concept-series.ts
 │   │       ├── edgar-api-service.ts
@@ -332,6 +333,7 @@ secedgar-mcp-server/
 │   │       │   ├── singleton.test.ts
 │   │       │   └── tickers-sync.test.ts
 │   │       ├── beneficial-ownership-parser.test.ts
+│   │       ├── company-tags.test.ts
 │   │       ├── concept-map.test.ts
 │   │       ├── concept-series.test.ts
 │   │       ├── edgar-api-service.archive-urls.test.ts
