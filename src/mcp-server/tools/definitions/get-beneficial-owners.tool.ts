@@ -6,7 +6,8 @@
  * secedgar_get_institutional_holdings (13F portfolios): this tool covers the 5%-and-over
  * stakes, activist and passive. Discovery runs off the company's own submissions feed, which
  * lists each schedule it is party to on one side — about it, or filed by it — so each role
- * reads its own side and counts the other before any document is read (#276).
+ * reads its own side and counts the other before any document is read (#276). A date window
+ * also reads the archive pages behind `recent`, and `offset` continues a truncated scan (#279).
  * @module mcp-server/tools/definitions/get-beneficial-owners
  */
 
@@ -14,7 +15,13 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { ambiguousMatches } from '@/mcp-server/tools/ambiguous-matches.js';
+import { blockquote } from '@/mcp-server/tools/blockquote.js';
 import { datasetSchema } from '@/mcp-server/tools/dataset-schema.js';
+import {
+  checkFilingDates,
+  describeWindow,
+  filingDateField,
+} from '@/mcp-server/tools/filing-dates.js';
 import {
   type LimitClampOptions,
   limitClamp,
@@ -37,6 +44,11 @@ import { CallScope } from '@/services/edgar/call-scope.js';
 import { getEdgarApiService, rawDocumentName } from '@/services/edgar/edgar-api-service.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
 import { sameCik } from '@/services/edgar/same-cik.js';
+import {
+  ARCHIVE_PAGE_SCAN_CAP,
+  SubmissionsArchiveWalk,
+} from '@/services/edgar/submissions-archive.js';
+import type { FilingsRecent } from '@/services/edgar/types.js';
 
 /**
  * First filing date on which every beneficial-ownership filing arrived in the structured
@@ -77,14 +89,30 @@ function sideOf(fileNumbers: string[] | undefined, i: number): Role {
 
 /**
  * The notice sentence counting the schedules on the side `role` leaves unread, naming the
- * role that reads them.
+ * role that reads them. `scope` places them: "in its recent submissions", or the window.
  */
-function otherSideSentence(role: Role, count: number): string {
+function otherSideSentence(role: Role, count: number, scope: string): string {
   const one = count === 1;
-  const lead = `${count} ${one ? 'schedule' : 'schedules'} in its recent submissions`;
+  const lead = `${count} ${one ? 'schedule' : 'schedules'} ${scope}`;
   return role === 'issuer'
     ? `${lead} ${one ? 'was' : 'were'} filed by this company itself and ${one ? 'was' : 'were'} not read. Pass role: "filer" to read ${one ? 'it' : 'them'} as this company's own ${one ? 'stake' : 'stakes'}.`
     : `${lead} ${one ? 'names' : 'name'} this company as the subject, which omitting role reads.`;
+}
+
+/** Descending code-point order, for the ISO dates, timestamps, and accession numbers compared. */
+const descending = (a: string, b: string) => (a < b ? 1 : a > b ? -1 : 0);
+
+/**
+ * Newest first: filing date, then acceptance time, then accession number — the order the feed
+ * lists schedules in, made explicit so `offset` counts the same schedules across calls that read
+ * different blocks (#279).
+ */
+function newestFirst(a: FilingRef, b: FilingRef): number {
+  return (
+    descending(a.filingDate, b.filingDate) ||
+    descending(a.acceptance, b.acceptance) ||
+    descending(a.accessionNumber, b.accessionNumber)
+  );
 }
 
 /**
@@ -114,20 +142,10 @@ function clip(text: string | undefined, max: number): { text: string | undefined
   return { text: text.slice(0, max), cut: true };
 }
 
-/**
- * Filer-written text as the lines of a Markdown blockquote that a CommonMark parse reads back
- * as `text` (CR and CRLF as LF): escaped, then every line of the escaped value prefixed `> `
- * under `indent`. The escape writes each line break as a hard break, so the quote stays one
- * paragraph. The caller follows the quote with a blank line before anything else it writes.
- */
-function quote(text: string, indent = ''): string[] {
-  return escapeMarkdownInline(text)
-    .split('\n')
-    .map((line) => `${indent}> ${line}`);
-}
-
 /** One blockholder filing selected from the issuer's submissions feed. */
 interface FilingRef {
+  /** EDGAR's acceptance timestamp; empty on a feed without the column. */
+  acceptance: string;
   accessionNumber: string;
   document: string;
   filingDate: string;
@@ -170,49 +188,69 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
     {
       reason: 'no_filings_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'No structured SCHEDULE 13D/13G matching the form filters sits on either side of the recent filings — none about the company and none it filed',
+      when: 'On an undated call, no structured SCHEDULE 13D/13G matching the form filters sits on either side of the recent filings — none about the company and none it filed',
       recovery:
         'Use secedgar_search_filings with forms ["SC 13D","SC 13G"] to reach the pre-2024-12-18 text filings, then read them with secedgar_get_filing.',
     },
     ...SEC_UPSTREAM_ERRORS,
   ],
 
-  input: z.object({
-    issuer: z
-      .string()
-      .trim()
-      .min(1, 'Issuer cannot be blank')
-      .describe(
-        'The company whose blockholders you want, or under role filer the holder whose own schedules to read: a ticker ("AAPL"), a 10-digit CIK ("0000320193"), or a company name. A holder with no ticker resolves only by CIK.',
+  input: z
+    .object({
+      issuer: z
+        .string()
+        .trim()
+        .min(1, 'Issuer cannot be blank')
+        .describe(
+          'The company whose blockholders you want, or under role filer the holder whose own schedules to read: a ticker ("AAPL"), a 10-digit CIK ("0000320193"), or a company name. A holder with no ticker resolves only by CIK.',
+        ),
+      role: z
+        .enum(['issuer', 'filer'])
+        .default('issuer')
+        .describe(
+          '"issuer" (default): read the schedules filed about the company, naming its holders. "filer": those it filed, its own stakes across issuers. A co-reporting person named only on another filer\'s cover page is found instead by secedgar_search_filings on its quoted 10-digit CIK.',
+        ),
+      form_kind: z
+        .enum(['all', '13D', '13G'])
+        .default('all')
+        .describe(
+          '"13D": the activist form, from a holder that may seek to influence control, with a stated purpose. "13G": the passive form, for institutions and holders under 20% certifying no control intent. "all" (default): both, newest first.',
+        ),
+      include_amendments: z
+        .boolean()
+        .default(true)
+        .describe(
+          'Include amendments (SCHEDULE 13D/A, 13G/A), true by default: they carry the current position of an ongoing stake. False returns only filings that opened a position.',
+        ),
+      limit: filingsLimit.schema(true),
+      filed_after: filingDateField(
+        'Only schedules filed on or after this date (YYYY-MM-DD). An undated call reads the recent submissions (last year or 1,000 filings); a window also reads the archive, from 2024-12-18 on.',
       ),
-    role: z
-      .enum(['issuer', 'filer'])
-      .default('issuer')
-      .describe(
-        '"issuer" (default): read the schedules filed about the company, naming its holders. "filer": those it filed, its own stakes across issuers. A co-reporting person named only on another filer\'s cover page is found instead by secedgar_search_filings on its quoted 10-digit CIK.',
+      filed_before: filingDateField(
+        'Only schedules filed on or before this date (YYYY-MM-DD). Use alone or with filed_after.',
       ),
-    form_kind: z
-      .enum(['all', '13D', '13G'])
-      .default('all')
-      .describe(
-        '"13D": the activist form, from a holder that may seek to influence control, with a stated purpose. "13G": the passive form, for institutions and holders under 20% certifying no control intent. "all" (default): both, newest first.',
-      ),
-    include_amendments: z
-      .boolean()
-      .default(true)
-      .describe(
-        'Include amendments (SCHEDULE 13D/A, 13G/A), true by default: they carry the current position of an ongoing stake. False returns only filings that opened a position.',
-      ),
-    limit: filingsLimit.schema(true),
-  }),
+      offset: z
+        .number()
+        .int()
+        .min(0)
+        .default(0)
+        .describe(
+          'Matching schedules to skip, newest first by filing date, acceptance time, then accession number. A truncated result names the filed_before and offset that continue it.',
+        ),
+    })
+    .superRefine(checkFilingDates),
   // The company-identifier keys other tools take. `issuer` is this tool's only company
-  // input, so each maps one-to-one (#152).
+  // input, so each maps one-to-one (#152); the filing-date spellings are the insider tool's.
   inputAliases: {
     company: 'issuer',
     ticker: 'issuer',
     cik: 'issuer',
     ticker_or_cik: 'issuer',
     filing_limit: 'limit',
+    start_date: 'filed_after',
+    date_from: 'filed_after',
+    end_date: 'filed_before',
+    date_to: 'filed_before',
   },
 
   output: z.object({
@@ -225,7 +263,9 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
       .describe('The schedule filter applied (default "all").'),
     total_structured_filings: z
       .number()
-      .describe('Role-side schedules in the recent submissions window matching the form filters.'),
+      .describe(
+        'Role-side schedules matching the filters and window, from offset on, in the feed blocks read.',
+      ),
     filings_parsed: z.number().describe('Matching parsed filings, capped by limit.'),
     filings_examined: z.number().describe('Matches + exclusions + failures; at most 50 documents.'),
     filings_excluded_other_issuer: z
@@ -255,7 +295,7 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
     legacy_filings_before_coverage: z
       .number()
       .describe(
-        'Role-side legacy SC 13D / SC 13G text filings in the recent submissions window (last year or 1,000 filings), so a floor; find them with secedgar_search_filings.',
+        'Role-side legacy SC 13D / SC 13G text filings in the window and feed blocks read, so a floor; find them with secedgar_search_filings.',
       ),
     filings: z
       .array(
@@ -382,7 +422,11 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
       .describe('Parsed filings, newest first, capped at limit.'),
     dataset: datasetSchema
       .extend({
-        truncated: z.boolean().describe('True when indexed schedules remain unexamined.'),
+        truncated: z
+          .boolean()
+          .describe(
+            'True when schedules remain past those examined, or may on unread archive pages.',
+          ),
       })
       .optional()
       .describe(
@@ -394,10 +438,15 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
     notice: z
       .string()
       .optional()
-      .describe('Unread side, exclusions, failures, scan bounds, cut text, dataframe guidance.'),
-    truncated: z.boolean().optional().describe('True when filings_not_examined > 0.'),
+      .describe(
+        'Unread side, exclusions, failures, scan bounds, cut text, dataframe guidance, continuation.',
+      ),
+    truncated: z.boolean().optional().describe('True when the notice names a continuation.'),
     shown: z.number().optional().describe('Filings returned.'),
-    cap: z.number().optional().describe('Result limit or document ceiling that stopped scanning.'),
+    cap: z
+      .number()
+      .optional()
+      .describe('Result limit, 50-document ceiling, or 10-page archive cap that stopped the scan.'),
     resolvedAs: resolvedAsField,
   },
 
@@ -432,43 +481,85 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
     if (match.reading) ctx.enrich({ resolvedAs: match.reading });
 
     const submissions = await api.getSubmissions(match.cik, scope);
-    const recent = submissions.filings.recent;
     const filer = input.role === 'filer';
+    const filedAfter = input.filed_after || undefined;
+    const filedBefore = input.filed_before || undefined;
+    const dated = Boolean(filedAfter || filedBefore);
+    const { offset } = input;
+    const inWindow = (date: string) =>
+      (!filedAfter || date >= filedAfter) && (!filedBefore || date <= filedBefore);
 
     // SEC lists a 13D/G in the feed of every CIK party to it, so the company's own feed holds
     // both sides — no entity-scoped search needed. The role's side is read; the other side's
     // matching schedules are only counted, for the notice that names the role reading them.
-    const selected: FilingRef[] = [];
+    const roleRows: FilingRef[] = [];
     const matching: Record<Role, number> = { issuer: 0, filer: 0 };
     let legacyCount = 0;
-    for (let i = 0; i < recent.form.length; i++) {
-      const form = recent.form[i] ?? '';
-      const side = sideOf(recent.fileNumber, i);
-      if (LEGACY_FORMS.includes(form)) {
-        if (side === input.role) legacyCount++;
-        continue;
+    /** Counts one feed block's rows and keeps its role-side matches; returns its oldest filing date. */
+    const take = (block: FilingsRecent): string => {
+      let oldest = '';
+      for (let i = 0; i < block.form.length; i++) {
+        const filingDate = block.filingDate[i] ?? '';
+        if (!oldest || filingDate < oldest) oldest = filingDate;
+        if (!inWindow(filingDate)) continue;
+        const form = block.form[i] ?? '';
+        const side = sideOf(block.fileNumber, i);
+        if (LEGACY_FORMS.includes(form)) {
+          if (side === input.role) legacyCount++;
+          continue;
+        }
+        const schedule = formNameToSchedule(form);
+        if (!schedule) continue;
+        if (input.form_kind !== 'all' && schedule !== input.form_kind) continue;
+        if (!input.include_amendments && form.endsWith('/A')) continue;
+        matching[side]++;
+        if (side === input.role) {
+          roleRows.push({
+            form,
+            schedule,
+            acceptance: block.acceptanceDateTime?.[i] ?? '',
+            accessionNumber: block.accessionNumber[i] ?? '',
+            filingDate,
+            document: rawDocumentName(block.primaryDocument[i]),
+          });
+        }
       }
-      const schedule = formNameToSchedule(form);
-      if (!schedule) continue;
-      if (input.form_kind !== 'all' && schedule !== input.form_kind) continue;
-      if (!input.include_amendments && form.endsWith('/A')) continue;
-      matching[side]++;
-      if (side === input.role && selected.length < FILING_SCAN_CAP) {
-        selected.push({
-          form,
-          schedule,
-          accessionNumber: recent.accessionNumber[i] ?? '',
-          filingDate: recent.filingDate[i] ?? '',
-          document: rawDocumentName(recent.primaryDocument[i]),
-        });
+      return oldest;
+    };
+    /** Oldest filing date of any row read, in the window or not: where the blocks read end. */
+    let oldestRead = take(submissions.filings.recent);
+
+    // A window also reads the archive pages behind `recent`, newest first, until the role-side
+    // schedules past `offset` exceed the 50-document scan or the shared page cap ends the walk.
+    // No page ends before structured coverage starts, so a window ending earlier reads none.
+    // An offset with no window pages `recent` alone, as an undated call reads it.
+    const walkFloor = filedAfter && filedAfter > STRUCTURED_FROM ? filedAfter : STRUCTURED_FROM;
+    let walk: SubmissionsArchiveWalk | undefined;
+    if (dated && !(filedBefore && filedBefore < STRUCTURED_FROM)) {
+      walk = new SubmissionsArchiveWalk(
+        api,
+        submissions,
+        { filedAfter: walkFloor, filedBefore, order: 'newest-first' },
+        scope,
+      );
+      if (roleRows.length <= offset + FILING_SCAN_CAP) {
+        for await (const { block } of walk) {
+          const reached = take(block);
+          if (reached && (!oldestRead || reached < oldestRead)) oldestRead = reached;
+          if (roleRows.length > offset + FILING_SCAN_CAP) break;
+        }
       }
     }
-    const totalMatching = matching[input.role];
+
+    roleRows.sort(newestFirst);
+    const pending = roleRows.slice(offset);
+    const selected = pending.slice(0, FILING_SCAN_CAP);
+    const totalMatching = pending.length;
     const otherSide = matching[filer ? 'issuer' : 'filer'];
     const kindLabel =
       input.form_kind === 'all' ? 'SCHEDULE 13D/13G' : `SCHEDULE ${input.form_kind}`;
 
-    if (totalMatching === 0 && otherSide === 0) {
+    if (!dated && roleRows.length === 0 && otherSide === 0) {
       const legacyHint =
         legacyCount > 0
           ? `Its submissions window does hold ${legacyCount} legacy SC 13D/SC 13G filings ${filer ? 'it filed ' : ''}from before ${STRUCTURED_FROM}; those are text filings with no XML to parse — read them with secedgar_get_filing.`
@@ -611,7 +702,26 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
     }
 
     const notExamined = totalMatching - examined;
-    const truncated = notExamined > 0;
+    // The page cap ended the walk while it could still reach schedules within the 50-document
+    // scan past `offset`, so unread pages in the window may hold more. Once a block read reaches
+    // before the floor, no unread page holds a schedule in the window.
+    const capped = Boolean(
+      walk?.truncated && roleRows.length <= offset + FILING_SCAN_CAP && !(oldestRead < walkFloor),
+    );
+    const truncated = notExamined > 0 || capped;
+
+    // The call continuing this one: from the date of the last schedule examined — or, when a
+    // capped walk examined none, where the blocks read end — skipping that date's schedules this
+    // call and earlier ones examined or skipped. Same-day schedules on unread pages follow them
+    // in the order, so no schedule is skipped or read twice (#279).
+    let continuation: string | undefined;
+    if (truncated) {
+      const anchor =
+        pending[examined - 1]?.filingDate ??
+        (filedBefore && filedBefore < oldestRead ? filedBefore : oldestRead);
+      const skip = offset + examined - roleRows.filter((r) => r.filingDate > anchor).length;
+      continuation = `To continue, repeat the call with filed_before=${anchor} and offset=${skip}, its other arguments unchanged.`;
+    }
 
     let dataset:
       | { name: string; row_count: number; expires_at: string; truncated: boolean }
@@ -628,22 +738,36 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
           form_kind: input.form_kind,
           include_amendments: input.include_amendments,
           limit,
+          ...(filedAfter && { filed_after: filedAfter }),
+          ...(filedBefore && { filed_before: filedBefore }),
+          ...(offset > 0 && { offset }),
         },
         truncated,
       });
       if (registered) dataset = { ...toDatasetField(registered), truncated };
     }
 
+    const scopeText = dated
+      ? `dated ${describeWindow(filedAfter, filedBefore)}`
+      : 'in its recent submissions';
     const guidance: string[] = [];
-    if (otherSide > 0) {
-      if (totalMatching === 0) {
+    if (roleRows.length === 0) {
+      // A capped walk claims none only as far as it read; its cap sentence follows.
+      guidance.push(
+        `No structured ${kindLabel} filing ${scopeText} ${filer ? 'was filed by this company' : 'names this company as the subject'}${capped ? ' as far back as the scan reached' : ''}.`,
+      );
+      if (filedBefore && filedBefore < STRUCTURED_FROM) {
         guidance.push(
-          filer
-            ? `No structured ${kindLabel} filing in its recent submissions was filed by this company.`
-            : `No structured ${kindLabel} filing in its recent submissions names this company as the subject.`,
+          `Structured coverage starts ${STRUCTURED_FROM}, so a window ending before it holds none; secedgar_search_filings with forms ["SC 13D","SC 13G"] reaches the legacy text filings.`,
         );
       }
-      guidance.push(otherSideSentence(input.role, otherSide));
+    }
+    if (otherSide > 0) guidance.push(otherSideSentence(input.role, otherSide, scopeText));
+    if (roleRows.length > 0 && pending.length === 0 && !capped) {
+      const count = roleRows.length;
+      guidance.push(
+        `Offset ${offset} is at or past the ${count} matching ${count === 1 ? 'schedule' : 'schedules'} ${scopeText}; lower it to read ${count === 1 ? 'it' : 'them'}.`,
+      );
     }
     if (otherIssuer > 0)
       guidance.push(
@@ -653,11 +777,12 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
       guidance.push(
         `${failed.length} documents failed; this is a partial result. Inspect the accessions in filings_failed with secedgar_get_filing; document_not_found means SEC returned 404, and unparseable means no schedule with a usable issuer CIK could be read.`,
       );
-    if (truncated) {
+    if (notExamined > 0) {
       // A filer's own schedules: a limit that reads every one, when one call can, leads, since
-      // full-text search does not index them all (Elliott's lists 16 of its 19).
+      // full-text search does not index them all (Elliott's lists 16 of its 19). A capped walk
+      // may have more on unread pages, so no limit reads them all.
       const levers =
-        filer && totalMatching <= FILING_RESULT_CAP
+        filer && !capped && totalMatching <= FILING_RESULT_CAP
           ? `Pass limit: ${totalMatching} to read all ${totalMatching} in one call.`
           : limit < FILING_RESULT_CAP
             ? 'Raise limit to reach further back, or narrow with form_kind or include_amendments=false.'
@@ -667,11 +792,11 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
           ? `${notExamined} indexed schedules remain unexamined after the 50-document scan ceiling. Narrow with form_kind or include_amendments=false; raising limit does not extend this ceiling.`
           : `${notExamined} indexed schedules remain unexamined after the ${limit}-filing result limit. ${levers}`,
       );
-      if (filer) {
-        guidance.push(
-          `secedgar_search_filings with query "cik:${match.cik}" and forms ${SCHEDULE_FORMS} lists the ones full-text search has indexed, along with those filed about this company.`,
-        );
-      }
+    }
+    if (truncated && filer) {
+      guidance.push(
+        `secedgar_search_filings with query "cik:${match.cik}" and forms ${SCHEDULE_FORMS} lists the ones full-text search has indexed, along with those filed about this company.`,
+      );
     }
     if (dataset) guidance.push(dataframeGuidance(dataset));
     const purposesCut = filings.filter((f) => f.purpose_truncated).length;
@@ -701,10 +826,21 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
         `Filer text cut to its bound: ${cuts.join(' and ')}. The whole text is in ${whole}.`,
       );
     }
+    if (capped && walk) {
+      guidance.push(
+        `The archive scan stopped after ${walk.pagesRead} pages, at filings from ${walk.scannedThrough}; older schedules in the window were not read.`,
+      );
+    }
+    if (continuation) guidance.push(continuation);
     if (truncated) {
       ctx.enrich.truncated({
         shown: filings.length,
-        cap: examined === FILING_SCAN_CAP ? FILING_SCAN_CAP : limit,
+        cap:
+          examined === FILING_SCAN_CAP
+            ? FILING_SCAN_CAP
+            : notExamined > 0
+              ? limit
+              : ARCHIVE_PAGE_SCAN_CAP,
         guidance: guidance.join(' '),
       });
     } else if (guidance.length > 0) {
@@ -715,6 +851,8 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
       cik: match.cik,
       role: input.role,
       formKind: input.form_kind,
+      offset,
+      archivePagesRead: walk?.pagesRead ?? 0,
       totalMatching,
       otherSide,
       parsed: filings.length,
@@ -798,7 +936,7 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
           lines.push(`  Excludes disclaimed shares: ${p.excludes_certain_shares ? 'yes' : 'no'}`);
         }
         if (p.notes) {
-          lines.push('  Note:', ...quote(p.notes, '  '));
+          lines.push('  Note:', ...blockquote(p.notes, '  '));
           // The blank line ends the quote; without it the marker would continue its paragraph.
           if (p.notes_truncated) {
             lines.push(
@@ -812,7 +950,7 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
       // The blank line closes the person list, so nothing below continues its last quote.
       lines.push('');
       if (f.purpose_of_transaction) {
-        lines.push('**Purpose of transaction:**', ...quote(f.purpose_of_transaction));
+        lines.push('**Purpose of transaction:**', ...blockquote(f.purpose_of_transaction));
         if (f.purpose_truncated) {
           lines.push(
             '',

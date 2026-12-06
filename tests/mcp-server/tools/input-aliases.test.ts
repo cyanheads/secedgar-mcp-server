@@ -84,6 +84,8 @@ describe('parameter names across tools (#115)', () => {
       'secedgar_company_search.filed_after',
       'secedgar_company_search.filed_before',
       'secedgar_company_search.forms',
+      'secedgar_get_beneficial_owners.filed_after',
+      'secedgar_get_beneficial_owners.filed_before',
       'secedgar_get_financials.company',
       'secedgar_get_insider_transactions.company',
       'secedgar_get_insider_transactions.filed_after',
@@ -148,6 +150,7 @@ describe('parameter names across tools (#115)', () => {
 /** The arguments each tool carrying a filing-date bound needs beside its dates. */
 const DATE_TOOL_BASE_ARGS: Record<string, Record<string, unknown>> = {
   secedgar_company_search: { query: 'AAPL' },
+  secedgar_get_beneficial_owners: { issuer: 'AAPL' },
   secedgar_get_insider_transactions: { company: 'AAPL' },
   secedgar_get_material_events: { company: 'AAPL' },
   secedgar_search_filings: { forms: ['8-K'] },

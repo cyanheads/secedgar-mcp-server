@@ -42,6 +42,11 @@ vi.mock('@/services/canvas-bridge/canvas-bridge.js', async (importOriginal) => (
 import { getCanvasBridge } from '@/services/canvas-bridge/canvas-bridge.js';
 
 interface FilingRow {
+  /**
+   * EDGAR's acceptance timestamp. Defaults to one that keeps the listed order within a filing
+   * date (a later row accepted a second earlier), the order the feed lists rows in.
+   */
+  acceptanceDateTime?: string;
   accessionNumber: string;
   /**
    * EDGAR's file number on this feed's row: a schedule's `005-` number sits on its subject
@@ -56,10 +61,19 @@ interface FilingRow {
 /** The subject company's `005-` file number every fixture row carries by default. */
 const SUBJECT_FILE_NUMBER = '005-12345';
 
+/** A time of day `seconds` after midnight, as EDGAR writes an acceptance timestamp's time. */
+function timeOfDay(seconds: number): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(Math.floor(seconds / 3600))}:${pad(Math.floor(seconds / 60) % 60)}:${pad(seconds % 60)}`;
+}
+
 function recent(rows: FilingRow[]): FilingsRecent {
   return {
     form: rows.map((r) => r.form),
     accessionNumber: rows.map((r) => r.accessionNumber),
+    acceptanceDateTime: rows.map(
+      (r, i) => r.acceptanceDateTime ?? `${r.filingDate}T${timeOfDay(86_399 - i)}.000Z`,
+    ),
     fileNumber: rows.map((r) => r.fileNumber ?? SUBJECT_FILE_NUMBER),
     filingDate: rows.map((r) => r.filingDate),
     reportDate: rows.map(() => ''),
@@ -146,7 +160,10 @@ function thirteenD(purpose: string, opts: ThirteenDOptions = {}): string {
 function stubBridge() {
   return {
     registerDataframe: vi.fn(
-      async (_ctx: unknown, opts: { rows: Array<Record<string, unknown>> }) => ({
+      async (
+        _ctx: unknown,
+        opts: { rows: Array<Record<string, unknown>>; queryParams?: Record<string, unknown> },
+      ) => ({
         tableName: 'df_TEST0_TEST1',
         rowCount: opts.rows.length,
         expiresAt: '2026-12-31T00:00:00.000Z',
@@ -160,11 +177,15 @@ const mockApi = {
   resolveCik: vi.fn(),
   getSubmissions: vi.fn(),
   tryGetFilingDocument: vi.fn(),
+  fetchArchivePage: vi.fn(),
 };
 
 beforeEach(() => {
   vi.clearAllMocks();
   mockApi.tryGetFilingDocument.mockReset();
+  mockApi.fetchArchivePage.mockReset();
+  // A call with no date window reads the recent block alone (#279).
+  mockApi.fetchArchivePage.mockRejectedValue(new Error('unexpected archive page read'));
   vi.mocked(getCanvasBridge).mockReturnValue(undefined as never);
   vi.mocked(getEdgarApiService).mockReturnValue(mockApi as never);
   mockApi.resolveCik.mockResolvedValue({ cik: '0000320193', name: 'Apple Inc.', ticker: 'AAPL' });
@@ -181,6 +202,8 @@ beforeEach(() => {
         { form: 'SC 13G/A', accessionNumber: '0000000003-24-000003', filingDate: '2024-02-13' },
         { form: '10-K', accessionNumber: '0000000004-26-000004', filingDate: '2026-01-30' },
       ]),
+      // EDGAR always lists the archive-page manifest, empty for a filer with none.
+      files: [],
     },
   });
   mockApi.tryGetFilingDocument.mockResolvedValue(thirteenG('The Vanguard Group', 7.48));
@@ -1753,23 +1776,25 @@ describe('getBeneficialOwnersTool — role (#276)', () => {
   // Full-text search does not index every schedule a filer made: Elliott's
   // `cik:` search lists 16 of its 19, missing 0000919574-26-005513. The notice
   // claims only what that search finds, and names the limit that reads them all
-  // when one call can (#276).
+  // when one call can (#276), then the call continuing this one (#279).
   it.each([
     [
       'names the limit that reads them all, then the search',
       3,
       1,
       '2 indexed schedules remain unexamined after the 1-filing result limit. Pass limit: 3 to read all 3 in one call.',
+      1,
     ],
     [
       'keeps the limit and filter levers past what one call reads',
       25,
       10,
       '15 indexed schedules remain unexamined after the 10-filing result limit. Raise limit to reach further back, or narrow with form_kind or include_amendments=false.',
+      10,
     ],
   ] as const)(
     'on role filer with schedules unread, %s, claiming only what full-text search lists',
-    async (_label, own, limit, lead) => {
+    async (_label, own, limit, lead, nextOffset) => {
       asElliott();
       serve(ELLIOTT, ownRows(own), () =>
         about(thirteenG(ELLIOTT, 5.8), '0001506293', 'Pinterest, Inc.'),
@@ -1781,7 +1806,7 @@ describe('getBeneficialOwnersTool — role (#276)', () => {
         limit,
       });
 
-      const notice = `${lead} secedgar_search_filings with query "cik:${ELLIOTT_CIK}" and forms ["SCHEDULE 13D","SCHEDULE 13D/A","SCHEDULE 13G","SCHEDULE 13G/A"] lists the ones full-text search has indexed, along with those filed about this company.`;
+      const notice = `${lead} secedgar_search_filings with query "cik:${ELLIOTT_CIK}" and forms ["SCHEDULE 13D","SCHEDULE 13D/A","SCHEDULE 13G","SCHEDULE 13G/A"] lists the ones full-text search has indexed, along with those filed about this company. To continue, repeat the call with filed_before=2026-04-29 and offset=${nextOffset}, its other arguments unchanged.`;
       expect(bag(result.structuredContent).notice).toBe(notice);
       expect(readCommonMark(allText(result))).toContain(notice);
     },
@@ -1900,5 +1925,783 @@ describe('getBeneficialOwnersTool — role (#276)', () => {
     });
     expect(records(bag(result.structuredContent).filings_failed)).toHaveLength(50);
     expect(String(bag(result.structuredContent).notice)).toContain('50-document scan ceiling');
+  });
+});
+
+/**
+ * The date window and the offset continuation (#279): a window reads the archive pages under
+ * either role, and a truncated result names `filed_before` plus `offset`, the position inside
+ * that date, so following the continuations examines every matching schedule once, however
+ * many share a filing date.
+ */
+describe('getBeneficialOwnersTool — date window and offset continuation (#279)', () => {
+  type Side = 'issuer' | 'filer';
+
+  /** One archive page: its manifest entry and its rows, newest first. */
+  interface PageFixture {
+    filingFrom: string;
+    filingTo: string;
+    name: string;
+    rows: FilingRow[];
+  }
+
+  const FORMS = ['SCHEDULE 13G', 'SCHEDULE 13G/A', 'SCHEDULE 13D', 'SCHEDULE 13D/A'];
+
+  /**
+   * `count` structured schedules filed on `date` on one side of the company's feed, newest
+   * first: acceptance times and accession numbers descend, as the feed lists them. `from`
+   * continues a day another block already started. Forms rotate through 13G, 13G/A, 13D, 13D/A.
+   */
+  function day(date: string, count: number, side: Side, from = 0): FilingRow[] {
+    return Array.from({ length: count }, (_, k) => {
+      const i = from + k;
+      return {
+        accessionNumber: `${side}-${date}-${String(9999 - i).padStart(4, '0')}`,
+        acceptanceDateTime: `${date}T${timeOfDay(80_000 - i)}.000Z`,
+        filingDate: date,
+        form: FORMS[i % FORMS.length] ?? 'SCHEDULE 13G',
+        fileNumber: side === 'issuer' ? SUBJECT_FILE_NUMBER : '',
+      };
+    });
+  }
+
+  const other = (side: Side): Side => (side === 'issuer' ? 'filer' : 'issuer');
+
+  /** The feed: `recent` plus archive pages listed in `filings.files`, each served by name. */
+  function serveFeed(name: string, recentRows: FilingRow[], pages: PageFixture[] = []): void {
+    mockApi.getSubmissions.mockResolvedValue({
+      name,
+      filings: {
+        recent: recent(recentRows),
+        files: pages.map(({ rows, ...entry }) => ({ ...entry, filingCount: rows.length })),
+      },
+    });
+    mockApi.fetchArchivePage.mockImplementation(async (pageName: string) => {
+      const page = pages.find((p) => p.name === pageName);
+      if (!page) throw new Error(`no archive page ${pageName}`);
+      return recent(page.rows);
+    });
+  }
+
+  /** A feed of `recent` alone, each schedule's document served by `doc`. */
+  function serveRecent(name: string, rows: FilingRow[], doc: () => string): void {
+    serveFeed(name, rows);
+    mockApi.tryGetFilingDocument.mockImplementation(async () => doc());
+  }
+
+  /** The archive pages read so far, by name. */
+  const pagesRead = () => mockApi.fetchArchivePage.mock.calls.map(([pageName]) => pageName);
+
+  const CONTINUATION =
+    /To continue, repeat the call with filed_before=(\d{4}-\d{2}-\d{2}) and offset=(\d+), its other arguments unchanged\.$/;
+
+  interface Step {
+    args: Record<string, unknown>;
+    examined: string[];
+    next?: { filed_before: string; offset: number };
+    structured: Record<string, unknown>;
+  }
+
+  /**
+   * Calls the tool with `start`, then with each continuation its notice names, the other
+   * arguments unchanged, until a call names none. Checks every call's counters and flags on
+   * the way: the #195 identities over the schedules from offset on, and `truncated` (inline and
+   * on the dataset) exactly when a continuation is named.
+   */
+  async function follow(start: Record<string, unknown>): Promise<Step[]> {
+    const steps: Step[] = [];
+    let args = start;
+    for (let call = 0; call < 80; call++) {
+      mockApi.tryGetFilingDocument.mockClear();
+      const result = await runToolContract(getBeneficialOwnersTool, args as never);
+      expect(result.isError, JSON.stringify(result.content)).toBeFalsy();
+      const structured = bag(result.structuredContent);
+      const examined = mockApi.tryGetFilingDocument.mock.calls.map(([, accession]) =>
+        String(accession),
+      );
+      const notice = structured.notice === undefined ? '' : String(structured.notice);
+      const match = notice.match(CONTINUATION);
+      const next = match && { filed_before: String(match[1]), offset: Number(match[2]) };
+      expect(structured.filings_examined).toBe(examined.length);
+      expect(structured.total_structured_filings).toBe(
+        Number(structured.filings_examined) + Number(structured.filings_not_examined),
+      );
+      expect(structured.filings_examined).toBe(
+        Number(structured.filings_parsed) +
+          Number(structured.filings_excluded_other_issuer) +
+          records(structured.filings_failed).length,
+      );
+      expect(structured.truncated === true).toBe(Boolean(next));
+      const dataset = structured.dataset as { truncated?: boolean } | undefined;
+      if (dataset) expect(dataset.truncated).toBe(Boolean(next));
+      if (next) {
+        expect(readCommonMark(allText(result))).toContain(String(match?.[0]).slice(0, 40));
+      }
+      steps.push({ args, examined, structured, ...(next && { next }) });
+      if (!next) return steps;
+      args = { ...args, ...next };
+    }
+    throw new Error('the continuation walk did not end');
+  }
+
+  /**
+   * A heavy filer's feed on each side: `recent` holds a day of 60 schedules (more than the
+   * 50-document ceiling) back to 2026-03-27; page 001 is listed a day short of its newest rows
+   * (2026-03-26) and holds 70 more, page 002 the earlier part of a day page 001 starts,
+   * 2025-01-31's 55, and legacy text filings; page 003 holds only legacy filings.
+   */
+  function heavyFeed(role: Side): { recentRows: FilingRow[]; pages: PageFixture[] } {
+    const legacy = (accession: string, date: string, side: Side): FilingRow => ({
+      accessionNumber: accession,
+      filingDate: date,
+      form: 'SC 13G/A',
+      fileNumber: side === 'issuer' ? SUBJECT_FILE_NUMBER : '',
+    });
+    return {
+      recentRows: [
+        { accessionNumber: 'annual', filingDate: '2026-04-30', form: '10-K' },
+        ...day('2026-04-29', 60, role),
+        ...day('2026-04-28', 4, other(role)),
+        ...day('2026-03-27', 5, role),
+      ],
+      pages: [
+        {
+          name: 'p001',
+          filingFrom: '2025-07-01',
+          filingTo: '2026-03-25',
+          rows: [
+            ...day('2026-03-26', 70, role),
+            ...day('2025-09-08', 3, other(role)),
+            ...day('2025-07-29', 30, role),
+          ],
+        },
+        {
+          name: 'p002',
+          filingFrom: '2024-11-04',
+          filingTo: '2025-07-28',
+          rows: [
+            ...day('2025-07-29', 25, role, 30),
+            ...day('2025-01-31', 55, role),
+            ...day('2024-12-20', 3, role),
+            legacy('legacy-1', '2024-11-10', role),
+            legacy('legacy-2', '2024-11-09', role),
+            legacy('legacy-other', '2024-11-08', other(role)),
+          ],
+        },
+        {
+          name: 'p003',
+          filingFrom: '2024-02-13',
+          filingTo: '2024-11-02',
+          rows: [legacy('legacy-3', '2024-06-03', role)],
+        },
+      ],
+    };
+  }
+
+  /**
+   * Serves each schedule's document. Under the issuer role every ninth names another issuer
+   * and every eleventh is missing, so the walk proves offset counts feed rows, not parses.
+   */
+  function serveDocuments(role: Side): void {
+    mockApi.tryGetFilingDocument.mockImplementation(async (_cik: string, accession: string) => {
+      const n = Number(accession.slice(-4));
+      if (n % 11 === 0) return null;
+      if (role === 'issuer' && n % 9 === 0) {
+        return thirteenG('Holder', 6).replace('0000320193', '0000920760');
+      }
+      return thirteenG('Holder', 6);
+    });
+  }
+
+  /** The role's matching schedules, independently: the fixture lists them newest first. */
+  function expectedOrder(
+    feed: { recentRows: FilingRow[]; pages: PageFixture[] },
+    role: Side,
+    filter: { after?: string; before?: string; formKind?: string; amendments?: boolean },
+  ): string[] {
+    const sideNumber = role === 'issuer' ? SUBJECT_FILE_NUMBER : '';
+    return [...feed.recentRows, ...feed.pages.flatMap((page) => page.rows)]
+      .filter(
+        (row) =>
+          FORMS.includes(row.form) &&
+          (row.fileNumber ?? SUBJECT_FILE_NUMBER) === sideNumber &&
+          (!filter.after || row.filingDate >= filter.after) &&
+          (!filter.before || row.filingDate <= filter.before) &&
+          (!filter.formKind || row.form.startsWith(`SCHEDULE ${filter.formKind}`)) &&
+          (filter.amendments !== false || !row.form.endsWith('/A')),
+      )
+      .map((row) => row.accessionNumber);
+  }
+
+  const STARTS = [
+    ['no window', {}, {}],
+    ['a window from 2024-12-18', { filed_after: '2024-12-18' }, { after: '2024-12-18' }],
+    [
+      'a window inside the history',
+      { filed_after: '2025-02-01', filed_before: '2026-03-26' },
+      { after: '2025-02-01', before: '2026-03-26' },
+    ],
+  ] as const;
+
+  const FILTERS = [
+    ['limit 20', { limit: 20 }, {}],
+    ['limit 7', { limit: 7 }, {}],
+    ['form_kind 13D', { limit: 20, form_kind: '13D' }, { formKind: '13D' }],
+    ['originals only', { limit: 20, include_amendments: false }, { amendments: false }],
+  ] as const;
+
+  describe.each(['issuer', 'filer'] as const)('on the %s role', (role) => {
+    it.each(STARTS.flatMap((start) => FILTERS.map((filter) => [start, filter] as const)))(
+      'examines every matching schedule exactly once, in order, from %j',
+      async ([, startArgs, startFilter], [, filterArgs, filterFilter]) => {
+        const feed = heavyFeed(role);
+        serveFeed('HEAVY FILER', feed.recentRows, feed.pages);
+        serveDocuments(role);
+        vi.mocked(getCanvasBridge).mockReturnValue(stubBridge() as never);
+
+        const steps = await follow({
+          issuer: '0000320193',
+          ...(role === 'filer' && { role }),
+          ...startArgs,
+          ...filterArgs,
+        });
+
+        expect(steps.flatMap((step) => step.examined)).toEqual(
+          expectedOrder(feed, role, { ...startFilter, ...filterFilter }),
+        );
+        expect(steps.at(-1)?.next).toBeUndefined();
+        expect(steps.length).toBeGreaterThan(2);
+        // The walk stops at 2024-12-18: the page holding only legacy filings is never read.
+        expect(pagesRead()).not.toContain('p003');
+      },
+    );
+
+    it('reads the archive pages a window older than recent covers, counting the other side', async () => {
+      const feed = heavyFeed(role);
+      serveFeed('HEAVY FILER', feed.recentRows, feed.pages);
+      serveDocuments(role);
+
+      const result = await runToolContract(getBeneficialOwnersTool, {
+        issuer: '0000320193',
+        ...(role === 'filer' && { role }),
+        filed_after: '2025-09-01',
+        filed_before: '2025-12-31',
+        limit: 20,
+      });
+
+      expect(pagesRead()).toEqual(['p001']);
+      expect(mockApi.tryGetFilingDocument).not.toHaveBeenCalled();
+      expect(result.structuredContent).toMatchObject({
+        total_structured_filings: 0,
+        filings_examined: 0,
+        filings: [],
+      });
+      const notice = String(bag(result.structuredContent).notice);
+      expect(notice).toContain(
+        role === 'issuer'
+          ? 'No structured SCHEDULE 13D/13G filing dated between 2025-09-01 and 2025-12-31 names this company as the subject. 3 schedules dated between 2025-09-01 and 2025-12-31 were filed by this company itself and were not read.'
+          : 'No structured SCHEDULE 13D/13G filing dated between 2025-09-01 and 2025-12-31 was filed by this company. 3 schedules dated between 2025-09-01 and 2025-12-31 name this company as the subject, which omitting role reads.',
+      );
+      expect(bag(result.structuredContent).truncated).toBeUndefined();
+    });
+
+    it('counts the window’s role-side legacy filings on the pages it reads', async () => {
+      const feed = heavyFeed(role);
+      serveFeed('HEAVY FILER', feed.recentRows, feed.pages);
+      serveDocuments(role);
+
+      const result = await runToolContract(getBeneficialOwnersTool, {
+        issuer: '0000320193',
+        ...(role === 'filer' && { role }),
+        filed_before: '2025-01-31',
+        offset: 50,
+      });
+
+      expect(pagesRead()).toEqual(['p002']);
+      expect(result.structuredContent).toMatchObject({
+        legacy_filings_before_coverage: 2,
+        total_structured_filings: 8,
+        filings_examined: 8,
+        filings_not_examined: 0,
+      });
+      expect(mockApi.tryGetFilingDocument.mock.calls.at(0)?.[1]).toBe(
+        `${role}-2025-01-31-${String(9999 - 50).padStart(4, '0')}`,
+      );
+    });
+  });
+
+  it('continues Vanguard’s 200 schedules of 2025-10-30 from archive page 001, 20 at a time', async () => {
+    mockApi.resolveCik.mockResolvedValue({ cik: '0000102909', name: 'VANGUARD GROUP INC' });
+    const filed = Array.from({ length: 200 }, (_, i) => ({
+      accessionNumber: `0000102909-25-${String(228 - i).padStart(6, '0')}`,
+      acceptanceDateTime: `2025-10-30T${timeOfDay(71_483 - i)}.000Z`,
+      filingDate: '2025-10-30',
+      form: i % 3 === 0 ? 'SCHEDULE 13G' : 'SCHEDULE 13G/A',
+      fileNumber: '',
+    }));
+    serveFeed(
+      'VANGUARD GROUP INC',
+      [
+        ...day('2025-11-14', 3, 'filer'),
+        { accessionNumber: 'n-port', filingDate: '2025-10-31', form: 'NPORT-P' },
+      ],
+      [
+        // Listed to 2025-10-29 while it holds 2025-10-30's rows (#137).
+        {
+          name: 'CIK0000102909-submissions-001.json',
+          filingFrom: '2024-11-04',
+          filingTo: '2025-10-29',
+          rows: [...filed, ...day('2025-10-06', 16, 'filer')],
+        },
+        {
+          name: 'CIK0000102909-submissions-002.json',
+          filingFrom: '2024-02-13',
+          filingTo: '2024-11-02',
+          rows: [],
+        },
+      ],
+    );
+    mockApi.tryGetFilingDocument.mockImplementation(async () =>
+      thirteenG('The Vanguard Group', 6.1).replace('0000320193', '0000001750'),
+    );
+    const start = {
+      issuer: '0000102909',
+      role: 'filer',
+      filed_after: '2025-10-30',
+      filed_before: '2025-10-30',
+      limit: 20,
+    };
+
+    const steps = await follow(start);
+
+    const first = at(steps);
+    expect(first.examined.at(0)).toBe('0000102909-25-000228');
+    expect(first.examined.at(-1)).toBe('0000102909-25-000209');
+    expect(first.next).toEqual({ filed_before: '2025-10-30', offset: 20 });
+    expect(at(steps, 1).examined.at(0)).toBe('0000102909-25-000208');
+    expect(at(steps, 1).args).toEqual({ ...start, offset: 20 });
+    expect(steps).toHaveLength(10);
+    expect(steps.flatMap((step) => step.examined)).toEqual(filed.map((row) => row.accessionNumber));
+    expect(steps.at(-1)?.next).toBeUndefined();
+    expect(pagesRead().every((name) => name === 'CIK0000102909-submissions-001.json')).toBe(true);
+    expect(first.structured).toMatchObject({
+      total_structured_filings: 200,
+      filings_examined: 20,
+      filings_not_examined: 180,
+    });
+  });
+
+  describe('the 10-page archive cap', () => {
+    /** Twelve pages two weeks apart, each holding two schedules filed on one day. */
+    function twelvePages(): PageFixture[] {
+      return Array.from({ length: 12 }, (_, p) => {
+        const date = new Date(Date.UTC(2026, 0, 1 - 14 * (p + 1))).toISOString().slice(0, 10);
+        return {
+          name: `p${String(p + 1).padStart(3, '0')}`,
+          filingFrom: date,
+          filingTo: date,
+          rows: day(date, 2, 'issuer'),
+        };
+      });
+    }
+
+    beforeEach(() => {
+      serveFeed('Apple Inc.', day('2026-01-02', 1, 'filer'), twelvePages());
+      mockApi.tryGetFilingDocument.mockImplementation(async () => thirteenG('Holder', 6));
+    });
+
+    it('names how far it reached and continues past it, examining each schedule once', async () => {
+      const steps = await follow({ issuer: 'AAPL', filed_before: '2025-12-31', limit: 20 });
+
+      const first = at(steps);
+      expect(first.examined).toHaveLength(20);
+      expect(first.structured).toMatchObject({ filings_not_examined: 0, truncated: true, cap: 10 });
+      expect(String(first.structured.notice)).toContain(
+        'The archive scan stopped after 10 pages, at filings from 2025-08-14; older schedules in the window were not read. To continue,',
+      );
+      expect(first.next).toEqual({ filed_before: '2025-08-14', offset: 2 });
+      expect(steps.flatMap((step) => step.examined)).toEqual(
+        twelvePages().flatMap((page) => page.rows.map((row) => row.accessionNumber)),
+      );
+      expect(steps).toHaveLength(2);
+    });
+
+    it('continues from an offset past every schedule the capped scan reached', async () => {
+      const steps = await follow({
+        issuer: 'AAPL',
+        filed_before: '2025-12-31',
+        offset: 21,
+        limit: 20,
+      });
+
+      expect(at(steps).examined).toEqual([]);
+      expect(at(steps).structured).toMatchObject({ total_structured_filings: 0, truncated: true });
+      expect(at(steps).next).toEqual({ filed_before: '2025-08-14', offset: 3 });
+      expect(steps.flatMap((step) => step.examined)).toEqual(
+        twelvePages()
+          .flatMap((page) => page.rows.map((row) => row.accessionNumber))
+          .slice(21),
+      );
+    });
+
+    it('claims no role-side schedule only as far back as a capped scan reached', async () => {
+      // The issuer role reads none of the filer-side schedules on twelve pages.
+      serveFeed(
+        'Apple Inc.',
+        [],
+        twelvePages().map((page) => ({
+          ...page,
+          rows: page.rows.map((row) => ({ ...row, fileNumber: '' })),
+        })),
+      );
+
+      const result = await runToolContract(getBeneficialOwnersTool, {
+        issuer: 'AAPL',
+        filed_before: '2025-12-31',
+      });
+
+      expect(mockApi.tryGetFilingDocument).not.toHaveBeenCalled();
+      expect(result.structuredContent).toMatchObject({
+        total_structured_filings: 0,
+        filings: [],
+        truncated: true,
+        cap: 10,
+      });
+      expect(bag(result.structuredContent).notice).toBe(
+        'No structured SCHEDULE 13D/13G filing dated on or before 2025-12-31 names this company as the subject as far back as the scan reached. 20 schedules dated on or before 2025-12-31 were filed by this company itself and were not read. Pass role: "filer" to read them as this company\'s own stakes. The archive scan stopped after 10 pages, at filings from 2025-08-14; older schedules in the window were not read. To continue, repeat the call with filed_before=2025-08-14 and offset=0, its other arguments unchanged.',
+      );
+    });
+
+    it('offers a filer no limit that reads them all, since unread pages may hold more', async () => {
+      const filerPages = twelvePages().map((page) => ({
+        ...page,
+        rows: page.rows.map((row) => ({ ...row, fileNumber: '' })),
+      }));
+      serveFeed('Apple Inc.', [], filerPages);
+      mockApi.tryGetFilingDocument.mockImplementation(async () =>
+        thirteenG('Holder', 6).replace('0000320193', '0000001750'),
+      );
+
+      const result = await runToolContract(getBeneficialOwnersTool, {
+        issuer: 'AAPL',
+        role: 'filer',
+        filed_before: '2025-12-31',
+        limit: 5,
+      });
+
+      expect(result.structuredContent).toMatchObject({
+        total_structured_filings: 20,
+        filings_examined: 5,
+        filings_not_examined: 15,
+        truncated: true,
+        cap: 5,
+      });
+      const notice = String(bag(result.structuredContent).notice);
+      expect(notice).toContain(
+        '15 indexed schedules remain unexamined after the 5-filing result limit. Raise limit to reach further back, or narrow with form_kind or include_amendments=false.',
+      );
+      expect(notice).not.toContain('Pass limit');
+      expect(notice).toContain(
+        'The archive scan stopped after 10 pages, at filings from 2025-08-14; older schedules in the window were not read. To continue, repeat the call with filed_before=2025-11-20 and offset=1, its other arguments unchanged.',
+      );
+    });
+  });
+
+  it.each(['issuer', 'filer'] as const)(
+    'answers a window with no %s-side schedule with zero filings and a notice',
+    async (role) => {
+      serveFeed('Apple Inc.', day('2026-04-29', 2, role));
+
+      const result = await runToolContract(getBeneficialOwnersTool, {
+        issuer: 'AAPL',
+        ...(role === 'filer' && { role }),
+        filed_after: '2026-05-01',
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(mockApi.tryGetFilingDocument).not.toHaveBeenCalled();
+      expect(result.structuredContent).toMatchObject({ total_structured_filings: 0, filings: [] });
+      const notice =
+        role === 'issuer'
+          ? 'No structured SCHEDULE 13D/13G filing dated on or after 2026-05-01 names this company as the subject.'
+          : 'No structured SCHEDULE 13D/13G filing dated on or after 2026-05-01 was filed by this company.';
+      expect(bag(result.structuredContent).notice).toBe(notice);
+      expect(readCommonMark(allText(result))).toContain(notice);
+    },
+  );
+
+  it('says structured coverage starts 2024-12-18 for a window ending before it, reading no page', async () => {
+    serveFeed(
+      'Apple Inc.',
+      [
+        ...day('2026-04-29', 2, 'issuer'),
+        { accessionNumber: 'legacy', filingDate: '2024-02-13', form: 'SC 13G/A' },
+      ],
+      [{ name: 'p001', filingFrom: '2023-01-01', filingTo: '2024-02-12', rows: [] }],
+    );
+
+    const result = await runToolContract(getBeneficialOwnersTool, {
+      issuer: 'AAPL',
+      filed_before: '2024-06-30',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockApi.fetchArchivePage).not.toHaveBeenCalled();
+    expect(result.structuredContent).toMatchObject({
+      total_structured_filings: 0,
+      legacy_filings_before_coverage: 1,
+      filings: [],
+    });
+    expect(String(bag(result.structuredContent).notice)).toBe(
+      'No structured SCHEDULE 13D/13G filing dated on or before 2024-06-30 names this company as the subject. Structured coverage starts 2024-12-18, so a window ending before it holds none; secedgar_search_filings with forms ["SC 13D","SC 13G"] reaches the legacy text filings.',
+    );
+  });
+
+  it('reads no archive page for a window the recent block already covers', async () => {
+    const result = await runToolContract(getBeneficialOwnersTool, {
+      issuer: 'AAPL',
+      filed_after: '2026-04-01',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockApi.fetchArchivePage).not.toHaveBeenCalled();
+    expect(result.structuredContent).toMatchObject({
+      total_structured_filings: 1,
+      filings: [{ accession_number: '0000000001-26-000001' }],
+    });
+  });
+
+  it.each([
+    ['filed_after', 'filed_before'],
+    ['start_date', 'end_date'],
+    ['date_from', 'date_to'],
+  ])('fails an inverted window sent as %s / %s before any request', async (after, before) => {
+    const result = await runToolContract(getBeneficialOwnersTool, {
+      issuer: 'AAPL',
+      [after]: '2026-02-01',
+      [before]: '2026-01-01',
+    } as never);
+
+    const error = wireError(result);
+    expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(error.data.reason).toBe('invalid_arguments');
+    expect(blockText(result.content)).toContain(
+      'filed_after: 2026-02-01 is after filed_before 2026-01-01; swap the bounds',
+    );
+    expect(mockApi.resolveCik).not.toHaveBeenCalled();
+    expect(mockApi.getSubmissions).not.toHaveBeenCalled();
+  });
+
+  it('rejects a date no calendar has and a negative offset at the schema', () => {
+    expect(() =>
+      getBeneficialOwnersTool.input.parse({ issuer: 'AAPL', filed_before: '2026-02-30' }),
+    ).toThrow(/not a calendar date/);
+    expect(() => getBeneficialOwnersTool.input.parse({ issuer: 'AAPL', offset: -1 })).toThrow();
+    expect(() => getBeneficialOwnersTool.input.parse({ issuer: 'AAPL', offset: 1.5 })).toThrow();
+    expect(getBeneficialOwnersTool.input.parse({ issuer: 'AAPL', filed_after: '' })).toMatchObject({
+      offset: 0,
+    });
+  });
+
+  it('applies the window from aliases, a one-day window included', async () => {
+    const result = await runToolContract(getBeneficialOwnersTool, {
+      issuer: 'AAPL',
+      start_date: '2026-03-26',
+      end_date: '2026-03-26',
+    } as never);
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      total_structured_filings: 1,
+      filings: [{ accession_number: '0000000002-26-000002' }],
+    });
+  });
+
+  it('pages the recent block with an offset and no window, reading no archive page', async () => {
+    serveRecent(
+      'ELLIOTT INVESTMENT MANAGEMENT L.P.',
+      day('2026-04-29', 30, 'filer'),
+      // Every schedule names its own subject; a filer call keeps them all.
+      () => thirteenG('Elliott', 6).replace('0000320193', '0001506293'),
+    );
+
+    const result = await runToolContract(getBeneficialOwnersTool, {
+      issuer: '1791786',
+      role: 'filer',
+      offset: 20,
+      limit: 20,
+    });
+
+    expect(mockApi.fetchArchivePage).not.toHaveBeenCalled();
+    expect(mockApi.tryGetFilingDocument.mock.calls.map(([, accession]) => accession)).toEqual(
+      day('2026-04-29', 30, 'filer')
+        .slice(20)
+        .map((row) => row.accessionNumber),
+    );
+    expect(result.structuredContent).toMatchObject({
+      total_structured_filings: 10,
+      filings_examined: 10,
+      filings_not_examined: 0,
+    });
+    expect(bag(result.structuredContent).truncated).toBeUndefined();
+  });
+
+  it('answers an offset at or past every matching schedule with zero filings and a notice', async () => {
+    const result = await runToolContract(getBeneficialOwnersTool, { issuer: 'AAPL', offset: 5 });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockApi.tryGetFilingDocument).not.toHaveBeenCalled();
+    expect(result.structuredContent).toMatchObject({
+      total_structured_filings: 0,
+      filings_examined: 0,
+      filings_not_examined: 0,
+      filings: [],
+    });
+    expect(bag(result.structuredContent).notice).toBe(
+      'Offset 5 is at or past the 2 matching schedules in its recent submissions; lower it to read them.',
+    );
+    expect(bag(result.structuredContent).truncated).toBeUndefined();
+  });
+
+  it('names a single schedule an offset passes in the singular, with the window', async () => {
+    serveRecent('Apple Inc.', day('2026-04-29', 1, 'issuer'), () => thirteenG('Holder', 6));
+
+    const result = await runToolContract(getBeneficialOwnersTool, {
+      issuer: 'AAPL',
+      filed_after: '2026-04-01',
+      offset: 1,
+    });
+
+    expect(mockApi.tryGetFilingDocument).not.toHaveBeenCalled();
+    expect(bag(result.structuredContent).notice).toBe(
+      'Offset 1 is at or past the 1 matching schedule dated on or after 2026-04-01; lower it to read it.',
+    );
+  });
+
+  it('orders schedules by filing date, then acceptance time, then accession number', async () => {
+    serveFeed('Apple Inc.', [
+      {
+        accessionNumber: '0000000001-26-000005',
+        acceptanceDateTime: '2026-04-29T10:00:00.000Z',
+        filingDate: '2026-04-29',
+        form: 'SCHEDULE 13G',
+      },
+      {
+        accessionNumber: '0000000001-26-000003',
+        acceptanceDateTime: '2026-04-29T12:00:00.000Z',
+        filingDate: '2026-04-29',
+        form: 'SCHEDULE 13G',
+      },
+      {
+        accessionNumber: '0000000001-26-000004',
+        acceptanceDateTime: '2026-04-29T12:00:00.000Z',
+        filingDate: '2026-04-29',
+        form: 'SCHEDULE 13G',
+      },
+      {
+        accessionNumber: '0000000001-26-000009',
+        acceptanceDateTime: '2026-04-28T23:00:00.000Z',
+        filingDate: '2026-04-28',
+        form: 'SCHEDULE 13G',
+      },
+    ]);
+    mockApi.tryGetFilingDocument.mockResolvedValue(thirteenG('Holder', 6));
+
+    await runToolContract(getBeneficialOwnersTool, { issuer: 'AAPL' });
+
+    expect(mockApi.tryGetFilingDocument.mock.calls.map(([, accession]) => accession)).toEqual([
+      '0000000001-26-000004',
+      '0000000001-26-000003',
+      '0000000001-26-000005',
+      '0000000001-26-000009',
+    ]);
+  });
+
+  it('ends a truncated call’s notice with the continuation, the rest of it and its counts as before', async () => {
+    const bridge = stubBridge();
+    vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+    serveRecent('Apple Inc.', day('2026-04-29', 3, 'issuer'), () => thirteenG('Holder', 6));
+
+    const result = await runToolContract(getBeneficialOwnersTool, { issuer: 'AAPL', limit: 1 });
+
+    expect(mockApi.tryGetFilingDocument).toHaveBeenCalledTimes(1);
+    expect(result.structuredContent).toMatchObject({
+      total_structured_filings: 3,
+      filings_examined: 1,
+      filings_not_examined: 2,
+      truncated: true,
+      dataset: { truncated: true, row_count: 1 },
+    });
+    const notice = String(bag(result.structuredContent).notice);
+    expect(
+      notice.startsWith(
+        '2 indexed schedules remain unexamined after the 1-filing result limit. Raise limit to reach further back, or narrow with form_kind or include_amendments=false.',
+      ),
+    ).toBe(true);
+    expect(
+      notice.endsWith(
+        'To continue, repeat the call with filed_before=2026-04-29 and offset=1, its other arguments unchanged.',
+      ),
+    ).toBe(true);
+    expect(readCommonMark(allText(result))).toContain('filed_before=2026-04-29 and offset=1');
+    // An undated call records no window or offset with its dataframe.
+    expect(bridge.registerDataframe.mock.calls[0]?.[1]).toMatchObject({
+      queryParams: {
+        issuer: 'AAPL',
+        issuer_cik: '0000320193',
+        role: 'issuer',
+        form_kind: 'all',
+        include_amendments: true,
+        limit: 1,
+      },
+    });
+    expect(
+      Object.keys(bridge.registerDataframe.mock.calls[0]?.[1].queryParams ?? {}).sort(),
+    ).toEqual(['form_kind', 'include_amendments', 'issuer', 'issuer_cik', 'limit', 'role']);
+  });
+
+  it('records the window and offset with the dataframe', async () => {
+    const bridge = stubBridge();
+    vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+
+    await runToolContract(getBeneficialOwnersTool, {
+      issuer: 'AAPL',
+      filed_after: '2026-01-01',
+      filed_before: '2026-12-31',
+      offset: 1,
+    });
+
+    expect(bridge.registerDataframe.mock.calls[0]?.[1].queryParams).toMatchObject({
+      filed_after: '2026-01-01',
+      filed_before: '2026-12-31',
+      offset: 1,
+    });
+  });
+
+  it('fails the call when an archive page read fails, and on the caller’s cancel', async () => {
+    const feed = heavyFeed('issuer');
+    serveFeed('HEAVY FILER', feed.recentRows, feed.pages);
+    const failure = new Error('SEC archive page unavailable');
+    mockApi.fetchArchivePage.mockRejectedValueOnce(failure);
+
+    const ctx = createMockContext({ errors: getBeneficialOwnersTool.errors });
+    const input = getBeneficialOwnersTool.input.parse({
+      issuer: 'AAPL',
+      filed_before: '2026-03-26',
+    });
+    await expect(getBeneficialOwnersTool.handler(input, ctx)).rejects.toBe(failure);
+    expect(mockApi.tryGetFilingDocument).not.toHaveBeenCalled();
+
+    const controller = new AbortController();
+    const reason = new Error('Caller stopped the archive walk');
+    mockApi.fetchArchivePage.mockImplementationOnce(async () => {
+      controller.abort(reason);
+      throw reason;
+    });
+    const cancelled = createMockContext({
+      errors: getBeneficialOwnersTool.errors,
+      signal: controller.signal,
+    });
+    await expect(getBeneficialOwnersTool.handler(input, cancelled)).rejects.toBe(reason);
   });
 });
