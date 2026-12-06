@@ -11,6 +11,7 @@ import {
   listConcepts,
   resolveConcept,
   resolveConceptTarget,
+  resolveTitleCaseFallback,
   searchConcepts,
   unknownConceptHint,
 } from '@/services/edgar/concept-map.js';
@@ -34,9 +35,10 @@ describe('resolveConcept', () => {
     expect(resolveConcept('net income')).toEqual(resolveConcept('net_income'));
   });
 
-  it('is case-insensitive', () => {
-    expect(resolveConcept('Revenue')).toEqual(resolveConcept('revenue'));
+  it('is case-insensitive for ALL-CAPS and multi-word friendly names', () => {
+    expect(resolveConcept('REVENUE')).toEqual(resolveConcept('revenue'));
     expect(resolveConcept('NET_INCOME')).toEqual(resolveConcept('net_income'));
+    expect(resolveConcept('Net Income')).toEqual(resolveConcept('net_income'));
   });
 
   it('returns undefined for unknown names', () => {
@@ -116,11 +118,11 @@ describe('resolveConcept', () => {
     }
   });
 
-  it('resolves notes_payable with notes-specific then debt-fallback tags', () => {
+  it('resolves notes_payable with notes-specific tags only (#292)', () => {
     const mapping = resolveConcept('notes_payable');
     expect(mapping).toBeDefined();
     expect(mapping!.group).toBe('balance_sheet');
-    expect(mapping!.tags).toEqual(['LongTermNotesPayable', 'NotesPayable', 'LongTermDebt']);
+    expect(mapping!.tags).toEqual(['LongTermNotesPayable', 'NotesPayable']);
   });
 });
 
@@ -380,10 +382,9 @@ describe('debt reads the noncurrent line alone (#270)', () => {
     });
   });
 
-  it('still finds debt and notes_payable searching LongTermDebt', () => {
+  it('finds only debt when searching LongTermDebt (#270, #292)', () => {
     const names = searchConcepts('LongTermDebt').map((entry) => entry.name);
-    expect(names).toContain('debt');
-    expect(names).toContain('notes_payable');
+    expect(names).toEqual(['debt']);
   });
 
   it('no longer suggests debt for long_term_borrowings, which search still reaches', () => {
@@ -1093,4 +1094,176 @@ describe('the camelCase key — linear in the input’s length (#240)', () => {
     },
     0,
   );
+});
+
+describe('intangible_assets (#291)', () => {
+  it('reads IntangibleAssetsNetExcludingGoodwill alone and lists finite/indefinite tags as relatedTags', () => {
+    const mapping = resolveConcept('intangible_assets');
+    expect(mapping).toMatchObject({
+      group: 'balance_sheet',
+      tags: ['IntangibleAssetsNetExcludingGoodwill'],
+      ifrsTags: ['IntangibleAssetsOtherThanGoodwill'],
+      taxonomy: 'us-gaap',
+      unit: 'USD',
+      label: 'Intangible Assets (Net)',
+      aliases: ['intangible_assets_net'],
+    });
+    expect(mapping?.relatedTags?.map((r) => r.tag)).toEqual([
+      'FiniteLivedIntangibleAssetsNet',
+      'IndefiniteLivedIntangibleAssetsExcludingGoodwill',
+    ]);
+    for (const rel of mapping?.relatedTags ?? []) {
+      expect(rel.note.length).toBeGreaterThan(20);
+    }
+    expect(resolveConceptTarget('intangible_assets', 'us-gaap').tags).toEqual([
+      'IntangibleAssetsNetExcludingGoodwill',
+    ]);
+    expect(resolveConceptTarget('intangible_assets', 'ifrs-full').tags).toEqual([
+      'IntangibleAssetsOtherThanGoodwill',
+    ]);
+  });
+
+  it('reverse-maps both related tags to intangible_assets via searchConcepts', () => {
+    for (const tag of [
+      'FiniteLivedIntangibleAssetsNet',
+      'IndefiniteLivedIntangibleAssetsExcludingGoodwill',
+    ]) {
+      expect(searchConcepts(tag).map((entry) => entry.name)).toContain('intangible_assets');
+    }
+  });
+});
+
+describe('notes_payable (#292)', () => {
+  it('maps notes_payable to notes-specific tags only, with no LongTermDebt and no relatedTags', () => {
+    const mapping = resolveConcept('notes_payable');
+    expect(mapping).toMatchObject({
+      group: 'balance_sheet',
+      tags: ['LongTermNotesPayable', 'NotesPayable'],
+      taxonomy: 'us-gaap',
+      unit: 'USD',
+      label: 'Notes Payable',
+    });
+    expect(mapping?.relatedTags).toBeUndefined();
+    expect(mapping?.ifrsTags).toBeUndefined();
+  });
+
+  it('reverse-maps LongTermDebt to debt only, never notes_payable', () => {
+    expect(searchConcepts('LongTermDebt').map((entry) => entry.name)).toEqual(['debt']);
+  });
+});
+
+describe('resolveConceptTarget — dei concepts under ifrs-full (#301)', () => {
+  it('keeps dei taxonomy for shares_outstanding under ifrs-full, matching us-gaap', () => {
+    expect(resolveConceptTarget('shares_outstanding', 'ifrs-full')).toEqual({
+      label: 'Shares Outstanding',
+      tagSelection: 'priority',
+      tags: ['EntityCommonStockSharesOutstanding'],
+      taxonomy: 'dei',
+      unit: 'shares',
+    });
+    expect(resolveConceptTarget('shares_outstanding', 'us-gaap')).toEqual(
+      resolveConceptTarget('shares_outstanding', 'ifrs-full'),
+    );
+  });
+
+  it('preserves explicit taxonomy: dei on a us-gaap concept', () => {
+    expect(resolveConceptTarget('revenue', 'dei')).toMatchObject({
+      taxonomy: 'dei',
+      tags: [
+        'RevenueFromContractWithCustomerExcludingAssessedTax',
+        'Revenues',
+        'RevenueFromContractWithCustomerIncludingAssessedTax',
+        'SalesRevenueNet',
+        'SalesRevenueGoodsNet',
+      ],
+    });
+  });
+});
+
+describe('single-word TitleCase raw XBRL tags (#293)', () => {
+  const SINGLE_WORD_CONCEPTS = [
+    'Equity',
+    'Cash',
+    'Revenue',
+    'Assets',
+    'Liabilities',
+    'Goodwill',
+    'Debt',
+    'Capex',
+    'Cogs',
+    'Inventory',
+  ] as const;
+
+  it.each(SINGLE_WORD_CONCEPTS)(
+    'keeps exact single-word TitleCase %s as a raw XBRL tag rather than a friendly name',
+    (tag) => {
+      expect(resolveConcept(tag)).toBeUndefined();
+      expect(resolveConcept(` ${tag} `)).toBeUndefined();
+      expect(findUnknownConcept(tag)).toBeUndefined();
+      expect(resolveConceptTarget(tag, 'us-gaap')).toEqual({
+        label: tag,
+        tagSelection: 'priority',
+        tags: [tag],
+        taxonomy: 'us-gaap',
+      });
+      expect(resolveConceptTarget(tag, 'ifrs-full')).toEqual({
+        label: tag,
+        tagSelection: 'priority',
+        tags: [tag],
+        taxonomy: 'ifrs-full',
+      });
+    },
+  );
+
+  it.each([
+    ['equity', 'equity'],
+    ['REVENUE', 'revenue'],
+    ['CASH', 'cash'],
+    ['capEx', 'capex'],
+    ['Net Income', 'net_income'],
+    ['operatingIncome', 'operating_income'],
+  ])('keeps non-TitleCase spelling %j resolving to friendly %s unchanged', (input, canonical) => {
+    expect(resolveConcept(input)).toBe(resolveConcept(canonical));
+    expect(resolveTitleCaseFallback(input, 'us-gaap')).toBeUndefined();
+  });
+
+  it('keeps Ebitda as an unknown derivation rather than a raw tag', () => {
+    expect(findUnknownConcept('Ebitda')).toEqual({
+      concept: 'Ebitda',
+      derivation: 'operating_income + depreciation_amortization',
+      suggestions: [],
+    });
+  });
+
+  it('provides a friendly fallback for multi-tag or differently-named single-word TitleCase tags', () => {
+    expect(resolveTitleCaseFallback('Equity', 'ifrs-full')).toEqual({
+      friendlyName: 'equity',
+      target: resolveConceptTarget('equity', 'ifrs-full'),
+    });
+    expect(resolveTitleCaseFallback('Cash', 'us-gaap')).toEqual({
+      friendlyName: 'cash',
+      target: resolveConceptTarget('cash', 'us-gaap'),
+    });
+    expect(resolveTitleCaseFallback('Revenue', 'us-gaap')).toEqual({
+      friendlyName: 'revenue',
+      target: resolveConceptTarget('revenue', 'us-gaap'),
+    });
+    expect(resolveTitleCaseFallback('Revenue', 'ifrs-full')).toEqual({
+      friendlyName: 'revenue',
+      target: resolveConceptTarget('revenue', 'ifrs-full'),
+    });
+  });
+
+  it.each(['Assets', 'Liabilities', 'Goodwill'] as const)(
+    'skips redundant fallback for single-tag %s whose friendly mapping is identical',
+    (tag) => {
+      expect(resolveTitleCaseFallback(tag, 'us-gaap')).toBeUndefined();
+      expect(resolveTitleCaseFallback(tag, 'ifrs-full')).toBeUndefined();
+    },
+  );
+
+  it('returns undefined fallback for TitleCase tags not matching any catalog concept', () => {
+    expect(resolveTitleCaseFallback('Revenues', 'us-gaap')).toBeUndefined();
+    expect(resolveTitleCaseFallback('NetIncomeLoss', 'us-gaap')).toBeUndefined();
+  });
 });

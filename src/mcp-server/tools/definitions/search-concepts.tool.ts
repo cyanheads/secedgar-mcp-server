@@ -1,16 +1,29 @@
 /**
- * @fileoverview Search supported XBRL financial concepts by keyword, statement group, or taxonomy.
+ * @fileoverview Search supported XBRL financial concepts by keyword, statement group, or taxonomy,
+ * or pass `company` to search the raw XBRL tags a specific filer actually reports in companyfacts.
  * Discovery tool for the friendly names accepted by secedgar_get_financials,
- * secedgar_compare_companies, and secedgar_fetch_frames.
- * Also performs reverse lookup: passing a raw XBRL tag returns the friendly mapping(s) it belongs to.
+ * secedgar_compare_companies, and secedgar_fetch_frames, and for industry-specific raw tags (#307).
  * @module mcp-server/tools/definitions/search-concepts
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { ambiguousMatches } from '@/mcp-server/tools/ambiguous-matches.js';
+import {
+  type LimitClampOptions,
+  limitClamp,
+  withLimitClamps,
+} from '@/mcp-server/tools/limit-clamp.js';
+import { resolvedAsField } from '@/mcp-server/tools/resolved-as.js';
+import { SEC_UPSTREAM_ERRORS } from '@/mcp-server/tools/sec-upstream-errors.js';
+import { CallScope } from '@/services/edgar/call-scope.js';
+import { CALLABLE_TAXONOMIES, searchCompanyTags } from '@/services/edgar/company-tags.js';
 import { searchConcepts } from '@/services/edgar/concept-map.js';
 import { relatedTagsFor } from '@/services/edgar/concept-series.js';
-import type { ConceptGroup, ConceptTaxonomy } from '@/services/edgar/types.js';
+import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
+import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
+import type { ConceptGroup } from '@/services/edgar/types.js';
 
 const GROUP_VALUES = [
   'income_statement',
@@ -20,51 +33,114 @@ const GROUP_VALUES = [
   'entity_info',
 ] as const satisfies readonly ConceptGroup[];
 
-const TAXONOMY_VALUES = [
-  'us-gaap',
-  'ifrs-full',
-  'dei',
-] as const satisfies readonly ConceptTaxonomy[];
+const TAXONOMY_VALUES = CALLABLE_TAXONOMIES;
+
+/** Default number of reported tags returned inline when `company` is set (#307). */
+const DEFAULT_COMPANY_LIMIT = 50;
+
+/** `limit`: company-mode tag list caps at 100 (#307). */
+const searchConceptsLimit = limitClamp({
+  tool: 'secedgar_search_concepts',
+  field: 'limit',
+  min: 1,
+  cap: 100,
+  bound: 1000,
+  shape: (n) => n.optional(),
+  description:
+    'Max reported tags returned when company is set (default 50). Ignored without company.',
+});
 
 export const searchConceptsTool = tool('secedgar_search_concepts', {
   description:
-    'Search supported XBRL financial concepts by keyword, statement group, or taxonomy. Use before secedgar_get_financials, secedgar_compare_companies, or secedgar_fetch_frames to discover the right friendly name, or pass a raw XBRL tag (e.g., "NetIncomeLoss") to reverse-lookup which friendly names map to it. Empty search with no filters returns the full catalog.',
-  annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+    'Search supported XBRL concepts by keyword, statement group, or taxonomy, or pass company to search the raw XBRL tags a specific filer actually reports. Use before secedgar_get_financials, secedgar_compare_companies, or secedgar_fetch_frames to discover friendly names, reverse-lookup a raw tag (e.g., "NetIncomeLoss"), or find industry-specific tags on a filer.',
+  annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
-  input: z.object({
-    search: z
-      .string()
-      .optional()
-      .describe(
-        'Case-insensitive substring matched against friendly name, aliases, label, and XBRL tags. Examples: "cash" finds cash and operating_cash_flow; "earnings" finds eps_basic and eps_diluted; "NetIncomeLoss" reverse-maps to net_income. Omit to list all concepts.',
-      ),
-    group: z
-      .enum(GROUP_VALUES)
-      .optional()
-      .describe(
-        'One statement group: income_statement (P&L), balance_sheet (positions; use instant periods in secedgar_fetch_frames), cash_flow, per_share (EPS, diluted share count, dividends per share), or entity_info (DEI items such as shares outstanding).',
-      ),
-    taxonomy: z
-      .enum(TAXONOMY_VALUES)
-      .optional()
-      .describe(
-        'Filter to a single XBRL taxonomy. us-gaap for US filers, ifrs-full for foreign filers, dei for entity info.',
-      ),
-  }),
+  errors: [
+    {
+      reason: 'company_not_found',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'The company input does not resolve to a CIK',
+      recovery: 'Use a ticker symbol or 10-digit CIK number for an exact match.',
+    },
+    {
+      reason: 'ambiguous_company',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The company input resolves to multiple entities and the target is ambiguous',
+      recovery: 'Use a ticker symbol or 10-digit CIK from the matches list for an exact match.',
+    },
+    {
+      reason: 'no_company_facts',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'The filer has no XBRL facts at all — pre-XBRL, foreign private issuer, or a non-operating registrant',
+      recovery:
+        'Check the filer files XBRL financial statements, or read the filings directly with secedgar_search_filings.',
+    },
+    ...SEC_UPSTREAM_ERRORS,
+  ],
 
-  // Agent-facing context — empty-result guidance populated via ctx.enrich so it
-  // reaches structuredContent and content[] automatically; no format() entry needed.
+  input: z
+    .object({
+      search: z
+        .string()
+        .optional()
+        .describe(
+          'Keyword or raw XBRL tag. Without company, substring-matches friendly names, aliases, labels, and tags (e.g., "cash", "NetIncomeLoss"). With company, matches the filer\'s reported tag names and SEC labels (camelCase- and word-tokenized). Omit to list all.',
+        ),
+      group: z
+        .enum(GROUP_VALUES)
+        .optional()
+        .describe(
+          'Statement group (offline catalog only; invalid with company): income_statement, balance_sheet (instant periods in secedgar_fetch_frames), cash_flow, per_share (EPS, diluted shares, dividends per share), or entity_info (DEI items).',
+        ),
+      taxonomy: z
+        .enum(TAXONOMY_VALUES)
+        .optional()
+        .describe(
+          'Filter to a single XBRL taxonomy. us-gaap for US filers, ifrs-full for foreign filers, dei for entity info.',
+        ),
+      company: z
+        .string()
+        .min(1)
+        .optional()
+        .describe(
+          'Ticker, company name, or CIK. When set, searches the XBRL tags this filer actually reports in companyfacts instead of the static catalog.',
+        ),
+      limit: searchConceptsLimit.schema(true),
+    })
+    .superRefine((val, ctx) => {
+      if (val.company !== undefined && val.group !== undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['group'],
+          message:
+            'group filters the static concept catalog and cannot be combined with company; omit group or omit company.',
+        });
+      }
+    }),
+  // Other spellings of the company parameter in use across tools (#115, #307).
+  inputAliases: { ticker: 'company', cik: 'company', ticker_or_cik: 'company' },
+
+  // Agent-facing context — empty-result guidance, truncation metadata, and ticker reading
+  // populated via ctx.enrich so they reach structuredContent and content[] automatically.
   enrichment: {
     notice: z
       .string()
       .optional()
-      .describe(
-        'Guidance when no concepts matched — echoes the search term and suggests alternatives.',
-      ),
+      .describe('Guidance when no items matched or when reported_tags was capped by limit.'),
+    truncated: z.boolean().optional().describe('True when reported_tags was capped by limit.'),
+    shown: z.number().optional().describe('Number of reported tags shown inline.'),
+    cap: z.number().optional().describe('The limit cap applied in company mode.'),
+    resolvedAs: resolvedAsField,
+  },
+
+  enrichmentTrailer: {
+    resolvedAs: { label: 'Resolved as' },
   },
 
   output: z.object({
-    total: z.number().describe('Number of concepts matching the filters.'),
+    total: z
+      .number()
+      .describe('Number of matching concepts, or matching reported tags when company is set.'),
     concepts: z
       .array(
         z
@@ -124,9 +200,124 @@ export const searchConceptsTool = tool('secedgar_search_concepts', {
           .describe('One XBRL concept mapping with its friendly name, tags, and grouping.'),
       )
       .describe('Matching concepts, ordered by group then alphabetical by name.'),
+    company: z
+      .string()
+      .optional()
+      .describe('Resolved entity name (SEC-conformed). Present when company is set.'),
+    cik: z.string().optional().describe('Resolved 10-digit CIK. Present when company is set.'),
+    reported_tags: z
+      .array(
+        z
+          .object({
+            taxonomy: z
+              .enum(TAXONOMY_VALUES)
+              .describe('XBRL taxonomy: us-gaap, ifrs-full, or dei.'),
+            tag: z
+              .string()
+              .describe('Raw XBRL tag name to pass as concept to secedgar_get_financials.'),
+            label: z
+              .string()
+              .optional()
+              .describe('SEC taxonomy label for the tag. Absent when SEC serves no label.'),
+            units: z
+              .array(z.string())
+              .describe('Sorted unit keys carrying at least one reported fact (e.g., "USD").'),
+            newest_period_end: z
+              .string()
+              .optional()
+              .describe('Latest fact period end date (YYYY-MM-DD). Absent if no fact carries end.'),
+            fact_count: z
+              .number()
+              .describe('Total reported fact entries across all units for this tag.'),
+          })
+          .describe('One XBRL tag reported by the company with its metadata.'),
+      )
+      .optional()
+      .describe('Matching tags reported by the company, ranked by match tier then tag name.'),
   }),
 
-  handler(input, ctx) {
+  async handler(input, ctx) {
+    if (input.company !== undefined) {
+      const api = getEdgarApiService();
+      const scope = new CallScope(ctx.signal);
+
+      const resolved = await api.resolveCik(input.company, scope);
+      const match = Array.isArray(resolved) ? resolved[0] : resolved;
+      if (!match) {
+        const note = nonUsListingNote(input.company.trim());
+        throw ctx.fail(
+          'company_not_found',
+          `Company '${input.company}' not found.${note ? ` ${note}` : ''}`,
+        );
+      }
+      if (Array.isArray(resolved) && resolved.length > 1) {
+        const { list, showing, data } = ambiguousMatches(resolved);
+        throw ctx.fail(
+          'ambiguous_company',
+          `'${input.company}' matches multiple companies: ${list}. Retry with one of these tickers or 10-digit CIKs.${showing}`,
+          data,
+        );
+      }
+      if (match.reading) ctx.enrich({ resolvedAs: match.reading });
+
+      const facts = await api.tryGetCompanyFacts(match.cik, scope);
+      if (!facts || Object.keys(facts.facts).length === 0) {
+        throw ctx.fail('no_company_facts', `No XBRL facts on file for CIK ${match.cik}.`, {
+          cik: match.cik,
+        });
+      }
+
+      const companyName = match.name || facts.entityName || input.company;
+      const matches = searchCompanyTags(facts, {
+        search: input.search,
+        taxonomy: input.taxonomy,
+      });
+      const limit = searchConceptsLimit.apply(input.limit ?? DEFAULT_COMPANY_LIMIT, ctx);
+      const shownTags = matches.slice(0, limit);
+
+      ctx.log.info('Company XBRL tag search completed', {
+        cik: match.cik,
+        search: input.search,
+        taxonomy: input.taxonomy,
+        matches: matches.length,
+        shown: shownTags.length,
+      });
+
+      if (matches.length === 0) {
+        const taxSuffix = input.taxonomy ? ` under ${input.taxonomy}` : '';
+        const lead =
+          input.search !== undefined
+            ? `No reported XBRL tags matched "${escapeMarkdownInline(input.search)}"`
+            : 'No reported XBRL tags found';
+        const actionHint =
+          input.search !== undefined
+            ? input.taxonomy
+              ? 'Try broader keywords, omit taxonomy, or omit company to browse the static catalog.'
+              : 'Try broader keywords or omit company to browse the static catalog.'
+            : input.taxonomy
+              ? 'Omit taxonomy or omit company to browse the static catalog.'
+              : 'Omit company to browse the static catalog.';
+        ctx.enrich.notice(
+          `${lead} for ${escapeMarkdownInline(companyName)} (CIK ${match.cik})${taxSuffix}. ${actionHint}`,
+        );
+      } else if (matches.length > shownTags.length) {
+        ctx.enrich.truncated({
+          shown: shownTags.length,
+          cap: limit,
+          guidance: `Showing ${shownTags.length} of ${matches.length} matching reported tags. Narrow search, pass taxonomy, or raise limit (up to 100) to see more.`,
+        });
+      }
+
+      return {
+        total: matches.length,
+        concepts: [],
+        company: companyName,
+        cik: match.cik,
+        reported_tags: shownTags,
+      };
+    }
+
+    // Offline static catalog search — zero SEC requests, exact { total, concepts } output.
     // Pass taxonomy to searchConcepts so ifrs-full queries are pre-filtered to
     // concepts with confirmed IFRS tag mappings, rather than falling back to
     // us-gaap-only entries whose taxonomy field never equals 'ifrs-full'.
@@ -179,33 +370,68 @@ export const searchConceptsTool = tool('secedgar_search_concepts', {
   },
 
   format: (result) => {
-    if (result.total === 0) {
-      return [{ type: 'text', text: `Found 0 concepts.` }];
+    const lines: string[] = [];
+
+    if (result.reported_tags !== undefined) {
+      const companyLabel = result.company ? escapeMarkdownInline(result.company) : 'Unknown';
+      const cikSuffix = result.cik ? ` (CIK ${result.cik})` : '';
+      if (result.total === 0) {
+        lines.push(`Found 0 reported XBRL tags for ${companyLabel}${cikSuffix}.`);
+      } else {
+        const showingSuffix =
+          result.reported_tags.length < result.total
+            ? ` (showing ${result.reported_tags.length})`
+            : '';
+        lines.push(
+          `Found ${result.total} reported XBRL tag${result.total === 1 ? '' : 's'} for ${companyLabel}${cikSuffix}${showingSuffix}:`,
+          '',
+        );
+        for (const t of result.reported_tags) {
+          const labelPart = t.label ? ` — ${escapeMarkdownInline(t.label)}` : '';
+          const unitsPart = t.units.map(escapeMarkdownInline).join(', ');
+          const newestPart = t.newest_period_end
+            ? `, latest ${escapeMarkdownInline(t.newest_period_end)}`
+            : '';
+          const factsWord = t.fact_count === 1 ? 'fact' : 'facts';
+          lines.push(
+            `- ${t.taxonomy}:${escapeMarkdownInline(t.tag)}${labelPart} (${unitsPart}; ${t.fact_count} ${factsWord}${newestPart})`,
+          );
+        }
+      }
     }
 
-    const lines = [`Found ${result.total} concept${result.total === 1 ? '' : 's'}:`, ''];
-
-    let currentGroup: string | undefined;
-    for (const c of result.concepts) {
-      if (c.group !== currentGroup) {
-        if (currentGroup) lines.push('');
-        lines.push(`## ${formatGroup(c.group)} (\`${c.group}\`)`);
-        currentGroup = c.group;
+    if (result.concepts.length > 0) {
+      if (lines.length > 0) lines.push('');
+      lines.push(`Found ${result.total} concept${result.total === 1 ? '' : 's'}:`, '');
+      let currentGroup: string | undefined;
+      for (const c of result.concepts) {
+        if (c.group !== currentGroup) {
+          if (currentGroup) lines.push('');
+          lines.push(`## ${formatGroup(c.group)} (\`${c.group}\`)`);
+          currentGroup = c.group;
+        }
+        const tagList = c.tags.map((t) => `\`${t}\``).join(', ');
+        lines.push(`- \`${c.name}\` — ${c.label} (${c.taxonomy}, ${c.unit}) → ${tagList}`);
+        if (c.ifrs_tags?.length) {
+          lines.push(`    ifrs-full: ${c.ifrs_tags.map((t) => `\`${t}\``).join(', ')}`);
+        }
+        if (c.related_tags?.length) {
+          const rel = c.related_tags.map((r) => `\`${r.tag}\` (${r.note})`).join('; ');
+          lines.push(`    related (alternate definition): ${rel}`);
+        }
       }
-      const tagList = c.tags.map((t) => `\`${t}\``).join(', ');
-      lines.push(`- \`${c.name}\` — ${c.label} (${c.taxonomy}, ${c.unit}) → ${tagList}`);
-      if (c.ifrs_tags?.length) {
-        lines.push(`    ifrs-full: ${c.ifrs_tags.map((t) => `\`${t}\``).join(', ')}`);
-      }
-      if (c.related_tags?.length) {
-        const rel = c.related_tags.map((r) => `\`${r.tag}\` (${r.note})`).join('; ');
-        lines.push(`    related (alternate definition): ${rel}`);
-      }
+    } else if (result.reported_tags === undefined) {
+      lines.push('Found 0 concepts.');
     }
 
     return [{ type: 'text', text: lines.join('\n') }];
   },
 });
+
+/** `secedgar_search_concepts` as this deployment's `EDGAR_CLAMP_OVERSIZED_LIMITS` builds it. */
+export function createSearchConceptsTool(options: LimitClampOptions) {
+  return withLimitClamps(searchConceptsTool, [searchConceptsLimit], options);
+}
 
 function formatGroup(group: ConceptGroup): string {
   return group

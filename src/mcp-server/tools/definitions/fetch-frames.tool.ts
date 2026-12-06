@@ -30,9 +30,11 @@ import {
   findUnknownConcept,
   resolveConcept,
   resolveConceptTarget,
+  resolveTitleCaseFallback,
+  type TitleCaseFallback,
 } from '@/services/edgar/concept-map.js';
 import { relatedTagsFor } from '@/services/edgar/concept-series.js';
-import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
+import { frameWindowClosesMs, getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 import { fiscalQ4Caveats } from '@/services/edgar/fiscal-periods.js';
 
 /**
@@ -210,7 +212,7 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
     caveats: z
       .array(z.string())
       .describe(
-        'Completeness warnings, else empty: fiscal-Q4 filers missing from quarterly frames (CY####Q#), proxy pay-versus-performance NetIncomeLoss rows in annual frames, 10-Q trailing-twelve-month figures in an annual frame through April of the next year, split or scale artifacts in top rows.',
+        'Completeness warnings, else empty: fiscal-Q4 filers missing from quarterly frames (CY####Q#), proxy pay-versus-performance NetIncomeLoss rows in annual frames, 10-Q trailing-twelve-month figures in an annual frame through October of the next year, split or scale artifacts in top rows.',
       ),
   }),
 
@@ -236,21 +238,50 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
     const scope = new CallScope(ctx.signal);
 
     const concept = input.concept.trim();
-    const mapping = resolveConcept(concept);
+    let effectiveConcept = concept;
+    let mapping = resolveConcept(concept);
     /**
      * The taxonomy rule `get_financials` applies: a catalog name keeps its own
      * mapped taxonomy under the `us-gaap` default (`dei` for shares_outstanding),
      * an explicit `dei` reads its tags from `dei`, and a raw tag reads from the
-     * requested namespace (#143).
+     * requested namespace (#143). Single-word TitleCase inputs (`Cash`, `Revenue`, …)
+     * read as raw tags first and fall back to the matching friendly concept on a
+     * miss, with a caveat naming the substitution (#293).
      */
     const target = resolveConceptTarget(concept, input.taxonomy);
-    const tag = target.tags[0] ?? concept;
-    const { label, taxonomy } = target;
-    const unit = (target.unit ?? input.unit).replace('/', '-per-');
+    let tag = target.tags[0] ?? concept;
+    let { label, taxonomy } = target;
+    let unit = (target.unit ?? input.unit).replace('/', '-per-');
     /** One call reads one tag; the rest of a friendly name's tags are reported either way. */
-    const unqueriedTags = target.tags.slice(1);
+    let unqueriedTags = target.tags.slice(1);
 
-    const framesResponse = await api.tryGetFrames(taxonomy, tag, unit, input.period, scope);
+    let framesResponse = await api.tryGetFrames(taxonomy, tag, unit, input.period, scope);
+    let usedFallback: TitleCaseFallback | undefined;
+    if (!framesResponse) {
+      const fallback = resolveTitleCaseFallback(concept, input.taxonomy);
+      const fbTag = fallback?.target.tags[0];
+      if (fallback && fbTag && (fallback.target.taxonomy !== taxonomy || fbTag !== tag)) {
+        const fbUnit = (fallback.target.unit ?? input.unit).replace('/', '-per-');
+        const fbResponse = await api.tryGetFrames(
+          fallback.target.taxonomy,
+          fbTag,
+          fbUnit,
+          input.period,
+          scope,
+        );
+        effectiveConcept = fallback.friendlyName;
+        mapping = resolveConcept(fallback.friendlyName);
+        tag = fbTag;
+        label = fallback.target.label;
+        taxonomy = fallback.target.taxonomy;
+        unit = fbUnit;
+        unqueriedTags = fallback.target.tags.slice(1);
+        if (fbResponse) {
+          framesResponse = fbResponse;
+          usedFallback = fallback;
+        }
+      }
+    }
     if (!framesResponse) {
       /**
        * A tag has frames only for the periods filers reported it in — revenue's
@@ -387,8 +418,15 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
     };
 
     // us-gaap elements: none is named for a read under ifrs-full or dei (#258).
-    const relatedTags = [...relatedTagsFor(concept, input.taxonomy)];
-    const caveats = fiscalQ4Caveats(input.period);
+    const relatedTags = [...relatedTagsFor(effectiveConcept, input.taxonomy)];
+    const caveats = [
+      ...(usedFallback
+        ? [
+            `No raw XBRL tag "${concept}" frame exists for ${input.period} under ${input.taxonomy}; fell back to friendly concept "${usedFallback.friendlyName}" (${tag}). Pass "${usedFallback.friendlyName}" in lowercase to query the friendly concept directly.`,
+          ]
+        : []),
+      ...fiscalQ4Caveats(input.period),
+    ];
 
     /**
      * SEC frames the latest-filed fact for a period, and since the
@@ -408,17 +446,17 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
      * SEC frames any year-long duration as `CY####`, including the
      * trailing-twelve-month figure a 10-Q discloses, and the frames API carries
      * no form to tell one apart. That row holds a filer's annual frame while its
-     * fiscal year for the calendar year is still open — through the year itself
-     * and the 10-K deadline after it (90 days, plus SEC's framing lag), so until
-     * the end of April. Closed years are left alone: a TTM row survives there
-     * only in rare non-statement tags, and a caveat on every annual frame would
-     * drown the ones that matter. The mirror reads the form and drops those rows
-     * itself (#142).
+     * fiscal year for the calendar year is still open — through the next October
+     * (`frameWindowClosesMs` closes November 1, covering June fiscal year ends
+     * plus four months to file, #142, #311). Closed years are left alone: a TTM
+     * row survives there only in rare non-statement tags, and a caveat on every
+     * annual frame would drown the ones that matter. The mirror reads the form
+     * and drops those rows itself.
      */
     if (
       annualYear &&
       !framesResponse.holderFormsResolved &&
-      new Date().toISOString().slice(0, 10) < `${Number(annualYear) + 1}-05-01`
+      Date.now() < frameWindowClosesMs(input.period)
     ) {
       caveats.push(
         `${input.period} has not closed for every filer: until a filer files its annual report for the calendar year, its row can be a trailing-twelve-month figure from a quarterly report (10-Q) rather than a fiscal year, and the frames endpoint does not say which. Check a company's annual value with secedgar_get_financials, which leaves a 10-Q trailing-twelve-month figure out of the annual series.`,

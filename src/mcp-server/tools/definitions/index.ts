@@ -23,13 +23,13 @@ import { createFetchFramesTool } from './fetch-frames.tool.js';
 import { createFindHoldersTool } from './find-holders.tool.js';
 import { createGetBeneficialOwnersTool } from './get-beneficial-owners.tool.js';
 import { createGetFilingTool } from './get-filing.tool.js';
-import { getFinancialsTool } from './get-financials.tool.js';
+import { createGetFinancialsTool } from './get-financials.tool.js';
 import { createGetFundHoldingsTool } from './get-fund-holdings.tool.js';
 import { createGetInsiderTransactionsTool } from './get-insider-transactions.tool.js';
 import { createGetInstitutionalHoldingsTool } from './get-institutional-holdings.tool.js';
 import { createGetMaterialEventsTool } from './get-material-events.tool.js';
 import { getSnapshotTool } from './get-snapshot.tool.js';
-import { searchConceptsTool } from './search-concepts.tool.js';
+import { createSearchConceptsTool } from './search-concepts.tool.js';
 import { createSearchFilingsTool } from './search-filings.tool.js';
 
 /**
@@ -55,7 +55,7 @@ export function buildToolDefinitions(options: ToolDefinitionOptions) {
     createCompanySearchTool(options),
     createSearchFilingsTool(options),
     createGetFilingTool(options),
-    getFinancialsTool,
+    createGetFinancialsTool(options),
     getSnapshotTool,
     createGetMaterialEventsTool(options),
     createGetInsiderTransactionsTool(options),
@@ -65,7 +65,7 @@ export function buildToolDefinitions(options: ToolDefinitionOptions) {
     createGetFundHoldingsTool(options),
     createFetchFramesTool(options),
     createCompareCompaniesTool(options),
-    searchConceptsTool,
+    createSearchConceptsTool(options),
     dataframeDescribeTool,
     createDataframeQueryTool(options),
     options.dropEnabled

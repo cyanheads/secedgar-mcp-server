@@ -321,17 +321,19 @@ const CONCEPT_MAP: Record<string, ConceptMapping> = {
     label: 'Depreciation & Amortization',
     aliases: ['depreciation_and_amortization'],
   },
-  // Distinct from `debt`, which reads the noncurrent line alone. `notes_payable` prefers
-  // the notes-specific tags and only falls back to LongTermDebt (current maturities
-  // included) for filers that report it there exclusively.
-  //
-  // No `ifrsTags`: IFRS presents borrowings as one caption and has no balance-sheet
-  // element for the notes/debt split this concept expresses. Left unmapped rather than
-  // pointed at a borrowings total that would silently answer a different question — the
-  // concept comes back as a gap under `ifrs-full`, which is the honest result.
+  /**
+   * Distinct from `debt`, which reads the noncurrent line alone. `notes_payable` reads
+   * only the notes-specific tags: `LongTermDebt` is total long-term debt (already
+   * `debt`'s related tag), so it stays out of both `tags` and `relatedTags` (#292).
+   *
+   * No `ifrsTags`: IFRS presents borrowings as one caption and has no balance-sheet
+   * element for the notes/debt split this concept expresses. Left unmapped rather than
+   * pointed at a borrowings total that would silently answer a different question — the
+   * concept comes back as a gap under `ifrs-full`, which is the honest result.
+   */
   notes_payable: {
     group: 'balance_sheet',
-    tags: ['LongTermNotesPayable', 'NotesPayable', 'LongTermDebt'],
+    tags: ['LongTermNotesPayable', 'NotesPayable'],
     taxonomy: 'us-gaap',
     unit: 'USD',
     label: 'Notes Payable',
@@ -577,7 +579,24 @@ const CONCEPT_MAP: Record<string, ConceptMapping> = {
   },
   intangible_assets: {
     group: 'balance_sheet',
-    tags: ['FiniteLivedIntangibleAssetsNet', 'IntangibleAssetsNetExcludingGoodwill'],
+    /**
+     * `IntangibleAssetsNetExcludingGoodwill` is the combined net intangibles total
+     * matching `ifrsTags` (`IntangibleAssetsOtherThanGoodwill`). `FiniteLivedIntangibleAssetsNet`
+     * excludes indefinite-lived intangibles and disagreed with the total for 729 of
+     * 1,666 CY2024Q4I filers framing both, so both component tags sit in `relatedTags`
+     * rather than `tags` (#291, following #270).
+     */
+    tags: ['IntangibleAssetsNetExcludingGoodwill'],
+    relatedTags: [
+      {
+        tag: 'FiniteLivedIntangibleAssetsNet',
+        note: 'Finite-lived intangible assets only — excludes indefinite-lived intangibles; the primary line for filers that do not report the combined total.',
+      },
+      {
+        tag: 'IndefiniteLivedIntangibleAssetsExcludingGoodwill',
+        note: 'Indefinite-lived intangible assets (excluding goodwill) only — excludes finite-lived intangibles; the primary line for filers with only indefinite-lived intangibles.',
+      },
+    ],
     ifrsTags: ['IntangibleAssetsOtherThanGoodwill'],
     taxonomy: 'us-gaap',
     unit: 'USD',
@@ -663,6 +682,15 @@ function catalogKey(input: string): string {
   return input.trim().toLowerCase().replace(/[- ]/g, '_');
 }
 
+/**
+ * Exact single-word TitleCase shape (`Equity`, `Cash`, `Revenue`, `Assets`, …).
+ * Real XBRL elements such as `ifrs-full:Equity` and `us-gaap:Cash` carry this
+ * shape, so they resolve as raw tags first rather than case-folding into a
+ * friendly concept (#293). Lowercase, ALL-CAPS (`REVENUE`), mixed-case (`capEx`),
+ * spaced (`Net Income`), and `lowerCamelCase` (`operatingIncome`) do not match.
+ */
+const SINGLE_WORD_TITLE_CASE = /^[A-Z][a-z0-9]+$/;
+
 /** A lowercase letter or digit followed by an uppercase letter: one camelCase hump. */
 const CAMEL_HUMP = /([a-z0-9])([A-Z])/g;
 
@@ -692,11 +720,14 @@ function lookup<T>(table: ReadonlyMap<string, T>, input: string): T | undefined 
 
 /**
  * Resolve a concept input to its mapping. Accepts a friendly name or alias in
- * any case or separator form (`Net Income`, `NET_INCOME`, `capital_expenditures`)
- * or split from camelCase (`operatingIncome`), with surrounding whitespace
- * ignored. Returns undefined if the input names no catalog concept.
+ * any case or separator form (`Net Income`, `NET_INCOME`, `REVENUE`,
+ * `capital_expenditures`) or split from camelCase (`operatingIncome`), with
+ * surrounding whitespace ignored. Exact single-word TitleCase inputs (`Equity`,
+ * `Cash`, `Revenue`) return undefined so they read as raw XBRL tags first (#293).
+ * Returns undefined if the input names no catalog concept.
  */
 export function resolveConcept(input: string): ConceptMapping | undefined {
+  if (SINGLE_WORD_TITLE_CASE.test(input.trim())) return undefined;
   return lookup(CONCEPT_INDEX, input);
 }
 
@@ -848,12 +879,14 @@ export interface ConceptTarget {
 
 /**
  * Resolve a concept input plus a requested taxonomy into the taxonomy and tag
- * list to query. A friendly name that prefers its own taxonomy (`dei` for
- * shares_outstanding) keeps it unless the caller asked for something other than
- * the `us-gaap` default; `ifrs-full` uses the mapping's confirmed IFRS variants
- * when it has them and falls back to the standard tags otherwise. Any other
- * input passes through, trimmed, as a raw XBRL tag under the requested
- * taxonomy — callers reject what `findUnknownConcept` flags before this runs.
+ * list to query. A `dei`-mapped concept (`shares_outstanding`) keeps `dei`
+ * under both `us-gaap` and `ifrs-full` — cover-page facts are filed under `dei`
+ * by US GAAP and IFRS filers alike (#301) — while an explicit `dei` request on
+ * a `us-gaap` concept still queries `dei`. Under `ifrs-full`, a `us-gaap`
+ * mapping uses its confirmed IFRS variants when it has them and falls back to
+ * its standard tags otherwise. Any other input passes through, trimmed, as a
+ * raw XBRL tag under the requested taxonomy — callers reject what
+ * `findUnknownConcept` flags before this runs.
  */
 export function resolveConceptTarget(
   input: string,
@@ -865,7 +898,11 @@ export function resolveConceptTarget(
     return { label: tag, tagSelection: 'priority', tags: [tag], taxonomy: requestedTaxonomy };
   }
 
-  const taxonomy = requestedTaxonomy === 'us-gaap' ? mapping.taxonomy : requestedTaxonomy;
+  const taxonomy =
+    requestedTaxonomy === 'us-gaap' ||
+    (requestedTaxonomy === 'ifrs-full' && mapping.taxonomy === 'dei')
+      ? mapping.taxonomy
+      : requestedTaxonomy;
   /** Defined only when IFRS was asked for and the mapping has confirmed variants — they carry their own selection. */
   const ifrsTags =
     taxonomy === 'ifrs-full' && mapping.ifrsTags?.length ? mapping.ifrsTags : undefined;
@@ -876,6 +913,41 @@ export function resolveConceptTarget(
     taxonomy,
     unit: mapping.unit,
   };
+}
+
+/** Friendly fallback target when a single-word TitleCase raw tag carries no facts (#293). */
+export interface TitleCaseFallback {
+  /** Canonical friendly concept name in `CONCEPT_MAP` (e.g. `'revenue'`, `'cash'`). */
+  friendlyName: string;
+  /** Resolved target for the friendly concept under the requested taxonomy. */
+  target: ConceptTarget;
+}
+
+/**
+ * Friendly-concept fallback for an exact single-word TitleCase input (`Equity`,
+ * `Cash`, `Revenue`, …) that was tried as a raw XBRL tag first (#293). Returns
+ * `undefined` when the input is not single-word TitleCase, has no matching
+ * catalog concept, or its friendly target under `requestedTaxonomy` maps to the
+ * exact same single `[tag]` under the same taxonomy (`Assets`, `Liabilities`,
+ * `Goodwill`), preventing a redundant second lookup/404.
+ */
+export function resolveTitleCaseFallback(
+  input: string,
+  requestedTaxonomy: ConceptTaxonomy,
+): TitleCaseFallback | undefined {
+  const trimmed = input.trim();
+  if (!SINGLE_WORD_TITLE_CASE.test(trimmed)) return undefined;
+  const friendlyName = trimmed.toLowerCase();
+  if (!CONCEPT_INDEX.has(friendlyName)) return undefined;
+  const target = resolveConceptTarget(friendlyName, requestedTaxonomy);
+  if (
+    target.taxonomy === requestedTaxonomy &&
+    target.tags.length === 1 &&
+    target.tags[0] === trimmed
+  ) {
+    return undefined;
+  }
+  return { friendlyName, target };
 }
 
 /** Get all concept mappings for reference resource generation. */

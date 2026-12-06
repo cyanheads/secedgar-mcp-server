@@ -3,15 +3,38 @@
  * @module tests/mcp-server/tools/definitions/search-concepts.tool
  */
 
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { describe, expect, it } from 'vitest';
-import { searchConceptsTool } from '@/mcp-server/tools/definitions/search-concepts.tool.js';
-import { blockAt, blockText } from '../../../support/assertions.js';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  createSearchConceptsTool,
+  searchConceptsTool,
+} from '@/mcp-server/tools/definitions/search-concepts.tool.js';
+import type { CompanyConceptUnit, CompanyFactsResponse } from '@/services/edgar/types.js';
+import { allText, bag, blockAt, blockText, wireError } from '../../../support/assertions.js';
 import { readCommonMark } from '../../../support/commonmark.js';
+
+vi.mock('@/services/edgar/edgar-api-service.js', () => ({
+  getEdgarApiService: vi.fn(),
+}));
+
+import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
+
+const mockApi = {
+  resolveCik: vi.fn(),
+  tryGetCompanyFacts: vi.fn(),
+};
+
+const mockCtx = () => createMockContext({ errors: searchConceptsTool.errors });
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.mocked(getEdgarApiService).mockReturnValue(mockApi as never);
+});
 
 describe('searchConceptsTool', () => {
   it('returns concepts for a keyword match', async () => {
-    const ctx = createMockContext();
+    const ctx = mockCtx();
     const input = searchConceptsTool.input.parse({ search: 'revenue' });
     const result = await searchConceptsTool.handler(input, ctx);
 
@@ -20,7 +43,7 @@ describe('searchConceptsTool', () => {
   });
 
   it('returns full catalog when search is empty', async () => {
-    const ctx = createMockContext();
+    const ctx = mockCtx();
     const input = searchConceptsTool.input.parse({});
     const result = await searchConceptsTool.handler(input, ctx);
 
@@ -28,7 +51,7 @@ describe('searchConceptsTool', () => {
   });
 
   it('filters by group', async () => {
-    const ctx = createMockContext();
+    const ctx = mockCtx();
     const input = searchConceptsTool.input.parse({ group: 'income_statement' });
     const result = await searchConceptsTool.handler(input, ctx);
 
@@ -37,7 +60,7 @@ describe('searchConceptsTool', () => {
   });
 
   it('populates enrichment notice when no concepts match', async () => {
-    const ctx = createMockContext();
+    const ctx = mockCtx();
     const input = searchConceptsTool.input.parse({ search: 'zzz_no_match_concept' });
     const result = await searchConceptsTool.handler(input, ctx);
 
@@ -48,7 +71,7 @@ describe('searchConceptsTool', () => {
   });
 
   it('escapes the search text inside the authored no-match notice', async () => {
-    const ctx = createMockContext();
+    const ctx = mockCtx();
     const input = searchConceptsTool.input.parse({ search: 'zzz *no* [match](x)' });
     await searchConceptsTool.handler(input, ctx);
 
@@ -60,7 +83,7 @@ describe('searchConceptsTool', () => {
   });
 
   it('does not populate enrichment notice when concepts are found', async () => {
-    const ctx = createMockContext();
+    const ctx = mockCtx();
     const input = searchConceptsTool.input.parse({ search: 'revenue' });
     await searchConceptsTool.handler(input, ctx);
 
@@ -69,7 +92,7 @@ describe('searchConceptsTool', () => {
   });
 
   it('formats non-empty results with group headers', async () => {
-    const ctx = createMockContext();
+    const ctx = mockCtx();
     const input = searchConceptsTool.input.parse({ search: 'revenue' });
     const result = await searchConceptsTool.handler(input, ctx);
     const blocks = searchConceptsTool.format!(result);
@@ -80,7 +103,7 @@ describe('searchConceptsTool', () => {
   });
 
   it('formats empty results without guidance text (enrichment handles it)', async () => {
-    const ctx = createMockContext();
+    const ctx = mockCtx();
     const input = searchConceptsTool.input.parse({ search: 'zzznomatch' });
     const result = await searchConceptsTool.handler(input, ctx);
     const blocks = searchConceptsTool.format!(result);
@@ -89,7 +112,7 @@ describe('searchConceptsTool', () => {
   });
 
   it('surfaces related_tags for concepts with an alternate-definition tag (cash) (#36)', async () => {
-    const ctx = createMockContext();
+    const ctx = mockCtx();
     const input = searchConceptsTool.input.parse({ search: 'cash' });
     const result = await searchConceptsTool.handler(input, ctx);
 
@@ -100,7 +123,7 @@ describe('searchConceptsTool', () => {
   });
 
   it('omits related_tags for concepts without an alternate (revenue) (#36)', async () => {
-    const ctx = createMockContext();
+    const ctx = mockCtx();
     const input = searchConceptsTool.input.parse({ search: 'revenue' });
     const result = await searchConceptsTool.handler(input, ctx);
 
@@ -111,7 +134,7 @@ describe('searchConceptsTool', () => {
   it('lists no related tag under ifrs-full, where none applies (#258)', async () => {
     const search = async (taxonomy: 'us-gaap' | 'ifrs-full') => {
       const input = searchConceptsTool.input.parse({ search: 'net_income', taxonomy });
-      return searchConceptsTool.handler(input, createMockContext());
+      return searchConceptsTool.handler(input, mockCtx());
     };
 
     const usGaap = await search('us-gaap');
@@ -129,7 +152,7 @@ describe('searchConceptsTool', () => {
   });
 
   it('renders the related (alternate definition) line in format text (#36)', async () => {
-    const ctx = createMockContext();
+    const ctx = mockCtx();
     const input = searchConceptsTool.input.parse({ search: 'cash' });
     const result = await searchConceptsTool.handler(input, ctx);
     const blocks = searchConceptsTool.format!(result);
@@ -140,7 +163,7 @@ describe('searchConceptsTool', () => {
     );
   });
   it('surfaces the IFRS element set, which differs from tags (#99)', async () => {
-    const ctx = createMockContext();
+    const ctx = mockCtx();
     const input = searchConceptsTool.input.parse({ search: 'inventory' });
     const result = await searchConceptsTool.handler(input, ctx);
 
@@ -151,7 +174,7 @@ describe('searchConceptsTool', () => {
   });
 
   it('omits ifrs_tags for a concept with no IFRS equivalent (#99)', async () => {
-    const ctx = createMockContext();
+    const ctx = mockCtx();
     const input = searchConceptsTool.input.parse({ search: 'notes_payable' });
     const result = await searchConceptsTool.handler(input, ctx);
 
@@ -174,7 +197,7 @@ describe('searchConceptsTool', () => {
   });
 
   it('finds ppe_net and pretax_income by name and surfaces the PP&E related tag (#130)', async () => {
-    const ctx = createMockContext();
+    const ctx = mockCtx();
     const ppe = await searchConceptsTool.handler(
       searchConceptsTool.input.parse({ search: 'ppe_net' }),
       ctx,
@@ -214,12 +237,12 @@ describe('searchConceptsTool', () => {
     );
   });
 
-  it('reverse-maps LongTermDebt to debt, its related tag, and to notes_payable (#270)', async () => {
+  it('reverse-maps LongTermDebt to debt only, never notes_payable (#270, #292)', async () => {
     const note =
       'Long-term debt including current maturities; the primary line for filers with an unclassified balance sheet (banks) and others that tag only the total.';
     const result = await runToolContract(searchConceptsTool, { search: 'LongTermDebt' });
     const output = searchConceptsTool.output.parse(result.structuredContent);
-    expect(output.concepts.map((c) => c.name)).toEqual(['debt', 'notes_payable']);
+    expect(output.concepts.map((c) => c.name)).toEqual(['debt']);
     const debt = output.concepts.find((c) => c.name === 'debt');
     expect(debt?.label).toBe('Long-Term Debt (Excluding Current Maturities)');
     expect(debt?.tags).toEqual(['LongTermDebtNoncurrent']);
@@ -230,12 +253,30 @@ describe('searchConceptsTool', () => {
   });
 
   it('renders the ifrs-full line in format text (#99)', async () => {
-    const ctx = createMockContext();
+    const ctx = mockCtx();
     const input = searchConceptsTool.input.parse({ search: 'inventory' });
     const result = await searchConceptsTool.handler(input, ctx);
     const blocks = searchConceptsTool.format!(result);
 
     expect(blockText(blocks)).toContain('ifrs-full: `Inventories`');
+  });
+
+  it('reverse-maps finite and indefinite intangible tags to intangible_assets (#291)', async () => {
+    for (const tag of [
+      'FiniteLivedIntangibleAssetsNet',
+      'IndefiniteLivedIntangibleAssetsExcludingGoodwill',
+    ]) {
+      const result = await runToolContract(searchConceptsTool, { search: tag });
+      const output = searchConceptsTool.output.parse(result.structuredContent);
+      expect(output.concepts.map((c) => c.name)).toEqual(['intangible_assets']);
+      const entry = output.concepts[0];
+      expect(entry?.tags).toEqual(['IntangibleAssetsNetExcludingGoodwill']);
+      expect(entry?.related_tags?.map((r) => r.tag)).toEqual([
+        'FiniteLivedIntangibleAssetsNet',
+        'IndefiniteLivedIntangibleAssetsExcludingGoodwill',
+      ]);
+      expect(blockText(result.content)).toContain(`\`${tag}\``);
+    }
   });
 });
 
@@ -255,5 +296,417 @@ describe('searchConceptsTool — the tools its names feed (#129)', () => {
     const description = searchConceptsTool.output.shape.concepts.element.shape.name.description;
     for (const name of conceptTools) expect(description).toContain(name);
     expect(description).not.toContain('secedgar_get_snapshot');
+  });
+});
+
+function sampleFact(end: string, val = 100): CompanyConceptUnit {
+  return {
+    accn: '0000719739-23-000021',
+    end,
+    filed: '2023-02-24',
+    form: '10-K',
+    fp: 'FY',
+    fy: 2022,
+    val,
+  };
+}
+
+const SVB_COMPANY_FACTS: CompanyFactsResponse = {
+  cik: 719739,
+  entityName: 'SVB Financial Group',
+  facts: {
+    dei: {
+      EntityCommonStockSharesOutstanding: {
+        label: 'Entity Common Stock, Shares Outstanding',
+        units: { shares: [sampleFact('2023-01-31', 59_171_883)] },
+      },
+    },
+    'us-gaap': {
+      HeldToMaturitySecurities: {
+        label: 'Debt Securities, Held-to-maturity',
+        units: { USD: [sampleFact('2021-12-31', 98_195), sampleFact('2022-12-31', 91_321)] },
+      },
+      DebtSecuritiesHeldToMaturityAllowanceForCreditLoss: {
+        label: 'Debt Securities, Held-to-maturity, Allowance for Credit Loss',
+        units: { USD: [sampleFact('2022-12-31', 42)] },
+      },
+      HeldToMaturitySecuritiesInUnrealizedLossPositionsQualitativeDisclosureNumberOfPositions: {
+        label:
+          'Held-to-maturity, Securities in Unrealized Loss Positions, Qualitative Disclosure, Number of Positions',
+        units: {
+          pure: [sampleFact('2019-12-31', 12)],
+          Investment: [sampleFact('2018-12-31', 5)],
+        },
+      },
+      Deposits: {
+        label: 'Deposits',
+        units: { USD: [sampleFact('2022-12-31', 173_109)] },
+      },
+      DepositsMoneyMarketDeposits: {
+        label: 'Deposits, Money Market Deposits',
+        units: { USD: [sampleFact('2022-12-31', 50_000)] },
+      },
+      NotesReceivableGross: {
+        label: 'Financing Receivable, before Allowance for Credit Loss',
+        units: { USD: [sampleFact('2022-12-31', 74_250)] },
+      },
+      ProvisionForOtherCreditLosses: {
+        label: 'Provision for Other Credit Losses',
+        units: { USD: [sampleFact('2019-12-31', 9)] },
+      },
+      UnlabeledExtensionTag: {
+        units: { USD: [sampleFact('2022-12-31', 1)] },
+      },
+      ZeroFactTag: {
+        label: 'Zero Fact Tag',
+        units: {},
+      },
+    },
+    ffd: {
+      FeeTableRow: {
+        label: 'Fee Table Row',
+        units: { USD: [sampleFact('2022-12-31', 1)] },
+      },
+    },
+    srt: {
+      ScheduleTag: {
+        label: 'Schedule Tag',
+        units: { USD: [sampleFact('2022-12-31', 1)] },
+      },
+    },
+  },
+};
+
+describe('searchConceptsTool — company-scoped XBRL tag search (#307)', () => {
+  it('sets openWorldHint to true while keeping readOnlyHint and idempotentHint', () => {
+    expect(searchConceptsTool.annotations).toMatchObject({
+      readOnlyHint: true,
+      idempotentHint: true,
+      openWorldHint: true,
+    });
+  });
+
+  it('omits company/cik/reported_tags keys and sends zero SEC requests when company is omitted', async () => {
+    const result = await runToolContract(searchConceptsTool, { search: 'revenue' });
+    expect(result.isError).toBeFalsy();
+    expect(getEdgarApiService).not.toHaveBeenCalled();
+
+    const structured = result.structuredContent as Record<string, unknown>;
+    expect(Object.keys(structured).sort()).toEqual(['concepts', 'total']);
+    expect('company' in structured).toBe(false);
+    expect('cik' in structured).toBe(false);
+    expect('reported_tags' in structured).toBe(false);
+  });
+
+  it('searches a filer’s reported tags with camelCase + label tokenization and renders both surfaces identically', async () => {
+    mockApi.resolveCik.mockResolvedValue({ cik: '0000719739' });
+    mockApi.tryGetCompanyFacts.mockResolvedValue(SVB_COMPANY_FACTS);
+
+    const result = await runToolContract(searchConceptsTool, {
+      company: '0000719739',
+      search: 'held to maturity',
+      taxonomy: 'us-gaap',
+    });
+
+    expect(result.isError).toBeFalsy();
+    const output = searchConceptsTool.output.parse(result.structuredContent);
+    expect(output.company).toBe('SVB Financial Group');
+    expect(output.cik).toBe('0000719739');
+    expect(output.concepts).toEqual([]);
+    expect(output.total).toBe(3);
+    expect(output.reported_tags).toEqual([
+      {
+        taxonomy: 'us-gaap',
+        tag: 'DebtSecuritiesHeldToMaturityAllowanceForCreditLoss',
+        label: 'Debt Securities, Held-to-maturity, Allowance for Credit Loss',
+        units: ['USD'],
+        newest_period_end: '2022-12-31',
+        fact_count: 1,
+      },
+      {
+        taxonomy: 'us-gaap',
+        tag: 'HeldToMaturitySecurities',
+        label: 'Debt Securities, Held-to-maturity',
+        units: ['USD'],
+        newest_period_end: '2022-12-31',
+        fact_count: 2,
+      },
+      {
+        taxonomy: 'us-gaap',
+        tag: 'HeldToMaturitySecuritiesInUnrealizedLossPositionsQualitativeDisclosureNumberOfPositions',
+        label:
+          'Held-to-maturity, Securities in Unrealized Loss Positions, Qualitative Disclosure, Number of Positions',
+        units: ['Investment', 'pure'],
+        newest_period_end: '2019-12-31',
+        fact_count: 2,
+      },
+    ]);
+
+    const text = blockText(result.content);
+    expect(text).toContain('SVB Financial Group (CIK 0000719739)');
+    expect(text).toContain('us-gaap:HeldToMaturitySecurities');
+    expect(text).toContain('Debt Securities, Held-to-maturity');
+    expect(text).toContain('Investment, pure; 2 facts, latest 2019-12-31');
+    expect(text).toContain('us-gaap:DebtSecuritiesHeldToMaturityAllowanceForCreditLoss');
+  });
+
+  it('omits label on unlabeled tags and excludes non-callable namespaces when taxonomy is omitted', async () => {
+    mockApi.resolveCik.mockResolvedValue({ cik: '0000719739', name: 'SVB Financial Group' });
+    mockApi.tryGetCompanyFacts.mockResolvedValue(SVB_COMPANY_FACTS);
+
+    const result = await runToolContract(searchConceptsTool, { company: '0000719739' });
+    expect(result.isError).toBeFalsy();
+    const output = searchConceptsTool.output.parse(result.structuredContent);
+
+    const tags = output.reported_tags?.map((t) => t.tag) ?? [];
+    expect(tags).toContain('EntityCommonStockSharesOutstanding');
+    expect(tags).toContain('UnlabeledExtensionTag');
+    expect(tags).not.toContain('FeeTableRow');
+    expect(tags).not.toContain('ScheduleTag');
+    expect(tags).not.toContain('ZeroFactTag');
+
+    const unlabeled = output.reported_tags?.find((t) => t.tag === 'UnlabeledExtensionTag');
+    expect(unlabeled).toEqual({
+      taxonomy: 'us-gaap',
+      tag: 'UnlabeledExtensionTag',
+      units: ['USD'],
+      newest_period_end: '2022-12-31',
+      fact_count: 1,
+    });
+    expect('label' in (unlabeled ?? {})).toBe(false);
+    expect(blockText(result.content)).toContain(
+      '- us-gaap:UnlabeledExtensionTag (USD; 1 fact, latest 2022-12-31)',
+    );
+  });
+
+  it('ranks exact tag > whole-token > substring with alphabetical tag tie-breaks', async () => {
+    mockApi.resolveCik.mockResolvedValue({ cik: '0000719739', name: 'SVB Financial Group' });
+    mockApi.tryGetCompanyFacts.mockResolvedValue(SVB_COMPANY_FACTS);
+
+    const deposits = await runToolContract(searchConceptsTool, {
+      company: '0000719739',
+      search: 'deposits',
+    });
+    const depositsOut = searchConceptsTool.output.parse(deposits.structuredContent);
+    expect(depositsOut.reported_tags?.map((t) => t.tag)).toEqual([
+      'Deposits',
+      'DepositsMoneyMarketDeposits',
+    ]);
+
+    const creditLoss = await runToolContract(searchConceptsTool, {
+      company: '0000719739',
+      search: 'credit loss',
+    });
+    const creditOut = searchConceptsTool.output.parse(creditLoss.structuredContent);
+    expect(creditOut.reported_tags?.map((t) => t.tag)).toEqual([
+      'DebtSecuritiesHeldToMaturityAllowanceForCreditLoss',
+      'NotesReceivableGross',
+      'ProvisionForOtherCreditLosses',
+    ]);
+  });
+
+  it('rejects company combined with group as invalid_arguments before any SEC request in both clamp modes', async () => {
+    for (const def of [
+      searchConceptsTool,
+      createSearchConceptsTool({ clampOversizedLimits: false }),
+    ]) {
+      const result = await runToolContract(def, {
+        company: 'AAPL',
+        group: 'income_statement',
+      });
+      expect(result.isError).toBe(true);
+      const err = wireError(result);
+      expect(err.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(blockText(result.content)).toContain('group');
+    }
+    expect(getEdgarApiService).not.toHaveBeenCalled();
+  });
+
+  it('accepts ticker, cik, and ticker_or_cik inputAliases for company', async () => {
+    mockApi.resolveCik.mockResolvedValue({ cik: '0000719739', name: 'SVB Financial Group' });
+    mockApi.tryGetCompanyFacts.mockResolvedValue(SVB_COMPANY_FACTS);
+
+    for (const alias of ['ticker', 'cik', 'ticker_or_cik'] as const) {
+      const result = await runToolContract(searchConceptsTool, {
+        [alias]: '0000719739',
+        search: 'deposits',
+      } as never);
+      expect(result.isError).toBeFalsy();
+      expect(searchConceptsTool.output.parse(result.structuredContent).cik).toBe('0000719739');
+    }
+
+    // Alias combined with group is also rejected before any SEC request.
+    vi.clearAllMocks();
+    const conflict = await runToolContract(searchConceptsTool, {
+      ticker: 'AAPL',
+      group: 'balance_sheet',
+    } as never);
+    expect(conflict.isError).toBe(true);
+    expect(wireError(conflict).code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(getEdgarApiService).not.toHaveBeenCalled();
+  });
+
+  it('fails company_not_found (with nonUsListingNote), ambiguous_company, and no_company_facts', async () => {
+    mockApi.resolveCik.mockResolvedValue([]);
+    const notFound = await runToolContract(searchConceptsTool, { company: '7203.T' });
+    expect(notFound.isError).toBe(true);
+    const nfErr = wireError(notFound);
+    expect(nfErr.data.reason).toBe('company_not_found');
+    expect(blockText(notFound.content)).toContain('7203.T');
+    expect(blockText(notFound.content)).toContain('EDGAR indexes SEC registrants');
+
+    mockApi.resolveCik.mockResolvedValue([
+      { cik: '0000000001', name: 'ALPHA CORP', ticker: 'ALPH' },
+      { cik: '0000000002', name: 'ALPHA HOLDINGS', ticker: 'ALPHH' },
+    ]);
+    const ambiguous = await runToolContract(searchConceptsTool, { company: 'Alpha' });
+    expect(ambiguous.isError).toBe(true);
+    const ambErr = wireError(ambiguous);
+    expect(ambErr.data.reason).toBe('ambiguous_company');
+    expect(ambErr.data.total_matches).toBe(2);
+    expect(blockText(ambiguous.content)).toContain('0000000001 ALPHA CORP (ALPH)');
+
+    mockApi.resolveCik.mockResolvedValue({ cik: '0000999999', name: 'NO XBRL CORP' });
+    mockApi.tryGetCompanyFacts.mockResolvedValue(null);
+    const noFacts = await runToolContract(searchConceptsTool, { company: 'NOXBRL' });
+    expect(noFacts.isError).toBe(true);
+    expect(wireError(noFacts).data.reason).toBe('no_company_facts');
+
+    mockApi.tryGetCompanyFacts.mockResolvedValue({ cik: 999999, entityName: 'EMPTY', facts: {} });
+    const emptyFacts = await runToolContract(searchConceptsTool, { company: 'NOXBRL' });
+    expect(emptyFacts.isError).toBe(true);
+    expect(wireError(emptyFacts).data.reason).toBe('no_company_facts');
+  });
+
+  it('populates resolvedAs enrichment when resolveCik supplies a reading', async () => {
+    mockApi.resolveCik.mockResolvedValue({
+      cik: '0000719739',
+      name: 'SVB Financial Group',
+      reading: 'SIVB read as a former ticker of SVB Financial Group (CIK 0000719739)',
+    });
+    mockApi.tryGetCompanyFacts.mockResolvedValue(SVB_COMPANY_FACTS);
+
+    const result = await runToolContract(searchConceptsTool, {
+      company: 'SIVB',
+      search: 'deposits',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(bag(result.structuredContent).resolvedAs).toBe(
+      'SIVB read as a former ticker of SVB Financial Group (CIK 0000719739)',
+    );
+    expect(allText(result)).toContain(
+      '**Resolved as:** `SIVB read as a former ticker of SVB Financial Group (CIK 0000719739)`',
+    );
+  });
+
+  it('defaults limit to 50, caps at 100 via limitClamp, and sets truncation enrichment', async () => {
+    const manyTags: Record<string, { label: string; units: Record<string, CompanyConceptUnit[]> }> =
+      {};
+    for (let i = 1; i <= 120; i++) {
+      const name = `MetricTag${String(i).padStart(3, '0')}`;
+      manyTags[name] = { label: `Metric Tag ${i}`, units: { USD: [sampleFact('2025-12-31', i)] } };
+    }
+    mockApi.resolveCik.mockResolvedValue({ cik: '0000320193', name: 'Apple Inc.' });
+    mockApi.tryGetCompanyFacts.mockResolvedValue({
+      cik: 320193,
+      entityName: 'Apple Inc.',
+      facts: { 'us-gaap': manyTags },
+    });
+
+    // Default limit = 50
+    const defResult = await runToolContract(searchConceptsTool, { company: 'AAPL' });
+    const defStructured = bag(defResult.structuredContent);
+    expect(defStructured.total).toBe(120);
+    expect((defStructured.reported_tags as unknown[]).length).toBe(50);
+    expect(defStructured.truncated).toBe(true);
+    expect(defStructured.shown).toBe(50);
+    expect(defStructured.cap).toBe(50);
+    expect(typeof defStructured.notice).toBe('string');
+    expect(blockText(defResult.content)).toContain('(showing 50)');
+    expect(allText(defResult)).toContain('Showing 50 of 120 matching reported tags.');
+
+    // Explicit limit = 5
+    const fiveResult = await runToolContract(searchConceptsTool, { company: 'AAPL', limit: 5 });
+    const fiveStructured = bag(fiveResult.structuredContent);
+    expect(fiveStructured.total).toBe(120);
+    expect((fiveStructured.reported_tags as unknown[]).length).toBe(5);
+    expect(fiveStructured.truncated).toBe(true);
+    expect(fiveStructured.shown).toBe(5);
+    expect(fiveStructured.cap).toBe(5);
+
+    // Oversized limit = 250 clamped to 100
+    const clampedResult = await runToolContract(searchConceptsTool, {
+      company: 'AAPL',
+      limit: 250,
+    });
+    const clampedStructured = bag(clampedResult.structuredContent);
+    expect(clampedStructured.total).toBe(120);
+    expect((clampedStructured.reported_tags as unknown[]).length).toBe(100);
+    expect(clampedStructured.truncated).toBe(true);
+    expect(clampedStructured.shown).toBe(100);
+    expect(clampedStructured.cap).toBe(100);
+
+    // Above bound (1001) rejected
+    const overBound = await runToolContract(searchConceptsTool, { company: 'AAPL', limit: 1001 });
+    expect(overBound.isError).toBe(true);
+    expect(wireError(overBound).code).toBe(JsonRpcErrorCode.InvalidParams);
+
+    // Clamp off rejects 101
+    const off = createSearchConceptsTool({ clampOversizedLimits: false });
+    const overCapOff = await runToolContract(off, { company: 'AAPL', limit: 101 });
+    expect(overCapOff.isError).toBe(true);
+    expect(wireError(overCapOff).code).toBe(JsonRpcErrorCode.InvalidParams);
+  });
+
+  it('escapes Markdown in company name, SEC label, units, and zero-match notice', async () => {
+    mockApi.resolveCik.mockResolvedValue({
+      cik: '0000123456',
+      name: 'ACME *Holdings* [Inc]',
+    });
+    mockApi.tryGetCompanyFacts.mockResolvedValue({
+      cik: 123456,
+      entityName: 'ACME *Holdings* [Inc]',
+      facts: {
+        'us-gaap': {
+          SpecialMetric: {
+            label: 'Special *Metric* [see](x)',
+            units: { 'USD_per_[unit]': [sampleFact('2025-12-31', 42)] },
+          },
+        },
+      },
+    });
+
+    const hit = await runToolContract(searchConceptsTool, {
+      company: 'ACME',
+      search: 'special',
+    });
+    const rendered = readCommonMark(blockText(hit.content));
+    expect(rendered).toContain('ACME *Holdings* [Inc] (CIK 0000123456)');
+    expect(rendered).toContain('Special *Metric* [see](x)');
+    expect(rendered).toContain('USD_per_[unit]');
+
+    const miss = await runToolContract(searchConceptsTool, {
+      company: 'ACME',
+      search: 'zzz *no* [match](x)',
+    });
+    const missOut = searchConceptsTool.output.parse(miss.structuredContent);
+    expect(missOut.total).toBe(0);
+    expect(missOut.reported_tags).toEqual([]);
+    const missNotice = String(bag(miss.structuredContent).notice);
+    expect(readCommonMark(missNotice)).toContain('zzz *no* [match](x)');
+    expect(readCommonMark(missNotice)).toContain('ACME *Holdings* [Inc]');
+
+    const emptyTax = await runToolContract(searchConceptsTool, {
+      company: 'ACME',
+      taxonomy: 'ifrs-full',
+    });
+    const emptyTaxOut = searchConceptsTool.output.parse(emptyTax.structuredContent);
+    expect(emptyTaxOut.total).toBe(0);
+    const emptyTaxNotice = String(bag(emptyTax.structuredContent).notice);
+    expect(emptyTaxNotice).toContain('No reported XBRL tags found');
+    expect(emptyTaxNotice).toContain('under ifrs-full');
+    expect(emptyTaxNotice).not.toContain('(all)');
+    expect(emptyTaxNotice).not.toContain('broader keywords');
+    expect(emptyTaxNotice).toContain('Omit taxonomy');
   });
 });

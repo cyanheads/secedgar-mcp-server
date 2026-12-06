@@ -16,20 +16,23 @@ import { buildToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
  * Raised from 40,000 for the 0.21.0 output fields (`items`, `later_filings`,
  * `retry_taxonomy`/`retry_tag`, reporting-owner and joint-filer rows, the `role` echo),
  * then for the insider `rule10b5_1`, `footnotes`, and `footnote_texts` fields, the
- * `ytd` period, and the beneficial-owner window and continuation.
+ * `ytd` period, and the beneficial-owner window and continuation, then for
+ * `secedgar_search_concepts` company-mode output (`company`, `cik`, `reported_tags`,
+ * truncation/resolvedAs enrichment) and the updated caveat/archive-cap descriptions.
  */
-const TOTAL_BYTE_BUDGET = 41_896;
+const TOTAL_BYTE_BUDGET = 42_636;
 /**
  * Combined UTF-8 bytes, across every definition, of the tool description plus the
  * serialized `z.toJSONSchema` of its input schema (as clients see it, `io: 'input'`)
  * and of `output.extend(enrichment)` — the whole surface this repo writes into
  * `tools/list`, short of the error envelope the framework adds (#262). Set at the size
  * after the 0.21.0 output fields and inputs, trimmed, then raised for the insider footnote
- * fields, the `ytd` period, and the beneficial-owner `filed_after`, `filed_before`, and
- * `offset` inputs. A change that adds bytes pays for itself in the same change: trim
- * elsewhere, or raise this constant deliberately.
+ * fields, the `ytd` period, the beneficial-owner `filed_after`, `filed_before`, and
+ * `offset` inputs, and the `secedgar_search_concepts` `company`/`limit` mode, `get_financials`
+ * limit clamp, 8-K item `6.10`, and updated input/output descriptions. A change that adds
+ * bytes pays for itself in the same change: trim elsewhere, or raise this constant deliberately.
  */
-const SURFACE_BYTE_BUDGET = 128_472;
+const SURFACE_BYTE_BUDGET = 130_323;
 /** UTF-8 bytes any one description may take, input and output alike. */
 const DESCRIPTION_BYTE_LIMIT = 300;
 /** Sentences at least this long may appear in only one description string per tool. */

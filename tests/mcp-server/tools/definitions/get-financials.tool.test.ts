@@ -3,6 +3,7 @@
  * @module tests/mcp-server/tools/definitions/get-financials.tool
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import {
   createMockContext,
@@ -12,7 +13,11 @@ import {
 } from '@cyanheads/mcp-ts-core/testing';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { getFinancialsTool } from '@/mcp-server/tools/definitions/get-financials.tool.js';
+import {
+  createGetFinancialsTool,
+  getFinancialsTool,
+} from '@/mcp-server/tools/definitions/get-financials.tool.js';
+import { buildToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
 import { resolveConcept } from '@/services/edgar/concept-map.js';
 import type {
@@ -3429,13 +3434,6 @@ describe('no_concept_data names the taxonomy to retry (#164)', () => {
       'Retry with taxonomy: "us-gaap" — cogs resolves there to CostOfGoodsAndServicesSold.',
     ],
     [
-      'SOPH',
-      'shares_outstanding',
-      'ifrs-full',
-      'dei',
-      'Retry with taxonomy: "dei" — shares_outstanding resolves there to EntityCommonStockSharesOutstanding.',
-    ],
-    [
       'AAPL',
       'revenue',
       'dei',
@@ -3497,7 +3495,7 @@ describe('no_concept_data names the taxonomy to retry (#164)', () => {
     expect(err.data).toEqual({
       reason: 'no_concept_data',
       recovery: {
-        hint: 'Retry with taxonomy: "ifrs-full" — eps_diluted resolves there to DilutedEarningsLossPerShare. This filer reports under: dei (1 tags); ifrs-full (2 tags). Try a raw XBRL tag from one of these namespaces, or switch taxonomy to match.',
+        hint: 'Retry with taxonomy: "ifrs-full" — eps_diluted resolves there to DilutedEarningsLossPerShare. This filer reports under: dei (1 tags); ifrs-full (2 tags, e.g. DilutedEarningsLossPerShare). Try a raw XBRL tag from one of these namespaces, or switch taxonomy to match.',
       },
       concept: 'eps_diluted',
       taxonomy: 'us-gaap',
@@ -5293,5 +5291,945 @@ describe('year-to-date facts (#284)', () => {
       expect(output.data.map((d) => d.period)).toEqual(['CY2026Q1', 'CY2025Q1', 'CY2024Q1']);
       expect(output.caveats).toBeUndefined();
     });
+  });
+});
+
+describe('getFinancialsTool — #290, #291, #292, #301', () => {
+  beforeAll(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-03T12:00:00Z'));
+  });
+
+  afterAll(() => {
+    vi.useRealTimers();
+  });
+
+  beforeEach(() => {
+    vi.mocked(getCanvasBridge).mockReturnValue(undefined);
+    mockApi.getSubmissions.mockResolvedValue(feed([]));
+    mockApi.tryGetCompanyFacts.mockResolvedValue(null);
+  });
+
+  it('emits revenue subset caveat when Revenues > ASC 606 on newest shown period, keeping values unchanged (#290)', async () => {
+    const asc606 = conceptPayload(
+      'RevenueFromContractWithCustomerExcludingAssessedTax',
+      'Revenue from Contract with Customer, Excluding Assessed Tax',
+      {
+        USD: [
+          {
+            accn: '0001099219-26-000013',
+            start: '2025-01-01',
+            end: '2025-12-31',
+            filed: '2026-02-19',
+            form: '10-K',
+            fp: 'FY',
+            fy: 2025,
+            frame: 'CY2025',
+            val: 2_436_000_000,
+          },
+        ],
+      },
+    );
+    const revenues = conceptPayload('Revenues', 'Revenues', {
+      USD: [
+        {
+          accn: '0001099219-26-000013',
+          start: '2025-01-01',
+          end: '2025-12-31',
+          filed: '2026-02-19',
+          form: '10-K',
+          fp: 'FY',
+          fy: 2025,
+          frame: 'CY2025',
+          val: 77_084_000_000,
+        },
+      ],
+    });
+    mockApi.resolveCik.mockResolvedValue({ cik: '0001099219', name: 'METLIFE INC', ticker: 'MET' });
+    mockApi.tryGetCompanyConcept.mockImplementation(
+      async (_cik: string, _tax: string, tag: string) =>
+        ({
+          RevenueFromContractWithCustomerExcludingAssessedTax: asc606,
+          Revenues: revenues,
+        })[tag] ?? null,
+    );
+
+    const result = await runToolContract(getFinancialsTool, {
+      company: 'MET',
+      concept: 'revenue',
+      period_type: 'annual',
+    });
+    const output = getFinancialsTool.output.parse(result.structuredContent);
+
+    expect(output.concept).toBe('RevenueFromContractWithCustomerExcludingAssessedTax');
+    expect(output.data[0]?.value).toBe(2_436_000_000);
+    expect(output.caveats).toHaveLength(1);
+    expect(output.caveats?.[0]).toContain('CY2025');
+    expect(output.caveats?.[0]).toContain('77,084,000,000 USD');
+    expect(output.caveats?.[0]).toContain('2,436,000,000 USD');
+    expect(output.caveats?.[0]).toContain('"Revenues"');
+    expect(blockText(result.content)).toContain(
+      `Caveat: ${escapeMarkdownInline(output.caveats![0]!)}`,
+    );
+    expect(mockApi.tryGetCompanyConcept).toHaveBeenCalledTimes(5);
+
+    // Silent when Revenues is smaller (BNSF), equal, absent, or queried as a raw tag
+    for (const [concept, revVal] of [
+      ['revenue', 91_000_000],
+      ['revenue', 2_436_000_000],
+      ['revenue', undefined],
+      ['RevenueFromContractWithCustomerExcludingAssessedTax', 77_084_000_000],
+    ] as const) {
+      mockApi.tryGetCompanyConcept.mockImplementation(
+        async (_cik: string, _tax: string, tag: string) => {
+          if (tag === 'RevenueFromContractWithCustomerExcludingAssessedTax') return asc606;
+          if (tag === 'Revenues' && revVal !== undefined) {
+            return conceptPayload('Revenues', 'Revenues', {
+              USD: [{ ...revenues.units.USD![0]!, val: revVal }],
+            });
+          }
+          return null;
+        },
+      );
+      const res = getFinancialsTool.output.parse(
+        (
+          await runToolContract(getFinancialsTool, {
+            company: 'MET',
+            concept,
+            period_type: 'annual',
+          })
+        ).structuredContent,
+      );
+      expect(res.caveats).toBeUndefined();
+    }
+  });
+
+  it('resolves KHC intangible_assets to total excl. goodwill and points finite/indefinite-only filers to related tags (#291)', async () => {
+    const khcTotal = conceptPayload(
+      'IntangibleAssetsNetExcludingGoodwill',
+      'Intangible Assets, Net (Excluding Goodwill)',
+      {
+        USD: [
+          {
+            accn: '0001637459-26-000009',
+            end: '2025-12-27',
+            filed: '2026-02-11',
+            form: '10-K',
+            fp: 'FY',
+            fy: 2025,
+            frame: 'CY2025Q4I',
+            val: 37_529_000_000,
+          },
+        ],
+      },
+    );
+    const khcFinite = conceptPayload('FiniteLivedIntangibleAssetsNet', 'Finite', {
+      USD: [
+        {
+          accn: '0001637459-26-000009',
+          end: '2025-12-27',
+          filed: '2026-02-11',
+          form: '10-K',
+          fp: 'FY',
+          fy: 2025,
+          frame: 'CY2025Q4I',
+          val: 3_364_000_000,
+        },
+      ],
+    });
+    mockApi.resolveCik.mockResolvedValue({
+      cik: '0001637459',
+      name: 'KRAFT HEINZ CO',
+      ticker: 'KHC',
+    });
+    mockApi.tryGetCompanyConcept.mockImplementation(
+      async (_cik: string, _tax: string, tag: string) =>
+        ({
+          IntangibleAssetsNetExcludingGoodwill: khcTotal,
+          FiniteLivedIntangibleAssetsNet: khcFinite,
+        })[tag] ?? null,
+    );
+
+    const khc = getFinancialsTool.output.parse(
+      (await runToolContract(getFinancialsTool, { company: 'KHC', concept: 'intangible_assets' }))
+        .structuredContent,
+    );
+    expect(khc.concept).toBe('IntangibleAssetsNetExcludingGoodwill');
+    expect(khc.data[0]?.value).toBe(37_529_000_000);
+
+    // Finite-only filer (MSFT/GM shape) -> no_concept_data pointing to FiniteLivedIntangibleAssetsNet
+    mockApi.tryGetCompanyConcept.mockImplementation(
+      async (_cik: string, _tax: string, tag: string) =>
+        tag === 'FiniteLivedIntangibleAssetsNet' ? khcFinite : null,
+    );
+    const finiteErr = await runToolContract(getFinancialsTool, {
+      company: 'GM',
+      concept: 'intangible_assets',
+    });
+    expect(wireError(finiteErr).data.reason).toBe('no_concept_data');
+    expect(String(bag(wireError(finiteErr).data.recovery).hint)).toContain(
+      'FiniteLivedIntangibleAssetsNet',
+    );
+
+    // Indefinite-only filer (T shape) -> no_concept_data pointing to IndefiniteLivedIntangibleAssetsExcludingGoodwill
+    const tIndef = conceptPayload(
+      'IndefiniteLivedIntangibleAssetsExcludingGoodwill',
+      'Indefinite',
+      {
+        USD: [
+          {
+            accn: '0000732717-26-000010',
+            end: '2025-12-31',
+            filed: '2026-02-15',
+            form: '10-K',
+            fp: 'FY',
+            fy: 2025,
+            frame: 'CY2025Q4I',
+            val: 130_320_000_000,
+          },
+        ],
+      },
+    );
+    mockApi.tryGetCompanyConcept.mockImplementation(
+      async (_cik: string, _tax: string, tag: string) =>
+        tag === 'IndefiniteLivedIntangibleAssetsExcludingGoodwill' ? tIndef : null,
+    );
+    const indefErr = await runToolContract(getFinancialsTool, {
+      company: 'T',
+      concept: 'intangible_assets',
+    });
+    expect(wireError(indefErr).data.reason).toBe('no_concept_data');
+    expect(String(bag(wireError(indefErr).data.recovery).hint)).toContain(
+      'IndefiniteLivedIntangibleAssetsExcludingGoodwill',
+    );
+  });
+
+  it('sends only 2 requests for notes_payable and never falls back to LongTermDebt (#292)', async () => {
+    mockApi.resolveCik.mockResolvedValue({
+      cik: '0000019617',
+      name: 'JPMORGAN CHASE & CO',
+      ticker: 'JPM',
+    });
+    mockApi.tryGetCompanyConcept.mockResolvedValue(null);
+
+    const err = await runToolContract(getFinancialsTool, {
+      company: 'JPM',
+      concept: 'notes_payable',
+    });
+    expect(wireError(err).data).toMatchObject({
+      reason: 'no_concept_data',
+      tags_tried: ['LongTermNotesPayable', 'NotesPayable'],
+    });
+    expect(mockApi.tryGetCompanyConcept).toHaveBeenCalledTimes(2);
+    expect(mockApi.tryGetCompanyConcept).not.toHaveBeenCalledWith(
+      expect.any(String),
+      expect.any(String),
+      'LongTermDebt',
+      expect.anything(),
+    );
+  });
+
+  it('resolves shares_outstanding under ifrs-full to dei without a submissions side-read (#301)', async () => {
+    const shares = conceptPayload(
+      'EntityCommonStockSharesOutstanding',
+      'Entity Common Stock, Shares Outstanding',
+      {
+        shares: [
+          {
+            accn: '0001000184-26-000012',
+            end: '2026-02-20',
+            filed: '2026-02-26',
+            form: '20-F',
+            fp: 'FY',
+            fy: 2025,
+            frame: 'CY2026Q1I',
+            val: 1_166_000_000,
+          },
+        ],
+      },
+      'dei',
+    );
+    mockApi.resolveCik.mockResolvedValue({ cik: '0001000184', name: 'SAP SE', ticker: 'SAP' });
+    mockApi.tryGetCompanyConcept.mockImplementation(
+      async (_cik: string, tax: string, tag: string) =>
+        tax === 'dei' && tag === 'EntityCommonStockSharesOutstanding' ? shares : null,
+    );
+
+    const result = await runToolContract(getFinancialsTool, {
+      company: 'SAP',
+      concept: 'shares_outstanding',
+      taxonomy: 'ifrs-full',
+    });
+    const output = getFinancialsTool.output.parse(result.structuredContent);
+
+    expect(output.concept).toBe('EntityCommonStockSharesOutstanding');
+    expect(output.data[0]?.value).toBe(1_166_000_000);
+    expect(blockText(result.content)).toContain('XBRL tag: EntityCommonStockSharesOutstanding');
+    expect(mockApi.getSubmissions).not.toHaveBeenCalled();
+  });
+});
+
+describe('getFinancialsTool — #293, #289, #302', () => {
+  beforeAll(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-06T12:00:00Z'));
+  });
+
+  afterAll(() => {
+    vi.useRealTimers();
+  });
+
+  beforeEach(() => {
+    vi.mocked(getCanvasBridge).mockReturnValue(undefined);
+    mockApi.getSubmissions.mockResolvedValue(feed([]));
+    mockApi.tryGetCompanyFacts.mockResolvedValue(null);
+  });
+
+  // ---- #293: single-word TitleCase raw tags & friendly fallback ----
+
+  it('reads raw ifrs-full:Equity for BHP (52.218B) without falling back to EquityAttributableToOwnersOfParent (#293)', async () => {
+    const rawEquity = conceptPayload(
+      'Equity',
+      '',
+      {
+        USD: [
+          {
+            accn: '0001193125-25-185641',
+            end: '2025-06-30',
+            filed: '2025-08-19',
+            form: '20-F',
+            fp: 'FY',
+            fy: 2025,
+            frame: 'CY2025Q2I',
+            val: 52_218_000_000,
+          },
+          {
+            accn: '0001193125-25-185641',
+            end: '2024-06-30',
+            filed: '2025-08-19',
+            form: '20-F',
+            fp: 'FY',
+            fy: 2024,
+            frame: 'CY2024Q2I',
+            val: 49_120_000_000,
+          },
+        ],
+      },
+      'ifrs-full',
+    );
+    const parentEquity = conceptPayload(
+      'EquityAttributableToOwnersOfParent',
+      'Equity attributable to owners of parent',
+      {
+        USD: [
+          {
+            accn: '0001193125-25-185641',
+            end: '2025-06-30',
+            filed: '2025-08-19',
+            form: '20-F',
+            fp: 'FY',
+            fy: 2025,
+            frame: 'CY2025Q2I',
+            val: 47_665_000_000,
+          },
+        ],
+      },
+      'ifrs-full',
+    );
+    mockApi.resolveCik.mockResolvedValue({
+      cik: '0000811809',
+      name: 'BHP GROUP LTD',
+      ticker: 'BHP',
+    });
+    mockApi.tryGetCompanyConcept.mockImplementation(
+      async (_cik: string, tax: string, tag: string) =>
+        tax === 'ifrs-full'
+          ? ({ Equity: rawEquity, EquityAttributableToOwnersOfParent: parentEquity }[tag] ?? null)
+          : null,
+    );
+
+    const result = await runToolContract(getFinancialsTool, {
+      company: 'BHP',
+      concept: 'Equity',
+      taxonomy: 'ifrs-full',
+      limit: 2,
+    });
+    const output = getFinancialsTool.output.parse(result.structuredContent);
+
+    expect(output.concept).toBe('Equity');
+    expect(output.tags_tried).toBeUndefined();
+    expect(output.data[0]?.value).toBe(52_218_000_000);
+    expect(output.caveats).toBeUndefined();
+    expect(mockApi.tryGetCompanyConcept).toHaveBeenCalledTimes(1);
+    expect(blockText(result.content)).toContain('XBRL tag: Equity');
+    expect(blockText(result.content)).not.toContain('Tags tried:');
+  });
+
+  it('falls back from Revenue to friendly revenue under us-gaap with a caveat surviving canvas guidance, truncation, and preserving #290 (#293)', async () => {
+    const asc606 = conceptPayload(
+      'RevenueFromContractWithCustomerExcludingAssessedTax',
+      'Revenue from Contract with Customer, Excluding Assessed Tax',
+      {
+        USD: [
+          {
+            accn: '0001099219-26-000013',
+            start: '2025-01-01',
+            end: '2025-12-31',
+            filed: '2026-02-19',
+            form: '10-K',
+            fp: 'FY',
+            fy: 2025,
+            frame: 'CY2025',
+            val: 2_436_000_000,
+          },
+          {
+            accn: '0001099219-25-000013',
+            start: '2024-01-01',
+            end: '2024-12-31',
+            filed: '2025-02-19',
+            form: '10-K',
+            fp: 'FY',
+            fy: 2024,
+            frame: 'CY2024',
+            val: 2_100_000_000,
+          },
+        ],
+      },
+    );
+    const revenues = conceptPayload('Revenues', 'Revenues', {
+      USD: [
+        {
+          accn: '0001099219-26-000013',
+          start: '2025-01-01',
+          end: '2025-12-31',
+          filed: '2026-02-19',
+          form: '10-K',
+          fp: 'FY',
+          fy: 2025,
+          frame: 'CY2025',
+          val: 77_084_000_000,
+        },
+      ],
+    });
+    vi.mocked(getCanvasBridge).mockReturnValue({
+      registerDataframe: vi.fn().mockResolvedValue({
+        name: 'df_REVFB_00001',
+        rowCount: 2,
+        expiresAt: '2026-12-07T00:00:00.000Z',
+      }),
+    } as never);
+    vi.mocked(toDatasetField).mockReturnValue({
+      name: 'df_REVFB_00001',
+      row_count: 2,
+      expires_at: '2026-12-07T00:00:00.000Z',
+    });
+    mockApi.resolveCik.mockResolvedValue({ cik: '0001099219', name: 'METLIFE INC', ticker: 'MET' });
+    mockApi.tryGetCompanyConcept.mockImplementation(
+      async (_cik: string, _tax: string, tag: string) =>
+        ({
+          RevenueFromContractWithCustomerExcludingAssessedTax: asc606,
+          Revenues: revenues,
+        })[tag] ?? null,
+    );
+
+    const result = await runToolContract(getFinancialsTool, {
+      company: 'MET',
+      concept: 'Revenue',
+      period_type: 'annual',
+      limit: 1,
+    });
+    const output = getFinancialsTool.output.parse(result.structuredContent);
+
+    expect(output.concept).toBe('RevenueFromContractWithCustomerExcludingAssessedTax');
+    expect(output.data).toHaveLength(1);
+    expect(output.caveats).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('No raw XBRL tag "Revenue"'),
+        expect.stringContaining('77,084,000,000 USD'),
+      ]),
+    );
+    expect(result.structuredContent).toMatchObject({
+      truncated: true,
+      notice: expect.stringContaining('df_REVFB_00001'),
+    });
+    expect(blockText(result.content)).toContain('Caveat: No raw XBRL tag "Revenue"');
+  });
+
+  it('reads raw us-gaap:Cash when reported and falls back to friendly cash with a caveat when absent (#293)', async () => {
+    const rawCash = conceptPayload('Cash', 'Cash', {
+      USD: [
+        {
+          accn: '0001652044-25-000014',
+          end: '2024-12-31',
+          filed: '2025-02-05',
+          form: '10-K',
+          fp: 'FY',
+          fy: 2024,
+          frame: 'CY2024Q4I',
+          val: 12_407_000_000,
+        },
+      ],
+    });
+    const carryingCash = conceptPayload(
+      'CashAndCashEquivalentsAtCarryingValue',
+      'Cash and Cash Equivalents, at Carrying Value',
+      {
+        USD: [
+          {
+            accn: '0000320193-25-000079',
+            end: '2025-09-27',
+            filed: '2025-10-31',
+            form: '10-K',
+            fp: 'FY',
+            fy: 2025,
+            frame: 'CY2025Q3I',
+            val: 35_934_000_000,
+          },
+        ],
+      },
+    );
+    mockApi.resolveCik.mockResolvedValue({
+      cik: '0001652044',
+      name: 'Alphabet Inc.',
+      ticker: 'GOOGL',
+    });
+    mockApi.tryGetCompanyConcept.mockImplementation(
+      async (_cik: string, _tax: string, tag: string) =>
+        ({ Cash: rawCash, CashAndCashEquivalentsAtCarryingValue: carryingCash })[tag] ?? null,
+    );
+
+    const rawRes = getFinancialsTool.output.parse(
+      (await runToolContract(getFinancialsTool, { company: 'GOOGL', concept: 'Cash' }))
+        .structuredContent,
+    );
+    expect(rawRes.concept).toBe('Cash');
+    expect(rawRes.data[0]?.value).toBe(12_407_000_000);
+    expect(rawRes.caveats).toBeUndefined();
+
+    // When raw Cash is absent (AAPL shape), falls back to friendly cash with caveat.
+    mockApi.tryGetCompanyConcept.mockImplementation(
+      async (_cik: string, _tax: string, tag: string) =>
+        tag === 'CashAndCashEquivalentsAtCarryingValue' ? carryingCash : null,
+    );
+    const fbResult = await runToolContract(getFinancialsTool, { company: 'AAPL', concept: 'Cash' });
+    const fbOutput = getFinancialsTool.output.parse(fbResult.structuredContent);
+    expect(fbOutput.concept).toBe('CashAndCashEquivalentsAtCarryingValue');
+    expect(fbOutput.data[0]?.value).toBe(35_934_000_000);
+    expect(fbOutput.caveats).toEqual([expect.stringContaining('No raw XBRL tag "Cash"')]);
+    expect(blockText(fbResult.content)).toContain('Caveat: No raw XBRL tag "Cash"');
+  });
+
+  it.each(['Assets', 'Liabilities', 'Goodwill'] as const)(
+    'sends only 1 companyconcept request on 404 for single-tag %s (#293)',
+    async (tag) => {
+      mockApi.resolveCik.mockResolvedValue({
+        cik: '0000320193',
+        name: 'Apple Inc.',
+        ticker: 'AAPL',
+      });
+      mockApi.tryGetCompanyConcept.mockResolvedValue(null);
+
+      const err = await runToolContract(getFinancialsTool, { company: 'AAPL', concept: tag });
+      expect(wireError(err).data.reason).toBe('no_concept_data');
+      expect(mockApi.tryGetCompanyConcept).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  // ---- #289: NVS half-year single-quarter caveat integration ----
+
+  it('emits the half-year recipe (Q1 = H1 − Q2, H2 = FY − H1) for NVS net_income quarterly (#289)', async () => {
+    const nvsNetIncome = conceptPayload(
+      'ProfitLossAttributableToOwnersOfParent',
+      'Profit (loss), attributable to owners of parent',
+      {
+        USD: [
+          {
+            start: '2025-04-01',
+            end: '2025-06-30',
+            val: 4_024e6,
+            fy: null,
+            fp: null,
+            form: '6-K',
+            filed: '2025-07-17',
+            accn: 'nvs-25-q2',
+            frame: 'CY2025Q2',
+          },
+          {
+            start: '2025-01-01',
+            end: '2025-06-30',
+            val: 7_633e6,
+            fy: null,
+            fp: null,
+            form: '6-K',
+            filed: '2025-07-17',
+            accn: 'nvs-25-q2',
+          },
+          {
+            start: '2024-04-01',
+            end: '2024-06-30',
+            val: 3_246e6,
+            fy: null,
+            fp: null,
+            form: '6-K',
+            filed: '2024-07-18',
+            accn: 'nvs-24-q2',
+            frame: 'CY2024Q2',
+          },
+          {
+            start: '2024-01-01',
+            end: '2024-06-30',
+            val: 5_934e6,
+            fy: null,
+            fp: null,
+            form: '6-K',
+            filed: '2024-07-18',
+            accn: 'nvs-24-q2',
+          },
+        ],
+      },
+      'ifrs-full',
+    );
+    mockApi.resolveCik.mockResolvedValue({ cik: '0001114448', name: 'NOVARTIS AG', ticker: 'NVS' });
+    mockApi.tryGetCompanyConcept.mockImplementation(
+      async (_cik: string, tax: string, tag: string) =>
+        tax === 'ifrs-full' && tag === 'ProfitLossAttributableToOwnersOfParent'
+          ? nvsNetIncome
+          : null,
+    );
+
+    const result = await runToolContract(getFinancialsTool, {
+      company: 'NVS',
+      concept: 'net_income',
+      taxonomy: 'ifrs-full',
+      period_type: 'quarterly',
+    });
+    const output = getFinancialsTool.output.parse(result.structuredContent);
+
+    expect(output.caveats).toHaveLength(1);
+    expect(output.caveats?.[0]).toContain('Q1 = H1 − Q2');
+    expect(output.caveats?.[0]).toContain('H2 = FY − H1');
+    expect(output.caveats?.[0]).not.toContain('Q3');
+    expect(output.caveats?.[0]).not.toContain('second');
+    expect(blockText(result.content)).toContain('Q1 = H1 − Q2');
+  });
+
+  // ---- #302 A1 + Fold-in: YTD hints on no_period_data and no_frame_data ----
+
+  it('names period_type "ytd" in no_period_data when quarterly has no frames but YTD facts exist (BHP shape) (#302)', async () => {
+    const bhpOcf = conceptPayload(
+      'CashFlowsFromUsedInOperatingActivities',
+      'Cash flows from (used in) operating activities',
+      {
+        USD: [
+          {
+            start: '2024-07-01',
+            end: '2025-06-30',
+            val: 18_700e6,
+            fy: 2025,
+            fp: 'FY',
+            form: '20-F',
+            filed: '2025-08-19',
+            accn: 'bhp-25-fy',
+            frame: 'CY2025',
+          },
+          {
+            start: '2024-07-01',
+            end: '2024-12-31',
+            val: 8_300e6,
+            fy: null,
+            fp: null,
+            form: '6-K',
+            filed: '2025-02-18',
+            accn: 'bhp-25-h1',
+          },
+        ],
+      },
+      'ifrs-full',
+    );
+    mockApi.resolveCik.mockResolvedValue({
+      cik: '0000811809',
+      name: 'BHP GROUP LTD',
+      ticker: 'BHP',
+    });
+    mockApi.tryGetCompanyConcept.mockResolvedValue(bhpOcf);
+
+    const withYtd = await runToolContract(getFinancialsTool, {
+      company: 'BHP',
+      concept: 'operating_cash_flow',
+      taxonomy: 'ifrs-full',
+      period_type: 'quarterly',
+    });
+    expect(wireError(withYtd).data.reason).toBe('no_period_data');
+    expect(String(bag(wireError(withYtd).data.recovery).hint)).toBe(
+      'No quarterly data found — try period_type: "ytd", "annual", or "all".',
+    );
+    expect(blockText(withYtd.content)).toContain('period_type: "ytd"');
+
+    // Without YTD facts, keeps the existing "annual" or "all" hint.
+    mockApi.tryGetCompanyConcept.mockResolvedValue(
+      conceptPayload('CashFlowsFromUsedInOperatingActivities', 'OCF', {
+        USD: [bhpOcf.units.USD![0]!],
+      }),
+    );
+    const withoutYtd = await runToolContract(getFinancialsTool, {
+      company: 'BHP',
+      concept: 'operating_cash_flow',
+      taxonomy: 'ifrs-full',
+      period_type: 'quarterly',
+    });
+    expect(wireError(withoutYtd).data.reason).toBe('no_period_data');
+    expect(String(bag(wireError(withoutYtd).data.recovery).hint)).toBe(
+      'No quarterly data found — try period_type: "annual" or "all".',
+    );
+  });
+
+  it('names period_type "ytd" in no_frame_data when a concept carries YTD facts but zero framed facts (#302 fold-in)', async () => {
+    const ytdOnly = conceptPayload(
+      'CashFlowsFromUsedInOperatingActivities',
+      'OCF',
+      {
+        USD: [
+          {
+            start: '2025-01-01',
+            end: '2025-06-30',
+            val: 5_000e6,
+            fy: null,
+            fp: null,
+            form: '6-K',
+            filed: '2025-07-17',
+            accn: 'h1-only',
+          },
+        ],
+      },
+      'ifrs-full',
+    );
+    mockApi.resolveCik.mockResolvedValue({
+      cik: '0000811809',
+      name: 'BHP GROUP LTD',
+      ticker: 'BHP',
+    });
+    mockApi.tryGetCompanyConcept.mockResolvedValue(ytdOnly);
+
+    // Works both when unit is omitted and when unit is explicit.
+    for (const extra of [{}, { unit: 'USD' }] as const) {
+      const result = await runToolContract(getFinancialsTool, {
+        company: 'BHP',
+        concept: 'operating_cash_flow',
+        taxonomy: 'ifrs-full',
+        period_type: 'quarterly',
+        ...extra,
+      });
+      expect(wireError(result).data.reason).toBe('no_frame_data');
+      expect(String(bag(wireError(result).data.recovery).hint)).toContain('period_type: "ytd"');
+      expect(blockText(result.content)).toContain('period_type: "ytd"');
+    }
+  });
+
+  // ---- #302 B: limitClamp on get_financials ----
+
+  describe('limitClamp (#302)', () => {
+    const manyAnnualFacts = (count: number) =>
+      conceptPayload('Revenues', 'Revenues', {
+        USD: Array.from({ length: count }, (_, i) => {
+          const year = 2025 - i;
+          return {
+            start: `${year}-01-01`,
+            end: `${year}-12-31`,
+            val: (100 + i) * 1e6,
+            fy: year,
+            fp: 'FY',
+            form: '10-K',
+            filed: `${year + 1}-02-15`,
+            accn: `0000320193-${String(year + 1).slice(-2)}-000001`,
+            frame: `CY${year}`,
+          };
+        }),
+      });
+
+    beforeEach(() => {
+      mockApi.resolveCik.mockResolvedValue({
+        cik: '0000320193',
+        name: 'Apple Inc.',
+        ticker: 'AAPL',
+      });
+    });
+
+    it('clamps limit > 100 to 100, matching limit: 100 for both data.length <= 100 and > 100, logging once', async () => {
+      // data.length <= 100: returns all rows without truncation or clamp notice
+      mockApi.tryGetCompanyConcept.mockImplementation(
+        async (_cik: string, _tax: string, tag: string) =>
+          tag === 'Revenues' ? manyAnnualFacts(12) : null,
+      );
+      const smallAt100 = await runToolContract(getFinancialsTool, {
+        company: 'AAPL',
+        concept: 'Revenues',
+        limit: 100,
+      });
+      const smallAt200 = await runToolContract(getFinancialsTool, {
+        company: 'AAPL',
+        concept: 'Revenues',
+        limit: 200,
+      });
+      expect(smallAt200).toEqual(smallAt100);
+      expect(getFinancialsTool.output.parse(smallAt200.structuredContent).data).toHaveLength(12);
+      expect((smallAt200.structuredContent as { truncated?: boolean }).truncated).toBeUndefined();
+
+      // data.length > 100: returns 100 rows with cap: 100 and truncated: true
+      mockApi.tryGetCompanyConcept.mockImplementation(
+        async (_cik: string, _tax: string, tag: string) =>
+          tag === 'Revenues' ? manyAnnualFacts(115) : null,
+      );
+      const largeAt100 = await runToolContract(getFinancialsTool, {
+        company: 'AAPL',
+        concept: 'Revenues',
+        limit: 100,
+      });
+      const largeAt200 = await runToolContract(getFinancialsTool, {
+        company: 'AAPL',
+        concept: 'Revenues',
+        limit: 200,
+      });
+      expect(largeAt200).toEqual(largeAt100);
+      expect(getFinancialsTool.output.parse(largeAt200.structuredContent).data).toHaveLength(100);
+      expect(largeAt200.structuredContent).toMatchObject({ truncated: true, cap: 100 });
+
+      // Logs once when clamped
+      const ctx = createMockContext({ errors: getFinancialsTool.errors });
+      await getFinancialsTool.handler(
+        getFinancialsTool.input.parse({ company: 'AAPL', concept: 'Revenues', limit: 200 }),
+        ctx,
+      );
+      const clampLogs = (ctx.log as MockContextLogger).calls.filter(
+        (c) => c.msg === 'Numeric input above its cap served at the cap',
+      );
+      expect(clampLogs).toHaveLength(1);
+    });
+
+    it('advertises 1000 on and 100 off, rejecting 1001 on and 101 off', async () => {
+      const maximum = (clampOversizedLimits: boolean) => {
+        const def = buildToolDefinitions({ dropEnabled: false, clampOversizedLimits }).find(
+          (d) => d.name === 'secedgar_get_financials',
+        );
+        return (z.toJSONSchema(def!.input, { io: 'input' }) as any).properties.limit.maximum;
+      };
+      expect(maximum(true)).toBe(1000);
+      expect(maximum(false)).toBe(100);
+
+      const overBound = await runToolContract(getFinancialsTool, {
+        company: 'AAPL',
+        concept: 'Revenues',
+        limit: 1001,
+      });
+      expect(overBound.isError).toBe(true);
+      expect(wireError(overBound).code).toBe(JsonRpcErrorCode.InvalidParams);
+
+      const off = createGetFinancialsTool({ clampOversizedLimits: false });
+      const rejectedOff = await runToolContract(off, {
+        company: 'AAPL',
+        concept: 'Revenues',
+        limit: 101,
+      });
+      expect(rejectedOff.isError).toBe(true);
+      expect(wireError(rejectedOff).code).toBe(JsonRpcErrorCode.InvalidParams);
+    });
+  });
+
+  // ---- #302 C: no_concept_data excludes non-callable namespaces ----
+
+  it('excludes non-callable namespaces (ffd, srt) from no_concept_data hint and data.available_namespaces (#302)', async () => {
+    mockApi.resolveCik.mockResolvedValue({ cik: '0000320193', name: 'Apple Inc.', ticker: 'AAPL' });
+    mockApi.tryGetCompanyConcept.mockResolvedValue(null);
+    mockApi.tryGetCompanyFacts.mockResolvedValue({
+      facts: {
+        dei: { EntityCommonStockSharesOutstanding: { units: {} } },
+        'us-gaap': { Revenues: { units: {} } },
+        ffd: { FeeTableRow: { units: {} } },
+        srt: { ScheduleTag: { units: {} } },
+      },
+    });
+
+    const result = await runToolContract(getFinancialsTool, {
+      company: 'AAPL',
+      concept: 'NonExistentTag',
+    });
+    const error = wireError(result);
+    expect(error.data.reason).toBe('no_concept_data');
+    expect(error.data.available_namespaces).toEqual(['dei', 'us-gaap']);
+    const hint = String(bag(error.data.recovery).hint);
+    expect(hint).toContain('dei (1 tags); us-gaap (1 tags)');
+    expect(hint).not.toContain('ffd');
+    expect(hint).not.toContain('srt');
+    expect(blockText(result.content)).not.toContain('ffd');
+
+    // Filer with ONLY non-callable namespaces falls back to static hint and undefined available_namespaces.
+    mockApi.tryGetCompanyFacts.mockResolvedValue({
+      facts: {
+        ffd: { FeeTableRow: { units: {} } },
+        srt: { ScheduleTag: { units: {} } },
+      },
+    });
+    const nonCallableOnly = await runToolContract(getFinancialsTool, {
+      company: 'AAPL',
+      concept: 'NonExistentTag',
+    });
+    const ncError = wireError(nonCallableOnly);
+    expect(ncError.data.reason).toBe('no_concept_data');
+    expect(ncError.data.available_namespaces).toBeUndefined();
+    expect(String(bag(ncError.data.recovery).hint)).toBe(
+      "This company may use a different tag or taxonomy. Try 'ifrs-full' for foreign filers.",
+    );
+  });
+
+  // ---- #307: no_concept_data reuses shared company-tags matcher for e.g. examples ----
+
+  it('matches camelCase tag tokens and SEC labels in no_concept_data e.g. examples, skipping zero-fact tags (#307)', async () => {
+    const sampleFact = {
+      accn: '0000719739-23-000021',
+      end: '2022-12-31',
+      filed: '2023-02-24',
+      form: '10-K',
+      fp: 'FY',
+      fy: 2022,
+      val: 100,
+    };
+    mockApi.resolveCik.mockResolvedValue({ cik: '0000719739', name: 'SVB Financial Group' });
+    mockApi.tryGetCompanyConcept.mockResolvedValue(null);
+    mockApi.tryGetCompanyFacts.mockResolvedValue({
+      cik: 719739,
+      entityName: 'SVB Financial Group',
+      facts: {
+        'us-gaap': {
+          HeldToMaturitySecurities: {
+            label: 'Debt Securities, Held-to-maturity',
+            units: { USD: [sampleFact] },
+          },
+          DebtSecuritiesHeldToMaturityAllowanceForCreditLoss: {
+            label: 'Debt Securities, Held-to-maturity, Allowance for Credit Loss',
+            units: { USD: [sampleFact] },
+          },
+          MarketableSecuritiesLabelMatch: {
+            label: 'Debt Securities, Held-to-maturity, Carrying Amount',
+            units: { USD: [sampleFact] },
+          },
+          HeldToMaturityZeroFacts: {
+            label: 'Held-to-maturity Zero Facts',
+            units: {},
+          },
+        },
+      },
+    });
+
+    const result = await runToolContract(getFinancialsTool, {
+      company: '0000719739',
+      concept: 'HeldToMaturity',
+    });
+    const error = wireError(result);
+    expect(error.data.reason).toBe('no_concept_data');
+    const hint = String(bag(error.data.recovery).hint);
+    expect(hint).toContain(
+      'us-gaap (4 tags, e.g. DebtSecuritiesHeldToMaturityAllowanceForCreditLoss, HeldToMaturitySecurities, MarketableSecuritiesLabelMatch)',
+    );
+    expect(hint).not.toContain('HeldToMaturityZeroFacts');
+    expect(blockText(result.content)).toContain('MarketableSecuritiesLabelMatch');
   });
 });

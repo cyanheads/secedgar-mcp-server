@@ -1621,7 +1621,7 @@ describe('concept inputs that resolve to the same concept (#145)', () => {
   it('compares spellings of one catalog concept once, under the first spelling, on both surfaces', async () => {
     const result = await runToolContract(compareCompaniesTool, {
       companies: ['CAL', 'JUN'],
-      concepts: ['revenue', 'Revenue', ' revenue'],
+      concepts: ['revenue', 'REVENUE', ' revenue'],
       periods: 2,
     });
 
@@ -1633,7 +1633,7 @@ describe('concept inputs that resolve to the same concept (#145)', () => {
     expect(new Set(keys).size).toBe(keys.length);
     expect(output.cells.every((c) => c.concept === 'revenue')).toBe(true);
     expect(mergeNotes(output.caveats)).toEqual([
-      "'Revenue' and ' revenue' resolve to the same concept as 'revenue', so the comparison reads them once, under 'revenue'.",
+      "'REVENUE' and ' revenue' resolve to the same concept as 'revenue', so the comparison reads them once, under 'revenue'.",
     ]);
     const text = blockText(result.content);
     expect(text).toContain(`Caveat: ${at(mergeNotes(output.caveats))}`);
@@ -1671,7 +1671,7 @@ describe('concept inputs that resolve to the same concept (#145)', () => {
   it('reports a gap once rather than once per merged spelling', async () => {
     const result = await runToolContract(compareCompaniesTool, {
       companies: ['CAL', 'JUN'],
-      concepts: ['assets', 'Assets '],
+      concepts: ['assets', 'ASSETS '],
     });
 
     const output = compareCompaniesTool.output.parse(result.structuredContent);
@@ -1853,13 +1853,13 @@ describe('lists at their caps', () => {
     });
     const result = await runToolContract(compareCompaniesTool, {
       ...atCaps,
-      concepts: ['revenue', 'Revenue', ...EIGHT_CONCEPTS.slice(1, 7)],
+      concepts: ['revenue', 'REVENUE', ...EIGHT_CONCEPTS.slice(1, 7)],
     });
 
     expect(result.isError).toBeFalsy();
     expect(at(registerDataframe.mock.calls)[1].queryParams).toEqual({
       companies: ['0000789019', '0000320193'],
-      concepts: ['revenue', 'Revenue', ...EIGHT_CONCEPTS.slice(1, 7)],
+      concepts: ['revenue', 'REVENUE', ...EIGHT_CONCEPTS.slice(1, 7)],
       taxonomy: 'us-gaap',
       period_type: 'annual',
     });
@@ -2110,7 +2110,7 @@ describe('lists past their caps (#201)', () => {
     const result = await compareCompaniesTool.handler(
       compareCompaniesTool.input.parse({
         companies: ['CAL', 'JUN'],
-        concepts: [...EIGHT_CONCEPTS, 'Revenue'],
+        concepts: [...EIGHT_CONCEPTS, 'REVENUE'],
       }),
       ctx,
     );
@@ -2118,7 +2118,7 @@ describe('lists past their caps (#201)', () => {
     expect(result).not.toHaveProperty('deferred_concepts');
     expect(result.concepts.map((c) => c.concept)).toEqual(EIGHT_CONCEPTS);
     expect(result.caveats).toContain(
-      "'Revenue' resolves to the same concept as 'revenue', so the comparison reads it once, under 'revenue'.",
+      "'REVENUE' resolves to the same concept as 'revenue', so the comparison reads it once, under 'revenue'.",
     );
     expect(clampLines(ctx)).toEqual([]);
   });
@@ -2127,7 +2127,7 @@ describe('lists past their caps (#201)', () => {
     const registerDataframe = stage();
     const result = await runToolContract(compareCompaniesTool, {
       companies: ['CAL', 'JUN'],
-      concepts: ['revenue', 'fcf', ...EIGHT_CONCEPTS.slice(1), 'debt', 'Revenue', 'DEBT'],
+      concepts: ['revenue', 'fcf', ...EIGHT_CONCEPTS.slice(1), 'debt', 'REVENUE', 'DEBT'],
     });
 
     const output = compareCompaniesTool.output.parse(result.structuredContent);
@@ -2136,13 +2136,13 @@ describe('lists past their caps (#201)', () => {
     // A spelling of a deferred concept is deferred with it, as supplied.
     expect(output.deferred_concepts).toEqual(['debt', 'DEBT']);
     expect(output.caveats).toContain(
-      "'Revenue' resolves to the same concept as 'revenue', so the comparison reads it once, under 'revenue'.",
+      "'REVENUE' resolves to the same concept as 'revenue', so the comparison reads it once, under 'revenue'.",
     );
     expect(at(registerDataframe.mock.calls)[1].queryParams.concepts).toEqual([
       'revenue',
       'fcf',
       ...EIGHT_CONCEPTS.slice(1),
-      'Revenue',
+      'REVENUE',
     ]);
   });
 
@@ -4254,5 +4254,607 @@ describe('compareCompaniesTool — annual report missing from SEC’s XBRL data 
     expect(result.isError).toBe(true);
     expect(blockText(result.content)).toContain('SEC EDGAR answered HTTP 403');
     expect(mockApi.getSubmissions).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('compareCompaniesTool — #290, #291, #301', () => {
+  beforeEach(() => {
+    vi.mocked(getCanvasBridge).mockReturnValue(undefined);
+    mockApi.getSubmissions.mockResolvedValue(feed([]));
+  });
+
+  it('emits revenue subset caveat for MET and WMT, none for BNSF or Revenues itself (#290)', async () => {
+    const revFiler = (prefix: string, asc606: number, rev: number): CompanyFactsResponse => ({
+      facts: {
+        'us-gaap': {
+          RevenueFromContractWithCustomerExcludingAssessedTax: {
+            label: 'Revenue from Contract with Customer',
+            units: { USD: [decemberYear(prefix, 2025, asc606)] },
+          },
+          Revenues: {
+            label: 'Revenues',
+            units: { USD: [decemberYear(prefix, 2025, rev)] },
+          },
+        },
+      },
+    });
+    wireFilers({
+      MET: {
+        cik: '0001099219',
+        name: 'METLIFE INC',
+        facts: revFiler('met', 2_436_000_000, 77_084_000_000),
+      },
+      WMT: {
+        cik: '0000104169',
+        name: 'WALMART INC.',
+        facts: revFiler('wmt', 706_413_000_000, 713_163_000_000),
+      },
+      BNSF: {
+        cik: '0000934612',
+        name: 'BURLINGTON NORTHERN SANTA FE, LLC',
+        facts: revFiler('bnsf', 23_437_000_000, 91_000_000),
+      },
+    });
+
+    const result = await runToolContract(compareCompaniesTool, {
+      companies: ['MET', 'WMT', 'BNSF'],
+      concepts: ['revenue', 'Revenues'],
+      period_type: 'annual',
+      periods: 2,
+    });
+    const output = compareCompaniesTool.output.parse(result.structuredContent);
+
+    const metCaveat = output.caveats.find((c) => c.startsWith('METLIFE INC / revenue: '));
+    const wmtCaveat = output.caveats.find((c) => c.startsWith('WALMART INC. / revenue: '));
+    expect(metCaveat).toContain('CY2025');
+    expect(metCaveat).toContain('77,084,000,000 USD');
+    expect(metCaveat).toContain('2,436,000,000 USD');
+    expect(metCaveat).toContain('"Revenues"');
+    expect(wmtCaveat).toContain('713,163,000,000 USD');
+    expect(wmtCaveat).toContain('706,413,000,000 USD');
+    expect(output.caveats.some((c) => c.startsWith('BURLINGTON NORTHERN'))).toBe(false);
+    expect(output.caveats.some((c) => c.includes('/ Revenues:'))).toBe(false);
+    expect(blockText(result.content)).toContain(`Caveat: ${escapeMarkdownInline(metCaveat!)}`);
+    expect(mockApi.tryGetCompanyFacts).toHaveBeenCalledTimes(3);
+  });
+
+  it('resolves KHC intangible_assets to total excl. goodwill and points GM/T gaps to related tags (#291)', async () => {
+    wireFilers({
+      KHC: {
+        cik: '0001637459',
+        name: 'KRAFT HEINZ CO',
+        facts: {
+          facts: {
+            'us-gaap': {
+              Revenues: { label: 'Revenues', units: { USD: [decemberYear('khc', 2025, 25_000)] } },
+              FiniteLivedIntangibleAssetsNet: {
+                label: 'Finite',
+                units: { USD: [decemberBalance('khc', 2025, 3_364_000_000)] },
+              },
+              IntangibleAssetsNetExcludingGoodwill: {
+                label: 'Total',
+                units: { USD: [decemberBalance('khc', 2025, 37_529_000_000)] },
+              },
+            },
+          },
+        },
+      },
+      GM: {
+        cik: '0001467858',
+        name: 'GENERAL MOTORS CO',
+        facts: {
+          facts: {
+            'us-gaap': {
+              Revenues: { label: 'Revenues', units: { USD: [decemberYear('gm', 2025, 185_000)] } },
+              FiniteLivedIntangibleAssetsNet: {
+                label: 'Finite',
+                units: { USD: [decemberBalance('gm', 2025, 2_454_000_000)] },
+              },
+            },
+          },
+        },
+      },
+      T: {
+        cik: '0000732717',
+        name: 'AT&T INC.',
+        facts: {
+          facts: {
+            'us-gaap': {
+              Revenues: { label: 'Revenues', units: { USD: [decemberYear('t', 2025, 122_000)] } },
+              IndefiniteLivedIntangibleAssetsExcludingGoodwill: {
+                label: 'Indefinite',
+                units: { USD: [decemberBalance('t', 2025, 130_320_000_000)] },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    const result = await runToolContract(compareCompaniesTool, {
+      companies: ['KHC', 'GM', 'T'],
+      concepts: ['intangible_assets'],
+      period_type: 'annual',
+      periods: 2,
+    });
+    const output = compareCompaniesTool.output.parse(result.structuredContent);
+
+    expect(output.cells).toEqual([
+      expect.objectContaining({
+        company: 'KRAFT HEINZ CO',
+        tag: 'IntangibleAssetsNetExcludingGoodwill',
+        value: 37_529_000_000,
+      }),
+    ]);
+    expect(output.gaps.map((g) => g.company)).toEqual(['GENERAL MOTORS CO', 'AT&T INC.']);
+    expect(
+      output.caveats.some(
+        (c) =>
+          c.startsWith('GENERAL MOTORS CO / intangible_assets: ') &&
+          c.includes('FiniteLivedIntangibleAssetsNet'),
+      ),
+    ).toBe(true);
+    expect(
+      output.caveats.some(
+        (c) =>
+          c.startsWith('AT&T INC. / intangible_assets: ') &&
+          c.includes('IndefiniteLivedIntangibleAssetsExcludingGoodwill'),
+      ),
+    ).toBe(true);
+  });
+
+  it('resolves shares_outstanding under dei when taxonomy is ifrs-full (#301)', async () => {
+    wireFilers({
+      SAP: {
+        cik: '0001000184',
+        name: 'SAP SE',
+        facts: {
+          facts: {
+            dei: {
+              EntityCommonStockSharesOutstanding: {
+                label: 'Shares Outstanding',
+                units: {
+                  shares: [
+                    fact({
+                      frame: 'CY2026Q1I',
+                      end: '2026-02-20',
+                      form: '20-F',
+                      val: 1_166_000_000,
+                    }),
+                  ],
+                },
+              },
+            },
+          },
+        },
+      },
+      TSM: {
+        cik: '0001046179',
+        name: 'TAIWAN SEMICONDUCTOR MANUFACTURING CO LTD',
+        facts: {
+          facts: {
+            dei: {
+              EntityCommonStockSharesOutstanding: {
+                label: 'Shares Outstanding',
+                units: {
+                  shares: [
+                    fact({
+                      frame: 'CY2026Q1I',
+                      end: '2026-02-28',
+                      form: '20-F',
+                      val: 25_932_000_000,
+                    }),
+                  ],
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    const result = await runToolContract(compareCompaniesTool, {
+      companies: ['SAP', 'TSM'],
+      concepts: ['shares_outstanding'],
+      taxonomy: 'ifrs-full',
+      period_type: 'quarterly',
+    });
+    const output = compareCompaniesTool.output.parse(result.structuredContent);
+
+    expect(output.gaps).toEqual([]);
+    expect(output.cells).toHaveLength(2);
+    expect(output.cells.every((c) => c.taxonomy === 'dei')).toBe(true);
+    expect(output.cells.map((c) => [c.company, c.value])).toEqual([
+      ['SAP SE', 1_166_000_000],
+      ['TAIWAN SEMICONDUCTOR MANUFACTURING CO LTD', 25_932_000_000],
+    ]);
+  });
+
+  // ---- #293: TitleCase raw tags & per-call fallback in compare_companies ----
+
+  it('keeps ["equity", "Equity"] separate under ifrs-full, reading raw Equity alongside friendly equity (#293)', async () => {
+    wireFilers({
+      BHP: {
+        cik: '0000811809',
+        name: 'BHP GROUP LTD',
+        facts: {
+          facts: {
+            'ifrs-full': {
+              EquityAttributableToOwnersOfParent: {
+                label: 'Equity attributable to owners of parent',
+                units: {
+                  USD: [
+                    fact({
+                      frame: 'CY2025Q2I',
+                      end: '2025-06-30',
+                      form: '20-F',
+                      val: 47_665_000_000,
+                    }),
+                  ],
+                },
+              },
+              Equity: {
+                label: 'Equity',
+                units: {
+                  USD: [
+                    fact({
+                      frame: 'CY2025Q2I',
+                      end: '2025-06-30',
+                      form: '20-F',
+                      val: 52_218_000_000,
+                    }),
+                  ],
+                },
+              },
+            },
+          },
+        },
+      },
+      RIO: {
+        cik: '0000863064',
+        name: 'RIO TINTO PLC',
+        facts: {
+          facts: {
+            'ifrs-full': {
+              EquityAttributableToOwnersOfParent: {
+                label: 'Equity attributable to owners of parent',
+                units: {
+                  USD: [
+                    fact({
+                      frame: 'CY2025Q4I',
+                      end: '2025-12-31',
+                      form: '20-F',
+                      val: 55_000_000_000,
+                    }),
+                  ],
+                },
+              },
+              Equity: {
+                label: 'Equity',
+                units: {
+                  USD: [
+                    fact({
+                      frame: 'CY2025Q4I',
+                      end: '2025-12-31',
+                      form: '20-F',
+                      val: 58_000_000_000,
+                    }),
+                  ],
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    const result = await runToolContract(compareCompaniesTool, {
+      companies: ['BHP', 'RIO'],
+      concepts: ['equity', 'Equity'],
+      taxonomy: 'ifrs-full',
+      period_type: 'quarterly',
+      periods: 2,
+    });
+    const output = compareCompaniesTool.output.parse(result.structuredContent);
+
+    expect(output.concepts.map((c) => c.concept)).toEqual(['equity', 'Equity']);
+    expect(
+      output.cells.find((c) => c.company === 'BHP GROUP LTD' && c.concept === 'equity')?.value,
+    ).toBe(47_665_000_000);
+    expect(
+      output.cells.find((c) => c.company === 'BHP GROUP LTD' && c.concept === 'Equity')?.value,
+    ).toBe(52_218_000_000);
+    expect(output.caveats.some((c) => c.includes('same concept as'))).toBe(false);
+  });
+
+  it('falls back per-call for Revenue under us-gaap with a caveat and never mixes raw/friendly Cash in one column (#293)', async () => {
+    wireFilers({
+      GOOGL: {
+        cik: '0001652044',
+        name: 'Alphabet Inc.',
+        facts: {
+          facts: {
+            'us-gaap': {
+              RevenueFromContractWithCustomerExcludingAssessedTax: {
+                label: 'Revenue',
+                units: { USD: [decemberYear('g', 2024, 350_000_000_000)] },
+              },
+              Cash: {
+                label: 'Cash',
+                units: { USD: [decemberBalance('g', 2024, 12_407_000_000)] },
+              },
+              CashAndCashEquivalentsAtCarryingValue: {
+                label: 'Cash and Cash Equivalents',
+                units: { USD: [decemberBalance('g', 2024, 23_466_000_000)] },
+              },
+            },
+          },
+        },
+      },
+      AAPL: {
+        cik: '0000320193',
+        name: 'Apple Inc.',
+        facts: {
+          facts: {
+            'us-gaap': {
+              RevenueFromContractWithCustomerExcludingAssessedTax: {
+                label: 'Revenue',
+                units: { USD: [decemberYear('a', 2024, 391_000_000_000)] },
+              },
+              // AAPL does NOT report raw us-gaap:Cash, only CashAndCashEquivalentsAtCarryingValue.
+              CashAndCashEquivalentsAtCarryingValue: {
+                label: 'Cash and Cash Equivalents',
+                units: { USD: [decemberBalance('a', 2024, 29_943_000_000)] },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    const result = await runToolContract(compareCompaniesTool, {
+      companies: ['GOOGL', 'AAPL'],
+      concepts: ['Revenue', 'Cash'],
+      period_type: 'annual',
+      periods: 2,
+    });
+    const output = compareCompaniesTool.output.parse(result.structuredContent);
+
+    // Revenue: neither reports raw us-gaap:Revenue → falls back per-call with caveat.
+    expect(output.cells.filter((c) => c.concept === 'Revenue')).toHaveLength(2);
+    expect(output.caveats.some((c) => c.includes('raw XBRL tag "Revenue"'))).toBe(true);
+    expect(blockText(result.content)).toContain('raw XBRL tag "Revenue"');
+
+    // Cash: GOOGL reports raw us-gaap:Cash → NO fallback; GOOGL gets raw Cash, AAPL gets a gap (no mixed column!).
+    const cashCells = output.cells.filter((c) => c.concept === 'Cash');
+    expect(cashCells).toHaveLength(1);
+    expect(cashCells[0]?.company).toBe('Alphabet Inc.');
+    expect(cashCells[0]?.tag).toBe('Cash');
+    expect(cashCells[0]?.value).toBe(12_407_000_000);
+    expect(output.gaps).toEqual([
+      expect.objectContaining({
+        company: 'Apple Inc.',
+        concept: 'Cash',
+        tags_tried: ['Cash'],
+      }),
+    ]);
+    expect(output.caveats.some((c) => c.includes('raw XBRL tag "Cash"'))).toBe(false);
+  });
+
+  it('deduplicates TitleCase fallback against an already-requested friendly concept in either order (#293)', async () => {
+    wireFilers({
+      AAPL: {
+        cik: '0000320193',
+        name: 'Apple Inc.',
+        facts: {
+          facts: {
+            'us-gaap': {
+              Revenues: {
+                label: 'Revenues',
+                units: { USD: [decemberYear('a', 2024, 391_000_000_000)] },
+              },
+              StockholdersEquity: {
+                label: 'Stockholders Equity',
+                units: { USD: [decemberBalance('a', 2024, 56_950_000_000)] },
+              },
+            },
+          },
+        },
+      },
+      JPM: {
+        cik: '0000019617',
+        name: 'JPMorgan Chase & Co',
+        facts: {
+          facts: {
+            'us-gaap': {
+              Revenues: {
+                label: 'Revenues',
+                units: { USD: [decemberYear('j', 2024, 177_000_000_000)] },
+              },
+              StockholdersEquity: {
+                label: 'Stockholders Equity',
+                units: { USD: [decemberBalance('j', 2024, 344_758_000_000)] },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    for (const pair of [
+      ['equity', 'Equity'],
+      ['Equity', 'equity'],
+    ]) {
+      const result = await runToolContract(compareCompaniesTool, {
+        companies: ['AAPL', 'JPM'],
+        concepts: pair,
+        period_type: 'annual',
+        periods: 2,
+      });
+      const output = compareCompaniesTool.output.parse(result.structuredContent);
+
+      expect(output.concepts.map((c) => c.concept)).toEqual(['equity']);
+      expect(output.cells).toHaveLength(2);
+      expect(output.caveats).toHaveLength(1);
+      expect(output.caveats[0]).toContain('raw XBRL tag "Equity"');
+      expect(output.caveats[0]).toContain("merged 'Equity' with 'equity'");
+    }
+  });
+
+  // ---- #302 A2: per-company x concept singleQuarterCaveats in compare_companies ----
+
+  it('emits per-company x concept single-quarter caveats under quarterly, even when mixed with 3-quarter revenue (#302)', async () => {
+    const ytdRow = (start: string, end: string, val: number, accn: string) => ({
+      start,
+      end,
+      val,
+      accn,
+      fy: Number(start.slice(0, 4)),
+      fp: end.endsWith('06-30') ? 'Q2' : 'Q3',
+      form: '10-Q',
+      filed: end,
+    });
+    const ocfSeries = (prefix: string) => [
+      fact({
+        frame: 'CY2026Q1',
+        start: '2026-01-01',
+        end: '2026-03-31',
+        form: '10-Q',
+        val: 30_000,
+        accn: `${prefix}-26-q1`,
+      }),
+      fact({
+        frame: 'CY2025Q1',
+        start: '2025-01-01',
+        end: '2025-03-31',
+        form: '10-Q',
+        val: 28_000,
+        accn: `${prefix}-25-q1`,
+      }),
+      ytdRow('2025-01-01', '2025-06-30', 58_000, `${prefix}-25-q2`),
+      ytdRow('2025-01-01', '2025-09-30', 90_000, `${prefix}-25-q3`),
+      fact({
+        frame: 'CY2024Q1',
+        start: '2024-01-01',
+        end: '2024-03-31',
+        form: '10-Q',
+        val: 24_000,
+        accn: `${prefix}-24-q1`,
+      }),
+      ytdRow('2024-01-01', '2024-06-30', 50_000, `${prefix}-24-q2`),
+      ytdRow('2024-01-01', '2024-09-30', 80_000, `${prefix}-24-q3`),
+    ];
+    const revSeries = (prefix: string) => [
+      fact({
+        frame: 'CY2025Q1',
+        start: '2025-01-01',
+        end: '2025-03-31',
+        form: '10-Q',
+        val: 90_000,
+        accn: `${prefix}-r25-1`,
+      }),
+      fact({
+        frame: 'CY2025Q2',
+        start: '2025-04-01',
+        end: '2025-06-30',
+        form: '10-Q',
+        val: 95_000,
+        accn: `${prefix}-r25-2`,
+      }),
+      fact({
+        frame: 'CY2025Q3',
+        start: '2025-07-01',
+        end: '2025-09-30',
+        form: '10-Q',
+        val: 100_000,
+        accn: `${prefix}-r25-3`,
+      }),
+      fact({
+        frame: 'CY2024Q1',
+        start: '2024-01-01',
+        end: '2024-03-31',
+        form: '10-Q',
+        val: 80_000,
+        accn: `${prefix}-r24-1`,
+      }),
+      fact({
+        frame: 'CY2024Q2',
+        start: '2024-04-01',
+        end: '2024-06-30',
+        form: '10-Q',
+        val: 85_000,
+        accn: `${prefix}-r24-2`,
+      }),
+      fact({
+        frame: 'CY2024Q3',
+        start: '2024-07-01',
+        end: '2024-09-30',
+        form: '10-Q',
+        val: 88_000,
+        accn: `${prefix}-r24-3`,
+      }),
+    ];
+
+    wireFilers({
+      GOOGL: {
+        cik: '0001652044',
+        name: 'Alphabet Inc.',
+        facts: {
+          facts: {
+            'us-gaap': {
+              NetCashProvidedByUsedInOperatingActivities: {
+                label: 'Operating Cash Flow',
+                units: { USD: ocfSeries('g') },
+              },
+              Revenues: {
+                label: 'Revenues',
+                units: { USD: revSeries('g') },
+              },
+            },
+          },
+        },
+      },
+      META: {
+        cik: '0001326801',
+        name: 'Meta Platforms, Inc.',
+        facts: {
+          facts: {
+            'us-gaap': {
+              NetCashProvidedByUsedInOperatingActivities: {
+                label: 'Operating Cash Flow',
+                units: { USD: ocfSeries('m') },
+              },
+              Revenues: {
+                label: 'Revenues',
+                units: { USD: revSeries('m') },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    // Mixing revenue (3 quarters/yr) and operating_cash_flow (1 quarter/yr) still flags operating_cash_flow per company!
+    const result = await runToolContract(compareCompaniesTool, {
+      companies: ['GOOGL', 'META'],
+      concepts: ['revenue', 'operating_cash_flow'],
+      period_type: 'quarterly',
+      periods: 4,
+    });
+    const output = compareCompaniesTool.output.parse(result.structuredContent);
+
+    for (const company of ['Alphabet Inc.', 'Meta Platforms, Inc.']) {
+      expect(
+        output.caveats.some(
+          (c) =>
+            c.startsWith(`${company} / operating_cash_flow: `) &&
+            c.includes('Use secedgar_get_financials with period_type: "ytd" for them') &&
+            c.includes('Q2 as the first year-to-date value minus Q1'),
+        ),
+      ).toBe(true);
+    }
+    expect(blockText(result.content)).toContain(
+      'Alphabet Inc. / operating_cash_flow: Only one quarter a year carries',
+    );
   });
 });

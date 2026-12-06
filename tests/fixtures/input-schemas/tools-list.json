@@ -122,7 +122,7 @@
         },
         "offset": {
           "default": 0,
-          "description": "Where the page starts; pass next_offset to page on. It counts documents (a filing can recur; max 9900) under sort=relevance on a 2001-onward search with no ticker:/cik: scope and no base form beside another form's /A, else this call's filings. The notice says when only narrowing reaches more.",
+          "description": "Where the page starts; pass next_offset to page on. It counts documents (a filing can recur; max 9900) under sort=relevance on a 2001-onward search with no base form beside another form's /A, else this call's filings. The notice says when only narrowing reaches more.",
           "type": "integer",
           "minimum": 0,
           "maximum": 9999
@@ -218,10 +218,10 @@
           "minLength": 1
         },
         "limit": {
-          "description": "Cap the inline data[] to the most-recent N periods (the series is newest-first). The full series is always registered to the dataframe, so older periods stay queryable via secedgar_dataframe_query. Omit to return every period inline.",
+          "description": "Cap the inline data[] to the most-recent N periods (newest-first). The full series is always staged to the dataframe for SQL via secedgar_dataframe_query. Omit to return every period inline. Capped at 100: a larger value, up to 1000, returns what 100 returns.",
           "type": "integer",
           "minimum": 1,
-          "maximum": 100
+          "maximum": 1000
         }
       },
       "required": ["company", "concept"],
@@ -238,7 +238,7 @@
         },
         "taxonomy": {
           "default": "us-gaap",
-          "description": "XBRL taxonomy every concept resolves under. ifrs-full covers only concepts with confirmed IFRS tags, and the rest, the dei entity-info concepts included, come back under gaps. Leave us-gaap for domestic filers, where each concept uses its own preferred taxonomy.",
+          "description": "XBRL taxonomy concepts resolve under. dei entity-info concepts (shares_outstanding) resolve under both; ifrs-full covers concepts with confirmed IFRS tags and lists the rest under gaps. Default us-gaap for domestic filers.",
           "type": "string",
           "enum": ["us-gaap", "ifrs-full"]
         },
@@ -310,6 +310,7 @@
               "6.04",
               "6.05",
               "6.06",
+              "6.10",
               "7.01",
               "8.01",
               "9.01"
@@ -362,7 +363,7 @@
         "company": {
           "type": "string",
           "minLength": 1,
-          "description": "The issuer whose Form 4 filings to read, or under role reporting_owner the insider who filed them. A ticker (e.g., \"AAPL\"), a CIK with or without zero-padding (e.g., \"320193\"), or a current or former company name; a person only by CIK. A name matching several companies fails and lists them."
+          "description": "The issuer whose Form 4s to read, or under role reporting_owner the insider who filed them: a ticker (\"AAPL\"), CIK (\"320193\"), or name; reporting_owner also searches EDGAR for unlisted filers and people. Ambiguous names fail and list matches."
         },
         "role": {
           "default": "issuer",
@@ -506,7 +507,7 @@
         "issuer": {
           "type": "string",
           "minLength": 1,
-          "description": "The company whose blockholders you want, or under role filer the holder whose own schedules to read: a ticker (\"AAPL\"), a 10-digit CIK (\"0000320193\"), or a company name. A holder with no ticker resolves only by CIK."
+          "description": "The company whose blockholders you want, or under role filer the holder whose own schedules to read: a ticker (\"AAPL\"), 10-digit CIK (\"0000320193\"), or name; role filer also searches EDGAR by unlisted holder name."
         },
         "role": {
           "default": "issuer",
@@ -713,11 +714,11 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "search": {
-          "description": "Case-insensitive substring matched against friendly name, aliases, label, and XBRL tags. Examples: \"cash\" finds cash and operating_cash_flow; \"earnings\" finds eps_basic and eps_diluted; \"NetIncomeLoss\" reverse-maps to net_income. Omit to list all concepts.",
+          "description": "Keyword or raw XBRL tag. Without company, substring-matches friendly names, aliases, labels, and tags (e.g., \"cash\", \"NetIncomeLoss\"). With company, matches the filer's reported tag names and SEC labels (camelCase- and word-tokenized). Omit to list all.",
           "type": "string"
         },
         "group": {
-          "description": "One statement group: income_statement (P&L), balance_sheet (positions; use instant periods in secedgar_fetch_frames), cash_flow, per_share (EPS, diluted share count, dividends per share), or entity_info (DEI items such as shares outstanding).",
+          "description": "Statement group (offline catalog only; invalid with company): income_statement, balance_sheet (instant periods in secedgar_fetch_frames), cash_flow, per_share (EPS, diluted shares, dividends per share), or entity_info (DEI items).",
           "type": "string",
           "enum": ["income_statement", "balance_sheet", "cash_flow", "per_share", "entity_info"]
         },
@@ -725,6 +726,17 @@
           "description": "Filter to a single XBRL taxonomy. us-gaap for US filers, ifrs-full for foreign filers, dei for entity info.",
           "type": "string",
           "enum": ["us-gaap", "ifrs-full", "dei"]
+        },
+        "company": {
+          "description": "Ticker, company name, or CIK. When set, searches the XBRL tags this filer actually reports in companyfacts instead of the static catalog.",
+          "type": "string",
+          "minLength": 1
+        },
+        "limit": {
+          "description": "Max reported tags returned when company is set (default 50). Ignored without company. Capped at 100: a larger value, up to 1000, returns what 100 returns.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
         }
       },
       "additionalProperties": false
@@ -908,7 +920,7 @@
         },
         "offset": {
           "default": 0,
-          "description": "Where the page starts; pass next_offset to page on. It counts documents (a filing can recur; max 9900) under sort=relevance on a 2001-onward search with no ticker:/cik: scope and no base form beside another form's /A, else this call's filings. The notice says when only narrowing reaches more.",
+          "description": "Where the page starts; pass next_offset to page on. It counts documents (a filing can recur; max 9900) under sort=relevance on a 2001-onward search with no base form beside another form's /A, else this call's filings. The notice says when only narrowing reaches more.",
           "type": "integer",
           "minimum": 0,
           "maximum": 9999
@@ -1004,7 +1016,7 @@
           "minLength": 1
         },
         "limit": {
-          "description": "Cap the inline data[] to the most-recent N periods (the series is newest-first). The full series is always registered to the dataframe, so older periods stay queryable via secedgar_dataframe_query. Omit to return every period inline.",
+          "description": "Cap the inline data[] to the most-recent N periods (newest-first). The full series is always staged to the dataframe for SQL via secedgar_dataframe_query. Omit to return every period inline. At most 100.",
           "type": "integer",
           "minimum": 1,
           "maximum": 100
@@ -1024,7 +1036,7 @@
         },
         "taxonomy": {
           "default": "us-gaap",
-          "description": "XBRL taxonomy every concept resolves under. ifrs-full covers only concepts with confirmed IFRS tags, and the rest, the dei entity-info concepts included, come back under gaps. Leave us-gaap for domestic filers, where each concept uses its own preferred taxonomy.",
+          "description": "XBRL taxonomy concepts resolve under. dei entity-info concepts (shares_outstanding) resolve under both; ifrs-full covers concepts with confirmed IFRS tags and lists the rest under gaps. Default us-gaap for domestic filers.",
           "type": "string",
           "enum": ["us-gaap", "ifrs-full"]
         },
@@ -1096,6 +1108,7 @@
               "6.04",
               "6.05",
               "6.06",
+              "6.10",
               "7.01",
               "8.01",
               "9.01"
@@ -1148,7 +1161,7 @@
         "company": {
           "type": "string",
           "minLength": 1,
-          "description": "The issuer whose Form 4 filings to read, or under role reporting_owner the insider who filed them. A ticker (e.g., \"AAPL\"), a CIK with or without zero-padding (e.g., \"320193\"), or a current or former company name; a person only by CIK. A name matching several companies fails and lists them."
+          "description": "The issuer whose Form 4s to read, or under role reporting_owner the insider who filed them: a ticker (\"AAPL\"), CIK (\"320193\"), or name; reporting_owner also searches EDGAR for unlisted filers and people. Ambiguous names fail and list matches."
         },
         "role": {
           "default": "issuer",
@@ -1292,7 +1305,7 @@
         "issuer": {
           "type": "string",
           "minLength": 1,
-          "description": "The company whose blockholders you want, or under role filer the holder whose own schedules to read: a ticker (\"AAPL\"), a 10-digit CIK (\"0000320193\"), or a company name. A holder with no ticker resolves only by CIK."
+          "description": "The company whose blockholders you want, or under role filer the holder whose own schedules to read: a ticker (\"AAPL\"), 10-digit CIK (\"0000320193\"), or name; role filer also searches EDGAR by unlisted holder name."
         },
         "role": {
           "default": "issuer",
@@ -1499,11 +1512,11 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "search": {
-          "description": "Case-insensitive substring matched against friendly name, aliases, label, and XBRL tags. Examples: \"cash\" finds cash and operating_cash_flow; \"earnings\" finds eps_basic and eps_diluted; \"NetIncomeLoss\" reverse-maps to net_income. Omit to list all concepts.",
+          "description": "Keyword or raw XBRL tag. Without company, substring-matches friendly names, aliases, labels, and tags (e.g., \"cash\", \"NetIncomeLoss\"). With company, matches the filer's reported tag names and SEC labels (camelCase- and word-tokenized). Omit to list all.",
           "type": "string"
         },
         "group": {
-          "description": "One statement group: income_statement (P&L), balance_sheet (positions; use instant periods in secedgar_fetch_frames), cash_flow, per_share (EPS, diluted share count, dividends per share), or entity_info (DEI items such as shares outstanding).",
+          "description": "Statement group (offline catalog only; invalid with company): income_statement, balance_sheet (instant periods in secedgar_fetch_frames), cash_flow, per_share (EPS, diluted shares, dividends per share), or entity_info (DEI items).",
           "type": "string",
           "enum": ["income_statement", "balance_sheet", "cash_flow", "per_share", "entity_info"]
         },
@@ -1511,6 +1524,17 @@
           "description": "Filter to a single XBRL taxonomy. us-gaap for US filers, ifrs-full for foreign filers, dei for entity info.",
           "type": "string",
           "enum": ["us-gaap", "ifrs-full", "dei"]
+        },
+        "company": {
+          "description": "Ticker, company name, or CIK. When set, searches the XBRL tags this filer actually reports in companyfacts instead of the static catalog.",
+          "type": "string",
+          "minLength": 1
+        },
+        "limit": {
+          "description": "Max reported tags returned when company is set (default 50). Ignored without company. At most 100.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
         }
       },
       "additionalProperties": false

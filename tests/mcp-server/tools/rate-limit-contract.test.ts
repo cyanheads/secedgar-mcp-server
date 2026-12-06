@@ -46,9 +46,8 @@ import { initEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 import { blockText } from '../../support/assertions.js';
 import { readCommonMark } from '../../support/commonmark.js';
 
-/** Tools that never reach SEC: the static concept catalog and the canvas tools. */
+/** Tools that never reach SEC: the canvas tools. */
 const OFFLINE_TOOLS = new Set([
-  'secedgar_search_concepts',
   'secedgar_dataframe_describe',
   'secedgar_dataframe_query',
   'secedgar_dataframe_drop',
@@ -105,7 +104,7 @@ describe('sec_unreachable on the tool contracts (#173)', () => {
     const whens = buildToolDefinitions({ dropEnabled: true, clampOversizedLimits: true }).flatMap(
       (def) => def.errors?.filter((e) => e.reason === 'sec_unreachable').map((e) => e.when) ?? [],
     );
-    expect(whens).toHaveLength(13);
+    expect(whens).toHaveLength(14);
     expect(new Set(whens)).toEqual(
       new Set([
         "SEC EDGAR gave no complete, readable response — on the last attempt made (the third, or an earlier one once this call's 40-second budget for SEC failures ran out) the connection failed, no response headers arrived within 15 seconds, or the body broke off or stalled for 15 seconds, each wait capped at what was left of that budget; a 200 body was not the JSON SEC serves; or earlier SEC failures had spent that budget, so the request was never sent",
@@ -303,14 +302,17 @@ describe('efts_degraded_response on the tool contracts (#206)', () => {
           .map((e) => ({ ...e, tool: def.name })) ?? [],
     );
 
-    // search_filings and find_holders search; get_institutional_holdings and company_search
+    // search_filings and find_holders search; get_institutional_holdings, company_search,
+    // get_beneficial_owners (role: filer), and get_insider_transactions (role: reporting_owner)
     // resolve a name outside the ticker file through EDGAR's entity search on the same
-    // endpoint (#236). get_filing's filer lookup searches too, but a failed lookup falls back
+    // endpoint (#236, #309). get_filing's filer lookup searches too, but a failed lookup falls back
     // to the accession-prefix CIK rather than failing the call (#215), as a failed
     // company_search subsidiaries-exhibit search keeps its no_match.
     expect(entries.map((e) => e.tool).sort()).toEqual([
       'secedgar_company_search',
       'secedgar_find_holders',
+      'secedgar_get_beneficial_owners',
+      'secedgar_get_insider_transactions',
       'secedgar_get_institutional_holdings',
       'secedgar_search_filings',
     ]);

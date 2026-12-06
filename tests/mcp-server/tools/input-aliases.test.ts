@@ -95,6 +95,7 @@ describe('parameter names across tools (#115)', () => {
       'secedgar_get_material_events.filed_after',
       'secedgar_get_material_events.filed_before',
       'secedgar_get_snapshot.company',
+      'secedgar_search_concepts.company',
       'secedgar_search_filings.filed_after',
       'secedgar_search_filings.filed_before',
       'secedgar_search_filings.forms',

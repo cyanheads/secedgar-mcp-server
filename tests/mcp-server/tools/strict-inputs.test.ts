@@ -24,16 +24,16 @@ describe('strict tool inputs', () => {
   });
 
   it('rejects an undeclared argument key by name instead of stripping it', async () => {
-    // The cast is the point of the test: `limit` is not declared by the tool, so
+    // The cast is the point of the test: `offset` is not declared by the tool, so
     // the input type forbids it. Before 0.12.0 the key was dropped and the call
     // succeeded; it is now a validation failure naming the offending key.
-    const undeclared = { search: 'revenue', limit: 5 } as unknown as z.input<
+    const undeclared = { search: 'revenue', offset: 5 } as unknown as z.input<
       typeof searchConceptsTool.input
     >;
     const result = await runToolContract(searchConceptsTool, undeclared);
 
     expect(result.isError).toBe(true);
-    expect(blockText(result.content)).toContain('limit');
+    expect(blockText(result.content)).toContain('offset');
   });
 
   // An input carrying an object check (the filing-date window, #272) is rebuilt with the

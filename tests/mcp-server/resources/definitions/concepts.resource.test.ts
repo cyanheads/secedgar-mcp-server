@@ -70,6 +70,25 @@ describe('conceptsResource', () => {
     );
   });
 
+  it('lists intangible_assets on IntangibleAssetsNetExcludingGoodwill with finite/indefinite alternates (#291)', () => {
+    const text = conceptsResource.handler({}, createMockContext()) as string;
+    const row = text.split('\n').find((line) => line.startsWith('| `intangible_assets` |'));
+    expect(row).toContain('`IntangibleAssetsNetExcludingGoodwill`');
+    expect(row).toContain('_ifrs-full:_ `IntangibleAssetsOtherThanGoodwill`');
+    expect(row).toContain(
+      '_alt (different definition, query separately):_ `FiniteLivedIntangibleAssetsNet`',
+    );
+    expect(row).toContain('`IndefiniteLivedIntangibleAssetsExcludingGoodwill`');
+  });
+
+  it('lists notes_payable on notes-specific tags without LongTermDebt (#292)', () => {
+    const text = conceptsResource.handler({}, createMockContext()) as string;
+    const row = text.split('\n').find((line) => line.startsWith('| `notes_payable` |'));
+    expect(row).toBe(
+      '| `notes_payable` | Notes Payable | `LongTermNotesPayable`, `NotesPayable` | us-gaap | USD |',
+    );
+  });
+
   it('lists dividends_per_share under Per Share (#278)', () => {
     const text = conceptsResource.handler({}, createMockContext()) as string;
     const start = text.indexOf('## Per Share');

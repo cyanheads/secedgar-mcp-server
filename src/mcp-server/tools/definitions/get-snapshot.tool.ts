@@ -25,6 +25,7 @@ import {
   type RelatedTagReading,
   relatedTagReadings,
   relatedTagsFor,
+  revenueSubsetCaveat,
   seriesFromCompanyFacts,
   seriesStalenessCaveats,
   taxonomyRetry,
@@ -116,7 +117,7 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
       .enum(TAXONOMIES)
       .default('us-gaap')
       .describe(
-        'XBRL taxonomy every concept resolves under. ifrs-full covers only concepts with confirmed IFRS tags, and the rest, the dei entity-info concepts included, come back under gaps. Leave us-gaap for domestic filers, where each concept uses its own preferred taxonomy.',
+        'XBRL taxonomy concepts resolve under. dei entity-info concepts (shares_outstanding) resolve under both; ifrs-full covers concepts with confirmed IFRS tags and lists the rest under gaps. Default us-gaap for domestic filers.',
       ),
     period_type: z
       .enum(['annual', 'quarterly', 'both'])
@@ -189,7 +190,7 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
     caveats: z
       .array(z.string())
       .describe(
-        "Warnings, else empty: a taxonomy to retry, where its statements run later; an annual report SEC's XBRL data lacks statements for; quarters missing every recent year (fiscal Q4 is 10-K only); concept-prefixed lines 2+ years behind the filer's newest period or a related tag.",
+        'Warnings, else empty: a newer taxonomy to retry; an annual report missing XBRL statements; quarters missing every recent year (fiscal Q4 is 10-K only); concept-prefixed stale lines, related tags, or ASC 606 revenue below Revenues.',
       ),
   }),
 
@@ -277,6 +278,7 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
       newest: FramedUnit | undefined;
       related: RelatedTagReading[];
       resolved?: { tag: string; label: string };
+      revenueSubset?: string;
     }> = [];
 
     for (const entry of listConcepts()) {
@@ -309,10 +311,24 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
         continue;
       }
 
-      for (const unit of series.series) {
-        if (QUARTER.test(unit.frame)) quarterFrames.push(unit.frame);
+      const unit = series.unit || target.unit || '';
+      const shownDuration = [annual, quarterly]
+        .filter((p): p is NonNullable<typeof p> => p !== undefined)
+        .sort((a, b) => b.period_end.localeCompare(a.period_end))
+        .map((p) => ({ period: p.period, tag: p.tag, unit, val: p.value }));
+      const revenueSubset = revenueSubsetCaveat(entry.name, target.taxonomy, shownDuration, {
+        kind: 'facts',
+        facts,
+      });
+
+      for (const item of series.series) {
+        if (QUARTER.test(item.frame)) quarterFrames.push(item.frame);
       }
-      checkedLines.push({ ...checked, resolved: { tag: series.tag, label: series.label } });
+      checkedLines.push({
+        ...checked,
+        resolved: { tag: series.tag, label: series.label },
+        ...(revenueSubset ? { revenueSubset } : {}),
+      });
 
       lines.push({
         concept: entry.name,
@@ -320,7 +336,7 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
         group: entry.group,
         taxonomy: series.taxonomy,
         tag: series.tag,
-        unit: series.unit || target.unit || '',
+        unit,
         ...(annual ? { annual } : {}),
         ...(quarterly ? { quarterly } : {}),
         ...(instant ? { instant } : {}),
@@ -351,17 +367,20 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
         : []),
       ...(reportGap ? [reportGap] : []),
       ...(wantQuarterly ? missingQuarterCaveats(quarterFrames) : []),
-      ...checkedLines.flatMap(({ concept, newest, related, resolved }) =>
-        conceptLineCaveats(
-          newest,
-          related,
-          resolved
-            ? seriesStalenessCaveats(resolved.tag, resolved.label, newest, {
-                date: reference,
-                kind: 'reported-period',
-              })
-            : [],
-        ).map((caveat) => `${concept}: ${caveat}`),
+      ...checkedLines.flatMap(({ concept, newest, related, resolved, revenueSubset }) =>
+        [
+          ...conceptLineCaveats(
+            newest,
+            related,
+            resolved
+              ? seriesStalenessCaveats(resolved.tag, resolved.label, newest, {
+                  date: reference,
+                  kind: 'reported-period',
+                })
+              : [],
+          ),
+          ...(revenueSubset ? [revenueSubset] : []),
+        ].map((caveat) => `${concept}: ${caveat}`),
       ),
     ];
 

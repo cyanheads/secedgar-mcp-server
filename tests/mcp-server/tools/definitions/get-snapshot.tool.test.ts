@@ -1140,21 +1140,23 @@ describe('getSnapshotTool — taxonomy retry (#271)', () => {
     expect(mockApi.tryGetCompanyFacts).toHaveBeenCalledTimes(1);
   });
 
-  it('names us-gaap, never dei, for a cover fact an ifrs-full profile reads as a gap, and adds no profile caveat', async () => {
+  it('resolves shares_outstanding under dei for an ifrs-full profile, with no gap or profile caveat (#301)', async () => {
     mockApi.tryGetCompanyFacts.mockResolvedValue(tsmFacts);
 
     const result = await runToolContract(getSnapshotTool, {
       company: 'TSM',
       taxonomy: 'ifrs-full',
     });
+    const output = getSnapshotTool.output.parse(result.structuredContent);
 
-    expect(gapOf(result.structuredContent, 'shares_outstanding')).toMatchObject({
-      retry_taxonomy: 'us-gaap',
-      retry_tag: 'EntityCommonStockSharesOutstanding',
+    expect(gapOf(result.structuredContent, 'shares_outstanding')).toBeUndefined();
+    expect(output.lines.find((l) => l.concept === 'shares_outstanding')).toMatchObject({
+      taxonomy: 'dei',
+      tag: 'EntityCommonStockSharesOutstanding',
     });
     expect(caveatsOf(result.structuredContent)).toEqual([]);
     expect(blockText(result.content)).toContain(
-      '— resolves under us-gaap to EntityCommonStockSharesOutstanding',
+      '[shares_outstanding → dei:EntityCommonStockSharesOutstanding, shares]',
     );
   });
 
@@ -1377,5 +1379,264 @@ describe('getSnapshotTool — annual report missing from SEC’s XBRL data (#269
 
     expect(result.isError).toBe(true);
     expect(blockText(result.content)).toContain('SEC EDGAR answered HTTP 403');
+  });
+});
+
+describe('getSnapshotTool — revenue ASC 606 below Revenues caveat (#290)', () => {
+  const metFacts: CompanyFactsResponse = {
+    cik: 1099219,
+    entityName: 'METLIFE INC',
+    facts: {
+      'us-gaap': {
+        RevenueFromContractWithCustomerExcludingAssessedTax: {
+          label: 'Revenue from Contract with Customer, Excluding Assessed Tax',
+          units: {
+            USD: [
+              fact({
+                frame: 'CY2025',
+                start: '2025-01-01',
+                end: '2025-12-31',
+                filed: '2026-02-19',
+                val: 2_436_000_000,
+              }),
+            ],
+          },
+        },
+        Revenues: {
+          label: 'Revenues',
+          units: {
+            USD: [
+              fact({
+                frame: 'CY2025',
+                start: '2025-01-01',
+                end: '2025-12-31',
+                filed: '2026-02-19',
+                val: 77_084_000_000,
+              }),
+            ],
+          },
+        },
+      },
+    },
+  };
+
+  it('emits a revenue-prefixed caveat when Revenues strictly exceeds ASC 606 on both surfaces, keeping the resolved value', async () => {
+    mockApi.resolveCik.mockResolvedValue({ cik: '0001099219', name: 'METLIFE INC', ticker: 'MET' });
+    mockApi.tryGetCompanyFacts.mockResolvedValue(metFacts);
+
+    const result = await runToolContract(getSnapshotTool, { company: 'MET' });
+    const output = getSnapshotTool.output.parse(result.structuredContent);
+
+    const revLine = output.lines.find((l) => l.concept === 'revenue');
+    expect(revLine?.tag).toBe('RevenueFromContractWithCustomerExcludingAssessedTax');
+    expect(revLine?.annual?.value).toBe(2_436_000_000);
+
+    const revCaveat = output.caveats.find((c) => c.startsWith('revenue: '));
+    expect(revCaveat).toBeDefined();
+    expect(revCaveat).toContain('CY2025');
+    expect(revCaveat).toContain('77,084,000,000 USD');
+    expect(revCaveat).toContain('2,436,000,000 USD');
+    expect(revCaveat).toContain('"Revenues"');
+    expect(blockText(result.content)).toContain(`Caveat: ${escapeMarkdownInline(revCaveat!)}`);
+    expect(mockApi.tryGetCompanyFacts).toHaveBeenCalledTimes(1);
+  });
+
+  it('emits no revenue caveat when Revenues is equal, smaller (BNSF), or absent', async () => {
+    for (const revenuesVal of [2_436_000_000, 91_000_000, undefined]) {
+      const usGaap: CompanyFactsResponse['facts']['us-gaap'] = {
+        RevenueFromContractWithCustomerExcludingAssessedTax:
+          metFacts.facts['us-gaap']!.RevenueFromContractWithCustomerExcludingAssessedTax!,
+        ...(revenuesVal !== undefined
+          ? {
+              Revenues: {
+                label: 'Revenues',
+                units: {
+                  USD: [
+                    fact({
+                      frame: 'CY2025',
+                      start: '2025-01-01',
+                      end: '2025-12-31',
+                      filed: '2026-02-19',
+                      val: revenuesVal,
+                    }),
+                  ],
+                },
+              },
+            }
+          : {}),
+      };
+      mockApi.tryGetCompanyFacts.mockResolvedValue({ facts: { 'us-gaap': usGaap } });
+
+      const result = await runToolContract(getSnapshotTool, { company: 'MET' });
+      const output = getSnapshotTool.output.parse(result.structuredContent);
+      expect(output.caveats.filter((c) => c.startsWith('revenue: '))).toEqual([]);
+    }
+  });
+});
+
+describe('getSnapshotTool — intangible_assets (#291) & notes_payable (#292)', () => {
+  it('resolves KHC intangible_assets to IntangibleAssetsNetExcludingGoodwill and points GM/T gaps to related tags (#291)', async () => {
+    mockApi.tryGetCompanyFacts.mockResolvedValue({
+      facts: {
+        'us-gaap': {
+          FiniteLivedIntangibleAssetsNet: {
+            label: 'Finite-Lived Intangible Assets, Net',
+            units: { USD: [fact({ frame: 'CY2025Q4I', end: '2025-12-27', val: 3_364_000_000 })] },
+          },
+          IntangibleAssetsNetExcludingGoodwill: {
+            label: 'Intangible Assets, Net (Excluding Goodwill)',
+            units: { USD: [fact({ frame: 'CY2025Q4I', end: '2025-12-27', val: 37_529_000_000 })] },
+          },
+        },
+      },
+    });
+    const khc = getSnapshotTool.output.parse(
+      (await runToolContract(getSnapshotTool, { company: 'KHC' })).structuredContent,
+    );
+    const khcLine = khc.lines.find((l) => l.concept === 'intangible_assets');
+    expect(khcLine?.tag).toBe('IntangibleAssetsNetExcludingGoodwill');
+    expect(khcLine?.instant?.value).toBe(37_529_000_000);
+
+    // Finite-only filer (MSFT/GM shape)
+    mockApi.tryGetCompanyFacts.mockResolvedValue({
+      facts: {
+        'us-gaap': {
+          FiniteLivedIntangibleAssetsNet: {
+            label: 'Finite-Lived Intangible Assets, Net',
+            units: { USD: [fact({ frame: 'CY2025Q4I', end: '2025-12-31', val: 2_454_000_000 })] },
+          },
+        },
+      },
+    });
+    const finiteOnly = getSnapshotTool.output.parse(
+      (await runToolContract(getSnapshotTool, { company: 'GM' })).structuredContent,
+    );
+    expect(finiteOnly.gaps.find((g) => g.concept === 'intangible_assets')?.tags_tried).toEqual([
+      'IntangibleAssetsNetExcludingGoodwill',
+    ]);
+    expect(
+      finiteOnly.caveats.some(
+        (c) => c.startsWith('intangible_assets: ') && c.includes('FiniteLivedIntangibleAssetsNet'),
+      ),
+    ).toBe(true);
+
+    // Indefinite-only filer (T shape)
+    mockApi.tryGetCompanyFacts.mockResolvedValue({
+      facts: {
+        'us-gaap': {
+          IndefiniteLivedIntangibleAssetsExcludingGoodwill: {
+            label: 'Indefinite-Lived Intangible Assets (Excluding Goodwill)',
+            units: {
+              USD: [fact({ frame: 'CY2025Q4I', end: '2025-12-31', val: 130_320_000_000 })],
+            },
+          },
+        },
+      },
+    });
+    const indefiniteOnly = getSnapshotTool.output.parse(
+      (await runToolContract(getSnapshotTool, { company: 'T' })).structuredContent,
+    );
+    expect(
+      indefiniteOnly.caveats.some(
+        (c) =>
+          c.startsWith('intangible_assets: ') &&
+          c.includes('IndefiniteLivedIntangibleAssetsExcludingGoodwill'),
+      ),
+    ).toBe(true);
+  });
+
+  it('puts JPM notes_payable in gaps with no notes_payable caveat while debt keeps LongTermDebt pointer (#292)', async () => {
+    mockApi.resolveCik.mockResolvedValue({
+      cik: '0000019617',
+      name: 'JPMORGAN CHASE & CO',
+      ticker: 'JPM',
+    });
+    mockApi.tryGetCompanyFacts.mockResolvedValue({
+      facts: {
+        'us-gaap': {
+          LongTermDebt: {
+            label: 'Long-term Debt',
+            units: { USD: [fact({ frame: 'CY2025Q4I', end: '2025-12-31', val: 269_929_000_000 })] },
+          },
+        },
+      },
+    });
+
+    const result = await runToolContract(getSnapshotTool, { company: 'JPM' });
+    const output = getSnapshotTool.output.parse(result.structuredContent);
+
+    expect(output.lines.find((l) => l.concept === 'notes_payable')).toBeUndefined();
+    expect(output.gaps.find((g) => g.concept === 'notes_payable')).toMatchObject({
+      concept: 'notes_payable',
+      tags_tried: ['LongTermNotesPayable', 'NotesPayable'],
+    });
+    expect(output.caveats.some((c) => c.startsWith('notes_payable:'))).toBe(false);
+    expect(output.caveats.some((c) => c.startsWith('debt: ') && c.includes('LongTermDebt'))).toBe(
+      true,
+    );
+  });
+});
+
+describe('getSnapshotTool — shares_outstanding under ifrs-full (#301)', () => {
+  it('resolves shares_outstanding under dei as a line with no gap or retry_taxonomy on both surfaces', async () => {
+    mockApi.resolveCik.mockResolvedValue({ cik: '0001000184', name: 'SAP SE', ticker: 'SAP' });
+    mockApi.tryGetCompanyFacts.mockResolvedValue({
+      facts: {
+        'ifrs-full': {
+          Revenue: {
+            label: 'Revenue',
+            units: {
+              EUR: [
+                fact({
+                  frame: 'CY2025',
+                  start: '2025-01-01',
+                  end: '2025-12-31',
+                  form: '20-F',
+                  val: 34_176_000_000,
+                }),
+              ],
+            },
+          },
+        },
+        dei: {
+          EntityCommonStockSharesOutstanding: {
+            label: 'Entity Common Stock, Shares Outstanding',
+            units: {
+              shares: [
+                fact({
+                  frame: 'CY2026Q1I',
+                  end: '2026-02-20',
+                  form: '20-F',
+                  val: 1_166_000_000,
+                }),
+              ],
+            },
+          },
+        },
+      },
+    });
+
+    const result = await runToolContract(getSnapshotTool, {
+      company: 'SAP',
+      taxonomy: 'ifrs-full',
+    });
+    const output = getSnapshotTool.output.parse(result.structuredContent);
+
+    const shares = output.lines.find((l) => l.concept === 'shares_outstanding');
+    expect(shares).toMatchObject({
+      concept: 'shares_outstanding',
+      taxonomy: 'dei',
+      tag: 'EntityCommonStockSharesOutstanding',
+      unit: 'shares',
+      instant: expect.objectContaining({ period: 'CY2026Q1I', value: 1_166_000_000 }),
+    });
+    expect(output.gaps.find((g) => g.concept === 'shares_outstanding')).toBeUndefined();
+    expect(output.caveats).toEqual([]);
+    expect(blockText(result.content)).toContain(
+      '[shares_outstanding → dei:EntityCommonStockSharesOutstanding, shares]',
+    );
+    expect(getSnapshotTool.input.shape.taxonomy.description).toContain(
+      'dei entity-info concepts (shares_outstanding) resolve under both',
+    );
   });
 });

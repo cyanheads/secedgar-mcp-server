@@ -18,7 +18,14 @@ import {
   createGetFilingTool,
   getFilingTool,
 } from '@/mcp-server/tools/definitions/get-filing.tool.js';
-import { getFinancialsTool } from '@/mcp-server/tools/definitions/get-financials.tool.js';
+import {
+  createGetFinancialsTool,
+  getFinancialsTool,
+} from '@/mcp-server/tools/definitions/get-financials.tool.js';
+import {
+  createSearchConceptsTool,
+  searchConceptsTool,
+} from '@/mcp-server/tools/definitions/search-concepts.tool.js';
 import {
   createSearchFilingsTool,
   searchFilingsTool,
@@ -33,6 +40,8 @@ vi.mock('@/services/edgar/edgar-api-service.js', async (importOriginal) => {
     pickPreferredTicker: vi.fn(),
     // Pure URL builder get_filing's filing_url uses.
     filingArchiveUrl: actual.filingArchiveUrl,
+    // Pure frame-window cutoff fetch_frames uses (#311).
+    frameWindowClosesMs: actual.frameWindowClosesMs,
     // The pure name tiering and phrase company_search's miss path reads (#236).
     LAST_EXACT_TIER: actual.LAST_EXACT_TIER,
     NAME_WORD_CHAR: actual.NAME_WORD_CHAR,
@@ -418,6 +427,19 @@ describe('getFinancialsTool — input validation', () => {
     ).toThrow();
   });
 
+  it('accepts limit up to 1000 and rejects 1001 with the clamp on; off, rejects 101 (#302)', () => {
+    const parse = (def: typeof getFinancialsTool, limit: number) =>
+      def.input.safeParse({ company: 'AAPL', concept: 'revenue', limit }).success;
+    const off = createGetFinancialsTool({ clampOversizedLimits: false });
+
+    expect(parse(getFinancialsTool, 101)).toBe(true);
+    expect(parse(getFinancialsTool, 1000)).toBe(true);
+    expect(parse(getFinancialsTool, 1001)).toBe(false);
+    expect(parse(off, 100)).toBe(true);
+    expect(parse(off, 101)).toBe(false);
+    expect(parse(off, 1001)).toBe(false);
+  });
+
   it('result does not contain env vars', async () => {
     process.env.EDGAR_USER_AGENT = 'PrivateApp private@test.com';
     mockApi.resolveCik.mockResolvedValue([]);
@@ -569,5 +591,48 @@ describe('env-var leakage — all tools', () => {
     const input = fetchFramesTool.input.parse({ concept: 'revenue', period: 'CY2023' });
     const err = await caught(fetchFramesTool.handler(input, ctx));
     expect(JSON.stringify(err)).not.toContain(secretValue);
+  });
+
+  it('search-concepts company-mode error does not expose EDGAR_USER_AGENT (#307)', async () => {
+    mockApi.resolveCik.mockResolvedValue([]);
+    const ctx = createMockContext({ errors: searchConceptsTool.errors });
+    const input = searchConceptsTool.input.parse({ company: 'TEST' });
+    const err = await caught(searchConceptsTool.handler(input, ctx));
+    expect(JSON.stringify(err)).not.toContain(secretValue);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// search-concepts input validation (#307)
+// ---------------------------------------------------------------------------
+
+describe('searchConceptsTool — input validation (#307)', () => {
+  it('rejects empty company string', () => {
+    expect(() => searchConceptsTool.input.parse({ company: '' })).toThrow();
+  });
+
+  it('rejects limit below 1', () => {
+    expect(() => searchConceptsTool.input.parse({ company: 'AAPL', limit: 0 })).toThrow();
+  });
+
+  it('accepts limit up to 1000 and rejects 1001 with the clamp on; off, rejects 101', () => {
+    const parse = (def: typeof searchConceptsTool, limit: number) =>
+      def.input.safeParse({ company: 'AAPL', limit }).success;
+    const off = createSearchConceptsTool({ clampOversizedLimits: false });
+
+    expect(parse(searchConceptsTool, 101)).toBe(true);
+    expect(parse(searchConceptsTool, 1000)).toBe(true);
+    expect(parse(searchConceptsTool, 1001)).toBe(false);
+    expect(parse(off, 100)).toBe(true);
+    expect(parse(off, 101)).toBe(false);
+    expect(parse(off, 1001)).toBe(false);
+  });
+
+  it('rejects group combined with company in both clamp modes', () => {
+    const off = createSearchConceptsTool({ clampOversizedLimits: false });
+    expect(
+      searchConceptsTool.input.safeParse({ company: 'AAPL', group: 'income_statement' }).success,
+    ).toBe(false);
+    expect(off.input.safeParse({ company: 'AAPL', group: 'income_statement' }).success).toBe(false);
   });
 });

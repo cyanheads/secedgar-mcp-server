@@ -30,6 +30,7 @@ import {
   resolveFrameSeries,
   resolveFrameSeriesByUnit,
   resolveYtdSeriesByUnit,
+  revenueSubsetCaveat,
   seriesFromCompanyFacts,
   seriesStalenessCaveats,
   type TagPrioritizedUnit,
@@ -2032,12 +2033,8 @@ describe('taxonomyRetry (#164, #271)', () => {
     });
   });
 
-  it('names the us-gaap input, never dei, for shares_outstanding under ifrs-full when dei is not accepted', () => {
-    expect(taxonomyRetry('shares_outstanding', 'ifrs-full', ifrsFiler, BOTH)).toEqual({
-      input: 'us-gaap',
-      taxonomy: 'dei',
-      tag: 'EntityCommonStockSharesOutstanding',
-    });
+  it('returns undefined for shares_outstanding under ifrs-full because it already resolves to dei (#301)', () => {
+    expect(taxonomyRetry('shares_outstanding', 'ifrs-full', ifrsFiler, BOTH)).toBeUndefined();
   });
 
   it('names nothing when the requested taxonomy already holds a framed value', () => {
@@ -2267,5 +2264,208 @@ describe('annualReportGapCaveat (#269)', () => {
       },
     };
     expect(annualReportGapCaveat(malformed, REPORT, '2024-12-31')).toBe(CAVEAT);
+  });
+});
+
+describe('revenueSubsetCaveat (#290)', () => {
+  const ASC606 = 'RevenueFromContractWithCustomerExcludingAssessedTax';
+  const revUnit = (overrides: Partial<TagPrioritizedUnit>, framed = true): TagPrioritizedUnit => {
+    const base = unit({
+      tag: 'Revenues',
+      tagIndex: 1,
+      unit: 'USD',
+      start: '2025-01-01',
+      end: '2025-12-31',
+      filed: '2026-02-19',
+      form: '10-K',
+      fp: 'FY',
+      fy: 2025,
+      ...(framed ? { frame: 'CY2025' } : {}),
+      ...overrides,
+    });
+    if (!framed) delete base.frame;
+    return base;
+  };
+
+  it('fires when Revenues strictly exceeds ASC 606 in the same unit and period (units and facts sources)', () => {
+    const point = { period: 'CY2025', tag: ASC606, unit: 'USD', val: 2_436_000_000 };
+    const fromUnits = revenueSubsetCaveat('revenue', 'us-gaap', [point], {
+      kind: 'units',
+      units: [revUnit({ val: 77_084_000_000 })],
+    });
+    const fromFacts = revenueSubsetCaveat('REVENUE', 'us-gaap', [point], {
+      kind: 'facts',
+      facts: {
+        facts: {
+          'us-gaap': {
+            Revenues: { label: 'Revenues', units: { USD: [revUnit({ val: 77_084_000_000 })] } },
+          },
+        },
+      },
+    });
+    expect(fromUnits).toBe(fromFacts);
+    expect(fromUnits).toContain('CY2025');
+    expect(fromUnits).toContain('77,084,000,000 USD');
+    expect(fromUnits).toContain('2,436,000,000 USD');
+    expect(fromUnits).toContain('"Revenues"');
+  });
+
+  it('stays silent when Revenues is equal, smaller, absent, or in another unit', () => {
+    const point = { period: 'CY2025', tag: ASC606, unit: 'USD', val: 23_437_000_000 };
+    expect(
+      revenueSubsetCaveat('revenue', 'us-gaap', [point], {
+        kind: 'units',
+        units: [revUnit({ val: 23_437_000_000 })],
+      }),
+    ).toBeUndefined();
+    expect(
+      revenueSubsetCaveat('revenue', 'us-gaap', [point], {
+        kind: 'units',
+        units: [revUnit({ val: 91_000_000 })],
+      }),
+    ).toBeUndefined();
+    expect(
+      revenueSubsetCaveat('revenue', 'us-gaap', [point], { kind: 'units', units: [] }),
+    ).toBeUndefined();
+    expect(
+      revenueSubsetCaveat('revenue', 'us-gaap', [point], {
+        kind: 'units',
+        units: [revUnit({ unit: 'EUR', val: 99_000_000_000 })],
+      }),
+    ).toBeUndefined();
+  });
+
+  it('stays silent for non-us-gaap, raw tags, non-revenue concepts, or non-ASC606 winners', () => {
+    const point = { period: 'CY2025', tag: ASC606, unit: 'USD', val: 100 };
+    const source = { kind: 'units' as const, units: [revUnit({ val: 500 })] };
+    expect(revenueSubsetCaveat('revenue', 'ifrs-full', [point], source)).toBeUndefined();
+    expect(revenueSubsetCaveat('revenue', 'dei', [point], source)).toBeUndefined();
+    expect(revenueSubsetCaveat(ASC606, 'us-gaap', [point], source)).toBeUndefined();
+    expect(revenueSubsetCaveat('net_income', 'us-gaap', [point], source)).toBeUndefined();
+    expect(
+      revenueSubsetCaveat('revenue', 'us-gaap', [{ ...point, tag: 'Revenues' }], source),
+    ).toBeUndefined();
+  });
+
+  it('applies holder-form rules to Revenues before comparing (drops 10-Q TTM, swaps proxy twin)', () => {
+    // 10-Q TTM annual frame ending off fiscal year-end (06-30 vs 12-31) drops out -> no caveat
+    const ttm = revUnit({
+      start: '2024-07-01',
+      end: '2025-06-30',
+      filed: '2025-08-01',
+      form: '10-Q',
+      frame: 'CY2025',
+      val: 999_000_000_000,
+    });
+    const priorYear = revUnit({
+      start: '2024-01-01',
+      end: '2024-12-31',
+      filed: '2025-02-15',
+      form: '10-K',
+      frame: 'CY2024',
+      val: 50_000_000_000,
+    });
+    expect(
+      revenueSubsetCaveat(
+        'revenue',
+        'us-gaap',
+        [{ period: 'CY2025', tag: ASC606, unit: 'USD', val: 100_000_000 }],
+        { kind: 'units', units: [ttm, priorYear] },
+      ),
+    ).toBeUndefined();
+
+    // Proxy-held Revenues (inflated) swapped back to 10-K twin equal to ASC 606 -> no caveat
+    const proxy = revUnit({
+      form: 'DEF 14A',
+      filed: '2026-04-01',
+      val: 999_000_000_000,
+    });
+    const twin10K = revUnit(
+      {
+        form: '10-K',
+        filed: '2026-02-19',
+        val: 100_000_000,
+      },
+      false,
+    );
+    expect(
+      revenueSubsetCaveat(
+        'revenue',
+        'us-gaap',
+        [{ period: 'CY2025', tag: ASC606, unit: 'USD', val: 100_000_000 }],
+        { kind: 'units', units: [proxy, twin10K] },
+      ),
+    ).toBeUndefined();
+  });
+
+  it('compares year-to-date intervals when ytd is true and skips malformed non-array units (#141)', () => {
+    const ytdPoint = {
+      period: '2025-01-01/2025-06-30',
+      tag: ASC606,
+      unit: 'USD',
+      val: 1_200_000_000,
+    };
+    const ytdRev = revUnit(
+      {
+        start: '2025-01-01',
+        end: '2025-06-30',
+        filed: '2025-08-05',
+        form: '10-Q',
+        val: 38_000_000_000,
+      },
+      false,
+    );
+    expect(
+      revenueSubsetCaveat('revenue', 'us-gaap', [ytdPoint], {
+        kind: 'units',
+        units: [ytdRev],
+        ytd: true,
+      }),
+    ).toContain('2025-01-01/2025-06-30');
+
+    expect(
+      revenueSubsetCaveat(
+        'revenue',
+        'us-gaap',
+        [{ period: 'CY2025', tag: ASC606, unit: 'USD', val: 100 }],
+        {
+          kind: 'facts',
+          facts: {
+            facts: { 'us-gaap': { Revenues: { label: 'Revenues', units: { USD: {} as never } } } },
+          },
+        },
+      ),
+    ).toBeUndefined();
+  });
+
+  it('returns at most one caveat for the first triggering point in snapshot order', () => {
+    const q1 = { period: 'CY2026Q1', tag: ASC606, unit: 'USD', val: 600_000_000 };
+    const fy = { period: 'CY2025', tag: ASC606, unit: 'USD', val: 2_436_000_000 };
+    const caveat = revenueSubsetCaveat('revenue', 'us-gaap', [q1, fy], {
+      kind: 'facts',
+      facts: {
+        facts: {
+          'us-gaap': {
+            Revenues: {
+              label: 'Revenues',
+              units: {
+                USD: [
+                  revUnit({
+                    frame: 'CY2026Q1',
+                    start: '2026-01-01',
+                    end: '2026-03-31',
+                    form: '10-Q',
+                    val: 600_000_000,
+                  }),
+                  revUnit({ frame: 'CY2025', val: 77_084_000_000 }),
+                ],
+              },
+            },
+          },
+        },
+      },
+    });
+    // Q1 matched equally, so the snapshot falls through and flags the shown CY2025 annual point.
+    expect(caveat).toContain('CY2025');
   });
 });

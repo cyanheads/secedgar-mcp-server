@@ -147,21 +147,146 @@ function recentQuarterYears(frames: Iterable<string>): Set<string>[] {
     .map(([, quarters]) => quarters);
 }
 
+/** One framed fact carrying its frame and date bounds (satisfied by `FramedUnit`). */
+export interface FramedPeriod {
+  end: string;
+  frame: string;
+  start?: string | undefined;
+}
+
+/** One year-to-date interval carrying its date bounds (satisfied by `YtdUnit`). */
+export interface YtdInterval {
+  end: string;
+  start: string;
+}
+
+/** Controls how {@link singleQuarterCaveats} points callers to `period_type: "ytd"`. */
+export interface SingleQuarterCaveatOptions {
+  /**
+   * - `'self'` (default, `secedgar_get_financials`): `Pass period_type: "ytd" for them`
+   * - `'get_financials'` (`secedgar_compare_companies`, which has no `"ytd"` mode):
+   *   `Use secedgar_get_financials with period_type: "ytd" for them`
+   */
+  target?: 'self' | 'get_financials';
+}
+
+/** Quarter-length tolerance (in days) for the gap between H1 start and Q2 start. */
+const MIN_PRIOR_QUARTER_DAYS = 60;
+const MAX_PRIOR_QUARTER_DAYS = 121;
+const DAY_MS = 86_400_000;
+
+/**
+ * Classify how a filer's recent single-quarter frames align with its YTD
+ * intervals (#289), strictly by date alignment (never calendar quarter number,
+ * since an off-calendar fiscal Q1 can fall in calendar Q2 or Q4):
+ * - `'q1-two-ytd'`: framed Q1 shares `start` with 2 YTD spans/year (6M + 9M,
+ *   e.g. TSLA, AAPL, March-FYE filers).
+ * - `'half-year-q2'`: framed Q2 shares `end` with a single ~6M H1 YTD/year
+ *   starting one quarter earlier (e.g. NVS, off-calendar half-year IFRS filers).
+ * - `'unmatched'`: neither pattern holds — omit any subtraction recipe.
+ */
+function classifySingleQuarterAlignment(
+  recentQuarters: readonly FramedPeriod[],
+  ytds: readonly YtdInterval[],
+): 'q1-two-ytd' | 'half-year-q2' | 'unmatched' {
+  let sawTwoStartMatches = false;
+  let startOverflow = false;
+  let sawAnyStartMatch = false;
+
+  let sawCleanHalfYear = false;
+  let sawUncleanEndMatch = false;
+  let sawAnyEndMatch = false;
+
+  for (const quarter of recentQuarters) {
+    const qStart = quarter.start;
+    if (!qStart) continue;
+    const startMatches = ytds.filter((y) => y.start === qStart && y.end > quarter.end);
+    if (startMatches.length > 0) {
+      sawAnyStartMatch = true;
+      if (startMatches.length === 2) sawTwoStartMatches = true;
+      else if (startMatches.length > 2) startOverflow = true;
+    }
+
+    const endMatches = ytds.filter((y) => y.end === quarter.end && y.start < qStart);
+    if (endMatches.length > 0) {
+      sawAnyEndMatch = true;
+      const [only] = endMatches;
+      if (only && endMatches.length === 1) {
+        const priorDays = (Date.parse(qStart) - Date.parse(only.start)) / DAY_MS;
+        const sameFyCount = ytds.filter((y) => y.start === only.start).length;
+        if (
+          priorDays >= MIN_PRIOR_QUARTER_DAYS &&
+          priorDays <= MAX_PRIOR_QUARTER_DAYS &&
+          sameFyCount === 1
+        ) {
+          sawCleanHalfYear = true;
+        } else {
+          sawUncleanEndMatch = true;
+        }
+      } else {
+        sawUncleanEndMatch = true;
+      }
+    }
+  }
+
+  if (sawTwoStartMatches && !startOverflow && !sawAnyEndMatch) return 'q1-two-ytd';
+  if (sawCleanHalfYear && !sawUncleanEndMatch && !sawAnyStartMatch) return 'half-year-q2';
+  return 'unmatched';
+}
+
 /**
  * Caveat for a quarterly series that frame-tags one quarter a year while the
- * concept has year-to-date values (#284): most filers' 10-Q cash-flow statements
- * report only year to date, so Q2 and Q3 exist as six- and nine-month durations
- * SEC never frames, and the series holds Q1 alone with nothing to say why. Fires
- * when every year in the {@link recentQuarterYears} window — at least
- * {@link MIN_YEARS} of them — carries a single quarter; a year with two or more is
- * {@link missingQuarterCaveats}' shape, so the two never fire together.
- * `hasYearToDate` says whether `period_type: "ytd"` would return anything.
+ * concept has year-to-date values (#284, #289, #302): fires when every year in
+ * the {@link RECENT_YEARS} window — at least {@link MIN_YEARS} of them — carries
+ * a single duration quarter, and `ytdIntervals` is non-empty. A year with two or
+ * more quarters is {@link missingQuarterCaveats}' shape, so the two never fire
+ * together. Subtraction recipes are selected strictly from framed-quarter vs YTD
+ * date alignment.
  */
-export function singleQuarterCaveats(frames: Iterable<string>, hasYearToDate: boolean): string[] {
-  if (!hasYearToDate) return [];
-  const years = recentQuarterYears(frames);
-  if (years.length < MIN_YEARS || years.some((quarters) => quarters.size > 1)) return [];
+export function singleQuarterCaveats(
+  framedPeriods: Iterable<FramedPeriod>,
+  ytdIntervals: Iterable<YtdInterval>,
+  options?: SingleQuarterCaveatOptions,
+): string[] {
+  const ytds = [...ytdIntervals];
+  if (ytds.length === 0) return [];
+
+  const byYear = new Map<string, { quarters: Set<string>; periods: FramedPeriod[] }>();
+  for (const period of framedPeriods) {
+    const match = DURATION_QUARTER_FRAME.exec(period.frame);
+    if (!match?.[1] || !match[2]) continue;
+    let entry = byYear.get(match[1]);
+    if (!entry) {
+      entry = { quarters: new Set(), periods: [] };
+      byYear.set(match[1], entry);
+    }
+    entry.quarters.add(match[2]);
+    entry.periods.push(period);
+  }
+  const recentYears = [...byYear.entries()]
+    .sort(([a], [b]) => b.localeCompare(a))
+    .slice(0, RECENT_YEARS)
+    .map(([, entry]) => entry);
+  if (recentYears.length < MIN_YEARS || recentYears.some((y) => y.quarters.size > 1)) return [];
+
+  const recentQuarters = recentYears.flatMap((y) => y.periods);
+  const alignment = classifySingleQuarterAlignment(recentQuarters, ytds);
+  const targetClause =
+    options?.target === 'get_financials'
+      ? 'Use secedgar_get_financials with period_type: "ytd" for them'
+      : 'Pass period_type: "ytd" for them';
+
+  if (alignment === 'q1-two-ytd') {
+    return [
+      `Only one quarter a year carries a frame-tagged value in this filer’s recent years: its interim reports give the later quarters only cumulatively, as year-to-date durations SEC does not frame. ${targetClause}, then derive each fiscal quarter by subtraction — Q2 as the first year-to-date value minus Q1, Q3 as the second minus the first, Q4 as the annual value minus the second.`,
+    ];
+  }
+  if (alignment === 'half-year-q2') {
+    return [
+      `Only one quarter a year carries a frame-tagged value in this filer’s recent years: its interim reports pair that discrete quarter with a cumulative half-year (H1) duration SEC does not frame. ${targetClause}, then derive the rest by subtraction — Q1 = H1 − Q2, H2 = FY − H1.`,
+    ];
+  }
   return [
-    'Only one quarter a year carries a frame-tagged value in this filer’s recent years: its interim reports give the later quarters only cumulatively, as year-to-date durations SEC does not frame. Pass period_type: "ytd" for them, then derive each fiscal quarter by subtraction — Q2 as the first year-to-date value minus Q1, Q3 as the second minus the first, Q4 as the annual value minus the second.',
+    `Only one quarter a year carries a frame-tagged value in this filer’s recent years: its interim reports also include cumulative year-to-date durations SEC does not frame. ${targetClause}.`,
   ];
 }

@@ -11,6 +11,11 @@ import { ambiguousMatches } from '@/mcp-server/tools/ambiguous-matches.js';
 import { AnnualReportReads } from '@/mcp-server/tools/annual-report-reads.js';
 import { datasetSchema } from '@/mcp-server/tools/dataset-schema.js';
 import { formatUsd, groupedDigits } from '@/mcp-server/tools/format-usd.js';
+import {
+  type LimitClampOptions,
+  limitClamp,
+  withLimitClamps,
+} from '@/mcp-server/tools/limit-clamp.js';
 import { resolvedAsField } from '@/mcp-server/tools/resolved-as.js';
 import { SEC_UPSTREAM_ERRORS } from '@/mcp-server/tools/sec-upstream-errors.js';
 import {
@@ -19,11 +24,14 @@ import {
   toDatasetField,
 } from '@/services/canvas-bridge/canvas-bridge.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
+import { CALLABLE_TAXONOMIES, searchCompanyTags } from '@/services/edgar/company-tags.js';
 import {
   describeUnknownConcepts,
   findUnknownConcept,
   resolveConcept,
   resolveConceptTarget,
+  resolveTitleCaseFallback,
+  type TitleCaseFallback,
 } from '@/services/edgar/concept-map.js';
 import {
   annualReportGapCaveat,
@@ -41,6 +49,7 @@ import {
   relatedTagsFor,
   resolveFrameSeriesByUnit,
   resolveYtdSeriesByUnit,
+  revenueSubsetCaveat,
   type SourcedUnit,
   type StalenessReference,
   seriesStalenessCaveats,
@@ -59,8 +68,8 @@ import type {
   RelatedTag,
 } from '@/services/edgar/types.js';
 
-/** The taxonomies the `taxonomy` input accepts — the only ones a retry hint may name. */
-const TAXONOMIES = ['us-gaap', 'ifrs-full', 'dei'] as const satisfies readonly ConceptTaxonomy[];
+/** Membership lookup for the taxonomies the `taxonomy` input accepts. */
+const CALLABLE_TAXONOMY_SET: ReadonlySet<string> = new Set(CALLABLE_TAXONOMIES);
 
 /**
  * The `no_concept_data` hint's lead when another taxonomy answers the concept
@@ -73,7 +82,7 @@ function taxonomyRetryHint(
   namespaces: CompanyFactsResponse['facts'],
 ): string | undefined {
   const name = concept.trim();
-  const retry = taxonomyRetry(name, requested, namespaces, TAXONOMIES);
+  const retry = taxonomyRetry(name, requested, namespaces, CALLABLE_TAXONOMIES);
   if (!retry) return;
   return resolveConcept(name)
     ? `Retry with taxonomy: "${retry.taxonomy}" — ${name} resolves there to ${retry.tag}.`
@@ -162,6 +171,18 @@ async function readRelatedFacts(
   }
 }
 
+/** `limit`: inline slice caps at 100 periods (#302). */
+const financialsLimit = limitClamp({
+  tool: 'secedgar_get_financials',
+  field: 'limit',
+  min: 1,
+  cap: 100,
+  bound: 1000,
+  shape: (n) => n.optional(),
+  description:
+    'Cap the inline data[] to the most-recent N periods (newest-first). The full series is always staged to the dataframe for SQL via secedgar_dataframe_query. Omit to return every period inline.',
+});
+
 export const getFinancialsTool = tool('secedgar_get_financials', {
   description:
     'Get historical XBRL financial data for a company. Accepts friendly concept names (e.g., "revenue", "net_income", "assets") or raw XBRL tags. Discover available friendly names with secedgar_search_concepts. Handles historical tag changes and deduplicates data automatically. The full series is also staged as df_<id> when a canvas is available — inspect it with secedgar_dataframe_describe, then analyze it with secedgar_dataframe_query.',
@@ -247,7 +268,7 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
         'Friendly name ("revenue", "eps_diluted") or raw XBRL tag ("AccountsPayableCurrent"). Friendly names follow historical tag changes and match in any case or separator form, in lowerCamelCase ("operatingIncome"), or by label ("capital_expenditures" for capex); UpperCamelCase is always a raw tag.',
       ),
     taxonomy: z
-      .enum(TAXONOMIES)
+      .enum(CALLABLE_TAXONOMIES)
       .default('us-gaap')
       .describe(
         'XBRL taxonomy. us-gaap for US companies, ifrs-full for foreign filers, dei for entity info (shares outstanding).',
@@ -265,15 +286,7 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       .describe(
         'SEC unit key, for a concept reported in several (e.g. "ZAR" beside a "USD" translation, or "USD/EUR"); "USD-per-shares" reads as "USD/shares". Omitted: the unit of the newest value, then the one with more periods; caveats name the other units.',
       ),
-    limit: z
-      .number()
-      .int()
-      .min(1)
-      .max(100)
-      .optional()
-      .describe(
-        'Cap the inline data[] to the most-recent N periods (the series is newest-first). The full series is always registered to the dataframe, so older periods stay queryable via secedgar_dataframe_query. Omit to return every period inline.',
-      ),
+    limit: financialsLimit.schema(true),
   }),
   // Other spellings of the company parameter in use across tools (#115).
   inputAliases: { ticker: 'company', cik: 'company', ticker_or_cik: 'company' },
@@ -350,7 +363,7 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       .array(z.string())
       .optional()
       .describe(
-        "Warnings, absent when none: an annual report SEC's XBRL data lacks statements for; other units, with counts and spans (pass unit to read one); quarters missing every recent year (fiscal Q4 is 10-K only); a series 2+ years stale (a retired or dropped tag) or a related tag.",
+        'Warnings, absent when none: an annual report missing XBRL statements; other units (pass unit to read one); quarters missing every recent year (fiscal Q4 is 10-K only); a series 2+ years stale or a related tag; ASC 606 revenue below Revenues.',
       ),
   }),
 
@@ -396,11 +409,16 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
 
     // Resolve concept to taxonomy + XBRL tag(s). The mapping's own taxonomy wins
     // over the `us-gaap` default (e.g. `dei` for shares_outstanding); ifrs-full
-    // uses the confirmed IFRS variants when the mapping has them.
-    const { label, tagSelection, tags, taxonomy } = resolveConceptTarget(
+    // uses the confirmed IFRS variants when the mapping has them. Single-word
+    // TitleCase inputs (`Equity`, `Cash`, `Revenue`, …) read as raw tags first and
+    // fall back to the matching friendly concept when the raw tag carries no facts (#293).
+    const rawTag = input.concept.trim();
+    let effectiveConcept = input.concept;
+    let { label, tagSelection, tags, taxonomy } = resolveConceptTarget(
       input.concept,
       input.taxonomy,
     );
+    const rawTaxonomy = taxonomy;
 
     // Default to "annual" for unset period_type; post-fetch fallback handles instant concepts (#48).
     const effectivePeriodType = input.period_type ?? 'annual';
@@ -431,12 +449,61 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       }
     };
     /**
-     * Tags whose companyconcept payload named the tag but carried no values. SEC
-     * serves some filers' units as an object where an array belongs, and the
-     * service edge drops those; a well-formed payload always carries a unit, since
-     * SEC answers an unreported tag with a 404 (#141).
+     * The filer's companyfacts payload, read at most once: it answers every tag
+     * companyconcept served empty — the same filer's companyfacts carries those
+     * facts well-formed — supplies the fiscal-year ends a 10-Q-held annual frame
+     * or an instant concept's annual view may need, and backs the no-data probe
+     * below. `undefined` until read.
      */
-    const servedEmpty: Array<{ tag: string; tagIndex: number }> = [];
+    let facts: CompanyFactsResponse | null | undefined;
+    /** Set when the fiscal-year-end read below fails, leaving those frames untested (#148). */
+    let yearEndsUnread = false;
+
+    const unwrapSettled = <T>(settled: PromiseSettledResult<T>[]): T[] =>
+      settled.map((read) => {
+        if (read.status === 'rejected') throw read.reason;
+        return read.value;
+      });
+
+    /**
+     * Ingest settled companyconcept reads, falling back to `companyfacts` for any tag
+     * whose companyconcept payload named the tag but carried no values. SEC serves some
+     * filers' units as an object where an array belongs, and the service edge drops
+     * those; a well-formed payload always carries a unit, since SEC answers an
+     * unreported tag with a 404 (#141).
+     */
+    const ingestConceptReads = async (
+      readTags: readonly string[],
+      reads: ReadonlyArray<Awaited<ReturnType<typeof api.tryGetCompanyConcept>>>,
+      nsTaxonomy: ConceptTaxonomy,
+    ) => {
+      const servedEmpty: Array<{ tag: string; tagIndex: number }> = [];
+      for (const [tagIndex, tag] of readTags.entries()) {
+        if (!tagsTried.includes(tag)) tagsTried.push(tag);
+        const resp = reads[tagIndex];
+        if (!resp) continue;
+        if (Object.keys(resp.units).length === 0) {
+          servedEmpty.push({ tag, tagIndex });
+          continue;
+        }
+        collect(tag, tagIndex, resp.units, {
+          label: resp.label,
+          description: resp.description ?? undefined,
+        });
+      }
+      if (servedEmpty.length === 0) return;
+      if (facts === undefined) facts = await api.tryGetCompanyFacts(match.cik, scope);
+      const namespace = facts?.facts[nsTaxonomy];
+      for (const { tag, tagIndex } of servedEmpty) {
+        const concept = namespace?.[tag];
+        if (!concept) continue;
+        // An absent label falls back to the concept's own at the return below.
+        collect(tag, tagIndex, concept.units, {
+          label: concept.label ?? '',
+          description: concept.description,
+        });
+      }
+    };
 
     /**
      * Every tag's companyconcept read starts before any is awaited: the pacer spaces them,
@@ -448,57 +515,48 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
      * `ifrs-full` the filer's newest XBRL annual report is read from its submissions feed
      * behind them, best-effort (#269).
      */
-    const related = relatedTagsFor(input.concept, input.taxonomy);
+    let related = relatedTagsFor(input.concept, input.taxonomy);
     const ownReads = Promise.all([
       Promise.allSettled(
         tags.map((tag) => api.tryGetCompanyConcept(match.cik, taxonomy, tag, scope)),
       ),
       readRelatedFacts(match.cik, related, ctx),
-    ]).then(([settled, relatedRead]) => {
-      const reads = settled.map((read) => {
-        if (read.status === 'rejected') throw read.reason;
-        return read.value;
-      });
-      return [reads, relatedRead] as const;
-    });
-    const reportReads = new AnnualReportReads([match.cik], input.taxonomy, ctx);
-    const [[conceptReads, relatedFacts], reports] = await reportReads.settle(ownReads);
+    ]).then(([settled, relatedRead]) => [unwrapSettled(settled), relatedRead] as const);
+    const reportReads = new AnnualReportReads([match.cik], taxonomy, ctx);
+    const [[conceptReads, primaryRelatedFacts], reports] = await reportReads.settle(ownReads);
+    let relatedFacts = primaryRelatedFacts;
     const report = reports.get(match.cik);
-    for (const [tagIndex, tag] of tags.entries()) {
-      tagsTried.push(tag);
-      const resp = conceptReads[tagIndex];
-      if (!resp) continue;
-      if (Object.keys(resp.units).length === 0) {
-        servedEmpty.push({ tag, tagIndex });
-        continue;
-      }
-      collect(tag, tagIndex, resp.units, {
-        label: resp.label,
-        description: resp.description ?? undefined,
-      });
-    }
+    await ingestConceptReads(tags, conceptReads, taxonomy);
 
     /**
-     * The filer's companyfacts payload, read at most once: it answers every tag
-     * companyconcept served empty — the same filer's companyfacts carries those
-     * facts well-formed — supplies the fiscal-year ends a 10-Q-held annual frame
-     * or an instant concept's annual view may need, and backs the no-data probe
-     * below. `undefined` until read.
+     * Single-word TitleCase fallback (#293): when the raw tag carried no facts
+     * and the lowercased friendly concept maps to a different tag list under the
+     * requested taxonomy, read the friendly concept's tags (skipping the already-
+     * tried raw tag when it appears in the same taxonomy's ladder, e.g. ifrs-full
+     * `Revenue`) and record the substitution for `caveats`.
      */
-    let facts: CompanyFactsResponse | null | undefined;
-    /** Set when the fiscal-year-end read below fails, leaving those frames untested (#148). */
-    let yearEndsUnread = false;
-    if (servedEmpty.length > 0) {
-      facts = await api.tryGetCompanyFacts(match.cik, scope);
-      const namespace = facts?.facts[taxonomy];
-      for (const { tag, tagIndex } of servedEmpty) {
-        const concept = namespace?.[tag];
-        if (!concept) continue;
-        // An absent label falls back to the concept's own at the return below.
-        collect(tag, tagIndex, concept.units, {
-          label: concept.label ?? '',
-          description: concept.description,
-        });
+    let usedFallback: TitleCaseFallback | undefined;
+    if (allUnits.length === 0) {
+      const fallback = resolveTitleCaseFallback(input.concept, input.taxonomy);
+      if (fallback) {
+        usedFallback = fallback;
+        effectiveConcept = fallback.friendlyName;
+        ({ label, tagSelection, tags, taxonomy } = fallback.target);
+        related = relatedTagsFor(effectiveConcept, input.taxonomy);
+        const alreadyTried = taxonomy === rawTaxonomy ? rawTag : undefined;
+        const [fbSettled, fbRelatedFacts] = await Promise.all([
+          Promise.allSettled(
+            tags.map((tag) =>
+              tag === alreadyTried
+                ? Promise.resolve(null)
+                : api.tryGetCompanyConcept(match.cik, taxonomy, tag, scope),
+            ),
+          ),
+          readRelatedFacts(match.cik, related, ctx),
+        ]);
+        const fbReads = unwrapSettled(fbSettled);
+        relatedFacts = fbRelatedFacts;
+        await ingestConceptReads(tags, fbReads, taxonomy);
       }
     }
 
@@ -595,28 +653,39 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       // and which other taxonomy carries the concept (#164). Only on the error path — one
       // extra request, never on the happy path.
       if (facts === undefined) facts = await api.tryGetCompanyFacts(match.cik, scope);
-      const availableNamespaces = facts ? Object.keys(facts.facts) : [];
+      const availableNamespaces = facts
+        ? Object.keys(facts.facts).filter((ns): ns is ConceptTaxonomy =>
+            CALLABLE_TAXONOMY_SET.has(ns),
+          )
+        : [];
 
       /** A taxonomy that answers the concept leads, then a related tag the filer reports (#258). */
       let retry: string | undefined;
       let summary: string;
       if (facts && availableNamespaces.length > 0) {
-        const { facts: namespaces } = facts;
+        const companyFacts = facts;
+        const { facts: namespaces } = companyFacts;
+        const searchTerm = tagsTried[0] ?? '';
         const namespaceSummary = availableNamespaces
           .map((ns) => {
-            const nsTags = Object.keys(namespaces[ns] ?? {});
-            const searchTerm = tagsTried[0]?.toLowerCase().replace(/_/g, '') ?? '';
-            // Surface a few matching tags when the requested concept overlaps with this namespace
+            const nsTagCount = Object.keys(namespaces[ns] ?? {}).length;
+            // Surface up to three matching reported tags (camelCase + SEC labels) per namespace (#307).
             const matchingTags = searchTerm
-              ? nsTags.filter((t) => t.toLowerCase().includes(searchTerm)).slice(0, 3)
+              ? searchCompanyTags(companyFacts, { search: searchTerm, taxonomy: ns })
+                  .slice(0, 3)
+                  .map((m) => m.tag)
               : [];
             return matchingTags.length > 0
-              ? `${ns} (${nsTags.length} tags, e.g. ${matchingTags.join(', ')})`
-              : `${ns} (${nsTags.length} tags)`;
+              ? `${ns} (${nsTagCount} tags, e.g. ${matchingTags.join(', ')})`
+              : `${ns} (${nsTagCount} tags)`;
           })
           .join('; ');
         summary = `This filer reports under: ${namespaceSummary}. Try a raw XBRL tag from one of these namespaces, or switch taxonomy to match.`;
-        retry = taxonomyRetryHint(input.concept, input.taxonomy, namespaces);
+        retry =
+          taxonomyRetryHint(input.concept, input.taxonomy, namespaces) ??
+          (usedFallback
+            ? taxonomyRetryHint(effectiveConcept, input.taxonomy, namespaces)
+            : undefined);
       } else {
         summary =
           taxonomy === 'ifrs-full'
@@ -698,10 +767,18 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
     } else {
       if (!newestFramed) {
         const pointer = conceptLineCaveats(undefined, relatedReadings())[0];
+        const hasYtd =
+          input.unit !== undefined
+            ? ytdClean.size > 0
+            : [...ytdByUnit.values()].some((m) => m.size > 0);
+        const ytdHint = hasYtd
+          ? 'This concept has cumulative interim values that SEC does not frame — try period_type: "ytd".'
+          : undefined;
+        const hint = [ytdHint, pointer].filter(Boolean).join(' ');
         throw ctx.fail(
           'no_frame_data',
           `'${conceptTag}' exists for this company but has no standard-period data.`,
-          { ...(pointer ? { recovery: { hint: pointer } } : {}), tag: conceptTag },
+          { ...(hint ? { recovery: { hint } } : {}), tag: conceptTag },
         );
       }
 
@@ -751,7 +828,9 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
             hint =
               effectivePeriodType === 'annual'
                 ? 'No annual data found — try period_type: "quarterly" or "all".'
-                : 'No quarterly data found — try period_type: "annual" or "all".';
+                : ytdClean.size > 0
+                  ? 'No quarterly data found — try period_type: "ytd", "annual", or "all".'
+                  : 'No quarterly data found — try period_type: "annual" or "all".';
           }
           if (filtered.length === 0) {
             throw ctx.fail(
@@ -836,6 +915,29 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       .map((key) => describeUnitPeriods(key, shownByUnit.get(key) ?? new Map(), ytd ? ' to ' : '–'))
       .join('; ');
 
+    const newestShown = shown[0];
+    const resolvedFacts = !yearEndsUnread && facts ? facts : undefined;
+    const revenueSubset = newestShown
+      ? revenueSubsetCaveat(
+          effectiveConcept,
+          taxonomy,
+          [
+            {
+              period: newestShown.period,
+              tag: newestShown.tag,
+              unit: shownUnit,
+              val: newestShown.val,
+            },
+          ],
+          {
+            kind: 'units',
+            units: allUnits,
+            ytd,
+            ...(resolvedFacts ? { filerYearEnds: () => filerFiscalYearEnds(resolvedFacts) } : {}),
+          },
+        )
+      : undefined;
+
     /**
      * Off-calendar filers lose a whole calendar quarter from the frame-tagged
      * series — SEC reports fiscal Q4 as the 10-K residual, never as a discrete
@@ -844,15 +946,23 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
      * flags the same hazard from the period side; this names the specific
      * quarter for this filer (#95). A filer whose interim reports give the later
      * quarters only as year-to-date values keeps one quarter a year, and that
-     * caveat points at `ytd` (#284). Detection reads the resolved frames, so it
-     * runs over the full deduped set rather than the period-filtered slice.
+     * caveat points at `ytd` (#284, #289). Detection reads the resolved frames,
+     * so it runs over the full deduped set rather than the period-filtered slice.
      */
     const caveats = [
+      ...(usedFallback
+        ? [
+            `No raw XBRL tag "${rawTag}" was reported under ${rawTaxonomy}; fell back to friendly concept "${usedFallback.friendlyName}" (${tags.join(', ')}). Pass "${usedFallback.friendlyName}" in lowercase to query the friendly concept directly.`,
+          ]
+        : []),
       ...(reportGap ? [reportGap] : []),
       ...(resolvedPeriodType === 'quarterly' || resolvedPeriodType === 'all'
         ? [
             ...missingQuarterCaveats(byFrameClean.keys()),
-            ...singleQuarterCaveats(byFrameClean.keys(), (ytdByUnit.get(shownUnit)?.size ?? 0) > 0),
+            ...singleQuarterCaveats(
+              byFrameClean.values(),
+              ytdByUnit.get(shownUnit)?.values() ?? [],
+            ),
           ]
         : []),
       /**
@@ -878,6 +988,7 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
             )
           : [],
       ),
+      ...(revenueSubset ? [revenueSubset] : []),
       ...(otherUnits.length > 0
         ? [
             `Also reported in ${otherUnitSpans}. This series holds ${shownUnit} values only — values in different units never share a series; pass unit: "${otherUnits[0]}" to read another.`,
@@ -943,11 +1054,12 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
 
     // Slice inline view when a limit was requested; the dataframe holds the
     // full series, so older periods stay queryable via the dataframe handle (#32).
-    const inlineData = input.limit ? data.slice(0, input.limit) : data;
-    if (input.limit && data.length > input.limit) {
+    const limit = financialsLimit.apply(input.limit, ctx);
+    const inlineData = limit ? data.slice(0, limit) : data;
+    if (limit && data.length > limit) {
       ctx.enrich.truncated({
         shown: inlineData.length,
-        cap: input.limit,
+        cap: limit,
         guidance: `Showing the ${inlineData.length} most-recent of ${data.length} periods. ${
           dataset ? dataframeGuidance(dataset) : 'Omit limit to return every period inline.'
         }`,
@@ -1028,3 +1140,8 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
     return [{ type: 'text', text: lines.join('\n') }];
   },
 });
+
+/** `secedgar_get_financials` as this deployment's `EDGAR_CLAMP_OVERSIZED_LIMITS` builds it. */
+export function createGetFinancialsTool(options: LimitClampOptions) {
+  return withLimitClamps(getFinancialsTool, [financialsLimit], options);
+}

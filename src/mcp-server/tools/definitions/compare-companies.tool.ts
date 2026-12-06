@@ -32,6 +32,7 @@ import {
   findUnknownConcept,
   resolveConcept,
   resolveConceptTarget,
+  resolveTitleCaseFallback,
   type UnknownConcept,
   unknownConceptHint,
 } from '@/services/edgar/concept-map.js';
@@ -46,18 +47,27 @@ import {
   relatedTagAhead,
   relatedTagReadings,
   relatedTagsFor,
+  resolveYtdSeriesByUnit,
+  revenueSubsetCaveat,
   seriesFromCompanyFacts,
   seriesStalenessCaveats,
+  type TagPrioritizedUnit,
   taxonomyRetry,
+  type YtdUnit,
 } from '@/services/edgar/concept-series.js';
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
-import { missingQuarterCaveats } from '@/services/edgar/fiscal-periods.js';
+import {
+  DURATION_QUARTER_FRAME,
+  missingQuarterCaveats,
+  singleQuarterCaveats,
+} from '@/services/edgar/fiscal-periods.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
 import type {
   CikMatch,
   CompanyFactsResponse,
   ConceptMapping,
   ConceptTaxonomy,
+  TagSelection,
 } from '@/services/edgar/types.js';
 
 /** The taxonomies the `taxonomy` input accepts — the only ones a retry may name. */
@@ -271,6 +281,32 @@ function periodKey(
   if (QUARTER_FRAME.test(unit.frame)) return unit.frame;
   const instant = INSTANT_FRAME.exec(unit.frame);
   return instant?.[1] && instant[2] ? `CY${instant[1]}${instant[2]}` : undefined;
+}
+
+/**
+ * Year-to-date intervals for one concept × one unit key from an already-fetched
+ * `companyfacts` payload (zero extra SEC requests), used to drive
+ * {@link singleQuarterCaveats} per company × concept under quarterly alignment (#302).
+ */
+function ytdSeriesFromCompanyFacts(
+  facts: CompanyFactsResponse,
+  taxonomy: string,
+  tags: readonly string[],
+  tagSelection: TagSelection,
+  unitKey: string,
+): ReadonlyMap<string, YtdUnit> {
+  const namespace = facts.facts[taxonomy];
+  if (!namespace) return new Map();
+  const units: TagPrioritizedUnit[] = [];
+  for (const [tagIndex, tag] of tags.entries()) {
+    const conceptData = namespace[tag];
+    if (!conceptData?.units) continue;
+    for (const [key, values] of Object.entries(conceptData.units)) {
+      if (!Array.isArray(values)) continue;
+      for (const value of values) units.push({ ...value, tag, tagIndex, unit: key });
+    }
+  }
+  return resolveYtdSeriesByUnit(units, tagSelection).get(unitKey) ?? new Map();
 }
 
 /** One aligned value in the comparison matrix. */
@@ -499,7 +535,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
     caveats: z
       .array(z.string())
       .describe(
-        "Warnings, company ones prefixed by name: a taxonomy to compare it under alone; an annual report SEC's XBRL data lacks statements for; missing quarters; a line 2+ years behind its others or a related tag; an annual instant off year-end; mixed period ends or units; merged inputs; ticker readings.",
+        'Warnings, company ones prefixed by name: a newer taxonomy; an annual report missing XBRL statements; missing quarters; stale lines, related tags, or ASC 606 revenue below Revenues; annual instants off year-end; mixed period ends or units; merged inputs; ticker readings.',
       ),
     dataset: datasetSchema
       .optional()
@@ -712,6 +748,73 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
       ctx,
     ).settle(factsReads);
 
+    /**
+     * Per-call single-word TitleCase fallback (#293): fall back to the friendly
+     * concept ONLY when no resolved company with facts reports the raw tag, so
+     * one comparison column never mixes raw and friendly definitions. When that
+     * fallback lands on a friendly concept already requested in this call (e.g.
+     * `["equity", "Equity"]` or `["Equity", "equity"]`), merge it into the
+     * friendly entry so cells, dataframe rows, and caveats never duplicate.
+     */
+    const companiesWithFacts = companyFacts.filter(
+      ({ facts }) => facts && Object.keys(facts.facts).length > 0,
+    );
+    const directFriendlyConcept = new Map<NonNullable<ReturnType<typeof resolveConcept>>, string>();
+    for (const entry of targets) {
+      const canonical = resolveConcept(entry.concept);
+      if (canonical && !directFriendlyConcept.has(canonical)) {
+        directFriendlyConcept.set(canonical, entry.concept);
+      }
+    }
+    const resolvedTargets: Array<{
+      concept: string;
+      effectiveConcept: string;
+      target: ReturnType<typeof resolveConceptTarget>;
+      related: ReturnType<typeof relatedTagsFor>;
+      usedFallback: boolean;
+    }> = [];
+    for (const entry of targets) {
+      const fallback = resolveTitleCaseFallback(entry.concept, input.taxonomy);
+      if (!fallback || companiesWithFacts.length === 0) {
+        resolvedTargets.push({ ...entry, effectiveConcept: entry.concept, usedFallback: false });
+        continue;
+      }
+      const rawTag = entry.concept.trim();
+      const hasRawFacts = companiesWithFacts.some(({ facts }) => {
+        const conceptData = facts?.facts[entry.target.taxonomy]?.[rawTag];
+        return Boolean(
+          conceptData?.units &&
+            Object.values(conceptData.units).some(
+              (values) => Array.isArray(values) && values.length > 0,
+            ),
+        );
+      });
+      if (hasRawFacts) {
+        resolvedTargets.push({ ...entry, effectiveConcept: entry.concept, usedFallback: false });
+        continue;
+      }
+      const fallbackCanonical = resolveConcept(fallback.friendlyName);
+      const existingFriendly = fallbackCanonical
+        ? directFriendlyConcept.get(fallbackCanonical)
+        : undefined;
+      if (existingFriendly !== undefined) {
+        caveatSet.add(
+          `No company in this comparison reports raw XBRL tag "${rawTag}" under ${entry.target.taxonomy}; fell back to friendly concept "${fallback.friendlyName}" and merged '${entry.concept}' with '${existingFriendly}' so the comparison reads it once.`,
+        );
+        continue;
+      }
+      caveatSet.add(
+        `No company in this comparison reports raw XBRL tag "${rawTag}" under ${entry.target.taxonomy}; fell back to friendly concept "${fallback.friendlyName}" (${fallback.target.tags.join(', ')}) for "${entry.concept}". Pass "${fallback.friendlyName}" in lowercase to query the friendly concept directly.`,
+      );
+      resolvedTargets.push({
+        concept: entry.concept,
+        effectiveConcept: fallback.friendlyName,
+        target: fallback.target,
+        related: relatedTagsFor(fallback.friendlyName, input.taxonomy),
+        usedFallback: true,
+      });
+    }
+
     for (const { company, facts } of companyFacts) {
       const name = company.name || company.input;
       if (!facts || Object.keys(facts.facts).length === 0) {
@@ -763,11 +866,17 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
        */
       const gap = (
         concept: string,
+        effectiveConcept: string,
+        usedFallback: boolean,
         tagsTried: string[],
         newest: FramedUnit | undefined,
         related: readonly RelatedTagReading[],
       ) => {
-        const retry = taxonomyRetry(concept, input.taxonomy, facts.facts, TAXONOMIES);
+        const retry =
+          taxonomyRetry(concept, input.taxonomy, facts.facts, TAXONOMIES) ??
+          (usedFallback
+            ? taxonomyRetry(effectiveConcept, input.taxonomy, facts.facts, TAXONOMIES)
+            : undefined);
         gaps.push({
           cik: company.cik,
           company: name,
@@ -809,7 +918,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
         related: RelatedTagReading[];
         resolved?: { tag: string; label: string };
       }> = [];
-      for (const { concept, target, related } of targets) {
+      for (const { concept, effectiveConcept, target, related, usedFallback } of resolvedTargets) {
         const series = seriesFromCompanyFacts(
           facts,
           target.taxonomy,
@@ -823,7 +932,14 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
           related: relatedTagReadings(facts, related),
         };
         if (!series || series.series.length === 0) {
-          gap(concept, series?.tagsTried ?? target.tags, checked.newest, checked.related);
+          gap(
+            concept,
+            effectiveConcept,
+            usedFallback,
+            series?.tagsTried ?? target.tags,
+            checked.newest,
+            checked.related,
+          );
           checkedLines.push(checked);
           continue;
         }
@@ -864,7 +980,14 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
         }
 
         if (seen.size === 0) {
-          gap(concept, series.tagsTried, checked.newest, checked.related);
+          gap(
+            concept,
+            effectiveConcept,
+            usedFallback,
+            series.tagsTried,
+            checked.newest,
+            checked.related,
+          );
           // The gap alone would read as "never reported" for a cover-date or interim-only line.
           if (offYearEnd) {
             caveatSet.add(
@@ -874,6 +997,28 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
           }
           checkedLines.push(checked);
           continue;
+        }
+        /**
+         * Per-company × concept single-quarter caveat under quarterly alignment
+         * (#289, #302): kept per concept rather than pooled so a 3-quarter revenue
+         * series never masks a 1-quarter cash-flow series.
+         */
+        if (
+          input.period_type === 'quarterly' &&
+          series.series.some((u) => DURATION_QUARTER_FRAME.test(u.frame))
+        ) {
+          const ytdUnits = ytdSeriesFromCompanyFacts(
+            facts,
+            target.taxonomy,
+            target.tags,
+            target.tagSelection,
+            series.unit,
+          );
+          for (const caveat of singleQuarterCaveats(series.series, ytdUnits.values(), {
+            target: 'get_financials',
+          })) {
+            caveatSet.add(`${name} / ${concept}: ${caveat}`);
+          }
         }
         unitsByConcept.set(concept, units);
         checkedLines.push({ ...checked, resolved: { tag: series.tag, label: series.label } });
@@ -1025,6 +1170,29 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
         );
       }
     }
+    // Check each company's newest shown inline revenue cell against broader `Revenues` (#290).
+    for (const { company, facts } of companyFacts) {
+      if (!facts) continue;
+      const name = company.name || company.input;
+      for (const { concept, effectiveConcept, target } of resolvedTargets) {
+        const newestCell = inlineCells.find((c) => c.cik === company.cik && c.concept === concept);
+        if (!newestCell) continue;
+        const caveat = revenueSubsetCaveat(
+          effectiveConcept,
+          target.taxonomy,
+          [
+            {
+              period: newestCell.frame,
+              tag: newestCell.tag,
+              unit: newestCell.unit,
+              val: newestCell.value,
+            },
+          ],
+          { kind: 'facts', facts },
+        );
+        if (caveat) caveatSet.add(`${name} / ${concept}: ${caveat}`);
+      }
+    }
 
     /**
      * The window follows whichever filer has reached the newest period, so a
@@ -1080,7 +1248,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
       : widen
         ? `${widen} to bring those values inline`
         : 'secedgar_get_financials returns each company’s full history of the concept';
-    for (const { concept } of targets) {
+    for (const { concept } of resolvedTargets) {
       const byCompany = outsideWindow.get(concept);
       if (!byCompany) continue;
       const named = [...byCompany.values()]
@@ -1131,7 +1299,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
       periods: inlinePeriods,
       companies: included,
       failed_companies: failed,
-      concepts: targets.map(({ concept, target }) => ({
+      concepts: resolvedTargets.map(({ concept, target }) => ({
         concept,
         label: target.label,
         units: [...(unitsByConcept.get(concept) ?? [])],

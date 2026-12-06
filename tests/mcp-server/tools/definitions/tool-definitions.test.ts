@@ -95,6 +95,7 @@ describe('buildToolDefinitions', () => {
       ['secedgar_company_search', 'filing_limit', 50, 1000],
       ['secedgar_search_filings', 'limit', 100, 1000],
       ['secedgar_get_filing', 'content_limit', 200_000, 1_000_000],
+      ['secedgar_get_financials', 'limit', 100, 1000],
       ['secedgar_get_material_events', 'limit', 100, 1000],
       ['secedgar_get_insider_transactions', 'limit', 100, 1000],
       ['secedgar_get_institutional_holdings', 'limit', 500, 1000],
@@ -103,6 +104,7 @@ describe('buildToolDefinitions', () => {
       ['secedgar_get_fund_holdings', 'limit', 100, 1000],
       ['secedgar_fetch_frames', 'limit', 100, 1000],
       ['secedgar_compare_companies', 'periods', 12, 1000],
+      ['secedgar_search_concepts', 'limit', 100, 1000],
       ['secedgar_dataframe_query', 'row_limit', 10_000, 100_000],
       ['secedgar_dataframe_query', 'preview', 10_000, 100_000],
     ] as const;

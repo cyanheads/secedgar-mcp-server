@@ -21,7 +21,8 @@ import { CallScope } from '@/services/edgar/call-scope.js';
 import { resolveConceptTarget } from '@/services/edgar/concept-map.js';
 import type { FramesResponse } from '@/services/edgar/types.js';
 
-vi.mock('@/services/edgar/edgar-api-service.js', () => ({
+vi.mock('@/services/edgar/edgar-api-service.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/services/edgar/edgar-api-service.js')>()),
   getEdgarApiService: vi.fn(),
   initEdgarApiService: vi.fn(),
 }));
@@ -838,16 +839,21 @@ describe('fetchFramesTool', () => {
       expect(blockText(result.content)).toContain('trailing-twelve-month');
     });
 
-    it('still flags last year while its 10-Ks are due', async () => {
-      const result = await runAt('2026-03-15T00:00:00Z', 'CY2025');
-      expect(
-        ttmCaveat(fetchFramesTool.output.parse(result.structuredContent).caveats),
-      ).toHaveLength(1);
+    it('still flags last year through October while June-end annual reports remain due (#311)', async () => {
+      for (const now of ['2026-03-15T00:00:00Z', '2026-08-01T00:00:00Z', '2026-10-31T23:59:59Z']) {
+        const result = await runAt(now, 'CY2025');
+        const output = fetchFramesTool.output.parse(result.structuredContent);
+        expect(ttmCaveat(output.caveats), now).toHaveLength(1);
+        expect(blockText(result.content), now).toContain('trailing-twelve-month');
+      }
     });
 
-    it('stays silent once the year and its filing window have closed', async () => {
-      const result = await runAt('2026-09-25T00:00:00Z', 'CY2025');
-      expect(ttmCaveat(fetchFramesTool.output.parse(result.structuredContent).caveats)).toEqual([]);
+    it('stays silent once the frame window closes on November 1 of the next year (#311)', async () => {
+      for (const now of ['2026-11-01T00:00:00Z', '2026-11-02T00:00:00Z']) {
+        const result = await runAt(now, 'CY2025');
+        const output = fetchFramesTool.output.parse(result.structuredContent);
+        expect(ttmCaveat(output.caveats), now).toEqual([]);
+      }
     });
 
     it('stays silent on quarterly and instant frames of the open year', async () => {
@@ -965,6 +971,55 @@ describe('fetchFramesTool', () => {
     expect(blockText(result.content)).toContain(
       'Coverage: 1 of 2 XBRL tags queried — also: CommonStockDividendsPerShareCashPaid',
     );
+  });
+
+  it('reads intangible_assets from IntangibleAssetsNetExcludingGoodwill with finite/indefinite as related only (#291)', async () => {
+    const result = await runToolContract(fetchFramesTool, {
+      concept: 'intangible_assets',
+      period: 'CY2024Q4I',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockApi.tryGetFrames).toHaveBeenCalledWith(
+      'us-gaap',
+      'IntangibleAssetsNetExcludingGoodwill',
+      'USD',
+      'CY2024Q4I',
+      expect.any(CallScope),
+    );
+    const output = fetchFramesTool.output.parse(result.structuredContent);
+    expect(output.concept).toBe('IntangibleAssetsNetExcludingGoodwill');
+    expect(output.unqueried_tags).toEqual([]);
+    expect(output.related_tags.map((r) => r.tag)).toEqual([
+      'FiniteLivedIntangibleAssetsNet',
+      'IndefiniteLivedIntangibleAssetsExcludingGoodwill',
+    ]);
+    const text = blockText(result.content);
+    expect(text).toContain('[XBRL: us-gaap:IntangibleAssetsNetExcludingGoodwill]');
+    expect(text).toContain('Coverage: 1 of 1 XBRL tags queried');
+    expect(text).toContain('FiniteLivedIntangibleAssetsNet');
+    expect(text).toContain('IndefiniteLivedIntangibleAssetsExcludingGoodwill');
+  });
+
+  it('reads notes_payable with NotesPayable unqueried and no LongTermDebt (#292)', async () => {
+    const result = await runToolContract(fetchFramesTool, {
+      concept: 'notes_payable',
+      period: 'CY2024Q4I',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockApi.tryGetFrames).toHaveBeenCalledWith(
+      'us-gaap',
+      'LongTermNotesPayable',
+      'USD',
+      'CY2024Q4I',
+      expect.any(CallScope),
+    );
+    const output = fetchFramesTool.output.parse(result.structuredContent);
+    expect(output.concept).toBe('LongTermNotesPayable');
+    expect(output.unqueried_tags).toEqual(['NotesPayable']);
+    expect(output.related_tags).toEqual([]);
+    expect(blockText(result.content)).not.toContain('LongTermDebt');
   });
 
   // ---- #49: artifact caveat for high max/p95 ratio ----
@@ -1872,4 +1927,122 @@ describe('fetchFramesTool — staged column names (#253)', () => {
       expect(`${refused.message} ${JSON.stringify(refused.data)}`).toContain('"company_name"');
     });
   });
+});
+
+// ---- #293: single-word TitleCase raw XBRL tags & friendly fallback ----
+
+describe('fetchFramesTool — single-word TitleCase raw tags (#293)', () => {
+  beforeEach(() => {
+    vi.mocked(getCanvasBridge).mockReturnValue(undefined);
+  });
+
+  it('reads raw us-gaap:Cash when a frame exists, with no fallback caveat or unqueried_tags', async () => {
+    const cashFrame: FramesResponse = {
+      ...mockFramesResponse,
+      ccp: 'CY2024Q4I',
+      tag: 'Cash',
+      label: 'Cash',
+      pts: 1142,
+    };
+    mockApi.tryGetFrames.mockImplementation(async (_tax, tag) =>
+      tag === 'Cash' ? cashFrame : null,
+    );
+
+    const result = await runToolContract(fetchFramesTool, {
+      concept: 'Cash',
+      period: 'CY2024Q4I',
+    });
+    const output = fetchFramesTool.output.parse(result.structuredContent);
+
+    expect(mockApi.tryGetFrames).toHaveBeenCalledTimes(1);
+    expect(mockApi.tryGetFrames).toHaveBeenCalledWith(
+      'us-gaap',
+      'Cash',
+      'USD',
+      'CY2024Q4I',
+      expect.any(CallScope),
+    );
+    expect(output.concept).toBe('Cash');
+    expect(output.unqueried_tags).toEqual([]);
+    expect(output.related_tags).toEqual([]);
+    expect(output.caveats).toEqual([]);
+    expect(blockText(result.content)).toContain('[XBRL: us-gaap:Cash]');
+  });
+
+  it('falls back from Revenue to friendly revenue with a caveat surviving canvas guidance and truncation', async () => {
+    vi.mocked(getCanvasBridge).mockReturnValueOnce({
+      registerDataframe: vi.fn().mockResolvedValue({
+        tableName: 'df_FALLB_00001',
+        rowCount: 3,
+        expiresAt: '2026-12-07T00:00:00.000Z',
+        columnSchema: [],
+      }),
+    } as never);
+    mockApi.tryGetFrames.mockImplementation(async (_tax, tag) =>
+      tag === 'RevenueFromContractWithCustomerExcludingAssessedTax' ? mockFramesResponse : null,
+    );
+
+    const result = await runToolContract(fetchFramesTool, {
+      concept: 'Revenue',
+      period: 'CY2023',
+      limit: 1,
+    });
+    const output = fetchFramesTool.output.parse(result.structuredContent);
+
+    expect(mockApi.tryGetFrames).toHaveBeenCalledTimes(2);
+    expect(output.concept).toBe('RevenueFromContractWithCustomerExcludingAssessedTax');
+    expect(output.unqueried_tags).toEqual([
+      'Revenues',
+      'RevenueFromContractWithCustomerIncludingAssessedTax',
+      'SalesRevenueNet',
+      'SalesRevenueGoodsNet',
+    ]);
+    expect(output.caveats).toEqual([expect.stringContaining('No raw XBRL tag "Revenue"')]);
+    expect(output.caveats[0]).toContain('"revenue"');
+    // Caveat survives canvas dataframeGuidance + limit truncation on both surfaces.
+    expect(result.structuredContent).toMatchObject({
+      truncated: true,
+      notice: expect.stringContaining('df_FALLB_00001'),
+    });
+    expect(blockText(result.content)).toContain('Caveat: No raw XBRL tag "Revenue"');
+  });
+
+  it('falls back from Cash to friendly cash when raw Cash has no frame, restoring related_tags', async () => {
+    const friendlyCashFrame: FramesResponse = {
+      ...mockFramesResponse,
+      ccp: 'CY2024Q4I',
+      tag: 'CashAndCashEquivalentsAtCarryingValue',
+      label: 'Cash and Cash Equivalents, at Carrying Value',
+    };
+    mockApi.tryGetFrames.mockImplementation(async (_tax, tag) =>
+      tag === 'CashAndCashEquivalentsAtCarryingValue' ? friendlyCashFrame : null,
+    );
+
+    const result = await runToolContract(fetchFramesTool, {
+      concept: 'Cash',
+      period: 'CY2024Q4I',
+    });
+    const output = fetchFramesTool.output.parse(result.structuredContent);
+
+    expect(output.concept).toBe('CashAndCashEquivalentsAtCarryingValue');
+    expect(output.related_tags.map((r) => r.tag)).toContain(
+      'CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents',
+    );
+    expect(output.caveats).toEqual([expect.stringContaining('No raw XBRL tag "Cash"')]);
+  });
+
+  it.each(['Assets', 'Liabilities', 'Goodwill'] as const)(
+    'sends no duplicate 404 request for single-tag %s',
+    async (tag) => {
+      mockApi.tryGetFrames.mockResolvedValue(null);
+
+      const result = await runToolContract(fetchFramesTool, {
+        concept: tag,
+        period: 'CY2024',
+      });
+      expect(result.isError).toBe(true);
+      expect(wireError(result).data.reason).toBe('no_data');
+      expect(mockApi.tryGetFrames).toHaveBeenCalledTimes(1);
+    },
+  );
 });

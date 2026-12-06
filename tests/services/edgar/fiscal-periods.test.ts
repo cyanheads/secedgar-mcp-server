@@ -9,9 +9,11 @@
 
 import { describe, expect, it } from 'vitest';
 import {
+  type FramedPeriod,
   fiscalQ4Caveats,
   missingQuarterCaveats,
   singleQuarterCaveats,
+  type YtdInterval,
 } from '@/services/edgar/fiscal-periods.js';
 
 /** Frames for a filer reporting `quarters` each year across `years`. */
@@ -157,52 +159,224 @@ describe('missingQuarterCaveats (#95)', () => {
   });
 });
 
-describe('singleQuarterCaveats (#284)', () => {
-  /** Tesla's operating cash flow: only the Q1 three months is a quarterly fact. */
-  const tesla = [...frames([2023, 2024, 2025, 2026], [1]), 'CY2023', 'CY2024', 'CY2025'];
+describe('singleQuarterCaveats (#284, #289, #302)', () => {
+  const qPeriod = (frame: string, start: string, end: string): FramedPeriod => ({
+    frame,
+    start,
+    end,
+  });
 
-  it('points a one-quarter-a-year series with year-to-date facts at period_type "ytd"', () => {
-    expect(singleQuarterCaveats(tesla, true)).toEqual([
+  /** Tesla's calendar-year operating cash flow: discrete Q1 + 6M and 9M YTDs. */
+  const teslaFramed: FramedPeriod[] = [
+    qPeriod('CY2026Q1', '2026-01-01', '2026-03-31'),
+    qPeriod('CY2025Q1', '2025-01-01', '2025-03-31'),
+    qPeriod('CY2024Q1', '2024-01-01', '2024-03-31'),
+    qPeriod('CY2023Q1', '2023-01-01', '2023-03-31'),
+    { frame: 'CY2025', start: '2025-01-01', end: '2025-12-31' },
+    { frame: 'CY2024', start: '2024-01-01', end: '2024-12-31' },
+    { frame: 'CY2023', start: '2023-01-01', end: '2023-12-31' },
+  ];
+  const teslaYtd: YtdInterval[] = [
+    { start: '2025-01-01', end: '2025-06-30' },
+    { start: '2025-01-01', end: '2025-09-30' },
+    { start: '2024-01-01', end: '2024-06-30' },
+    { start: '2024-01-01', end: '2024-09-30' },
+  ];
+
+  it('points a calendar-year Q1-only series with 6M/9M YTDs at period_type "ytd" with the Q2/Q3/Q4 recipe', () => {
+    expect(singleQuarterCaveats(teslaFramed, teslaYtd)).toEqual([
       'Only one quarter a year carries a frame-tagged value in this filer’s recent years: its interim reports give the later quarters only cumulatively, as year-to-date durations SEC does not frame. Pass period_type: "ytd" for them, then derive each fiscal quarter by subtraction — Q2 as the first year-to-date value minus Q1, Q3 as the second minus the first, Q4 as the annual value minus the second.',
     ]);
   });
 
-  it('stays silent when the concept has no year-to-date facts to point at', () => {
-    expect(singleQuarterCaveats(tesla, false)).toEqual([]);
+  it('targets secedgar_get_financials when target is "get_financials" (#302)', () => {
+    const caveats = singleQuarterCaveats(teslaFramed, teslaYtd, { target: 'get_financials' });
+    expect(caveats).toHaveLength(1);
+    expect(caveats[0]).toContain('Use secedgar_get_financials with period_type: "ytd" for them');
+    expect(caveats[0]).toContain('Q2 as the first year-to-date value minus Q1');
   });
 
-  it('reads the calendar quarter a September filer’s fiscal Q1 falls in the same way', () => {
-    // Apple frame-tags only fiscal Q1, which SEC frames as calendar Q4.
-    expect(singleQuarterCaveats(frames([2023, 2024, 2025], [4]), true)).toHaveLength(1);
+  it('stays silent when the concept has no year-to-date facts to point at', () => {
+    expect(singleQuarterCaveats(teslaFramed, [])).toEqual([]);
+  });
+
+  it('keeps the Q2/Q3/Q4 recipe for an off-calendar September filer whose fiscal Q1 falls in calendar Q4 (AAPL shape)', () => {
+    const appleFramed: FramedPeriod[] = [
+      qPeriod('CY2025Q4', '2025-09-28', '2025-12-27'),
+      qPeriod('CY2024Q4', '2024-09-29', '2024-12-28'),
+      qPeriod('CY2023Q4', '2023-10-01', '2023-12-30'),
+    ];
+    const appleYtd: YtdInterval[] = [
+      { start: '2025-09-28', end: '2026-03-28' },
+      { start: '2025-09-28', end: '2026-06-27' },
+      { start: '2024-09-29', end: '2025-03-29' },
+      { start: '2024-09-29', end: '2025-06-28' },
+    ];
+    const caveats = singleQuarterCaveats(appleFramed, appleYtd);
+    expect(caveats).toHaveLength(1);
+    expect(caveats[0]).toContain('Q2 as the first year-to-date value minus Q1');
+    expect(caveats[0]).toContain('Q3 as the second minus the first');
+  });
+
+  it('keeps the Q2/Q3/Q4 recipe for a March-fiscal-year-end filer whose fiscal Q1 falls in calendar Q2 (#289)', () => {
+    // Keying on calendar quarter number '2' would misclassify this as half-year;
+    // date alignment sees quarter.start === ytd.start with two YTD spans/year.
+    const marchFyeFramed: FramedPeriod[] = [
+      qPeriod('CY2025Q2', '2025-04-01', '2025-06-30'),
+      qPeriod('CY2024Q2', '2024-04-01', '2024-06-30'),
+    ];
+    const marchFyeYtd: YtdInterval[] = [
+      { start: '2025-04-01', end: '2025-09-30' },
+      { start: '2025-04-01', end: '2025-12-31' },
+      { start: '2024-04-01', end: '2024-09-30' },
+      { start: '2024-04-01', end: '2024-12-31' },
+    ];
+    const caveats = singleQuarterCaveats(marchFyeFramed, marchFyeYtd);
+    expect(caveats).toHaveLength(1);
+    expect(caveats[0]).toContain('Q2 as the first year-to-date value minus Q1');
+    expect(caveats[0]).not.toContain('Q1 = H1');
+  });
+
+  it('emits the half-year recipe (Q1 = H1 − Q2, H2 = FY − H1) for NVS-shaped filers framing Q2 with one H1 YTD per year (#289)', () => {
+    const nvsFramed: FramedPeriod[] = [
+      qPeriod('CY2025Q2', '2025-04-01', '2025-06-30'),
+      qPeriod('CY2024Q2', '2024-04-01', '2024-06-30'),
+      qPeriod('CY2023Q2', '2023-04-01', '2023-06-30'),
+    ];
+    const nvsYtd: YtdInterval[] = [
+      { start: '2025-01-01', end: '2025-06-30' },
+      { start: '2024-01-01', end: '2024-06-30' },
+      { start: '2023-01-01', end: '2023-06-30' },
+    ];
+    const caveats = singleQuarterCaveats(nvsFramed, nvsYtd);
+    expect(caveats).toHaveLength(1);
+    expect(caveats[0]).toContain('Pass period_type: "ytd" for them');
+    expect(caveats[0]).toContain('Q1 = H1 − Q2');
+    expect(caveats[0]).toContain('H2 = FY − H1');
+    expect(caveats[0]).not.toContain('Q3');
+    expect(caveats[0]).not.toContain('second');
+
+    const forCompare = singleQuarterCaveats(nvsFramed, nvsYtd, { target: 'get_financials' });
+    expect(forCompare[0]).toContain('Use secedgar_get_financials with period_type: "ytd" for them');
+    expect(forCompare[0]).toContain('Q1 = H1 − Q2');
+  });
+
+  it('emits the half-year recipe for an off-calendar half-year IFRS filer (June FYE framing Q4 as fiscal Q2) (#289)', () => {
+    const junFyeHalfYear: FramedPeriod[] = [
+      qPeriod('CY2025Q4', '2025-10-01', '2025-12-31'),
+      qPeriod('CY2024Q4', '2024-10-01', '2024-12-31'),
+    ];
+    const junFyeYtd: YtdInterval[] = [
+      { start: '2025-07-01', end: '2025-12-31' },
+      { start: '2024-07-01', end: '2024-12-31' },
+    ];
+    const caveats = singleQuarterCaveats(junFyeHalfYear, junFyeYtd);
+    expect(caveats).toHaveLength(1);
+    expect(caveats[0]).toContain('Q1 = H1 − Q2');
+    expect(caveats[0]).toContain('H2 = FY − H1');
+  });
+
+  it('points to period_type "ytd" without a subtraction recipe when dates match neither pattern (#289)', () => {
+    // Disjoint dates: Q3 framed, H1 YTD
+    const disjoint = singleQuarterCaveats(
+      [
+        qPeriod('CY2025Q3', '2025-07-01', '2025-09-30'),
+        qPeriod('CY2024Q3', '2024-07-01', '2024-09-30'),
+      ],
+      [
+        { start: '2025-01-01', end: '2025-06-30' },
+        { start: '2024-01-01', end: '2024-06-30' },
+      ],
+    );
+    expect(disjoint).toHaveLength(1);
+    expect(disjoint[0]).toContain('Pass period_type: "ytd" for them');
+    expect(disjoint[0]).not.toContain('minus');
+    expect(disjoint[0]).not.toContain('−');
+
+    // Only one YTD span per year starting on Q1 (never a 9M span)
+    const singleYtdFromQ1 = singleQuarterCaveats(
+      [
+        qPeriod('CY2025Q1', '2025-01-01', '2025-03-31'),
+        qPeriod('CY2024Q1', '2024-01-01', '2024-03-31'),
+      ],
+      [
+        { start: '2025-01-01', end: '2025-06-30' },
+        { start: '2024-01-01', end: '2024-06-30' },
+      ],
+    );
+    expect(singleYtdFromQ1).toHaveLength(1);
+    expect(singleYtdFromQ1[0]).toContain('Pass period_type: "ytd" for them');
+    expect(singleYtdFromQ1[0]).not.toContain('Q3');
+    expect(singleYtdFromQ1[0]).not.toContain('Q1 = H1');
+
+    // 9M YTD ending on Q3 (prior gap is 6 months, not 1 quarter — must not emit H1 recipe)
+    const nineMonthOnQ3 = singleQuarterCaveats(
+      [
+        qPeriod('CY2025Q3', '2025-07-01', '2025-09-30'),
+        qPeriod('CY2024Q3', '2024-07-01', '2024-09-30'),
+      ],
+      [
+        { start: '2025-01-01', end: '2025-09-30' },
+        { start: '2024-01-01', end: '2024-09-30' },
+      ],
+    );
+    expect(nineMonthOnQ3).toHaveLength(1);
+    expect(nineMonthOnQ3[0]).toContain('Pass period_type: "ytd" for them');
+    expect(nineMonthOnQ3[0]).not.toContain('H1');
+    expect(nineMonthOnQ3[0]).not.toContain('minus');
   });
 
   it('stays silent with a single year of data', () => {
-    expect(singleQuarterCaveats(frames([2026], [1]), true)).toEqual([]);
+    expect(
+      singleQuarterCaveats([qPeriod('CY2026Q1', '2026-01-01', '2026-03-31')], teslaYtd),
+    ).toEqual([]);
   });
 
   it('stays silent when a recent year carries two quarters', () => {
     expect(
-      singleQuarterCaveats([...frames([2024], [1, 3]), ...frames([2025, 2026], [1])], true),
+      singleQuarterCaveats(
+        [
+          qPeriod('CY2024Q1', '2024-01-01', '2024-03-31'),
+          qPeriod('CY2024Q3', '2024-07-01', '2024-09-30'),
+          qPeriod('CY2025Q1', '2025-01-01', '2025-03-31'),
+          qPeriod('CY2026Q1', '2026-01-01', '2026-03-31'),
+        ],
+        teslaYtd,
+      ),
     ).toEqual([]);
   });
 
   it('reads the current tagging regime, not the whole history', () => {
     // Three quarters a year before the window, one a year inside it.
-    const shifted = [
-      ...frames([2016, 2017, 2018], [1, 2, 3]),
-      ...frames([2023, 2024, 2025, 2026], [1]),
+    const shifted: FramedPeriod[] = [
+      ...frames([2016, 2017, 2018], [1, 2, 3]).map((frame) => ({ frame, end: '2018-09-30' })),
+      ...teslaFramed,
     ];
-    expect(singleQuarterCaveats(shifted, true)).toHaveLength(1);
+    expect(singleQuarterCaveats(shifted, teslaYtd)).toHaveLength(1);
   });
 
   it('ignores annual and instant frames entirely', () => {
-    expect(singleQuarterCaveats(['CY2024', 'CY2025', 'CY2024Q3I', 'CY2025Q3I'], true)).toEqual([]);
+    expect(
+      singleQuarterCaveats(
+        [
+          { frame: 'CY2024', start: '2024-01-01', end: '2024-12-31' },
+          { frame: 'CY2025', start: '2025-01-01', end: '2025-12-31' },
+          { frame: 'CY2024Q3I', end: '2024-09-30' },
+          { frame: 'CY2025Q3I', end: '2025-09-30' },
+        ],
+        teslaYtd,
+      ),
+    ).toEqual([]);
   });
 
   it('never fires on a series the missing-quarter caveat describes, nor the reverse', () => {
-    const microsoft = frames([2024, 2025], [1, 3, 4]);
-    expect(missingQuarterCaveats(microsoft)).toHaveLength(1);
-    expect(singleQuarterCaveats(microsoft, true)).toEqual([]);
-    expect(missingQuarterCaveats(tesla)).toEqual([]);
+    const microsoftFrames = frames([2024, 2025], [1, 3, 4]);
+    const microsoftPeriods: FramedPeriod[] = microsoftFrames.map((frame) => ({
+      frame,
+      end: '2025-09-30',
+    }));
+    expect(missingQuarterCaveats(microsoftFrames)).toHaveLength(1);
+    expect(singleQuarterCaveats(microsoftPeriods, teslaYtd)).toEqual([]);
+    expect(missingQuarterCaveats(teslaFramed.map((p) => p.frame))).toEqual([]);
   });
 });

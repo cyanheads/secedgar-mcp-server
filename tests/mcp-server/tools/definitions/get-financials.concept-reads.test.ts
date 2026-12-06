@@ -674,3 +674,93 @@ describe('getFinancialsTool — annual report missing from SEC’s XBRL data (#2
     expect((await pending).structuredContent).toEqual(before.structuredContent);
   });
 });
+
+describe('getFinancialsTool — zero extra requests for #290 and no submissions side-read for #301', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-03T12:00:00Z'));
+    initEdgarApiService();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('emits revenue subset caveat with zero extra SEC requests beyond the 5 revenue tags (#290)', async () => {
+    const { sent } = stubFiler({
+      'us-gaap/RevenueFromContractWithCustomerExcludingAssessedTax': [
+        ['CY2025', '2025-01-01', '2025-12-31', 2_436_000_000, '10-K'],
+      ],
+      'us-gaap/Revenues': [['CY2025', '2025-01-01', '2025-12-31', 77_084_000_000, '10-K']],
+    });
+
+    const pending = runToolContract(getFinancialsTool, { company: 'AAA', concept: 'revenue' });
+    await vi.advanceTimersByTimeAsync(30_000);
+    const result = await pending;
+    const output = getFinancialsTool.output.parse(result.structuredContent);
+
+    expect(sent).toEqual(TAGS.map((tag) => `us-gaap/${tag}`));
+    expect(output.data[0]?.value).toBe(2_436_000_000);
+    expect(output.caveats).toHaveLength(1);
+    expect(output.caveats?.[0]).toContain('77,084,000,000 USD');
+    expect(output.caveats?.[0]).toContain('2,436,000,000 USD');
+    expect(output.caveats?.[0]).toContain('"Revenues"');
+  });
+
+  it('resolves shares_outstanding under ifrs-full directly to dei without a submissions side-read (#301)', async () => {
+    const { sent } = stubFiler(
+      {
+        'dei/EntityCommonStockSharesOutstanding': [
+          ['CY2026Q1I', undefined, '2026-02-20', 1_166_000_000, '20-F'],
+        ],
+      },
+      undefined,
+      feed([['20-F', '2026-02-25', '2025-12-31', `${CIK}-26-000010`, 1]]),
+    );
+
+    const pending = runToolContract(getFinancialsTool, {
+      company: 'AAA',
+      concept: 'shares_outstanding',
+      taxonomy: 'ifrs-full',
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    const result = await pending;
+    const output = getFinancialsTool.output.parse(result.structuredContent);
+
+    expect(sent).toEqual(['dei/EntityCommonStockSharesOutstanding']);
+    expect(output.concept).toBe('EntityCommonStockSharesOutstanding');
+    expect(output.data[0]?.value).toBe(1_166_000_000);
+    expect(output.caveats).toBeUndefined();
+  });
+
+  it('reads single-word TitleCase Equity raw first (1 request), falls back on miss, and skips duplicate 404 for Assets (#293)', async () => {
+    const { sent: rawSent } = stubFiler({
+      'ifrs-full/Equity': [['CY2025Q2I', undefined, '2025-06-30', 52_218_000_000, '20-F']],
+      'ifrs-full/EquityAttributableToOwnersOfParent': [
+        ['CY2025Q2I', undefined, '2025-06-30', 47_665_000_000, '20-F'],
+      ],
+    });
+    const rawPending = runToolContract(getFinancialsTool, {
+      company: 'AAA',
+      concept: 'Equity',
+      taxonomy: 'ifrs-full',
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    const rawOut = getFinancialsTool.output.parse((await rawPending).structuredContent);
+    expect(rawSent.filter((s) => s.startsWith('ifrs-full/'))).toEqual(['ifrs-full/Equity']);
+    expect(rawOut.concept).toBe('Equity');
+    expect(rawOut.data[0]?.value).toBe(52_218_000_000);
+
+    // Assets 404: 1 concept read + companyfacts no_concept_data probe, never a duplicate Assets read.
+    const { sent: assetsSent } = stubFiler({});
+    const assetsPending = runToolContract(getFinancialsTool, {
+      company: 'AAA',
+      concept: 'Assets',
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    const assetsRes = await assetsPending;
+    expect(assetsRes.isError).toBe(true);
+    expect(assetsSent.filter((s) => s.startsWith('us-gaap/'))).toEqual(['us-gaap/Assets']);
+  });
+});
