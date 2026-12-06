@@ -563,7 +563,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
     /**
      * Each concept is compared once, keyed by what it resolves to — the catalog
      * entry, or the trimmed raw tag — under the first spelling supplied, so
-     * `revenue` and `Revenue` do not double every cell, gap, and caveat. A
+     * `revenue` and `REVENUE` do not double every cell, gap, and caveat. A
      * catalog name and a raw tag it walks stay separate: they are different
      * concepts that share a tag (#145).
      */
@@ -759,13 +759,6 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
     const companiesWithFacts = companyFacts.filter(
       ({ facts }) => facts && Object.keys(facts.facts).length > 0,
     );
-    const directFriendlyConcept = new Map<NonNullable<ReturnType<typeof resolveConcept>>, string>();
-    for (const entry of targets) {
-      const canonical = resolveConcept(entry.concept);
-      if (canonical && !directFriendlyConcept.has(canonical)) {
-        directFriendlyConcept.set(canonical, entry.concept);
-      }
-    }
     const resolvedTargets: Array<{
       concept: string;
       effectiveConcept: string;
@@ -795,7 +788,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
       }
       const fallbackCanonical = resolveConcept(fallback.friendlyName);
       const existingFriendly = fallbackCanonical
-        ? directFriendlyConcept.get(fallbackCanonical)
+        ? knownByIdentity.get(fallbackCanonical)?.concept
         : undefined;
       if (existingFriendly !== undefined) {
         caveatSet.add(

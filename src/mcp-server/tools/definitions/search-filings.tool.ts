@@ -608,6 +608,21 @@ function entityTokens(query: string): EntityToken[] {
 }
 
 /**
+ * Remove `[start, end)` from `query`, peeling any immediately enclosing empty
+ * `()` or `""` wrappers left behind so EFTS never receives empty parens or quotes
+ * (#299). Tracks quote parity in one linear pass so a token between two quoted
+ * phrases (`"Apple" ticker:AAPL "Inc"`) never steals their quotes.
+ */
+function stripEntityToken(query: string, start: number, end: number): string {
+  let quotesBefore = 0;
+  for (let i = 0; i < start; i++) {
+    if (query[i] === '"') quotesBefore++;
+  }
+  const { lo, hi } = enclosingWrapperSpan(query, start, end, quotesBefore);
+  return `${query.slice(0, lo)}${query.slice(hi)}`.replace(/\s+/g, ' ').trim();
+}
+
+/**
  * Extract entity targeting (cik: or ticker:) from a query string and resolve it
  * to a CIK. Returns the free-text query with the token stripped (no company name
  * injected) plus the resolved CIK — the caller applies the CIK to EFTS's
@@ -629,21 +644,6 @@ function entityTokens(query: string): EntityToken[] {
  * caller to name beside the CIK in `effectiveQuery`; every page of a search resolves the token
  * again, so it reads the same each time.
  */
-/**
- * Remove `[start, end)` from `query`, peeling any immediately enclosing empty
- * `()` or `""` wrappers left behind so EFTS never receives empty parens or quotes
- * (#299). Tracks quote parity in one linear pass so a token between two quoted
- * phrases (`"Apple" ticker:AAPL "Inc"`) never steals their quotes.
- */
-function stripEntityToken(query: string, start: number, end: number): string {
-  let quotesBefore = 0;
-  for (let i = 0; i < start; i++) {
-    if (query[i] === '"') quotesBefore++;
-  }
-  const { lo, hi } = enclosingWrapperSpan(query, start, end, quotesBefore);
-  return `${query.slice(0, lo)}${query.slice(hi)}`.replace(/\s+/g, ' ').trim();
-}
-
 async function resolveEntityTargeting(
   query: string,
   ctx: Context,
