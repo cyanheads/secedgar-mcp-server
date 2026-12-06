@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.21.1](changelog/0.21.x/0.21.1.md) — 2026-12-05
+
+get_financials returns year-to-date facts with period_type ytd, insider rows carry the Rule 10b5-1 flag and footnotes, get_beneficial_owners takes a filed_after / filed_before window, and a search_filings forms list naming a base form and another form's amendment returns rows.
+
 ## [0.21.0](changelog/0.21.x/0.21.0.md) — 2026-12-03 · ⚠️ Breaking
 
 The debt concept reads LongTermDebtNoncurrent only (breaking: a filer tagging only LongTermDebt now fails no_concept_data); get_insider_transactions marks joint filers and 4/A restatements; get_filing names later amendments; get_beneficial_owners reads a holder's own 13D/13G stakes; dividends_per_share is a concept.

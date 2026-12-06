@@ -1,6 +1,6 @@
 # secedgar-mcp-server - Directory Structure
 
-Generated on: 2026-12-04 07:53:28
+Generated on: 2026-12-06 03:26:13
 
 ```text
 secedgar-mcp-server/
@@ -199,6 +199,7 @@ secedgar-mcp-server/
 │   │       │   └── search-filings.tool.ts
 │   │       ├── ambiguous-matches.ts
 │   │       ├── annual-report-reads.ts
+│   │       ├── blockquote.ts
 │   │       ├── calendar-quarter.ts
 │   │       ├── dataset-schema.ts
 │   │       ├── filing-dates.ts
@@ -289,6 +290,7 @@ secedgar-mcp-server/
 │   │       │   ├── get-filing.tool.test.ts
 │   │       │   ├── get-financials.concept-reads.test.ts
 │   │       │   ├── get-financials.tool.test.ts
+│   │       │   ├── get-financials.ytd-mirror.test.ts
 │   │       │   ├── get-fund-holdings.tool.test.ts
 │   │       │   ├── get-insider-transactions.tool.test.ts
 │   │       │   ├── get-institutional-holdings.tool.test.ts
@@ -362,8 +364,11 @@ secedgar-mcp-server/
 │   ├── support/
 │   │   ├── assertions.ts
 │   │   ├── commonmark.ts
+│   │   ├── linear-time.ts
+│   │   ├── nvda-form4.ts
 │   │   ├── submissions-feed.ts
-│   │   └── ticker-files.ts
+│   │   ├── ticker-files.ts
+│   │   └── tsla-ocf-facts.ts
 │   └── index.test.ts
 ├── .dockerignore
 ├── .env.example
