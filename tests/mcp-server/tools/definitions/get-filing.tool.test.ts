@@ -6191,21 +6191,223 @@ describe('later filings that amend or withdraw the filing read (#268)', () => {
       },
     );
 
+    /**
+     * A registration statement's header: `fileNumbers` maps each party block's
+     * `<CIK>` to its `<FILE-NUMBER>`, as `parseSubmissionHeader` reads it (#282).
+     */
+    const registration = (form: string, fileNumbers?: Record<string, string>) =>
+      mockApi.tryGetFilingHeaders.mockResolvedValue({
+        documents: new Map([['aapl-20230930.htm', { type: form, sequence: '1' }]]),
+        submission: {
+          form,
+          filingDate: '2025-02-14',
+          ...(fileNumbers && { fileNumbers: new Map(Object.entries(fileNumbers)) }),
+        },
+      });
+
+    // Outside the window the number comes from the header's party block for the
+    // CIK whose archive served the filing — `read` passes cik 320193 — matched
+    // exactly, so a co-registrant's suffixed number never matches its base (#282).
     it.each([['S-1'], ['S-4/A'], ['F-6']])(
-      'says a %s’s amendments and withdrawals were not looked for, its file number out of reach',
+      'names a %s’s amendment and withdrawal the window holds under its own header number, on both surfaces',
       async (form) => {
-        header(form);
+        const base = form.replace(/\/A$/, '');
+        registration(form, { '0000019617': '333-280000-01', [CIK]: '333-280000' });
+
+        const result = await read(OLD_10K, [
+          ['0000019617-26-000071', `${base}/A`, '2026-03-01', '', '333-280000-01'],
+          ['0000019617-26-000070', 'RW', '2026-02-01', '', '333-280000'],
+          ['0000019617-26-000060', `${base}/A`, '2026-01-25', '', '333-280000'],
+          ['0000019617-26-000055', 'EFFECT', '2026-01-22', '', '333-280000'],
+          ...RECENT,
+        ]);
+
+        expect(later(result)).toEqual([
+          {
+            accession_number: '0000019617-26-000060',
+            form: `${base}/A`,
+            filing_date: '2026-01-25',
+          },
+          { accession_number: '0000019617-26-000070', form: 'RW', filing_date: '2026-02-01' },
+        ]);
+        const notice = `Later filings amend or withdraw this one: ${base}/A 0000019617-26-000060 (filed 2026-01-25), RW 0000019617-26-000070 (filed 2026-02-01). Read one by passing its accession_number to secedgar_get_filing. Amendments filed before 2025-12-10 were not looked for.`;
+        expect(bag(result.structuredContent).notice).toBe(notice);
+        const text = allText(result);
+        expect(text).toContain(notice);
+        expect(text).toContain(
+          `Later filings: ${base}/A 0000019617-26-000060 (filed 2026-01-25), RW 0000019617-26-000070 (filed 2026-02-01)\n`,
+        );
+      },
+    );
+
+    it('says how far back the window reached when it holds no amendment under the number', async () => {
+      registration('S-3', { [CIK]: '333-280000' });
+
+      const result = await read(OLD_10K, [
+        ['0000019617-26-000070', 'RW', '2026-02-01', '', '333-299999'],
+        ['0000019617-26-000055', '424B2', '2026-01-22', '', '333-280000'],
+        ...RECENT,
+      ]);
+
+      expect(later(result)).toBeUndefined();
+      expect(bag(result.structuredContent).notice).toBe(NONE_SINCE);
+      expect(allText(result)).toContain(NONE_SINCE);
+      expect(allText(result)).not.toContain('Later filings:');
+    });
+
+    it('sends no request a call that names nothing does not', async () => {
+      registration('S-3', { [CIK]: '333-280000' });
+
+      await read(OLD_10K, [
+        ['0000019617-26-000070', 'RW', '2026-02-01', '', '333-280000'],
+        ...RECENT,
+      ]);
+
+      expect(mockApi.getSubmissions).toHaveBeenCalledTimes(1);
+      expect(mockApi.tryGetFilingIndex).toHaveBeenCalledTimes(1);
+      expect(mockApi.tryGetFilingHeaders).toHaveBeenCalledTimes(1);
+      expect(mockApi.tryGetFilingDocument).toHaveBeenCalledTimes(1);
+      expect(mockApi.tryGetSubmissionHeader).not.toHaveBeenCalled();
+      expect(mockApi.tryGetFilingPartyCiks).not.toHaveBeenCalled();
+      expect(mockApi.findFilingCiks).not.toHaveBeenCalled();
+    });
+
+    it('reads the number from .hdr.sgml when the index-headers page is missing', async () => {
+      mockApi.tryGetFilingHeaders.mockResolvedValue(null);
+      mockApi.tryGetSubmissionHeader.mockResolvedValue({
+        form: 'S-1',
+        filingDate: '2025-02-14',
+        fileNumbers: new Map([[CIK, '333-280000']]),
+      });
+
+      const result = await read(OLD_10K, [
+        ['0000019617-26-000070', 'RW', '2026-02-01', '', '333-280000'],
+        ...RECENT,
+      ]);
+
+      expect(mockApi.tryGetSubmissionHeader).toHaveBeenCalledExactlyOnceWith(
+        CIK,
+        OLD_10K,
+        expect.any(CallScope),
+      );
+      expect(later(result)).toEqual([
+        { accession_number: '0000019617-26-000070', form: 'RW', filing_date: '2026-02-01' },
+      ]);
+    });
+
+    it('reads the number of the CIK whose archive served the cached text on an extract-cache hit', async () => {
+      vi.mocked(getExtractCache).mockReturnValueOnce(
+        cachedExtract('cached extracted text', 'aapl-20230930.htm', '0001665650'),
+      );
+      registration('S-3', { '0000019617': '333-280000', '0001665650': '333-280000-01' });
+
+      const result = await read(OLD_10K, [
+        ['0000019617-26-000071', 'S-3/A', '2026-03-01', '', '333-280000-01'],
+        ['0000019617-26-000070', 'S-3/A', '2026-02-01', '', '333-280000'],
+        ...RECENT,
+      ]);
+
+      expect(mockApi.tryGetFilingDocument).not.toHaveBeenCalled();
+      expect(records(later(result)).map((f) => f.accession_number)).toEqual([
+        '0000019617-26-000071',
+      ]);
+    });
+
+    // JPMorgan's 2018 S-3 (0000950103-18-000801) lists JPMorgan Chase & Co.
+    // (333-222672) and JPMorgan Chase Financial Co. (333-222672-01); each filer's
+    // own feed lists its rows under its own number (#282).
+    it.each([
+      ['without cik, the first filer full-text search records', undefined, '0000019617-26-000901'],
+      ['with cik 1665650, the co-registrant', '1665650', '0001665650-26-000901'],
+    ])('checks the filer it resolves %s on that filer’s number', async (_label, cik, named) => {
+      const accession = '0000950103-18-000801';
+      registration('S-3', { '0000019617': '333-222672', '0001665650': '333-222672-01' });
+      mockApi.findFilingCiks.mockResolvedValue(['0000019617', '0001665650']);
+      const feeds: Record<string, FeedRow[]> = {
+        '0000019617': [
+          ['0000019617-26-000902', 'S-3/A', '2026-03-09', '', '333-222672-01'],
+          ['0000019617-26-000901', 'S-3/A', '2026-03-08', '', '333-222672'],
+          ...RECENT,
+        ],
+        '0001665650': [
+          ['0001665650-26-000902', 'S-3/A', '2026-03-09', '', '333-222672'],
+          ['0001665650-26-000901', 'S-3/A', '2026-03-08', '', '333-222672-01'],
+          ['0001665650-26-000900', '424B2', '2026-03-01', '', '333-222672-01'],
+          ...RECENT,
+        ],
+      };
+      mockApi.getSubmissions.mockImplementation(async (filer: string) =>
+        feedOf(feeds[filer] ?? []),
+      );
+
+      const result = await runToolContract(getFilingTool, {
+        accession_number: accession,
+        ...(cik && { cik }),
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(records(later(result)).map((f) => f.accession_number)).toEqual([named]);
+    });
+
+    /** Each way the resolved filer's 333- number is out of reach (#282). */
+    it.each([
+      ['no party block for the resolved CIK', { '0000019617': '333-280000' }],
+      ['no file number in any party block', undefined],
+      ['a number outside the 333- series', { [CIK]: '33-99999' }],
+    ])(
+      'says a registration statement with %s was not checked, on both surfaces',
+      async (_label, fileNumbers) => {
+        registration('S-1', fileNumbers);
 
         const result = await read(OLD_10K, [
           ['0000019617-26-000070', 'RW', '2026-02-01', '', '333-280000'],
+          ['0000019617-26-000069', 'RW', '2026-01-30', '', '33-99999'],
           ...RECENT,
         ]);
 
         expect(later(result)).toBeUndefined();
         expect(bag(result.structuredContent).notice).toBe(NO_FILE_NUMBER);
         expect(allText(result)).toContain(NO_FILE_NUMBER);
+        expect(allText(result)).not.toContain('Later filings:');
       },
     );
+
+    // Outside the window the form itself comes from the header, so with neither
+    // header source the filing is not known to be a registration statement.
+    it('checks nothing and says nothing when neither header source exists', async () => {
+      mockApi.tryGetFilingHeaders.mockResolvedValue(null);
+      mockApi.tryGetSubmissionHeader.mockResolvedValue(null);
+
+      const result = await read(OLD_10K, [
+        ['0000019617-26-000070', 'RW', '2026-02-01', '', '333-280000'],
+        ...RECENT,
+      ]);
+
+      expect(result.isError).toBeFalsy();
+      expect(later(result)).toBeUndefined();
+      expect(bag(result.structuredContent).notice).toBeUndefined();
+    });
+
+    it('says a registration statement with a header number was not checked in a feed that records no file numbers', async () => {
+      registration('S-1', { [CIK]: '333-280000' });
+      const { fileNumber: _dropped, ...recent } = feedOf([
+        ['0000019617-26-000070', 'RW', '2026-02-01', '', '333-280000'],
+        ...RECENT,
+      ]).filings.recent;
+      mockApi.getSubmissions.mockResolvedValue({
+        ...mockSubmissions,
+        filings: { recent, files: [] },
+      });
+
+      const result = await runToolContract(getFilingTool, {
+        accession_number: OLD_10K,
+        cik: '320193',
+      });
+
+      expect(later(result)).toBeUndefined();
+      expect(bag(result.structuredContent).notice).toBe(NO_FILE_NUMBER);
+      expect(allText(result)).toContain(NO_FILE_NUMBER);
+    });
 
     it('says a periodic report whose header has no period was not checked', async () => {
       header('10-Q');

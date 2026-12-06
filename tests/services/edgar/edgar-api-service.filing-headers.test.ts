@@ -5,7 +5,9 @@
  * `.hdr.sgml`, the fallback when that page is missing) — which URL each requests and
  * that a 404 answers `null` (#126) — plus `tryGetFilingIndex`, which drops the entries
  * SEC lists with no filename, and `tryGetFilingPartyCiks`, which reads the filers an
- * index page names (#203).
+ * index page names (#203). Then the header parsers over real SEC headers: each party
+ * block's file number by CIK (#282) and the per-document types, and the scans behind
+ * the index page and both header parsers held linear in their input's length.
  * @module tests/services/edgar/edgar-api-service.filing-headers
  */
 
@@ -30,6 +32,8 @@ import {
   getEdgarApiService,
   initEdgarApiService,
 } from '@/services/edgar/edgar-api-service.js';
+import { parseFilingHeaders, parseSubmissionHeader } from '@/services/edgar/filing-headers.js';
+import { expectLinearTime } from '../../support/linear-time.js';
 
 const scope = () => new CallScope(new AbortController().signal);
 
@@ -123,6 +127,485 @@ describe('EdgarApiService — SEC header reads (#126)', () => {
     await expect(
       getEdgarApiService().tryGetSubmissionHeader('320193', '0001104659-05-058421', scope()),
     ).resolves.toBeNull();
+  });
+});
+
+/**
+ * JPMorgan's S-3 `.hdr.sgml` (0000950103-18-000801), as SEC serves it under either
+ * filer's directory: JPMorgan Chase & Co. and its co-registrant JPMorgan Chase
+ * Financial Co., each under its own `333-` number.
+ */
+const JPM_S3_HDR = `<SEC-HEADER>0000950103-18-000801.hdr.sgml : 20180124
+<ACCEPTANCE-DATETIME>20180124163854
+<ACCESSION-NUMBER>0000950103-18-000801
+<TYPE>S-3
+<PUBLIC-DOCUMENT-COUNT>22
+<FILING-DATE>20180124
+<DATE-OF-FILING-DATE-CHANGE>20180124
+<FILER>
+<COMPANY-DATA>
+<CONFORMED-NAME>JPMORGAN CHASE & CO
+<CIK>0000019617
+<ASSIGNED-SIC>6021
+<IRS-NUMBER>132624428
+<STATE-OF-INCORPORATION>DE
+<FISCAL-YEAR-END>1231
+</COMPANY-DATA>
+<FILING-VALUES>
+<FORM-TYPE>S-3
+<ACT>33
+<FILE-NUMBER>333-222672
+<FILM-NUMBER>18545609
+</FILING-VALUES>
+<BUSINESS-ADDRESS>
+<STREET1>270 PARK AVE
+<STREET2>38TH FL
+<CITY>NEW YORK
+<STATE>NY
+<ZIP>10017
+<PHONE>2122706000
+</BUSINESS-ADDRESS>
+<MAIL-ADDRESS>
+<STREET1>270 PARK AVENUE
+<CITY>NEW YORK
+<STATE>NY
+<ZIP>10017
+</MAIL-ADDRESS>
+<FORMER-COMPANY>
+<FORMER-CONFORMED-NAME>J P MORGAN CHASE & CO
+<DATE-CHANGED>20010102
+</FORMER-COMPANY>
+<FORMER-COMPANY>
+<FORMER-CONFORMED-NAME>CHASE MANHATTAN CORP /DE/
+<DATE-CHANGED>19960402
+</FORMER-COMPANY>
+<FORMER-COMPANY>
+<FORMER-CONFORMED-NAME>CHEMICAL BANKING CORP
+<DATE-CHANGED>19920703
+</FORMER-COMPANY>
+</FILER>
+<FILER>
+<COMPANY-DATA>
+<CONFORMED-NAME>JPMorgan Chase Financial Co. LLC
+<CIK>0001665650
+<IRS-NUMBER>475462128
+<STATE-OF-INCORPORATION>DE
+<FISCAL-YEAR-END>1231
+</COMPANY-DATA>
+<FILING-VALUES>
+<FORM-TYPE>S-3
+<ACT>33
+<FILE-NUMBER>333-222672-01
+<FILM-NUMBER>18545610
+</FILING-VALUES>
+<BUSINESS-ADDRESS>
+<STREET1>383 MADISON AVENUE
+<STREET2>FLOOR 21
+<CITY>NEW YORK
+<STATE>NY
+<ZIP>10179
+<PHONE>(212) 270-6000
+</BUSINESS-ADDRESS>
+<MAIL-ADDRESS>
+<STREET1>383 MADISON AVENUE
+<STREET2>FLOOR 21
+<CITY>NEW YORK
+<STATE>NY
+<ZIP>10179
+</MAIL-ADDRESS>
+</FILER>
+</SEC-HEADER>
+`;
+
+/**
+ * The same filing's `index-headers.html`, trimmed to its first document: the raw
+ * header in the comment, then the HTML-encoded copy, whose `FILER:` text lists the
+ * same numbers in a form the parser never reads.
+ */
+const JPM_S3_INDEX_HEADERS = `<HTML><HEAD><TITLE>SEC EDGAR Submission 0000950103-18-000801</TITLE>
+<!--
+${JPM_S3_HDR}-->
+</HEAD><BODY>
+<PRE>&lt;SEC-DOCUMENT&gt;0000950103-18-000801-index.html : 20180124
+&lt;SEC-HEADER&gt;0000950103-18-000801.hdr.sgml : 20180124
+&lt;ACCEPTANCE-DATETIME&gt;20180124163854
+ACCESSION NUMBER:\t\t0000950103-18-000801
+CONFORMED SUBMISSION TYPE:\tS-3
+PUBLIC DOCUMENT COUNT:\t\t22
+FILED AS OF DATE:\t\t20180124
+DATE AS OF CHANGE:\t\t20180124
+
+FILER:
+
+\tCOMPANY DATA:\t
+\t\tCOMPANY CONFORMED NAME:\t\t\tJPMORGAN CHASE &amp; CO
+\t\tCENTRAL INDEX KEY:\t\t\t0000019617
+
+\tFILING VALUES:
+\t\tFORM TYPE:\t\tS-3
+\t\tSEC ACT:\t\t1933 Act
+\t\tSEC FILE NUMBER:\t333-222672
+\t\tFILM NUMBER:\t\t18545609
+&lt;/SEC-HEADER&gt;
+&lt;DOCUMENT&gt;
+&lt;TYPE&gt;S-3
+&lt;SEQUENCE&gt;1
+&lt;FILENAME&gt;dp85401_s3.htm
+&lt;DESCRIPTION&gt;FORM S-3
+&lt;TEXT&gt;
+<a href="dp85401_s3.htm">Document 1 - file: dp85401_s3.htm</a><br>
+&lt;/DOCUMENT&gt;
+&lt;/SEC-DOCUMENT&gt;</PRE></BODY></HTML>`;
+
+/**
+ * World Monitor Trust III's S-1/A `.hdr.sgml` (0000905148-05-002093), trimmed of
+ * address fields: four filers, the trust (`333-119612`) second and its three
+ * trading vehicles under suffixed numbers in no order. SEC serves this 2005
+ * header with a blank line after every line, which the replace restores.
+ */
+const WMT_S1A_HDR = `<SEC-HEADER>0000905148-05-002093.hdr.sgml : 20060929
+<ACCEPTANCE-DATETIME>20050329172328
+<PRIVATE-TO-PUBLIC>
+<ACCESSION-NUMBER>0000905148-05-002093
+<TYPE>S-1/A
+<PUBLIC-DOCUMENT-COUNT>6
+<FILING-DATE>20050329
+<DATE-OF-FILING-DATE-CHANGE>20050331
+<FILER>
+<COMPANY-DATA>
+<CONFORMED-NAME>WMT III Series G/J Trading Vehicle LLC
+<CIK>0001320591
+<IRS-NUMBER>202469369
+<STATE-OF-INCORPORATION>DE
+</COMPANY-DATA>
+<FILING-VALUES>
+<FORM-TYPE>S-1/A
+<ACT>33
+<FILE-NUMBER>333-119612-03
+<FILM-NUMBER>05710633
+</FILING-VALUES>
+<BUSINESS-ADDRESS>
+</BUSINESS-ADDRESS>
+<MAIL-ADDRESS>
+</MAIL-ADDRESS>
+</FILER>
+<FILER>
+<COMPANY-DATA>
+<CONFORMED-NAME>World Monitor Trust III
+<CIK>0001305201
+<ASSIGNED-SIC>6221
+<IRS-NUMBER>000000000
+<STATE-OF-INCORPORATION>DE
+<FISCAL-YEAR-END>1231
+</COMPANY-DATA>
+<FILING-VALUES>
+<FORM-TYPE>S-1/A
+<ACT>33
+<FILE-NUMBER>333-119612
+<FILM-NUMBER>05710634
+</FILING-VALUES>
+<BUSINESS-ADDRESS>
+</BUSINESS-ADDRESS>
+<MAIL-ADDRESS>
+</MAIL-ADDRESS>
+</FILER>
+<FILER>
+<COMPANY-DATA>
+<CONFORMED-NAME>WMT III Series H/J Trading Vehicle LLC
+<CIK>0001320478
+<IRS-NUMBER>202469281
+<STATE-OF-INCORPORATION>DE
+</COMPANY-DATA>
+<FILING-VALUES>
+<FORM-TYPE>S-1/A
+<ACT>33
+<FILE-NUMBER>333-119612-02
+<FILM-NUMBER>05710632
+</FILING-VALUES>
+<BUSINESS-ADDRESS>
+</BUSINESS-ADDRESS>
+<MAIL-ADDRESS>
+</MAIL-ADDRESS>
+</FILER>
+<FILER>
+<COMPANY-DATA>
+<CONFORMED-NAME>WMT III Series I/J Trading Vehicle LLC
+<CIK>0001320480
+<IRS-NUMBER>202469479
+<STATE-OF-INCORPORATION>DE
+</COMPANY-DATA>
+<FILING-VALUES>
+<FORM-TYPE>S-1/A
+<ACT>33
+<FILE-NUMBER>333-119612-01
+<FILM-NUMBER>05710631
+</FILING-VALUES>
+<BUSINESS-ADDRESS>
+</BUSINESS-ADDRESS>
+<MAIL-ADDRESS>
+</MAIL-ADDRESS>
+</FILER>
+</SEC-HEADER>
+`.replace(/\n/g, '\n\n');
+
+/**
+ * AUMOVIO SE's F-6 `.hdr.sgml` (0000950127-25-000108): no `<FILER>` block. The
+ * issuer is the `<SUBJECT-COMPANY>`, holding the `333-` number; the depositary is
+ * `<FILED-BY>`, whose filing values carry no file number.
+ */
+const AUMOVIO_F6_HDR = `<SEC-HEADER>0000950127-25-000108.hdr.sgml : 20250909
+<ACCEPTANCE-DATETIME>20250909111918
+<ACCESSION-NUMBER>0000950127-25-000108
+<TYPE>F-6
+<PUBLIC-DOCUMENT-COUNT>3
+<FILING-DATE>20250909
+<SUBJECT-COMPANY>
+<COMPANY-DATA>
+<CONFORMED-NAME>AUMOVIO SE
+<CIK>0002085236
+<ORGANIZATION-NAME>
+<IRS-NUMBER>000000000
+<STATE-OF-INCORPORATION>2M
+<FISCAL-YEAR-END>1231
+</COMPANY-DATA>
+<FILING-VALUES>
+<FORM-TYPE>F-6
+<ACT>33
+<FILE-NUMBER>333-290124
+<FILM-NUMBER>251302240
+</FILING-VALUES>
+<BUSINESS-ADDRESS>
+<ADDRESS-IS-A-NON-US-LOCATION>YES
+<STREET1>GUERICKESTRASSE 7
+<CITY>FRANKFURT AM MAIN
+<PROVINCE-COUNTRY>2M
+<ZIP>60488
+<PHONE>49 69 76034390
+</BUSINESS-ADDRESS>
+<MAIL-ADDRESS>
+<ADDRESS-IS-A-NON-US-LOCATION>YES
+<STREET1>GUERICKESTRASSE 7
+<CITY>FRANKFURT AM MAIN
+<PROVINCE-COUNTRY>2M
+<ZIP>60488
+</MAIL-ADDRESS>
+</SUBJECT-COMPANY>
+<FILED-BY>
+<COMPANY-DATA>
+<CONFORMED-NAME>Deutsche Bank Trust Co Americas/ ADR Group
+<CIK>0001471515
+<ORGANIZATION-NAME>
+<IRS-NUMBER>000000000
+<STATE-OF-INCORPORATION>NY
+<FISCAL-YEAR-END>1231
+</COMPANY-DATA>
+<FILING-VALUES>
+<FORM-TYPE>F-6
+</FILING-VALUES>
+<BUSINESS-ADDRESS>
+<STREET1>ONE COLUMBUS CIRCLE
+<CITY>NEW YORK
+<STATE>NY
+<ZIP>10019
+<PHONE>212-250-2500
+</BUSINESS-ADDRESS>
+<MAIL-ADDRESS>
+<STREET1>ONE COLUMBUS CIRCLE
+<CITY>NEW YORK
+<STATE>NY
+<ZIP>10019
+</MAIL-ADDRESS>
+</FILED-BY>
+</SEC-HEADER>
+`;
+
+describe('EdgarApiService — party file numbers from either header source (#282)', () => {
+  const JPM_DIR = 'https://www.sec.gov/Archives/edgar/data/1665650/000095010318000801';
+  const JPM_NUMBERS = new Map([
+    ['0000019617', '333-222672'],
+    ['0001665650', '333-222672-01'],
+  ]);
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('unmocked fetch')));
+    initEdgarApiService();
+  });
+
+  afterEach(() => {
+    getEdgarApiService().dispose();
+    vi.unstubAllGlobals();
+  });
+
+  it('reads them from the index-headers page in its one request', async () => {
+    const fetchMock = serve({
+      [`${JPM_DIR}/0000950103-18-000801-index-headers.html`]: JPM_S3_INDEX_HEADERS,
+    });
+
+    const headers = await getEdgarApiService().tryGetFilingHeaders(
+      '0001665650',
+      '0000950103-18-000801',
+      scope(),
+    );
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(headers?.submission.fileNumbers).toEqual(JPM_NUMBERS);
+    expect(headers?.documents.get('dp85401_s3.htm')?.type).toBe('S-3');
+  });
+
+  it('reads them from the .hdr.sgml in its one request', async () => {
+    const fetchMock = serve({ [`${JPM_DIR}/0000950103-18-000801.hdr.sgml`]: JPM_S3_HDR });
+
+    const header = await getEdgarApiService().tryGetSubmissionHeader(
+      '0001665650',
+      '0000950103-18-000801',
+      scope(),
+    );
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(header).toEqual({ form: 'S-3', filingDate: '2018-01-24', fileNumbers: JPM_NUMBERS });
+  });
+});
+
+describe('parseSubmissionHeader — each party block’s file number, by CIK (#282)', () => {
+  it('pairs each filer’s CIK with its own number, a co-registrant’s suffix kept', () => {
+    expect(parseSubmissionHeader(JPM_S3_HDR)).toEqual({
+      form: 'S-3',
+      filingDate: '2018-01-24',
+      fileNumbers: new Map([
+        ['0000019617', '333-222672'],
+        ['0001665650', '333-222672-01'],
+      ]),
+    });
+  });
+
+  it('reads the raw header of an index-headers page, never its HTML-encoded copy', () => {
+    expect(parseFilingHeaders(JPM_S3_INDEX_HEADERS).submission).toEqual(
+      parseSubmissionHeader(JPM_S3_HDR),
+    );
+  });
+
+  it('keys every filer by CIK whatever the block order, across blank lines', () => {
+    const { fileNumbers } = parseSubmissionHeader(WMT_S1A_HDR);
+    expect(fileNumbers).toEqual(
+      new Map([
+        ['0001320591', '333-119612-03'],
+        ['0001305201', '333-119612'],
+        ['0001320478', '333-119612-02'],
+        ['0001320480', '333-119612-01'],
+      ]),
+    );
+    expect(fileNumbers?.get('0001320480')).toBe('333-119612-01');
+  });
+
+  it('reads the subject company’s number from a header with no filer block', () => {
+    const header = parseSubmissionHeader(AUMOVIO_F6_HDR);
+    expect(header).toEqual({
+      form: 'F-6',
+      filingDate: '2025-09-09',
+      fileNumbers: new Map([['0002085236', '333-290124']]),
+    });
+    expect(header.fileNumbers?.has('0001471515')).toBe(false);
+  });
+
+  /** One party block, closed: `<tag>`, its CIK, then its filing values. */
+  const block = (tag: string, cik: string, values: string) =>
+    `<${tag}>\n<COMPANY-DATA>\n<CIK>${cik}\n</COMPANY-DATA>\n<FILING-VALUES>\n${values}</FILING-VALUES>\n</${tag}>\n`;
+  const header = (...blocks: string[]) =>
+    `<SEC-HEADER>x\n<TYPE>S-1\n${blocks.join('')}</SEC-HEADER>\n`;
+
+  it.each([
+    ['a block with no file number', header(block('FILER', '0000000001', '<FORM-TYPE>S-1\n'))],
+    ['a block with an empty file number', header(block('FILER', '0000000001', '<FILE-NUMBER>\n'))],
+    [
+      'a file number outside the filing values',
+      header(
+        '<FILER>\n<COMPANY-DATA>\n<CIK>0000000001\n<FILE-NUMBER>333-1\n</COMPANY-DATA>\n</FILER>\n',
+      ),
+    ],
+    [
+      'a CIK outside the company data',
+      header(
+        '<FILER>\n<CIK>0000000001\n<FILING-VALUES>\n<FILE-NUMBER>333-1\n</FILING-VALUES>\n</FILER>\n',
+      ),
+    ],
+    [
+      'a block the header ends inside',
+      '<SEC-HEADER>x\n<TYPE>S-1\n<FILER>\n<COMPANY-DATA>\n<CIK>0000000001\n</COMPANY-DATA>\n<FILING-VALUES>\n<FILE-NUMBER>333-1\n</FILING-VALUES>\n</SEC-HEADER>\n',
+    ],
+    ['a filed-by block', header(block('FILED-BY', '0000000001', '<FILE-NUMBER>333-1\n'))],
+    [
+      'a block past the end of the submission header',
+      `${header()}${block('FILER', '0000000001', '<FILE-NUMBER>333-1\n')}`,
+    ],
+  ])('reads no file number from %s', (_label, text) => {
+    expect(parseSubmissionHeader(text)).toEqual({ form: 'S-1' });
+  });
+
+  it('drops a block whose closer never comes before the next one opens', () => {
+    const unclosed =
+      '<FILER>\n<COMPANY-DATA>\n<CIK>0000000001\n</COMPANY-DATA>\n<FILING-VALUES>\n<FILE-NUMBER>333-1\n</FILING-VALUES>\n';
+    const text = header(unclosed, block('FILER', '0000000002', '<FILE-NUMBER>333-2\n'));
+    expect(parseSubmissionHeader(text).fileNumbers).toEqual(new Map([['0000000002', '333-2']]));
+  });
+
+  it('leaves out a CIK whose blocks carry different numbers, and keeps one repeated alike', () => {
+    const text = header(
+      block('FILER', '0000000001', '<FILE-NUMBER>333-1\n'),
+      block('SUBJECT-COMPANY', '0000000001', '<FILE-NUMBER>333-9\n'),
+      block('FILER', '0000000002', '<FILE-NUMBER>333-2\n'),
+      block('SUBJECT-COMPANY', '0000000002', '<FILE-NUMBER>333-2\n'),
+      block('FILER', '0000000003', '<FILE-NUMBER>333-3\n<FILE-NUMBER>333-4\n'),
+    );
+    expect(parseSubmissionHeader(text).fileNumbers).toEqual(new Map([['0000000002', '333-2']]));
+  });
+
+  it('trims the carriage return of a header with CRLF line breaks', () => {
+    const text = header(block('FILER', '0000000001', '<FILE-NUMBER>333-1\n')).replace(
+      /\n/g,
+      '\r\n',
+    );
+    expect(parseSubmissionHeader(text)).toEqual({
+      form: 'S-1',
+      fileNumbers: new Map([['0000000001', '333-1']]),
+    });
+  });
+});
+
+describe('parseFilingHeaders — the documents of complete blocks', () => {
+  const doc = (type: string, filename: string) =>
+    `&lt;DOCUMENT&gt;\n&lt;TYPE&gt;${type}\n&lt;FILENAME&gt;${filename}\n&lt;/DOCUMENT&gt;\n`;
+
+  it('maps each complete block’s file to its type, in page order', () => {
+    const { documents } = parseFilingHeaders(
+      `<PRE>${doc('S-3', 'a.htm')}${doc('EX-5.1', 'b.htm')}</PRE>`,
+    );
+    expect([...documents]).toEqual([
+      ['a.htm', { type: 'S-3', sequence: undefined, description: undefined }],
+      ['b.htm', { type: 'EX-5.1', sequence: undefined, description: undefined }],
+    ]);
+  });
+
+  it('keeps the documents of complete blocks only', () => {
+    const { documents } = parseFilingHeaders(
+      `${doc('S-3', 'a.htm')}&lt;DOCUMENT&gt;\n&lt;TYPE&gt;EX-1\n&lt;FILENAME&gt;c.htm\n`,
+    );
+    expect([...documents.keys()]).toEqual(['a.htm']);
+  });
+
+  it('reads a block from its opener to the first closer after it', () => {
+    const { documents } = parseFilingHeaders(
+      `&lt;DOCUMENT&gt;\n&lt;TYPE&gt;S-3\n&lt;FILENAME&gt;a.htm\n${doc('EX-1', 'b.htm')}${doc('EX-2', 'c.htm')}`,
+    );
+    expect([...documents]).toEqual([
+      ['a.htm', { type: 'S-3', sequence: undefined, description: undefined }],
+      ['c.htm', { type: 'EX-2', sequence: undefined, description: undefined }],
+    ]);
+  });
+
+  it('skips a closer with no opener before it', () => {
+    const { documents } = parseFilingHeaders(`&lt;/DOCUMENT&gt;\n${doc('S-3', 'a.htm')}`);
+    expect([...documents.keys()]).toEqual(['a.htm']);
   });
 });
 
@@ -309,43 +792,15 @@ describe('filingPartyCiks — the CIK parameter of each company-browse link (#20
   });
 });
 
+const fill = (unit: string, chars: number) => unit.repeat(Math.ceil(chars / unit.length));
+
+/** Per-call CPU bound for the linear-time cases below: 100 ms at 320k characters. */
+const SCAN_NS_PER_CHAR = 312.5;
+
+const expectLinear = (scan: (text: string) => unknown, build: (n: number) => string) =>
+  expectLinearTime(scan, build, SCAN_NS_PER_CHAR);
+
 describe('filingPartyCiks — linear in the page’s length (#203)', () => {
-  const fill = (unit: string, chars: number) => unit.repeat(Math.ceil(chars / unit.length));
-
-  /**
-   * Thread CPU milliseconds one call takes, timed over a batch sized to hold the
-   * work near 320k characters per measurement, least of five: wall clock is noise
-   * under a parallel suite, and a 5k call alone is too short to time.
-   */
-  function perCallCpuMs(text: string): number {
-    const batch = Math.max(1, Math.round(320_000 / text.length));
-    let least = Number.POSITIVE_INFINITY;
-    for (let round = 0; round < 5; round++) {
-      const start = process.threadCpuUsage();
-      for (let i = 0; i < batch; i++) filingPartyCiks(text);
-      const used = process.threadCpuUsage(start);
-      least = Math.min(least, (used.user + used.system) / 1000 / batch);
-    }
-    return least;
-  }
-
-  /**
-   * Doubles n from 5,000 to 320,000, checking the CPU bound at each size before
-   * building the next, so a quadratic shape fails fast instead of hanging, then
-   * holds the 64× span's ratio under 256, where a quadratic scan reaches 4,096.
-   */
-  function expectLinear(build: (n: number) => string): void {
-    const small = build(5_000);
-    filingPartyCiks(small); // warm the JIT
-    const t5k = Math.max(perCallCpuMs(small), 0.001);
-    let last = t5k;
-    for (let n = 10_000; n <= 320_000; n *= 2) {
-      last = perCallCpuMs(build(n));
-      expect(last, `${n} characters`).toBeLessThan(100);
-    }
-    expect(last / t5k).toBeLessThan(256);
-  }
-
   // Timeout 0: a sync body can't be interrupted; a wall-clock limit only fails it under load.
   it.each([
     ['link openers with no closer', (n: number) => fill('browse-edgar?', n)],
@@ -369,7 +824,66 @@ describe('filingPartyCiks — linear in the page’s length (#203)', () => {
   ])(
     '%s (5k → 320k)',
     (_label, build) => {
-      expectLinear(build);
+      expectLinear(filingPartyCiks, build);
+    },
+    0,
+  );
+});
+
+describe('parseSubmissionHeader — linear in the header’s length (#282)', () => {
+  const party =
+    '<FILER>\n<COMPANY-DATA>\n<CIK>0000000001\n</COMPANY-DATA>\n<FILING-VALUES>\n<FILE-NUMBER>333-1\n</FILING-VALUES>\n</FILER>\n';
+
+  it.each([
+    ['party block openers with no closer', (n: number) => fill('<FILER>\n', n)],
+    [
+      'section openers inside one open block',
+      (n: number) => `<FILER>\n${fill('<COMPANY-DATA>\n', n)}`,
+    ],
+    ['tag openers with no closing bracket', (n: number) => fill('<FILER\n', n)],
+    ['one tag opener running on with no closing bracket', (n: number) => `<${fill('FILER', n)}`],
+    ['blocks each closed at once', (n: number) => fill('<FILER>\n</FILER>\n', n)],
+    ['complete blocks, one CIK under one number', (n: number) => fill(party, n)],
+    [
+      'complete blocks, one CIK under clashing numbers',
+      (n: number) => fill(`${party}${party.replace('333-1', '333-2')}`, n),
+    ],
+    [
+      'file numbers inside one open block',
+      (n: number) => `<FILER>\n<FILING-VALUES>\n${fill('<FILE-NUMBER>333-1\n', n)}`,
+    ],
+    ['one long line ending in a break', (n: number) => `${fill('§1 x', n)}\ny`],
+    ['breaks throughout', (n: number) => fill('  \r\n', n)],
+  ])(
+    '%s (5k → 320k)',
+    (_label, build) => {
+      expectLinear(parseSubmissionHeader, build);
+    },
+    0,
+  );
+});
+
+describe('parseFilingHeaders — linear in the page’s length', () => {
+  const open = '&lt;DOCUMENT&gt;';
+  const close = '&lt;/DOCUMENT&gt;';
+
+  it.each([
+    [1, (n: number) => fill(`${open}x`, n)],
+    [2, (n: number) => `${open}${fill('x', n)}`],
+    [3, (n: number) => fill(`${open}${close}`, n)],
+    [4, (n: number) => fill(`${open}\n&lt;TYPE&gt;EX-1\n&lt;FILENAME&gt;a.htm\n${close}\n`, n)],
+    [5, (n: number) => fill('&lt;DOCUMEN', n)],
+    [6, (n: number) => fill(close, n)],
+    [7, (n: number) => `${open}&lt;TYPE&gt;${fill('\r\n', n)}${close}`],
+    [8, (n: number) => `${open}${fill('&lt;TYPE&gt;\r\n', n)}${close}`],
+    [9, (n: number) => `${fill('§1 x', n)}\ny`],
+    [10, (n: number) => fill('  \r\n', n)],
+    [11, (n: number) => `${open}${fill('§1 x', n)}\ny${close}`],
+    [12, (n: number) => `${open}${fill('  \r\n', n)}${close}`],
+  ])(
+    'case %i (5k → 320k)',
+    (_case, build) => {
+      expectLinear(parseFilingHeaders, build);
     },
     0,
   );

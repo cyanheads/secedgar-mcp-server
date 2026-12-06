@@ -673,10 +673,12 @@ export const getFilingTool = tool('secedgar_get_filing', {
       }
     }
 
-    // Form, filing date, and period come from the submissions feed's recent window when
-    // the accession sits in it. An older filing takes them from its own SEC header: the
-    // index-headers page already fetched above, or — only when that page is missing —
-    // the bare `.hdr.sgml` header, the one extra request this path can cost (#126).
+    // Form, filing date, period, and file number come from the submissions feed's recent
+    // window when the accession sits in it. An older filing takes them from its own SEC
+    // header: the index-headers page already fetched above, or — only when that page is
+    // missing — the bare `.hdr.sgml` header, the one extra request this path can cost
+    // (#126). The header's file number is the party block's for the CIK whose feed is
+    // read: a co-registrant's own suffixed number, the one its feed rows carry (#282).
     // Read before `section` resolves, which ranks a proxy statement's headings apart.
     const { submissions, headers } = records;
     const recent = submissions.filings.recent;
@@ -689,9 +691,15 @@ export const getFilingTool = tool('secedgar_get_filing', {
     const form = idx >= 0 ? recent.form[idx] : header?.form;
     const filingDate = idx >= 0 ? recent.filingDate[idx] : header?.filingDate;
     const periodEnding = idx >= 0 ? recent.reportDate[idx] : header?.periodOfReport;
+    const fileNumber = idx >= 0 ? recent.fileNumber?.[idx] : header?.fileNumbers?.get(resolvedCik);
     // The same feed names the filings that amend or withdraw this one; no request.
     // A filing the feed omits is placed among its rows by its own filing date (#268).
-    const laterCheck = checkLaterFilings(recent, idx, form, periodEnding, filingDate);
+    const laterCheck = checkLaterFilings(recent, idx, {
+      form,
+      period: periodEnding,
+      filingDate,
+      fileNumber,
+    });
     const laterNotice = laterCheck && laterFilingsNotice(laterCheck);
     const laterFilings =
       laterCheck?.kind === 'checked' && laterCheck.filings.length ? laterCheck.filings : undefined;
@@ -1727,9 +1735,10 @@ async function readFilingRecords(
 const PERIODIC_FORMS = new Set(['10-K', '10-KT', '10-Q', '10-QT', '20-F', '40-F']);
 /**
  * Securities Act registration statements whose amendments (`<form>/A`) and
- * withdrawal (`RW`) carry their `333-` file number (#268). Other rows under that
- * number — EFFECT, 424B prospectuses, POS AM — are not amendments of it. An N-2/A
- * as often carries only an `811-` number, so N-2 is left out.
+ * withdrawal (`RW`) carry their `333-` file number (#268), in each filer's feed
+ * that filer's own number, suffixed for a co-registrant (#282). Other rows under
+ * that number — EFFECT, 424B prospectuses, POS AM — are not amendments of it. An
+ * N-2/A as often carries only an `811-` number, so N-2 is left out.
  */
 const REGISTRATION_FORMS = new Set([
   'S-1',
@@ -1779,32 +1788,42 @@ type LaterFilingsCheck =
   | { kind: 'unchecked'; missing: 'period' | 'file_number' | 'filing_date' };
 
 /**
+ * The filing read, as its feed row records it or, at -1, its own header: the
+ * filer's `333-` file number from the party block for the CIK whose feed is read.
+ */
+interface FilingRead {
+  fileNumber: string | undefined;
+  filingDate: string | undefined;
+  form: string | undefined;
+  period: string | undefined;
+}
+
+/**
  * The filings in `recent` after the filing at row `idx` that amend or withdraw
  * it, oldest first; undefined for a form the check does not cover. At -1 the
- * window omits the filing, whose `form`, `period`, and `filingDate` then come
- * from its own header. Unchecked when the match key is not in reach: a periodic
- * report with no period of report, or a registration statement with no `333-`
- * file number — always so outside the window, since only its own feed row
- * carries that number. An amendment is read by its base form, so a later
- * amendment of an amendment is named. `recent` lists filings newest first —
- * filing date descending, then acceptance time within a day, across ten feeds
- * sampled — so the rows above a listed filing's are those filed after it. Reads
- * only arrays in hand.
+ * window omits the filing, whose facts then come from its own header. Unchecked
+ * when the match key is not in reach: a periodic report with no period of report,
+ * or a registration statement with no `333-` file number, or a feed whose rows
+ * record no file numbers. Rows match the key exactly, so a co-registrant's
+ * suffixed number never matches its base. An amendment is read by its base form,
+ * so a later amendment of an amendment is named. `recent` lists filings newest
+ * first — filing date descending, then acceptance time within a day, across ten
+ * feeds sampled — so the rows above a listed filing's are those filed after it.
+ * Reads only arrays in hand.
  */
 function checkLaterFilings(
   recent: FilingsRecent,
   idx: number,
-  form: string | undefined,
-  period: string | undefined,
-  filingDate: string | undefined,
+  filing: FilingRead,
 ): LaterFilingsCheck | undefined {
+  const { form, period, filingDate, fileNumber } = filing;
   const base = form?.replace(/\/A$/, '');
   if (!base) return;
   const periodic = PERIODIC_FORMS.has(base);
   if (!periodic && !REGISTRATION_FORMS.has(base)) return;
-  const keys = periodic ? recent.reportDate : (recent.fileNumber ?? []);
-  const key = periodic ? period : idx >= 0 ? keys[idx] : undefined;
-  if (!key || (!periodic && !key.startsWith('333-'))) {
+  const keys = periodic ? recent.reportDate : recent.fileNumber;
+  const key = periodic ? period : fileNumber;
+  if (!keys || !key || (!periodic && !key.startsWith('333-'))) {
     return { kind: 'unchecked', missing: periodic ? 'period' : 'file_number' };
   }
   let reach: LaterFilingsReach = { from: 'row' };
