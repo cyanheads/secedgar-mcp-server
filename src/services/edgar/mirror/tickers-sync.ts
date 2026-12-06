@@ -106,7 +106,8 @@ export function makeTickersSync(opts: {
       funds !== undefined,
     );
     // Checkpoint must be lexicographically monotonic — store ISO 8601, not the raw HTTP-date.
-    const checkpoint = lastModifiedToIso(response.headers.get('last-modified'));
+    const checkpoint =
+      lastModifiedToIso(response.headers.get('last-modified')) ?? new Date().toISOString();
     yield { records, tombstones, checkpoint };
   };
 }

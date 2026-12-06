@@ -849,20 +849,20 @@ export function suggestCompanies(query: string, allEntries: CikMatch[]): Company
   }
 
   scored.sort((a, b) => b.score - a.score);
-  const top = scored.slice(0, TRIGRAM_TOP_N);
 
-  // Dedup by CIK — keep the highest-scored entry per CIK.
+  // Dedup by CIK while walking descending scores, stopping once TRIGRAM_TOP_N distinct
+  // CIKs are collected — keeps the highest-scored (first-in-index on tie) entry per CIK (#304).
   const seen = new Set<string>();
   const suggestions: CompanySuggestion[] = [];
-  for (const { entry } of top) {
-    if (!seen.has(entry.cik)) {
-      seen.add(entry.cik);
-      suggestions.push({
-        cik: entry.cik,
-        ...(entry.name !== undefined ? { name: entry.name } : {}),
-        ...(entry.ticker !== undefined ? { ticker: entry.ticker } : {}),
-      });
-    }
+  for (const { entry } of scored) {
+    if (seen.has(entry.cik)) continue;
+    seen.add(entry.cik);
+    suggestions.push({
+      cik: entry.cik,
+      ...(entry.name !== undefined ? { name: entry.name } : {}),
+      ...(entry.ticker !== undefined ? { ticker: entry.ticker } : {}),
+    });
+    if (suggestions.length >= TRIGRAM_TOP_N) break;
   }
   return suggestions;
 }
@@ -1868,7 +1868,7 @@ class EdgarApiService {
       answer = await live();
     } catch (error) {
       if (scope.signal.aborted) throw error;
-      this.markFilerFailed(cik, error);
+      this.markFilerFailed(cik, error, scope);
       return mirrorRead(mirror);
     }
     return answer ?? mirrorRead(mirror);
@@ -1900,9 +1900,12 @@ class EdgarApiService {
    * Point reads asking while a read is in flight share it: a read the same call started,
    * or another call's that cannot outspend this call's SEC-failure budget, the waiter
    * charged the failure time it spent waiting; a read that could outlast the waiter's
-   * budget is not joined, and the call reads for itself. A shared read is cancelled only
-   * by the call that started it, and then each waiter asks again under its own scope. The
-   * caller's own cancel rethrows untouched.
+   * budget is not joined, and the call reads for itself. A primary read never joins a
+   * side read's recency load — it starts a primary load and replaces the shared slot so
+   * concurrent primaries share one primary request, while side reads may still join a
+   * primary load (#288). A shared read is cancelled only by the call that started it,
+   * and then each waiter asks again under its own scope. The caller's own cancel rethrows
+   * untouched.
    */
   private async filerRecency(cik: string, scope: CallScope): Promise<number | undefined> {
     for (;;) {
@@ -1912,11 +1915,12 @@ class EdgarApiService {
         this.filerFailures.delete(cik);
       }
       const load = this.recencyLoads.get(cik);
-      if (!load) {
+      if (!load || (load.scope.sideRead && !scope.sideRead)) {
         const promise = this.readFilerRecency(cik, scope).finally(() => {
-          this.recencyLoads.delete(cik);
+          if (this.recencyLoads.get(cik) === entry) this.recencyLoads.delete(cik);
         });
-        this.recencyLoads.set(cik, { promise, scope, waits: new Map() });
+        const entry: SharedLoad<number | undefined> = { promise, scope, waits: new Map() };
+        this.recencyLoads.set(cik, entry);
         return await promise;
       }
       if (load.scope === scope) return await load.promise;
@@ -1943,7 +1947,7 @@ class EdgarApiService {
       return latest;
     } catch (error) {
       if (scope.signal.aborted) throw error;
-      this.markFilerFailed(cik, error);
+      this.markFilerFailed(cik, error, scope);
       return undefined;
     }
   }
@@ -1951,10 +1955,13 @@ class EdgarApiService {
   /**
    * Have the store answer for the filer without asking SEC — no recency read, no live
    * point read — for {@link FILER_RETRY_MS}, or the failure's `retryAfter` when longer.
-   * A failure the call's own failure budget ended ({@link budgetEndedFailures}) marks
-   * nothing: SEC failed none of its attempts, so it says nothing about the filer.
+   * A failure the call's own failure budget ended ({@link budgetEndedFailures}) or a
+   * best-effort side read's failure (`scope.sideRead`, which can time out unsent in
+   * {@link SideReadTier} or fail on a single attempt) marks nothing, so it never
+   * suppresses primary reads (#179, #288).
    */
-  private markFilerFailed(cik: string, error: unknown): void {
+  private markFilerFailed(cik: string, error: unknown, scope: CallScope): void {
+    if (scope.sideRead) return;
     if (error instanceof McpError && budgetEndedFailures.has(error)) return;
     const until = Date.now() + Math.max(FILER_RETRY_MS, retryAfterMs(error));
     this.filerFailures.set(cik, until, 1);
@@ -2548,7 +2555,7 @@ const FRAME_PERIOD = /^CY(\d{4})(?:Q([1-4])I?)?$/;
  * plus four months to file; the first day of the seventh month after its calendar
  * quarter for a quarterly or instant period. `+Infinity`, never closed, for any other.
  */
-function frameWindowClosesMs(period: string): number {
+export function frameWindowClosesMs(period: string): number {
   const match = FRAME_PERIOD.exec(period);
   if (!match) return Number.POSITIVE_INFINITY;
   const year = Number(match[1]);

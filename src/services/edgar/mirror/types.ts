@@ -31,14 +31,12 @@ export const COMPANY_FACTS_DB_FILE = 'companyfacts.sqlite';
 
 /**
  * Convert an HTTP `Last-Modified` value to a lexicographically-monotonic ISO 8601
- * checkpoint string, falling back to the current timestamp when absent or unparseable.
+ * UTC string, or `undefined` when absent, empty, or unparseable (#305).
  */
-export function lastModifiedToIso(httpDate: string | null | undefined): string {
-  if (httpDate) {
-    const t = Date.parse(httpDate);
-    if (!Number.isNaN(t)) return new Date(t).toISOString();
-  }
-  return new Date().toISOString();
+export function lastModifiedToIso(httpDate: string | null | undefined): string | undefined {
+  if (!httpDate) return undefined;
+  const t = Date.parse(httpDate);
+  return Number.isNaN(t) ? undefined : new Date(t).toISOString();
 }
 
 /** One row of the `tickers` table — a single entry from company_tickers.json or company_tickers_mf.json. */

@@ -809,6 +809,175 @@ describe('EdgarApiService — mirror routing', () => {
     });
   });
 
+  describe('side-read recency loads never block or poison primary reads (#288)', () => {
+    const sideScope = (signal = new AbortController().signal) =>
+      new CallScope(signal, { sideRead: true, singleAttempt: true });
+
+    it('lets a primary point read bypass a side read queued in SideReadTier and does not mark the filer failed on tier timeout', async () => {
+      useStore();
+      const api = getEdgarApiService();
+      const fillerCik = (n: number) => String(500_000 + n).padStart(10, '0');
+      // 110 primary reads on other CIKs hold the 1000 rps pacer busy past the 100-gap (100 ms) side-read wait bound.
+      const sec = stubSec(
+        {
+          [submissionsUrl(APPLE)]: [FILED_SINCE],
+          [conceptUrl(APPLE)]: [LIVE_CONCEPT],
+        },
+        (url) => (url.includes('/submissions/') ? UNCHANGED : undefined),
+      );
+
+      const fillers = Array.from({ length: 110 }, (_, i) =>
+        api.getSubmissions(fillerCik(i), scope()),
+      );
+      const sideRead = concept(APPLE, 'Revenues', sideScope());
+      const primary = concept(APPLE, 'Revenues', scope());
+
+      await vi.advanceTimersByTimeAsync(200);
+      await Promise.all(fillers);
+
+      // The side read timed out unsent in SideReadTier and fell back to the mirror.
+      expect(entityOf(await sideRead)).toBe('Apple Inc. (mirror)');
+      // The primary read bypassed the side read's recency load and read live.
+      expect(entityOf(await primary)).toBe('Apple Inc. (live)');
+      expect(sec.count(submissionsUrl(APPLE))).toBe(1);
+      expect(sec.count(conceptUrl(APPLE))).toBe(1);
+
+      // The side read's tier timeout did not poison filerFailures for subsequent primaries.
+      vi.setSystemTime(T0 + 3_600_000 + 1_000);
+      expect(entityOf(await run(concept(APPLE, 'Revenues', scope())))).toBe('Apple Inc. (live)');
+      expect(sec.count(submissionsUrl(APPLE))).toBe(2);
+    });
+
+    it('isolates a concurrent and subsequent primary read from a side read’s single-attempt 5xx', async () => {
+      useStore();
+      const sideFetch = Promise.withResolvers<Response>();
+      let appleSubmissionsCalls = 0;
+      const requested: string[] = [];
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string) => {
+          requested.push(url);
+          if (url === submissionsUrl(APPLE)) {
+            appleSubmissionsCalls++;
+            if (appleSubmissionsCalls === 1) return sideFetch.promise;
+            return jsonResponse(FILED_SINCE);
+          }
+          if (url === conceptUrl(APPLE)) return jsonResponse(LIVE_CONCEPT);
+          throw new Error(`unrouted fetch: ${url}`);
+        }),
+      );
+
+      // Side read starts first and holds recencyLoads while its fetch is in flight.
+      const sideRead = concept(APPLE, 'Revenues', sideScope());
+      await vi.advanceTimersByTimeAsync(0);
+      expect(appleSubmissionsCalls).toBe(1);
+
+      // Concurrent primary replaces the side read's slot and runs its own recency read.
+      const primary = concept(APPLE, 'Revenues', scope());
+      // Side read fails on its single attempt with 503.
+      sideFetch.resolve(new Response('busy', { status: 503 }));
+
+      expect(entityOf(await run(sideRead, 50))).toBe('Apple Inc. (mirror)');
+      expect(entityOf(await run(primary, 50))).toBe('Apple Inc. (live)');
+      expect(appleSubmissionsCalls).toBe(2);
+
+      // Subsequent primary is not suppressed by the side read's 503.
+      expect(entityOf(await run(concept(APPLE, 'Revenues', scope()), 50))).toBe(
+        'Apple Inc. (live)',
+      );
+      expect(requested.filter((u) => u === conceptUrl(APPLE))).toHaveLength(2);
+    });
+
+    it('lets a side read arriving while a primary recency load is in flight join that primary load', async () => {
+      useStore();
+      const primaryFetch = Promise.withResolvers<Response>();
+      const requested: string[] = [];
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string) => {
+          requested.push(url);
+          if (url === submissionsUrl(APPLE)) return primaryFetch.promise;
+          if (url === conceptUrl(APPLE)) return jsonResponse(LIVE_CONCEPT);
+          throw new Error(`unrouted fetch: ${url}`);
+        }),
+      );
+
+      const primary = concept(APPLE, 'Revenues', scope());
+      await vi.advanceTimersByTimeAsync(0);
+      const sideRead = concept(APPLE, 'Revenues', sideScope());
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Only the primary's single submissions read went out.
+      expect(requested.filter((u) => u === submissionsUrl(APPLE))).toHaveLength(1);
+
+      primaryFetch.resolve(jsonResponse(FILED_SINCE));
+      expect(entityOf(await run(primary, 50))).toBe('Apple Inc. (live)');
+      expect(entityOf(await run(sideRead, 50))).toBe('Apple Inc. (live)');
+      expect(requested.filter((u) => u === submissionsUrl(APPLE))).toHaveLength(1);
+    });
+
+    it('shares one primary recency request among concurrent primaries arriving while a side read is queued, even when the side read aborts mid-flight', async () => {
+      useStore();
+      const api = getEdgarApiService();
+      const primaryFetch = Promise.withResolvers<Response>();
+      const requested: string[] = [];
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string, init?: RequestInit) => {
+          requested.push(url);
+          if (url === submissionsUrl(APPLE)) {
+            return new Promise<Response>((resolve, reject) => {
+              const onAbort = () => reject(init?.signal?.reason);
+              if (init?.signal?.aborted) {
+                onAbort();
+                return;
+              }
+              init?.signal?.addEventListener('abort', onAbort, { once: true });
+              void primaryFetch.promise.then((res) => {
+                init?.signal?.removeEventListener('abort', onAbort);
+                resolve(res);
+              });
+            });
+          }
+          if (url === conceptUrl(APPLE)) return jsonResponse(LIVE_CONCEPT);
+          if (url.includes('/submissions/')) return jsonResponse(UNCHANGED);
+          throw new Error(`unrouted fetch: ${url}`);
+        }),
+      );
+
+      // Hold the pacer busy so the side read waits in SideReadTier while primaries arrive.
+      const fillers = Array.from({ length: 20 }, (_, i) =>
+        api.getSubmissions(String(500_000 + i).padStart(10, '0'), scope()),
+      );
+      const sideCtrl = new AbortController();
+      const sideRead = failure(concept(APPLE, 'Revenues', sideScope(sideCtrl.signal)));
+
+      // Two concurrent primaries replace the side read's slot and share one primary recency load.
+      const primary1 = concept(APPLE, 'Revenues', scope());
+      const primary2 = concept(APPLE, 'Revenues', scope());
+      await vi.advanceTimersByTimeAsync(5);
+
+      // Aborting the side read while still queued must not clear primary1's recencyLoads entry.
+      sideCtrl.abort(CANCELLED);
+      expect((await sideRead) as unknown).toBe(CANCELLED);
+
+      // Drain fillers so primary1's submissions fetch dispatches, then start a third primary.
+      await vi.advanceTimersByTimeAsync(30);
+      await Promise.all(fillers);
+      const primary3 = concept(APPLE, 'Revenues', scope());
+      await vi.advanceTimersByTimeAsync(10);
+      expect(requested.filter((u) => u === submissionsUrl(APPLE))).toHaveLength(1);
+
+      primaryFetch.resolve(jsonResponse(FILED_SINCE));
+      expect((await run(Promise.all([primary1, primary2, primary3]), 50)).map(entityOf)).toEqual([
+        'Apple Inc. (live)',
+        'Apple Inc. (live)',
+        'Apple Inc. (live)',
+      ]);
+      expect(requested.filter((u) => u === submissionsUrl(APPLE))).toHaveLength(1);
+    });
+  });
+
   describe('frames (#234)', () => {
     const MIRROR_FRAME = { ccp: 'mirror', data: [], pts: 0, tag: 'Revenues', taxonomy: 'us-gaap' };
     const LIVE_FRAME = { ...MIRROR_FRAME, ccp: 'live' };

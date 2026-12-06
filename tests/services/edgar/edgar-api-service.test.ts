@@ -472,6 +472,46 @@ describe('suggestCompanies', () => {
   it('still returns nothing when neither name nor ticker clears the threshold (#111)', () => {
     expect(suggestCompanies('zzzzzzzzz completely unrelated', tickerEntries)).toHaveLength(0);
   });
+
+  it('deduplicates by CIK before capping at TRIGRAM_TOP_N so multi-class issuers do not crowd out distinct companies (#304)', () => {
+    // Rows verbatim from SEC company_tickers.json: JPMorgan carries multiple preferred-share rows with the same CIK.
+    const multiClass: CikMatch[] = [
+      { cik: '0000019617', name: 'JPMORGAN CHASE & CO', ticker: 'JPM' },
+      { cik: '0000019617', name: 'JPMORGAN CHASE & CO', ticker: 'JPM-PC' },
+      { cik: '0000019617', name: 'JPMORGAN CHASE & CO', ticker: 'JPM-PD' },
+      { cik: '0000019617', name: 'JPMORGAN CHASE & CO', ticker: 'JPM-PJ' },
+      { cik: '0001500001', name: 'MORGAN STANLEY', ticker: 'MS' },
+      { cik: '0001500002', name: 'JPMORGAN CHASE BANK', ticker: 'JPMB' },
+      { cik: '0001500003', name: 'CHASE PACKAGING CORP', ticker: 'WHKS' },
+      { cik: '0001500004', name: 'MORGAN GROUP HOLDING CO', ticker: 'MGHL' },
+    ];
+    const suggestions = suggestCompanies('JPMorgan Chaze', multiClass);
+    expect(suggestions).toHaveLength(3);
+    expect(new Set(suggestions.map((s) => s.cik)).size).toBe(3);
+    // Stable index order on ties keeps the primary ticker ahead of preferred classes.
+    expect(suggestions[0]).toEqual({
+      cik: '0000019617',
+      name: 'JPMORGAN CHASE & CO',
+      ticker: 'JPM',
+    });
+  });
+
+  it('keeps the highest-scored entry per CIK even when a weaker row for that CIK appears earlier (#304)', () => {
+    const mixedForCik: CikMatch[] = [
+      { cik: '0000019617', name: 'chase manhattan corp' },
+      { cik: '0000019617', name: 'JPMORGAN CHASE & CO', ticker: 'JPM' },
+      { cik: '0000019617', name: 'JPMORGAN CHASE & CO', ticker: 'JPM-PC' },
+      { cik: '0001500001', name: 'MORGAN STANLEY', ticker: 'MS' },
+      { cik: '0001500002', name: 'JPMORGAN CHASE BANK', ticker: 'JPMB' },
+    ];
+    const suggestions = suggestCompanies('JPMorgan Chaze', mixedForCik);
+    expect(suggestions).toHaveLength(3);
+    expect(suggestions[0]).toEqual({
+      cik: '0000019617',
+      name: 'JPMORGAN CHASE & CO',
+      ticker: 'JPM',
+    });
+  });
 });
 
 // ---------------------------------------------------------------------------

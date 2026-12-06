@@ -239,10 +239,10 @@ describe('findUnknownConcept suggestions', () => {
 });
 
 describe('suggestCompanies over the ticker index', () => {
-  /** The reference ranking: name and ticker scored, the higher kept, ≥ 0.3, stable sort, top three, one per CIK. */
+  /** The reference ranking: name and ticker scored, the higher kept, ≥ 0.3, stable sort, one per CIK, top three. */
   function referenceSuggestions(query: string, list: readonly CikMatch[]) {
     const q = query.toLowerCase();
-    const top = list
+    const scored = list
       .map((entry) => ({
         entry,
         score: Math.max(
@@ -250,21 +250,21 @@ describe('suggestCompanies over the ticker index', () => {
           entry.ticker ? referenceSimilarity(q, entry.ticker.toLowerCase()) : 0,
         ),
       }))
-      .filter((scored) => scored.score >= 0.3)
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 3);
+      .filter((item) => item.score >= 0.3)
+      .sort((a, b) => b.score - a.score);
     const seen = new Set<string>();
-    return top.flatMap(({ entry }) => {
-      if (seen.has(entry.cik)) return [];
+    const out: Array<{ cik: string; name?: string; ticker?: string }> = [];
+    for (const { entry } of scored) {
+      if (seen.has(entry.cik)) continue;
       seen.add(entry.cik);
-      return [
-        {
-          cik: entry.cik,
-          ...(entry.name !== undefined ? { name: entry.name } : {}),
-          ...(entry.ticker !== undefined ? { ticker: entry.ticker } : {}),
-        },
-      ];
-    });
+      out.push({
+        cik: entry.cik,
+        ...(entry.name !== undefined ? { name: entry.name } : {}),
+        ...(entry.ticker !== undefined ? { ticker: entry.ticker } : {}),
+      });
+      if (out.length === 3) break;
+    }
+    return out;
   }
 
   it('reads registry rows and former names into the index it scores', () => {

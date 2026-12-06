@@ -134,6 +134,29 @@ describe('makeTickersSync', () => {
     ]);
     expect(page.checkpoint).toBe('2026-05-31T03:00:00.000Z');
   });
+
+  it('yields a fallback ISO-8601 checkpoint when Last-Modified is absent or unparseable (#305)', async () => {
+    for (const headers of [
+      { 'content-type': 'application/json' },
+      { 'content-type': 'application/json', 'last-modified': 'not-a-date' },
+    ]) {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string) => {
+          if (url.includes('company_tickers_mf.json')) {
+            return new Response(JSON.stringify({ fields: MF_FIELDS, data: [] }), { headers });
+          }
+          return new Response(
+            JSON.stringify({ '0': { cik_str: 320193, ticker: 'AAPL', title: 'Apple Inc.' } }),
+            { headers },
+          );
+        }),
+      );
+
+      const page = await syncPage({ mode: 'init' });
+      expect(page.checkpoint).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    }
+  });
 });
 
 /** A stored operating-company row. */

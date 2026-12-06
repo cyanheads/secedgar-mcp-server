@@ -20,6 +20,7 @@ import {
   makeCompanyFactsSync,
 } from '@/services/edgar/mirror/companyfacts-sync.js';
 import { EdgarMirror } from '@/services/edgar/mirror/index.js';
+import { lastModifiedToIso } from '@/services/edgar/mirror/types.js';
 import type { CompanyFactsConcept } from '@/services/edgar/types.js';
 
 const LM = 'Sat, 31 May 2026 03:00:00 GMT';
@@ -34,6 +35,22 @@ const fixture = (cik: string) => JSON.parse(fixtureText(cik)) as CompanyFactsFil
 const VERADERMICS = '0001827635';
 /** Apple: SEC serves its `cik` as the number `320193`. */
 const APPLE = '0000320193';
+
+describe('lastModifiedToIso (#305)', () => {
+  it('parses a valid HTTP Last-Modified header into ISO-8601 UTC', () => {
+    expect(lastModifiedToIso(LM)).toBe('2026-05-31T03:00:00.000Z');
+  });
+
+  it.each([
+    ['null', null],
+    ['undefined', undefined],
+    ['empty string', ''],
+    ['whitespace', '   '],
+    ['unparseable text', 'not-a-date'],
+  ])('returns undefined for %s', (_label, input) => {
+    expect(lastModifiedToIso(input)).toBeUndefined();
+  });
+});
 
 describe('fileToRows', () => {
   it('expands one company into per-(taxonomy, tag) rows with a units blob', () => {
@@ -317,6 +334,57 @@ describe('makeCompanyFactsSync', () => {
     expect(pages).toHaveLength(0);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+
+  it.each([
+    ['missing', {}],
+    ['unparseable', { 'last-modified': 'not-a-date' }],
+  ] as const)(
+    'falls back to HEAD Last-Modified when GET Last-Modified is %s (#305)',
+    async (_label, getHeaders) => {
+      const zip = zipSync({ [`CIK${APPLE}.json`]: strToU8(fixtureText(APPLE)) });
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (_url: string, init?: RequestInit) =>
+          init?.method === 'HEAD'
+            ? new Response(null, { status: 200, headers: { 'last-modified': LM } })
+            : new Response(zip, { headers: getHeaders }),
+        ),
+      );
+
+      const sync = makeCompanyFactsSync({ userAgent: 'test test@example.com' });
+      const pages: SyncPage[] = [];
+      for await (const page of sync({ mode: 'init', signal: new AbortController().signal })) {
+        pages.push(page);
+      }
+
+      const last = pages.at(-1);
+      expect(last?.records).toHaveLength(0);
+      expect(last?.checkpoint).toBe(LM_ISO);
+    },
+  );
+
+  it('omits checkpoint on the terminal page when HEAD is unparseable and GET omits Last-Modified (#305)', async () => {
+    const zip = zipSync({ [`CIK${APPLE}.json`]: strToU8(fixtureText(APPLE)) });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) =>
+        init?.method === 'HEAD'
+          ? new Response(null, { status: 200, headers: { 'last-modified': 'not-a-date' } })
+          : new Response(zip),
+      ),
+    );
+
+    const sync = makeCompanyFactsSync({ userAgent: 'test test@example.com' });
+    const pages: SyncPage[] = [];
+    for await (const page of sync({ mode: 'init', signal: new AbortController().signal })) {
+      pages.push(page);
+    }
+
+    const last = pages.at(-1);
+    expect(last?.records).toHaveLength(0);
+    expect(last?.checkpoint).toBeUndefined();
+    expect(last && 'checkpoint' in last).toBe(false);
+  });
 });
 
 describe('a filer whose cik SEC serves as a string, synced into the store (#263)', () => {
@@ -360,5 +428,32 @@ describe('a filer whose cik SEC serves as a string, synced into the store (#263)
     expect(frame?.pts).toBe(2);
     expect(await mirror.holdsFiler('1827635')).toBe(true);
     expect((await mirror.getCompanyFacts(VERADERMICS))?.cik).toBe(1827635);
+  });
+
+  it('preserves the stored checkpoint on refresh when neither HEAD nor GET carries a valid Last-Modified (#305)', async () => {
+    const zip = zipSync({ [`CIK${APPLE}.json`]: strToU8(fixtureText(APPLE)) });
+    let phase: 'init' | 'refresh' = 'init';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        if (phase === 'init') {
+          return init?.method === 'HEAD'
+            ? new Response(null, { status: 200, headers: { 'last-modified': LM } })
+            : new Response(zip, { headers: { 'last-modified': LM } });
+        }
+        return init?.method === 'HEAD'
+          ? new Response(null, { status: 200, headers: { 'last-modified': 'garbage' } })
+          : new Response(zip);
+      }),
+    );
+    dir = mkdtempSync(join(tmpdir(), 'companyfacts-sync-test-'));
+    mirror = new EdgarMirror({ dir, userAgent: 'test test@example.com' });
+
+    await mirror.companyFacts.runSync({ mode: 'init', signal: new AbortController().signal });
+    expect(await mirror.companyFactsCheckpoint()).toBe(LM_ISO);
+
+    phase = 'refresh';
+    await mirror.companyFacts.runSync({ mode: 'refresh', signal: new AbortController().signal });
+    expect(await mirror.companyFactsCheckpoint()).toBe(LM_ISO);
   });
 });

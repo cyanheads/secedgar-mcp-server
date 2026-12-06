@@ -86,8 +86,7 @@ async function headLastModifiedIso(
       headers: { 'User-Agent': userAgent },
       signal,
     });
-    const lm = res.headers.get('last-modified');
-    return lm ? lastModifiedToIso(lm) : undefined;
+    return lastModifiedToIso(res.headers.get('last-modified'));
   } catch {
     return;
   }
@@ -131,7 +130,7 @@ export function makeCompanyFactsSync(opts: {
         status: response.status,
       });
     }
-    const checkpoint = lastModifiedToIso(response.headers.get('last-modified')) || lastModified;
+    const checkpoint = lastModifiedToIso(response.headers.get('last-modified')) ?? lastModified;
 
     const pending: MirrorRow[] = [];
     let completedFiles = 0;
@@ -210,6 +209,10 @@ export function makeCompanyFactsSync(opts: {
     // the archive unchanged and short-circuits forever, freezing the store on a
     // fraction of the data. Emitting it only here means an interrupted run leaves
     // no checkpoint, and the next refresh re-streams the whole archive (#33).
-    yield { records: [], cursor: String(completedFiles), checkpoint };
+    yield {
+      records: [],
+      cursor: String(completedFiles),
+      ...(checkpoint !== undefined ? { checkpoint } : {}),
+    };
   };
 }
