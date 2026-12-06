@@ -284,19 +284,21 @@ export const searchConceptsTool = tool('secedgar_search_concepts', {
       });
 
       if (matches.length === 0) {
+        const searchTerm = input.search?.trim();
         const taxSuffix = input.taxonomy ? ` under ${input.taxonomy}` : '';
-        const lead =
-          input.search !== undefined
-            ? `No reported XBRL tags matched "${escapeMarkdownInline(input.search)}"`
-            : 'No reported XBRL tags found';
-        const actionHint =
-          input.search !== undefined
-            ? input.taxonomy
-              ? 'Try broader keywords, omit taxonomy, or omit company to browse the static catalog.'
-              : 'Try broader keywords or omit company to browse the static catalog.'
-            : input.taxonomy
-              ? 'Omit taxonomy or omit company to browse the static catalog.'
-              : 'Omit company to browse the static catalog.';
+        const lead = searchTerm
+          ? `No reported XBRL tags matched "${escapeMarkdownInline(searchTerm)}"`
+          : 'No reported XBRL tags found';
+        const actions = [
+          ...(searchTerm ? ['try broader keywords'] : []),
+          ...(input.taxonomy ? ['omit taxonomy'] : []),
+          'omit company to browse the static catalog',
+        ];
+        const joinedActions =
+          actions.length === 3
+            ? `${actions[0]}, ${actions[1]}, or ${actions[2]}`
+            : actions.join(' or ');
+        const actionHint = `${joinedActions[0]?.toUpperCase()}${joinedActions.slice(1)}.`;
         ctx.enrich.notice(
           `${lead} for ${escapeMarkdownInline(companyName)} (CIK ${match.cik})${taxSuffix}. ${actionHint}`,
         );

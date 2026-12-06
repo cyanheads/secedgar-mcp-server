@@ -708,5 +708,18 @@ describe('searchConceptsTool — company-scoped XBRL tag search (#307)', () => {
     expect(emptyTaxNotice).not.toContain('(all)');
     expect(emptyTaxNotice).not.toContain('broader keywords');
     expect(emptyTaxNotice).toContain('Omit taxonomy');
+
+    for (const blank of ['', '   ']) {
+      const blankSearch = await runToolContract(searchConceptsTool, {
+        company: 'ACME',
+        taxonomy: 'ifrs-full',
+        search: blank,
+      });
+      const blankNotice = String(bag(blankSearch.structuredContent).notice);
+      expect(blankNotice).toContain('No reported XBRL tags found');
+      expect(blankNotice).not.toContain('matched ""');
+      expect(blankNotice).not.toContain('broader keywords');
+      expect(blankNotice).toContain('Omit taxonomy');
+    }
   });
 });
