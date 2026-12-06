@@ -8,8 +8,13 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { ambiguousMatches } from '@/mcp-server/tools/ambiguous-matches.js';
+import { blockquote } from '@/mcp-server/tools/blockquote.js';
 import { datasetSchema } from '@/mcp-server/tools/dataset-schema.js';
-import { checkFilingDates, filingDateField } from '@/mcp-server/tools/filing-dates.js';
+import {
+  checkFilingDates,
+  describeWindow,
+  filingDateField,
+} from '@/mcp-server/tools/filing-dates.js';
 import { fixedPoint } from '@/mcp-server/tools/fixed-point.js';
 import {
   type LimitClampOptions,
@@ -33,6 +38,7 @@ import {
 } from '@/services/edgar/form4-amendments.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
 import {
+  type FootnoteRef,
   type InsiderTransaction,
   parseForm4Xml,
   type ReportingOwner,
@@ -328,12 +334,6 @@ function amendmentSentences(
   return sentences;
 }
 
-/** "between A and B" / "on or after A" / "on or before B" for notices. */
-function describeWindow(filedAfter: string | undefined, filedBefore: string | undefined): string {
-  if (filedAfter && filedBefore) return `between ${filedAfter} and ${filedBefore}`;
-  return filedAfter ? `on or after ${filedAfter}` : `on or before ${filedBefore}`;
-}
-
 function matchesFilter(tx: InsiderTransaction, filter: 'purchase' | 'sale' | 'all'): boolean {
   if (filter === 'all') return true;
   if (filter === 'purchase') return PURCHASE_CODES.has(tx.transaction_code);
@@ -379,6 +379,14 @@ function jointFilerLabel(
   escapeText: (text: string) => string = (text) => text,
 ) {
   return `${escapeText(owner.name)} ${ownerDetail(owner, escapeText)}`;
+}
+
+/** `F3 (transaction_code)` — one footnote reference, as the dataframe and content[] list it (#285). */
+function footnoteLabel(
+  ref: FootnoteRef,
+  escapeText: (text: string) => string = (text) => text,
+): string {
+  return `${escapeText(ref.id)} (${escapeText(ref.field)})`;
 }
 
 /** `limit`: the inline list holds at most 100 transactions (#197). */
@@ -586,12 +594,45 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
               .describe(
                 'Nature of indirect ownership (e.g., "By Trust"). Present only when ownership_type is indirect.',
               ),
+            rule10b5_1: z
+              .boolean()
+              .optional()
+              .describe(
+                "The filing's Rule 10b5-1 box (aff10b5One), on rows no plan covers too; absent if not filed (pre-April 2023) or unrecognized.",
+              ),
+            footnotes: z
+              .array(
+                z
+                  .object({
+                    id: z.string().describe('Footnote id, e.g. "F3".'),
+                    field: z
+                      .string()
+                      .describe(
+                        'Output field the citing element feeds, else its element name in snake_case.',
+                      ),
+                  })
+                  .describe('A footnote reference.'),
+              )
+              .optional()
+              .describe('Footnotes cited, in filing order; text in footnote_texts.'),
           })
           .describe('One insider transaction parsed from a Form 4 filing.'),
       )
       .describe(
         "Insider transactions, newest filing first, capped at limit; dataset or the notice's next call reaches the rest.",
       ),
+    footnote_texts: z
+      .array(
+        z
+          .object({
+            accession_number: z.string().describe('Filing defining it.'),
+            id: z.string().describe('Footnote id.'),
+            text: z.string().describe('Text as filed, uncut.'),
+          })
+          .describe('A cited footnote.'),
+      )
+      .optional()
+      .describe('Text of each footnote inline rows cite, once per filing.'),
     filings_scanned: z
       .number()
       .describe('Form 4 filings scanned, including those in filings_other_issuer.'),
@@ -813,10 +854,16 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
       shares_owned_after: number | undefined;
       ownership_type: 'direct' | 'indirect' | undefined;
       ownership_nature: string | undefined;
+      /** The filing's Rule 10b5-1 checkbox; absent when unknown (#285). */
+      rule10b5_1?: boolean;
+      /** The footnotes the row cites; absent when none (#285). */
+      footnotes?: FootnoteRef[];
     }> = [];
 
     /** The filings whose rows this call reads, for pairing each 4/A with its Form 4 (#267). */
     const scanned: ScannedForm4[] = [];
+    /** Footnote text by id, for each filing read that defines any (#285). */
+    const footnoteTexts = new Map<string, ReadonlyMap<string, string>>();
     /** Form 4 documents read, the canvas floor's measure; `filings_scanned` adds the rows skipped unread. */
     let filingsRead = 0;
     let filingsOtherIssuer = 0;
@@ -904,6 +951,7 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
         form: filing.form,
         parsed,
       });
+      if (parsed.footnotes) footnoteTexts.set(filing.accessionNumber, parsed.footnotes);
       const amendsDate = filing.form === '4/A' ? parsed.date_of_original_submission : undefined;
 
       // Collect every matching transaction — the full set backs the canvas; the
@@ -939,6 +987,8 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
           shares_owned_after: tx.shares_owned_after,
           ownership_type: tx.ownership_type,
           ownership_nature: tx.ownership_nature,
+          ...(parsed.rule10b5_1 !== undefined && { rule10b5_1: parsed.rule10b5_1 }),
+          ...(tx.footnotes && { footnotes: tx.footnotes }),
         });
       }
     }
@@ -1076,6 +1126,15 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
           form: t.form,
           amends_filing_date: t.amends_filing_date ?? null,
           amended_by: t.amended_by ?? null,
+          rule10b5_1: t.rule10b5_1 ?? null,
+          // Every reference with its text, one per line (#285).
+          footnotes:
+            t.footnotes
+              ?.map((ref) => {
+                const text = footnoteTexts.get(t.accession_number)?.get(ref.id);
+                return text === undefined ? footnoteLabel(ref) : `${footnoteLabel(ref)}: ${text}`;
+              })
+              .join('\n') ?? null,
         })),
         sourceTool: 'secedgar_get_insider_transactions',
         queryParams: {
@@ -1092,6 +1151,18 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
     }
 
     const inlineTransactions = transactions.slice(0, limit);
+    // Each footnote an inline row cites, once per filing and in citation order; the rows
+    // `limit` cut carry theirs on the dataframe (#285).
+    const citedTexts = new Map<string, { accession_number: string; id: string; text: string }>();
+    for (const row of inlineTransactions) {
+      for (const { id } of row.footnotes ?? []) {
+        const key = JSON.stringify([row.accession_number, id]);
+        const text = footnoteTexts.get(row.accession_number)?.get(id);
+        if (text !== undefined && !citedTexts.has(key)) {
+          citedTexts.set(key, { accession_number: row.accession_number, id, text });
+        }
+      }
+    }
     // With no dataset to hold them, the rows `limit` cut are reached only by reading their
     // filing date again, so the way on resumes there in place of the one past the scan (#261).
     const wayOn =
@@ -1158,6 +1229,7 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
       issuer_ticker: issuerTicker,
       ...(ownerRole && { role: 'reporting_owner' as const }),
       transactions: inlineTransactions,
+      ...(citedTexts.size > 0 && { footnote_texts: [...citedTexts.values()] }),
       filings_scanned: filingsScanned,
       filings_other_issuer: filingsOtherIssuer,
       ...(historyThrough && { history_scanned_through: historyThrough }),
@@ -1224,9 +1296,15 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
         ? ` | Amends: Form 4 filed ${tx.amends_filing_date}`
         : '';
       const amendedStr = tx.amended_by ? ` | Amended by: ${tx.amended_by}` : '';
+      const planStr = tx.rule10b5_1 === undefined ? '' : ` | Rule 10b5-1: ${tx.rule10b5_1}`;
       lines.push(
-        `Code: ${tx.transaction_code} | Form ${tx.form} | Filed: ${tx.filing_date} [${tx.accession_number}]${amendsStr}${amendedStr}`,
+        `Code: ${tx.transaction_code} | Form ${tx.form} | Filed: ${tx.filing_date} [${tx.accession_number}]${amendsStr}${amendedStr}${planStr}`,
       );
+      if (tx.footnotes) {
+        lines.push(
+          `Footnotes: ${tx.footnotes.map((ref) => footnoteLabel(ref, escapeMarkdownInline)).join(', ')}`,
+        );
+      }
     }
 
     if (result.history_scanned_through) {
@@ -1240,6 +1318,17 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
       lines.push(
         `\nDataset: ${result.dataset.name} (${result.dataset.row_count} rows, expires ${result.dataset.expires_at})${truncatedNote} — query with secedgar_dataframe_query.`,
       );
+    }
+
+    // Footnote texts, grouped by filing, go last: a line after a quote without a blank
+    // line between would continue it (#285).
+    let group: string | undefined;
+    for (const note of result.footnote_texts ?? []) {
+      if (note.accession_number !== group) {
+        group = note.accession_number;
+        lines.push('', `Footnotes in ${note.accession_number}:`);
+      }
+      lines.push('', `${escapeMarkdownInline(note.id)}:`, ...blockquote(note.text));
     }
 
     return [{ type: 'text', text: lines.join('\n') }];

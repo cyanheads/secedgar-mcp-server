@@ -79,6 +79,15 @@ interface FilingDateBounds {
   filed_before?: string | undefined;
 }
 
+/** "between A and B" / "on or after A" / "on or before B" for notices; at least one bound is set. */
+export function describeWindow(
+  filedAfter: string | undefined,
+  filedBefore: string | undefined,
+): string {
+  if (filedAfter && filedBefore) return `between ${filedAfter} and ${filedBefore}`;
+  return filedAfter ? `on or after ${filedAfter}` : `on or before ${filedBefore}`;
+}
+
 /**
  * Object check for a filing-date pair: each bound the caller sent names a real day, and
  * `filed_after` is not later than `filed_before`. The window is judged only when both

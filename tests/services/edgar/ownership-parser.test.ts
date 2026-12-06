@@ -9,6 +9,8 @@ import {
   parseInfoTableXml,
   parseThirteenFCoverPage,
 } from '@/services/edgar/ownership-parser.js';
+import { expectLinearTime } from '../../support/linear-time.js';
+import { NVDA_FOOTNOTES, NVDA_FORM4_XML } from '../../support/nvda-form4.js';
 
 // ---------------------------------------------------------------------------
 // Form 4 parsing
@@ -218,6 +220,294 @@ describe('parseForm4Xml', () => {
     );
     expect(parseForm4Xml(amendment).date_of_original_submission).toBe(read);
   });
+});
+
+// ---------------------------------------------------------------------------
+// Rule 10b5-1 checkbox and footnotes (#285)
+// ---------------------------------------------------------------------------
+
+/** FORM4_SIMPLE with `extra` placed after the reporting owner, where aff10b5One sits. */
+const withRootElement = (extra: string) =>
+  FORM4_SIMPLE.replace('</reportingOwner>', `</reportingOwner>\n  ${extra}`);
+
+/** FORM4_SIMPLE's transaction with `inner` in place of its whole body, and a footnotes block. */
+function transactionXml(inner: string, footnotes = ''): string {
+  return FORM4_SIMPLE.replace(
+    /<nonDerivativeTransaction>[\s\S]*<\/nonDerivativeTransaction>/,
+    `<nonDerivativeTransaction>${inner}</nonDerivativeTransaction>`,
+  ).replace('</ownershipDocument>', `${footnotes}</ownershipDocument>`);
+}
+
+describe('parseForm4Xml — the Rule 10b5-1 checkbox (#285)', () => {
+  it.each([
+    ['1', true],
+    ['true', true],
+    [' 1 ', true],
+    ['0', false],
+    ['false', false],
+  ])('reads aff10b5One %j as %j', (written, read) => {
+    expect(parseForm4Xml(withRootElement(`<aff10b5One>${written}</aff10b5One>`)).rule10b5_1).toBe(
+      read,
+    );
+  });
+
+  it.each([
+    ['another value', '<aff10b5One>yes</aff10b5One>'],
+    ['an uppercase value xs:boolean does not allow', '<aff10b5One>TRUE</aff10b5One>'],
+    ['an empty element', '<aff10b5One></aff10b5One>'],
+    ['a self-closing element', '<aff10b5One/>'],
+  ])('leaves the flag absent for %s', (_case, element) => {
+    expect(parseForm4Xml(withRootElement(element))).not.toHaveProperty('rule10b5_1');
+  });
+
+  it('leaves the flag absent on a filing without the element, rather than reading it as false', () => {
+    // Schema X0306 and earlier carry no aff10b5One; parseBool would read the absence as "no".
+    expect(parseForm4Xml(FORM4_SIMPLE)).not.toHaveProperty('rule10b5_1');
+  });
+});
+
+describe('parseForm4Xml — footnotes (#285)', () => {
+  it('reads every footnote of the NVIDIA filing, entities decoded', () => {
+    const parsed = parseForm4Xml(NVDA_FORM4_XML);
+    expect(parsed.rule10b5_1).toBe(true);
+    expect([...(parsed.footnotes ?? [])]).toEqual([...NVDA_FOOTNOTES]);
+    expect(parsed.footnotes?.get('F4')).toContain('(the "SEC")');
+    expect(parsed.footnotes?.get('F11')).toContain('Jen-Hsun & Lori Huang Living Trust');
+  });
+
+  it('cites each NVIDIA footnote from the element that carries it, holdings left out', () => {
+    const parsed = parseForm4Xml(NVDA_FORM4_XML);
+    const [withheld, ...sales] = parsed.transactions;
+
+    expect(parsed.transactions).toHaveLength(8);
+    expect(withheld).toMatchObject({ transaction_code: 'F' });
+    expect(withheld?.footnotes).toEqual([
+      { id: 'F1', field: 'shares_traded' },
+      { id: 'F2', field: 'shares_owned_after' },
+    ]);
+    expect(sales.map((tx) => [tx.transaction_code, tx.footnotes])).toEqual(
+      [4, 5, 6, 7, 8, 9, 10].map((n) => [
+        'S',
+        [
+          { id: 'F3', field: 'transaction_code' },
+          { id: `F${n}`, field: 'price_per_share' },
+        ],
+      ]),
+    );
+    // F11–F18 annotate holding rows only, which the parser does not return.
+    const cited = parsed.transactions.flatMap((tx) => tx.footnotes ?? []).map((ref) => ref.id);
+    expect(cited.filter((id) => Number(id.slice(1)) >= 11)).toEqual([]);
+  });
+
+  it('names each row field a footnoted element feeds, in document order', () => {
+    const cite = (id: string) => `<footnoteId id="${id}"/>`;
+    const parsed = parseForm4Xml(
+      transactionXml(`
+        <securityTitle><value>Common Stock</value>${cite('F1')}</securityTitle>
+        <transactionDate><value>2026-05-27</value>${cite('F2')}</transactionDate>
+        <transactionCoding><transactionCode>S</transactionCode>${cite('F3')}</transactionCoding>
+        <transactionAmounts>
+          <transactionShares><value>100</value>${cite('F4')}</transactionShares>
+          <transactionPricePerShare><value>10</value>${cite('F5')}</transactionPricePerShare>
+          <transactionAcquiredDisposedCode><value>D</value>${cite('F6')}</transactionAcquiredDisposedCode>
+        </transactionAmounts>
+        <postTransactionAmounts>
+          <sharesOwnedFollowingTransaction><value>5</value>${cite('F7')}</sharesOwnedFollowingTransaction>
+        </postTransactionAmounts>
+        <ownershipNature>
+          <directOrIndirectOwnership><value>I</value>${cite('F8')}</directOrIndirectOwnership>
+          <natureOfOwnership><value>By Trust</value>${cite('F9')}</natureOfOwnership>
+        </ownershipNature>`),
+    );
+    const tx = parsed.transactions[0];
+
+    expect(tx?.footnotes).toEqual([
+      { id: 'F1', field: 'security_title' },
+      { id: 'F2', field: 'transaction_date' },
+      { id: 'F3', field: 'transaction_code' },
+      { id: 'F4', field: 'shares_traded' },
+      { id: 'F5', field: 'price_per_share' },
+      { id: 'F6', field: 'direction' },
+      { id: 'F7', field: 'shares_owned_after' },
+      { id: 'F8', field: 'ownership_type' },
+      { id: 'F9', field: 'ownership_nature' },
+    ]);
+    // The references sit beside the values, which read as before.
+    expect(tx).toMatchObject({
+      security_title: 'Common Stock',
+      transaction_date: '2026-05-27',
+      transaction_code: 'S',
+      shares_traded: -100,
+      price_per_share: 10,
+      shares_owned_after: 5,
+      ownership_type: 'indirect',
+      ownership_nature: 'By Trust',
+    });
+  });
+
+  it('names an element with no row field by its name in snake_case, through nested wrappers', () => {
+    const parsed = parseForm4Xml(
+      FORM4_SIMPLE.replace(
+        '</nonDerivativeTable>',
+        `</nonDerivativeTable>
+  <derivativeTable>
+    <derivativeTransaction>
+      <securityTitle><value>Stock Option</value></securityTitle>
+      <conversionOrExercisePrice><value>12.5</value><footnoteId id="F1"/></conversionOrExercisePrice>
+      <transactionDate><value>2026-05-27</value></transactionDate>
+      <deemedExecutionDate><footnoteId id="F2"/></deemedExecutionDate>
+      <transactionCoding><transactionCode>M</transactionCode></transactionCoding>
+      <transactionTimeliness><value>L</value><footnoteId id="F3"/></transactionTimeliness>
+      <transactionAmounts>
+        <transactionShares><value>100</value></transactionShares>
+        <transactionTotalValue><footnoteId id="F4"/></transactionTotalValue>
+        <transactionAcquiredDisposedCode><value>D</value></transactionAcquiredDisposedCode>
+      </transactionAmounts>
+      <exerciseDate><footnoteId id="F5"/></exerciseDate>
+      <expirationDate><value>2030-01-01</value><footnoteId id="F5"/></expirationDate>
+      <underlyingSecurity>
+        <underlyingSecurityTitle><value>Common Stock</value><footnoteId id="F6"/></underlyingSecurityTitle>
+        <underlyingSecurityShares><value>100</value><footnoteId id="F7"/></underlyingSecurityShares>
+        <underlyingSecurityValue><footnoteId id="F8"/></underlyingSecurityValue>
+      </underlyingSecurity>
+      <postTransactionAmounts>
+        <valueOwnedFollowingTransaction><footnoteId id="F9"/></valueOwnedFollowingTransaction>
+      </postTransactionAmounts>
+    </derivativeTransaction>
+  </derivativeTable>`,
+      ),
+    );
+    const option = parsed.transactions.find((tx) => tx.is_derivative);
+
+    expect(option?.footnotes).toEqual([
+      { id: 'F1', field: 'conversion_or_exercise_price' },
+      { id: 'F2', field: 'deemed_execution_date' },
+      { id: 'F3', field: 'transaction_timeliness' },
+      { id: 'F4', field: 'transaction_total_value' },
+      { id: 'F5', field: 'exercise_date' },
+      { id: 'F5', field: 'expiration_date' },
+      { id: 'F6', field: 'underlying_security_title' },
+      { id: 'F7', field: 'underlying_security_shares' },
+      { id: 'F8', field: 'underlying_security_value' },
+      { id: 'F9', field: 'value_owned_following_transaction' },
+    ]);
+  });
+
+  it('yields one reference per id an element lists, and one from an element with no value', () => {
+    const parsed = parseForm4Xml(
+      transactionXml(`
+        <securityTitle><value>Common Stock</value></securityTitle>
+        <transactionCoding><transactionCode>S</transactionCode></transactionCoding>
+        <transactionAmounts>
+          <transactionShares><value>100</value></transactionShares>
+          <transactionPricePerShare><footnoteId id="F2"/><footnoteId id="F1"/><footnoteId id="F3"/></transactionPricePerShare>
+        </transactionAmounts>`),
+    );
+    const tx = parsed.transactions[0];
+
+    expect(tx?.footnotes).toEqual([
+      { id: 'F2', field: 'price_per_share' },
+      { id: 'F1', field: 'price_per_share' },
+      { id: 'F3', field: 'price_per_share' },
+    ]);
+    // The element carries no value, so the price stays unreported.
+    expect(tx?.price_per_share).toBeUndefined();
+  });
+
+  it('skips a citation with no id, and gives a row citing nothing no footnotes key', () => {
+    const parsed = parseForm4Xml(
+      transactionXml(
+        `<securityTitle><value>Common Stock</value><footnoteId id=" "/><footnoteId/></securityTitle>
+         <transactionCoding><transactionCode>S</transactionCode></transactionCoding>`,
+      ),
+    );
+    expect(parsed.transactions[0]).not.toHaveProperty('footnotes');
+    expect(parseForm4Xml(FORM4_SIMPLE).transactions[0]).not.toHaveProperty('footnotes');
+  });
+
+  it('keeps footnote text as filed, line breaks inside, ends trimmed, the first definition of an id', () => {
+    const parsed = parseForm4Xml(
+      transactionXml(
+        '<securityTitle><value>Common Stock</value><footnoteId id="F1"/></securityTitle>',
+        `<footnotes>
+          <footnote id="F1">
+            First line &amp; more,
+            second line.
+          </footnote>
+          <footnote id="F1">A second definition of F1.</footnote>
+          <footnote id="">No id.</footnote>
+          <footnote id="F2"></footnote>
+        </footnotes>`,
+      ),
+    );
+    expect([...(parsed.footnotes ?? [])]).toEqual([
+      ['F1', 'First line & more,\n            second line.'],
+      ['F2', ''],
+    ]);
+  });
+
+  it('leaves footnotes absent on a filing defining none', () => {
+    expect(parseForm4Xml(FORM4_SIMPLE)).not.toHaveProperty('footnotes');
+    expect(parseForm4Xml(transactionXml('', '<footnotes></footnotes>'))).not.toHaveProperty(
+      'footnotes',
+    );
+  });
+});
+
+describe('parseForm4Xml — footnote reading stays linear in the input (#285)', () => {
+  /** A one-transaction Form 4 whose transaction holds `inner` and whose footnotes block holds `footnotes`. */
+  const doc = (inner: string, footnotes = '') =>
+    transactionXml(
+      `<securityTitle><value>Common Stock</value></securityTitle>${inner}`,
+      `<footnotes>${footnotes}</footnotes>`,
+    );
+  const fill = (unit: string, chars: number) => unit.repeat(Math.ceil(chars / unit.length));
+  /** About `chars` characters of `<footnote id="Fi">x` openers, each id new, each closed by `closer` at the end. */
+  const nestedFootnotes = (chars: number, closer: string) => {
+    const count = Math.ceil(chars / (20 + closer.length));
+    const openers = Array.from({ length: count }, (_, i) => `<footnote id="F${i}">x`).join('');
+    return openers + closer.repeat(count);
+  };
+
+  // Timeout 0: a sync body can't be interrupted; a wall-clock limit only fails it under load.
+  it.each([
+    [
+      'a footnote text of one long line ending in a line break',
+      (n: number) => doc('', `<footnote id="F1">${fill('§1 x', n)}\ny</footnote>`),
+    ],
+    [
+      'a footnote text with line breaks throughout',
+      (n: number) => doc('', `<footnote id="F1">${fill('  \r\n', n)}</footnote>`),
+    ],
+    [
+      'a long camelCase element name citing a footnote',
+      (n: number) => {
+        const name = `x${fill('Ab', n)}`;
+        return doc(`<${name}><footnoteId id="F1"/></${name}>`);
+      },
+    ],
+    [
+      'many citations on one element',
+      (n: number) =>
+        doc(
+          `<transactionPricePerShare>${fill('<footnoteId id="F1"/>', n)}</transactionPricePerShare>`,
+        ),
+    ],
+    [
+      'footnote openers with distinct ids and no closer',
+      (n: number) => doc('', nestedFootnotes(n, '')),
+    ],
+    [
+      'footnotes nested in footnotes, distinct ids',
+      (n: number) => doc('', nestedFootnotes(n, '</footnote>')),
+    ],
+  ])(
+    'reads %s in time linear in its length',
+    (_shape, build) => {
+      expectLinearTime((xml) => parseForm4Xml(xml), build, 2000);
+    },
+    0,
+  );
 });
 
 // ---------------------------------------------------------------------------

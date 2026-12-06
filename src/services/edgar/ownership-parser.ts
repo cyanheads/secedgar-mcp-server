@@ -6,7 +6,7 @@
  * @module services/edgar/ownership-parser
  */
 
-import type { Element } from 'domhandler';
+import type { ChildNode, Element } from 'domhandler';
 import { findAll, findOne, textContent } from 'domutils';
 import { parseDocument } from 'htmlparser2';
 import { findTag, childText as nodeText } from './xml-nodes.js';
@@ -33,8 +33,20 @@ const TRANSACTION_CODE_MAP: Record<string, string> = {
   J: 'other',
 };
 
+/**
+ * One footnote a transaction row cites (#285). `field` is the output field the citing element
+ * feeds (`transactionCoding` → `transaction_code`), else that element's name in snake_case
+ * (`exerciseDate` → `exercise_date`).
+ */
+export interface FootnoteRef {
+  field: string;
+  id: string;
+}
+
 /** Parsed insider transaction from Form 4 nonDerivativeTransaction or derivativeTransaction. */
 export interface InsiderTransaction {
+  /** Every footnote the row cites, in document order; absent when it cites none. */
+  footnotes?: FootnoteRef[];
   /** True for nonDerivative, false for derivative (options, RSUs, etc.). */
   is_derivative: boolean;
   /** Nature of indirect ownership (e.g. "By Trust", "By Spouse"). */
@@ -72,11 +84,19 @@ export interface ParsedForm4 {
    * filing it amends. Absent on an original, or when the value is not a date.
    */
   date_of_original_submission: string | undefined;
+  /** Footnote text by id, as filed with its ends trimmed; absent when the filing defines none. */
+  footnotes?: ReadonlyMap<string, string>;
   issuer_cik: string;
   issuer_name: string;
   issuer_ticker: string | undefined;
   period_of_report: string | undefined;
   reporting_owners: ReportingOwner[];
+  /**
+   * The filing's Rule 10b5-1 checkbox (`aff10b5One`), one value for every row. Absent when the
+   * filing carries no such element (schemas before X0407, April 2023) or any value but
+   * `1`/`true`/`0`/`false` — unknown, never false.
+   */
+  rule10b5_1?: boolean;
   transactions: InsiderTransaction[];
 }
 
@@ -162,6 +182,82 @@ function parseBool(s: string | undefined): boolean {
   return s === 'true' || s === '1';
 }
 
+/** The `aff10b5One` spellings xs:boolean allows; anything else, an absent element included, is unknown. */
+const RULE_10B5_1_VALUES = new Map([
+  ['1', true],
+  ['true', true],
+  ['0', false],
+  ['false', false],
+]);
+
+/**
+ * Elements whose footnotes annotate a value a transaction row carries, by lowercased name, and
+ * that row field. Every other citing element is named by `snakeCase`.
+ */
+const FOOTNOTE_FIELDS = new Map([
+  ['securitytitle', 'security_title'],
+  ['transactiondate', 'transaction_date'],
+  ['transactioncoding', 'transaction_code'],
+  ['transactionshares', 'shares_traded'],
+  ['transactionacquireddisposedcode', 'direction'],
+  ['transactionpricepershare', 'price_per_share'],
+  ['sharesownedfollowingtransaction', 'shares_owned_after'],
+  ['directorindirectownership', 'ownership_type'],
+  ['natureofownership', 'ownership_nature'],
+]);
+
+/** `exerciseDate` → `exercise_date`: an underscore before each capital past the first character, all lowercased. */
+function snakeCase(name: string): string {
+  let out = '';
+  for (const ch of name) {
+    const lower = ch.toLowerCase();
+    out += lower !== ch && out ? `_${lower}` : lower;
+  }
+  return out;
+}
+
+/**
+ * Every `footnoteId` under a transaction element, in document order, named for the element
+ * citing it — its parent, whether or not that element also carries a `<value>`.
+ */
+function footnoteRefs(el: Element): FootnoteRef[] {
+  const refs: FootnoteRef[] = [];
+  const cites = findAll(
+    (e): e is Element => e.type === 'tag' && e.name.toLowerCase() === 'footnoteid',
+    el.children,
+  );
+  for (const cite of cites) {
+    const id = cite.attribs.id?.trim();
+    const citing = cite.parent as Element;
+    if (!id) continue;
+    refs.push({
+      id,
+      field: FOOTNOTE_FIELDS.get(citing.name.toLowerCase()) ?? snakeCase(citing.name),
+    });
+  }
+  return refs;
+}
+
+/**
+ * Each `<footnotes><footnote id>` text, ends trimmed, the first definition of an id kept. Only
+ * the `<footnote>` children of the document's own `<footnotes>` block are read, where the schema
+ * puts them, so no footnote's text is read inside another's and the read stays linear.
+ */
+function footnoteTexts(root: Element): Map<string, string> {
+  const texts = new Map<string, string>();
+  const isTag = (node: ChildNode, name: string): node is Element =>
+    node.type === 'tag' && (node as Element).name.toLowerCase() === name;
+  for (const block of root.children) {
+    if (!isTag(block, 'footnotes')) continue;
+    for (const note of block.children) {
+      if (!isTag(note, 'footnote')) continue;
+      const id = note.attribs.id?.trim();
+      if (id && !texts.has(id)) texts.set(id, textContent(note).trim());
+    }
+  }
+  return texts;
+}
+
 // ---------------------------------------------------------------------------
 // Form 4 parser
 // ---------------------------------------------------------------------------
@@ -191,8 +287,10 @@ function parseTransaction(el: Element, isDerivative: boolean): InsiderTransactio
   const ownershipType: 'direct' | 'indirect' | undefined =
     directOrIndirect === 'D' ? 'direct' : directOrIndirect === 'I' ? 'indirect' : undefined;
   const ownershipNature = valueChild(el, 'natureOfOwnership');
+  const footnotes = footnoteRefs(el);
 
   return {
+    ...(footnotes.length > 0 && { footnotes }),
     security_title: valueChild(el, 'securityTitle') ?? '',
     transaction_date: valueChild(el, 'transactionDate'),
     transaction_code: rawCode.toUpperCase(),
@@ -280,9 +378,15 @@ export function parseForm4Xml(xml: string): ParsedForm4 {
 
   // An xs:date, which may carry a timezone suffix (`2026-05-29-05:00`); the day is the first ten characters.
   const originalSubmission = rootEl ? childText(rootEl, 'dateOfOriginalSubmission') : undefined;
+  // Tri-state, unlike parseBool: a filing without the element has no answer, not a "no".
+  const aff10b5One = rootEl ? childText(rootEl, 'aff10b5One') : undefined;
+  const rule10b5_1 = aff10b5One === undefined ? undefined : RULE_10B5_1_VALUES.get(aff10b5One);
+  const footnotes = rootEl ? footnoteTexts(rootEl) : undefined;
 
   return {
     date_of_original_submission: originalSubmission?.match(/^\d{4}-\d{2}-\d{2}/)?.[0],
+    ...(footnotes && footnotes.size > 0 && { footnotes }),
+    ...(rule10b5_1 !== undefined && { rule10b5_1 }),
     issuer_cik: (issuerEl ? childText(issuerEl, 'issuerCik') : undefined) ?? '',
     issuer_name: (issuerEl ? childText(issuerEl, 'issuerName') : undefined) ?? '',
     issuer_ticker: (issuerEl ? childText(issuerEl, 'issuerTradingSymbol') : undefined) || undefined,

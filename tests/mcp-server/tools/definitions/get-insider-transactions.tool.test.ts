@@ -58,6 +58,14 @@ import {
   wireError,
 } from '../../../support/assertions.js';
 import { readCommonMark } from '../../../support/commonmark.js';
+import { expectLinearTime } from '../../../support/linear-time.js';
+import {
+  HUANG_CIK,
+  NVDA_CIK,
+  NVDA_FILING,
+  NVDA_FOOTNOTES,
+  NVDA_FORM4_XML,
+} from '../../../support/nvda-form4.js';
 
 /** A canvas bridge stub whose registerDataframe echoes the rows + truncated flag it received. */
 function stubBridge() {
@@ -1996,6 +2004,30 @@ describe('getInsiderTransactionsTool — format() values read back under CommonM
     );
     expect(text).not.toMatch(/⟨(em|code_inline|a )/);
   });
+
+  it('reads a footnote id and its text back as structuredContent carries them (#285)', async () => {
+    const note = '# H\n- item\n> q\n1. x\n***';
+    mockApi.tryGetFilingDocument.mockResolvedValue(
+      SALE_XML.replace(
+        '<transactionCode>S</transactionCode>',
+        '<transactionCode>S</transactionCode><footnoteId id="F*1"/>',
+      ).replace(
+        '</ownershipDocument>',
+        '<footnotes><footnote id="F*1"># H\n- item\n&gt; q\n1. x\n***</footnote></footnotes></ownershipDocument>',
+      ),
+    );
+
+    const result = await runToolContract(getInsiderTransactionsTool, { company: 'AAPL' });
+
+    expect(result.structuredContent).toMatchObject({
+      transactions: [{ footnotes: [{ id: 'F*1', field: 'transaction_code' }] }],
+      footnote_texts: [{ accession_number: '0001214128-24-000010', id: 'F*1', text: note }],
+    });
+    const text = readCommonMark(blockText(result.content));
+    expect(text).toContain('Footnotes: F*1 (transaction_code)');
+    expect(text).toContain(`F*1:\n\n⟨blockquote_open⟩\n\n${note}\n\n⟨blockquote_close⟩`);
+    expect(text).not.toMatch(/⟨(em|heading_open|bullet_list_open|ordered_list_open|hr)/);
+  });
 });
 
 // --- A reporting owner's own Form 4s across issuers (#260) ---
@@ -2003,9 +2035,10 @@ describe('getInsiderTransactionsTool — format() values read back under CommonM
 /**
  * The success schema 0.20.0 advertised (`output.extend(enrichment)`), descriptions
  * stripped: generated with `z.toJSONSchema` from that release's tool source, plus the
- * row keys added since on purpose, each allowed and none required — the owner CIKs
- * (#264) and the form and amendment keys (#267). Every object is closed, so any other
- * key the default path starts emitting fails the parse.
+ * keys added since on purpose, each allowed and none required — the owner CIKs (#264),
+ * the form and amendment keys (#267), and the Rule 10b5-1 flag, footnote references, and
+ * footnote texts (#285). Every object is closed, so any other key the default path starts
+ * emitting fails the parse.
  */
 const OUTPUT_SCHEMA_0_20_0 = {
   type: 'object',
@@ -2053,6 +2086,17 @@ const OUTPUT_SCHEMA_0_20_0 = {
               additionalProperties: false,
             },
           },
+          // Added by #285.
+          rule10b5_1: { type: 'boolean' },
+          footnotes: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: { id: { type: 'string' }, field: { type: 'string' } },
+              required: ['id', 'field'],
+              additionalProperties: false,
+            },
+          },
         },
         required: [
           'filing_date',
@@ -2064,6 +2108,20 @@ const OUTPUT_SCHEMA_0_20_0 = {
           'transaction_type',
           'is_derivative',
         ],
+        additionalProperties: false,
+      },
+    },
+    // Added by #285.
+    footnote_texts: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          accession_number: { type: 'string' },
+          id: { type: 'string' },
+          text: { type: 'string' },
+        },
+        required: ['accession_number', 'id', 'text'],
         additionalProperties: false,
       },
     },
@@ -2268,6 +2326,14 @@ describe('getInsiderTransactionsTool — role reporting_owner (#260)', () => {
         mockApi.getSubmissions.mockResolvedValue(feedOf(MUSK, MUSK_FEED));
         serveDocs(MUSK_DOCS);
         return { company: '1494730' };
+      },
+    ],
+    [
+      'a Rule 10b5-1 filing citing footnotes (#285)',
+      () => {
+        mockApi.resolveCik.mockResolvedValue({ cik: NVDA_CIK, name: 'NVIDIA CORP' });
+        mockApi.tryGetFilingDocument.mockResolvedValue(NVDA_FORM4_XML);
+        return { company: 'NVDA' };
       },
     ],
   ])(
@@ -4349,5 +4415,272 @@ describe('getInsiderTransactionsTool — Form 4s filed as another issuer’s own
       filings_other_issuer: 2,
       history_scanned_through: '2024-06-01',
     });
+  });
+});
+
+// --- The Rule 10b5-1 flag and footnotes (#285) ---
+
+describe('getInsiderTransactionsTool — Rule 10b5-1 flag and footnotes (#285)', () => {
+  const call = (args: Record<string, unknown>) =>
+    runToolContract(getInsiderTransactionsTool, args as never);
+  const rowsOf = (result: { structuredContent?: unknown }) =>
+    (result.structuredContent as { transactions: Array<Record<string, unknown>> }).transactions;
+  const textsOf = (result: { structuredContent?: unknown }) =>
+    bag(result.structuredContent).footnote_texts;
+  const nvdaNote = (id: string) => ({
+    accession_number: NVDA_FILING,
+    id,
+    text: NVDA_FOOTNOTES.get(id),
+  });
+  const ids = (from: number, to: number) =>
+    Array.from({ length: to - from + 1 }, (_, i) => `F${from + i}`);
+  /** The references NVIDIA's rows cite, in row order: the F row, then the seven S rows. */
+  const NVDA_REFS = [
+    [
+      { id: 'F1', field: 'shares_traded' },
+      { id: 'F2', field: 'shares_owned_after' },
+    ],
+    ...ids(4, 10).map((id) => [
+      { id: 'F3', field: 'transaction_code' },
+      { id, field: 'price_per_share' },
+    ]),
+  ];
+  /** A dataframe `footnotes` cell for `refs`. */
+  const cell = (refs: Array<{ id: string; field: string }>) =>
+    refs.map(({ id, field }) => `${id} (${field}): ${NVDA_FOOTNOTES.get(id)}`).join('\n');
+  const occurrences = (text: string, part: string) => text.split(part).length - 1;
+  const stagedRows = (bridge: ReturnType<typeof stubBridge>) =>
+    bridge.registerDataframe.mock.calls[0]![1].rows;
+
+  /** NVIDIA's feed holding the one Form 4, served as filed; other cases keep the Apple default. */
+  const servingNvda = () => {
+    mockApi.resolveCik.mockResolvedValue({ cik: NVDA_CIK, name: 'NVIDIA CORP', ticker: 'NVDA' });
+    mockApi.getSubmissions.mockResolvedValue(
+      submissionsWith([{ accession: NVDA_FILING, date: '2025-06-23', doc: 'form4.xml' }]),
+    );
+    mockApi.tryGetFilingDocument.mockResolvedValue(NVDA_FORM4_XML);
+  };
+
+  it('flags every row and lists each cited footnote once, on both surfaces', async () => {
+    servingNvda();
+    const result = await call({ company: 'NVDA' });
+
+    expect(result.isError).toBeFalsy();
+    const rows = rowsOf(result);
+    expect(rows.map((row) => row.transaction_code)).toEqual(['F', ...Array(7).fill('S')]);
+    expect(rows[0]).toMatchObject({ reporting_person_cik: HUANG_CIK });
+    expect(rows.map((row) => row.rule10b5_1)).toEqual(Array(8).fill(true));
+    expect(rows.map((row) => row.footnotes)).toEqual(NVDA_REFS);
+    expect(textsOf(result)).toEqual(ids(1, 10).map(nvdaNote));
+
+    const text = readCommonMark(blockText(result.content));
+    expect(text).toContain(
+      `Code: F | Form 4 | Filed: 2025-06-23 [${NVDA_FILING}] | Rule 10b5-1: true\nFootnotes: F1 (shares_traded), F2 (shares_owned_after)`,
+    );
+    expect(text).toContain('Footnotes: F3 (transaction_code), F10 (price_per_share)');
+    expect(occurrences(text, 'Rule 10b5-1: true')).toBe(8);
+    expect(text).toContain(`Footnotes in ${NVDA_FILING}:`);
+    for (const [id, body] of NVDA_FOOTNOTES) {
+      expect(occurrences(text, body), id).toBe(Number(id.slice(1)) <= 10 ? 1 : 0);
+    }
+    expect(text).toContain(
+      `F3:\n\n⟨blockquote_open⟩\n\n${NVDA_FOOTNOTES.get('F3')}\n\n⟨blockquote_close⟩`,
+    );
+    expect(text.match(/⟨blockquote_open⟩/g)).toHaveLength(10);
+    // F11–F18 annotate holding rows, which the tool does not return.
+    const json = JSON.stringify(result.structuredContent);
+    for (const id of ids(11, 18)) {
+      expect(json).not.toContain(`"${id}"`);
+      expect(text).not.toContain(id);
+    }
+  });
+
+  it('lists only what the inline rows cite, while the dataframe carries every row with its text', async () => {
+    servingNvda();
+    const inline = await call({ company: 'NVDA', limit: 2 });
+
+    expect(rowsOf(inline)).toHaveLength(2);
+    expect(textsOf(inline)).toEqual(ids(1, 4).map(nvdaNote));
+    expect(readCommonMark(blockText(inline.content))).not.toContain(NVDA_FOOTNOTES.get('F5'));
+
+    const bridge = stubBridge();
+    vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+    const staged = await call({ company: 'NVDA', limit: 2 });
+
+    expect(textsOf(staged)).toEqual(ids(1, 4).map(nvdaNote));
+    const rows = stagedRows(bridge);
+    expect(rows.map((row) => row.rule10b5_1)).toEqual(Array(8).fill(true));
+    expect(rows.map((row) => row.footnotes)).toEqual(NVDA_REFS.map(cell));
+  });
+
+  it('lists the footnotes of the rows a transaction_type keeps, and none when it keeps no row', async () => {
+    servingNvda();
+    const sales = await call({ company: 'NVDA', transaction_type: 'sale' });
+
+    expect(rowsOf(sales)).toHaveLength(7);
+    expect(textsOf(sales)).toEqual(ids(3, 10).map(nvdaNote));
+
+    const none = await call({ company: 'NVDA', transaction_type: 'purchase' });
+
+    expect(none.isError).toBeFalsy();
+    expect(rowsOf(none)).toEqual([]);
+    expect(none.structuredContent).not.toHaveProperty('footnote_texts');
+    expect(blockText(none.content)).not.toContain('Footnotes');
+  });
+
+  it('leaves both absent from a filing carrying neither, and NULL in the dataframe', async () => {
+    const bridge = stubBridge();
+    vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+
+    const result = await call({ company: 'AAPL' });
+
+    expect(result.isError).toBeFalsy();
+    expect(rowsOf(result)[0]).not.toHaveProperty('rule10b5_1');
+    expect(rowsOf(result)[0]).not.toHaveProperty('footnotes');
+    expect(result.structuredContent).not.toHaveProperty('footnote_texts');
+    expect(stagedRows(bridge)[0]).toMatchObject({ rule10b5_1: null, footnotes: null });
+    const text = blockText(result.content);
+    expect(text).not.toContain('Rule 10b5-1');
+    expect(text).not.toContain('Footnotes');
+  });
+
+  it('reads an unchecked box as false on every surface', async () => {
+    mockApi.tryGetFilingDocument.mockResolvedValue(
+      SALE_XML.replace('</reportingOwner>', '</reportingOwner>\n  <aff10b5One>0</aff10b5One>'),
+    );
+    const bridge = stubBridge();
+    vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+
+    const result = await call({ company: 'AAPL' });
+
+    expect(rowsOf(result)[0]).toMatchObject({ rule10b5_1: false });
+    expect(stagedRows(bridge)[0]).toMatchObject({ rule10b5_1: false });
+    expect(readCommonMark(blockText(result.content))).toContain(
+      'Code: S | Form 4 | Filed: 2024-03-16 [0001214128-24-000010] | Rule 10b5-1: false',
+    );
+  });
+
+  it('names a reference the filing defines no footnote for, with no text to list', async () => {
+    mockApi.tryGetFilingDocument.mockResolvedValue(
+      SALE_XML.replace(
+        '<transactionCode>S</transactionCode>',
+        '<transactionCode>S</transactionCode><footnoteId id="F9"/>',
+      ).replace(
+        '</ownershipDocument>',
+        '<footnotes><footnote id="F1">Defined, never cited.</footnote></footnotes></ownershipDocument>',
+      ),
+    );
+    const bridge = stubBridge();
+    vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+
+    const result = await call({ company: 'AAPL' });
+
+    expect(rowsOf(result)[0]).toMatchObject({
+      footnotes: [{ id: 'F9', field: 'transaction_code' }],
+    });
+    expect(result.structuredContent).not.toHaveProperty('footnote_texts');
+    expect(stagedRows(bridge)[0]).toMatchObject({ footnotes: 'F9 (transaction_code)' });
+    const text = readCommonMark(blockText(result.content));
+    expect(text).toContain('Footnotes: F9 (transaction_code)');
+    expect(text).not.toContain('Footnotes in');
+    expect(text).not.toContain('Defined, never cited.');
+  });
+
+  it('lists a footnote once per filing, grouped by filing after everything else in content[]', async () => {
+    mockApi.getSubmissions.mockResolvedValue(
+      submissionsWith([
+        { accession: 'acc-a', date: '2024-03-16' },
+        { accession: 'acc-b', date: '2024-03-15' },
+      ]),
+    );
+    // Each filing cites its F1 twice, from the shares and from the price.
+    const citing = (note: string) =>
+      SALE_XML.replace('<value>10000</value>', '<value>10000</value><footnoteId id="F1"/>')
+        .replace('<value>175.50</value>', '<value>175.50</value><footnoteId id="F1"/>')
+        .replace(
+          '</ownershipDocument>',
+          `<footnotes><footnote id="F1">${note}</footnote></footnotes></ownershipDocument>`,
+        );
+    serveDocs({ 'acc-a': citing('First filing note.'), 'acc-b': citing('Second filing note.') });
+    vi.mocked(getCanvasBridge).mockReturnValue(stubBridge() as never);
+
+    const result = await call({ company: 'AAPL' });
+
+    expect(rowsOf(result).map((row) => row.footnotes)).toEqual([
+      [
+        { id: 'F1', field: 'shares_traded' },
+        { id: 'F1', field: 'price_per_share' },
+      ],
+      [
+        { id: 'F1', field: 'shares_traded' },
+        { id: 'F1', field: 'price_per_share' },
+      ],
+    ]);
+    expect(textsOf(result)).toEqual([
+      { accession_number: 'acc-a', id: 'F1', text: 'First filing note.' },
+      { accession_number: 'acc-b', id: 'F1', text: 'Second filing note.' },
+    ]);
+    const text = readCommonMark(blockText(result.content));
+    expect(text).toContain('Footnotes: F1 (shares_traded), F1 (price_per_share)');
+    expect(text).toMatch(
+      /Dataset: df_TEST0_TEST1 [^\n]*\n\nFootnotes in acc-a:\n\nF1:\n\n⟨blockquote_open⟩\n\nFirst filing note\.\n\n⟨blockquote_close⟩\n\nFootnotes in acc-b:\n\nF1:\n\n⟨blockquote_open⟩\n\nSecond filing note\.\n\n⟨blockquote_close⟩$/,
+    );
+  });
+
+  describe('format() stays linear in footnote size', () => {
+    const fill = (unit: string, chars: number) => unit.repeat(Math.ceil(chars / unit.length));
+    const formatted = (footnotes: Array<{ id: string; field: string }>, text: string) =>
+      getInsiderTransactionsTool.format!({
+        issuer_name: 'Apple Inc.',
+        issuer_cik: '0000320193',
+        transactions: [
+          {
+            filing_date: '2024-03-16',
+            accession_number: 'acc-a',
+            form: '4',
+            reporting_person: 'LEVINSON ARTHUR D',
+            relationship: 'Director',
+            security_title: 'Common Stock',
+            transaction_code: 'S',
+            transaction_type: 'sale',
+            is_derivative: false,
+            rule10b5_1: true,
+            footnotes,
+          },
+        ],
+        footnote_texts: [{ accession_number: 'acc-a', id: 'F1', text }],
+        filings_scanned: 1,
+        filings_other_issuer: 0,
+      } as never);
+    const one = [{ id: 'F1', field: 'price_per_share' }];
+
+    // Timeout 0: a sync body can't be interrupted; a wall-clock limit only fails it under load.
+    it.each([
+      [
+        'a footnote text of one long line ending in a line break',
+        (n: number) => `${fill('§1 x', n)}\ny`,
+        (input: string) => formatted(one, input),
+      ],
+      [
+        'a footnote text with line breaks throughout',
+        (n: number) => fill('  \r\n', n),
+        (input: string) => formatted(one, input),
+      ],
+      [
+        'many references on one row',
+        (n: number) => fill('F1,', n),
+        (input: string) =>
+          formatted(
+            input.split(',').map((id) => ({ id, field: 'price_per_share' })),
+            'One note.',
+          ),
+      ],
+    ])(
+      'renders %s in time linear in its length',
+      (_shape, build, run) => {
+        expectLinearTime(run, build, 2000);
+      },
+      0,
+    );
   });
 });
