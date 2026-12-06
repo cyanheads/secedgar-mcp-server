@@ -10,7 +10,9 @@ import {
   McpError,
   notFound,
   rateLimited,
+  requestCancelled,
   serviceUnavailable,
+  timeout,
 } from '@cyanheads/mcp-ts-core/errors';
 import {
   createPacer,
@@ -865,9 +867,152 @@ export function suggestCompanies(query: string, allEntries: CikMatch[]): Company
   return suggestions;
 }
 
+// ---------------------------------------------------------------------------
+// Side reads (#283)
+// ---------------------------------------------------------------------------
+
+/** The pacer's name, which its `RequestCancelled` message on disposal carries. */
+const PACER_NAME = 'sec-edgar';
+
+/**
+ * How many pacer start gaps a side read may wait for its turn before it leaves unsent
+ * (#283). Every waiter settles by it whatever its own signal, so sustained primary load
+ * cannot pile side reads up, and it scales with `EDGAR_RATE_LIMIT_RPS`.
+ */
+const SIDE_READ_MAX_WAIT_GAPS = 100;
+
+/** A side read waiting for its turn. */
+interface SideReadWaiter {
+  readonly onAbort: () => void;
+  readonly reject: (reason: unknown) => void;
+  readonly resolve: (release: () => void) => void;
+  readonly signal: AbortSignal;
+  readonly timer: ReturnType<typeof setTimeout>;
+}
+
+/**
+ * The tier in front of the FIFO pacer that lets best-effort side reads yield to primary
+ * reads (#283). A side read is handed to the pacer only while no primary read is queued
+ * there, and one at a time, so a primary read arriving behind waiting side reads starts
+ * ahead of all of them, behind at most the one already handed over. A side read that leaves
+ * while it waits — its signal fires, a 429 closes the block gate, the service is disposed,
+ * or {@link SIDE_READ_MAX_WAIT_GAPS} gaps pass — sends nothing and costs no slot.
+ */
+class SideReadTier {
+  /** Primary reads handed to the pacer and not yet dispatched or withdrawn. */
+  #primariesQueued = 0;
+  /** Set while a side read holds the turn: handed to the pacer, not yet dispatched or withdrawn. */
+  #turnTaken = false;
+  readonly #waiting: SideReadWaiter[] = [];
+  readonly #maxWaitMs: number;
+
+  constructor(maxWaitMs: number) {
+    this.#maxWaitMs = maxWaitMs;
+  }
+
+  /** Counts a primary read as queued in the pacer until the returned release, idempotent, runs. */
+  queuePrimary(): () => void {
+    this.#primariesQueued++;
+    return this.#release(() => {
+      this.#primariesQueued--;
+    });
+  }
+
+  /**
+   * The turn's release when the turn is free and no primary read is queued, else
+   * `undefined`. Synchronous, as a primary read joins the pacer, so a side read asking
+   * while the pacer holds no primary read is never overtaken by one asking just after it.
+   */
+  tryTurn(): (() => void) | undefined {
+    return this.#open() ? this.#take() : undefined;
+  }
+
+  /**
+   * Waits, in arrival order, for the turn. Rejects with `signal`'s reason when it fires,
+   * and with a `Timeout` once {@link SIDE_READ_MAX_WAIT_GAPS} gaps pass, never having sent.
+   */
+  waitTurn(signal: AbortSignal): Promise<() => void> {
+    if (signal.aborted) return Promise.reject(signal.reason);
+    const { promise, resolve, reject } = Promise.withResolvers<() => void>();
+    const onAbort = () => this.#drop(waiter, signal.reason);
+    const timer = setTimeout(
+      () =>
+        this.#drop(
+          waiter,
+          timeout(
+            `SEC EDGAR request not sent: this best-effort read waited ${seconds(this.#maxWaitMs)} s for a pacer slot while other requests held it.`,
+          ),
+        ),
+      this.#maxWaitMs,
+    );
+    timer.unref?.();
+    const waiter: SideReadWaiter = { resolve, reject, signal, onAbort, timer };
+    signal.addEventListener('abort', onAbort, { once: true });
+    this.#waiting.push(waiter);
+    return promise;
+  }
+
+  /** Rejects every waiting side read with `error()` — none of them sent. */
+  refuseWaiting(error: () => unknown): void {
+    for (const waiter of this.#waiting.splice(0)) {
+      this.#detach(waiter);
+      waiter.reject(error());
+    }
+  }
+
+  #open(): boolean {
+    return !this.#turnTaken && this.#primariesQueued === 0;
+  }
+
+  #take(): () => void {
+    this.#turnTaken = true;
+    return this.#release(() => {
+      this.#turnTaken = false;
+    });
+  }
+
+  /** A once-only release: `undo`, then the turn to the next waiter if that opened it. */
+  #release(undo: () => void): () => void {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      undo();
+      this.#pass();
+    };
+  }
+
+  /** Hands the turn to the longest waiter once it is open. */
+  #pass(): void {
+    if (!this.#open()) return;
+    const next = this.#waiting.shift();
+    if (!next) return;
+    this.#detach(next);
+    next.resolve(this.#take());
+  }
+
+  #drop(waiter: SideReadWaiter, reason: unknown): void {
+    const index = this.#waiting.indexOf(waiter);
+    if (index === -1) return;
+    this.#waiting.splice(index, 1);
+    this.#detach(waiter);
+    waiter.reject(reason);
+  }
+
+  #detach(waiter: SideReadWaiter): void {
+    clearTimeout(waiter.timer);
+    waiter.signal.removeEventListener('abort', waiter.onAbort);
+  }
+}
+
 class EdgarApiService {
-  /** One queue for every SEC request in the process, spacing starts at the configured rate. */
+  /**
+   * One queue for every SEC request in the process, spacing starts at the configured rate.
+   * Side reads reach it through {@link sideReads}.
+   */
   private readonly pacer: Pacer;
+  /** Holds best-effort side reads back while primary reads are queued in the pacer (#283). */
+  private readonly sideReads: SideReadTier;
   private readonly cooldownMs: number;
   private gate: BlockGate = OPEN_GATE;
   private tickerCache: TickerCache | undefined;
@@ -917,18 +1062,21 @@ class EdgarApiService {
      * gate would hold queued calls until it reopened and then release them all,
      * where SEC's block needs local refusals and a single probe (the block gate).
      */
-    this.pacer = createPacer({
-      name: 'sec-edgar',
-      minStartGapMs: Math.ceil(1000 / config.rateLimitRps),
-    });
+    const minStartGapMs = Math.ceil(1000 / config.rateLimitRps);
+    this.pacer = createPacer({ name: PACER_NAME, minStartGapMs });
+    this.sideReads = new SideReadTier(SIDE_READ_MAX_WAIT_GAPS * minStartGapMs);
   }
 
   /**
-   * Stop the pacer: queued requests reject with `RequestCancelled`, and so does
-   * any request made afterwards. Requests already sent are left to finish.
+   * Stop the pacer: queued requests and waiting side reads reject with
+   * `RequestCancelled`, and so does any request made afterwards. Requests already
+   * sent are left to finish.
    */
   dispose(): void {
     this.pacer.dispose();
+    this.sideReads.refuseWaiting(() =>
+      requestCancelled(`The ${PACER_NAME} pacer has been disposed.`),
+    );
   }
 
   /**
@@ -1506,9 +1654,9 @@ class EdgarApiService {
 
   /**
    * Fetch the bare SGML submission header (`<accession>.hdr.sgml`, under 1 KB) and read
-   * its form, filing date, and period. Returns `null` if the file is absent. The
-   * fallback for filings whose index-headers page is missing — common among filings
-   * made before 2014; it lists no documents.
+   * its form, filing date, period, and each party's file number. Returns `null` if the
+   * file is absent. The fallback for filings whose index-headers page is missing —
+   * common among filings made before 2014; it lists no documents.
    */
   async tryGetSubmissionHeader(
     cik: string,
@@ -1828,8 +1976,9 @@ class EdgarApiService {
    * the last attempt decides — a 5xx throws `sec_unavailable` (#233), a backend
    * failure `efts_degraded_response`, the other two `sec_unreachable`. Other
    * non-OK statuses throw at once, as does the local refusal while SEC's
-   * rate-limit block is active, and the pacer's `RequestCancelled` — those are
-   * `McpError`s from `send()`, never retried.
+   * rate-limit block is active, the pacer's `RequestCancelled`, and a side read's
+   * refusal while it waits for its turn (#283) — those are `McpError`s from
+   * `send()`, never retried.
    *
    * Every failed attempt and every backoff is charged to the call's failure budget,
    * and the ladder ends early once the budget cannot cover another backoff and
@@ -1996,13 +2145,16 @@ class EdgarApiService {
   }
 
   /**
-   * One attempt through the block gate and the pacer, under the caller's signal. A
-   * 429 closes the gate before the response is handed back, so no call admitted
-   * after it sends. A `fetch` rejection comes back as an unanswered attempt, and so
-   * does a probe this call waited on that got no HTTP response; an attempt the spent
-   * failure budget kept from going out comes back as `budget_spent`. The gate's
-   * refusal and the pacer's `RequestCancelled` throw, and so does the caller's
-   * cancel, with its own reason — then a probe settles as having got no answer.
+   * One attempt through the block gate, the side-read tier, and the pacer, under the
+   * caller's signal. A primary read joins the pacer at once; a side read (#283) waits
+   * in the tier for its turn, leaving unsent when its signal fires, a 429 closes the
+   * gate, the service is disposed, or the tier's wait bound passes. A 429 closes the
+   * gate before the response is handed back, so no call admitted after it sends. A
+   * `fetch` rejection comes back as an unanswered attempt, and so does a probe this
+   * call waited on that got no HTTP response; an attempt the spent failure budget kept
+   * from going out comes back as `budget_spent`. The gate's refusal, the pacer's
+   * `RequestCancelled`, and the tier's refusals throw, and so does the caller's cancel,
+   * with its own reason — then a probe settles as having got no answer.
    */
   private async send(
     url: string,
@@ -2013,18 +2165,28 @@ class EdgarApiService {
     if ('kind' in admission) return admission;
     let outcome: Attempt | BudgetSpent | undefined;
     try {
-      outcome = await this.pacer.run(
-        () => {
-          // Re-read at dispatch: a 429 may have landed while this call waited for its
-          // slot, and a call queued before the block must not go out inside it.
-          if (this.gate !== admission.gate) throw this.cooldownRefusal();
-          return fetchUntilHeaders(url, headers, scope);
-        },
-        { signal: scope.signal },
-      );
-      if (outcome.kind === 'answered' && outcome.response.status === 429) {
-        this.gate = { state: 'closed', reopensAt: Date.now() + this.cooldownMs };
+      // Released at dispatch, or on leaving the pacer unsent.
+      const release = scope.sideRead
+        ? (this.sideReads.tryTurn() ?? (await this.sideReads.waitTurn(scope.signal)))
+        : this.sideReads.queuePrimary();
+      try {
+        // A 429 may have closed the gate while this side read waited for its turn, after
+        // the refusal of the side reads still waiting had passed it by.
+        if (scope.sideRead && this.gate !== admission.gate) throw this.cooldownRefusal();
+        outcome = await this.pacer.run(
+          () => {
+            release();
+            // Re-read at dispatch: a 429 may have landed while this call waited for its
+            // slot, and a call queued before the block must not go out inside it.
+            if (this.gate !== admission.gate) throw this.cooldownRefusal();
+            return fetchUntilHeaders(url, headers, scope);
+          },
+          { signal: scope.signal },
+        );
+      } finally {
+        release();
       }
+      if (outcome.kind === 'answered' && outcome.response.status === 429) this.closeGate();
       return outcome;
     } finally {
       admission.releaseProbe?.(outcome);
@@ -2079,6 +2241,16 @@ class EdgarApiService {
         },
       };
     }
+  }
+
+  /**
+   * Close the gate for the full cool-down on SEC's 429, refusing at once every side
+   * read still waiting for its turn (#283); a call already queued in the pacer is
+   * refused at its slot.
+   */
+  private closeGate(): void {
+    this.gate = { state: 'closed', reopensAt: Date.now() + this.cooldownMs };
+    this.sideReads.refuseWaiting(() => this.cooldownRefusal());
   }
 
   /** The error for a call made while the cool-down runs — nothing was sent. */

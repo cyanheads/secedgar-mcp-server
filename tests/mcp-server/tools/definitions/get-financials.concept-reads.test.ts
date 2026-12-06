@@ -3,7 +3,8 @@
  * companyconcept request goes out before any answer is awaited, the series is built in
  * tag order whatever order SEC answers in, and a failed read fails the call with the
  * first failure in tag order once every read has settled. A concept's related tags
- * (#258) are read beside its own, one best-effort attempt each. Driven through
+ * (#258) are read beside its own, one best-effort attempt each, as side reads that
+ * yield their pacer slots to primary reads (#283). Driven through
  * `runToolContract` over the real `EdgarApiService`, with fake timers and
  * `globalThis.fetch` stubbed.
  * @module tests/mcp-server/tools/definitions/get-financials.concept-reads
@@ -31,7 +32,8 @@ vi.mock('@/services/canvas-bridge/canvas-bridge.js', async (importOriginal) => (
 
 import { ANNUAL_REPORT_GRACE_MS } from '@/mcp-server/tools/annual-report-reads.js';
 import { getFinancialsTool } from '@/mcp-server/tools/definitions/get-financials.tool.js';
-import { initEdgarApiService } from '@/services/edgar/edgar-api-service.js';
+import { CallScope } from '@/services/edgar/call-scope.js';
+import { getEdgarApiService, initEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 import type {
   CompanyConceptResponse,
   CompanyConceptUnit,
@@ -392,6 +394,33 @@ describe('getFinancialsTool — related-tag reads (#258)', () => {
       expect(result.content).toEqual(before.content);
     },
   );
+
+  it('sends the ProfitLoss read as a side read: another call’s read asked after it starts first (#283)', async () => {
+    const { sent } = stubFiler({
+      'us-gaap/NetIncomeLoss': AVGO_NET_INCOME,
+      'us-gaap/ProfitLoss': AVGO_PROFIT_LOSS,
+    });
+    const call = runToolContract(getFinancialsTool, { company: 'AAA', concept: 'net_income' });
+    // The two ticker files took the 0 and 100 ms slots; both concept reads have been asked,
+    // and NetIncomeLoss waits in the pacer for 200.
+    await vi.advanceTimersByTimeAsync(150);
+    expect(sent).toEqual([]);
+    const other = getEdgarApiService().tryGetCompanyConcept(
+      CIK,
+      'us-gaap',
+      'Assets',
+      new CallScope(new AbortController().signal),
+    );
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    expect(sent).toEqual(['us-gaap/NetIncomeLoss', 'us-gaap/Assets', 'us-gaap/ProfitLoss']);
+    expect(await other).toBeNull();
+    expect((await call).structuredContent).toMatchObject({
+      caveats: [
+        `This series ends at CY2024 (period ending 2024-11-03), but this filer reports ProfitLoss through CY2026Q2 (period ending 2026-05-03). ${profitLossTail('CY2026Q2')}`,
+      ],
+    });
+  });
 
   it('stops waiting on a ProfitLoss read that never answers at its 3 s deadline, not the 15 s header timeout', async () => {
     const before = await baseline('NetIncomeLoss', { 'us-gaap/NetIncomeLoss': AVGO_NET_INCOME });

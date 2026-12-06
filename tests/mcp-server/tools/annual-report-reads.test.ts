@@ -4,7 +4,8 @@
  * `globalThis.fetch` stubbed. Which taxonomies and mirror modes read, when the reads
  * start, the one attempt each gets, the deadline that ends them, the chained
  * companyfacts read, and the two failures never absorbed — the caller's cancel and the
- * call's own reads failing. The tools' tests pin only the wiring.
+ * call's own reads failing. The reads are side reads, yielding their pacer slots to
+ * primary reads (#283). The tools' tests pin only the wiring.
  * @module tests/mcp-server/tools/annual-report-reads
  */
 
@@ -27,7 +28,8 @@ import {
   ANNUAL_REPORT_GRACE_MS,
   AnnualReportReads,
 } from '@/mcp-server/tools/annual-report-reads.js';
-import { initEdgarApiService } from '@/services/edgar/edgar-api-service.js';
+import { CallScope } from '@/services/edgar/call-scope.js';
+import { getEdgarApiService, initEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 import type { CompanyFactsResponse } from '@/services/edgar/types.js';
 import { feed } from '../../support/submissions-feed.js';
 
@@ -422,5 +424,69 @@ describe('AnnualReportReads.companyFacts — the chained read (#269)', () => {
     expect(read.state()).toBe('rejected');
     expect(read.reason()).toBe('client cancelled');
     expect(sec.pending()).toBe(0);
+  });
+});
+
+describe('AnnualReportReads — side reads (#283)', () => {
+  const sent = (events: readonly string[]) => events.filter((e) => e.startsWith('sent '));
+  const otherCall = () => new CallScope(new AbortController().signal);
+
+  it('lets another call’s read, asked after the feed read, start ahead of it', async () => {
+    const sec = stubSec({
+      'companyfacts 3': { delayMs: 10, body: FACTS },
+      'companyfacts 4': { delayMs: 10, body: FACTS },
+      'companyfacts 5': { delayMs: 10, body: FACTS },
+      'submissions 1': { delayMs: 10, body: FEED_1 },
+    });
+    const ctx = createMockContext();
+    const ownScope = new CallScope(ctx.signal);
+    // The call's own reads, then its feed read; another call's read arrives 50 ms in.
+    const own = Promise.all(
+      [padded('3'), padded('4')].map((cik) =>
+        getEdgarApiService().tryGetCompanyFacts(cik, ownScope),
+      ),
+    );
+    const reads = new AnnualReportReads([padded('1')], 'ifrs-full', ctx);
+    const settling = reads.settle(own);
+    await vi.advanceTimersByTimeAsync(50);
+    const other = getEdgarApiService().tryGetCompanyFacts(padded('5'), otherCall());
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(sent(sec.events)).toEqual([
+      'sent companyfacts 3',
+      'sent companyfacts 4',
+      'sent companyfacts 5',
+      'sent submissions 1',
+    ]);
+    expect(await other).toEqual(FACTS);
+    expect((await settling)[1]).toEqual(new Map([[padded('1'), REPORT_1]]));
+  });
+
+  it('ends a feed read still waiting behind other calls’ reads at the deadline unsent, answering without the report and logging one warning', async () => {
+    const load = Array.from({ length: 60 }, (_, i) => String(i + 10));
+    const sec = stubSec({
+      'submissions 1': { delayMs: 0, body: FEED_1 },
+      ...Object.fromEntries(
+        load.map((cik) => [`companyfacts ${cik}`, { delayMs: 0, body: FACTS }]),
+      ),
+    });
+    const ctx = createMockContext();
+    const queued = load.map((cik) =>
+      getEdgarApiService().tryGetCompanyFacts(padded(cik), otherCall()),
+    );
+    const reads = new AnnualReportReads([padded('1')], 'ifrs-full', ctx);
+
+    const settling = track(reads.settle(Promise.resolve('own')));
+    // 3 s of grace plus one 100 ms gap for the one read; 60 reads take 6 s to start.
+    await vi.advanceTimersByTimeAsync(ANNUAL_REPORT_GRACE_MS + 100);
+
+    expect(settling.state()).toBe('fulfilled');
+    expect(settling.value()).toEqual(['own', new Map()]);
+    expect(warnings(ctx)).toEqual([
+      expect.objectContaining({ cik: padded('1'), endpoint: 'submissions' }),
+    ]);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await Promise.all(queued);
+    expect(sent(sec.events)).toEqual(load.map((cik) => `sent companyfacts ${cik}`));
   });
 });

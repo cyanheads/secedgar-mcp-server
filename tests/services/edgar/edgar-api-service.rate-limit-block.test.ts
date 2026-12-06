@@ -12,6 +12,9 @@
  * settle within their 40 s failure budget; a call cancelled in the pacer queue sends
  * nothing, a cancelled probe hands the next waiter the probe at once, charging it
  * nothing, and a waiter cancelled on the probe leaves the gate untouched (#179).
+ * Side reads take a pacer slot only while no primary read is queued, one at a time, and
+ * one that leaves while waiting — its signal, a 429, disposal, or the wait bound — sends
+ * nothing and costs no slot (#283).
  * @module tests/services/edgar/edgar-api-service.rate-limit-block
  */
 
@@ -669,6 +672,293 @@ describe('EdgarApiService — outbound pacing and the rate-limit block (#116)', 
       await expect(later).resolves.toBe('sent doc-3.htm');
       // The cancelled waiter never sent.
       expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([DOC(0), DOC(1), DOC(3)]);
+    });
+  });
+
+  // --- Side reads behind primary reads (#283) ---
+
+  describe('side reads (#283)', () => {
+    /** A side read's scope, as the best-effort callers build it: one attempt, under `signal`. */
+    const sideScope = (signal = new AbortController().signal) =>
+      new CallScope(signal, { singleAttempt: true, sideRead: true });
+
+    const READ = (name: string) =>
+      `https://data.sec.gov/api/xbrl/companyconcept/CIK0000000001/us-gaap/${name}.json`;
+
+    /**
+     * Stub `fetch` to answer each read per `answer` (200 by default), recording each
+     * request as `<name>@<ms after T0>` in start order.
+     */
+    function recordSends(answer: (name: string) => Answer = () => 200) {
+      const sent: string[] = [];
+      const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+        const name = url.slice(url.lastIndexOf('/') + 1, -'.json'.length);
+        sent.push(`${name}@${Date.now() - T0}`);
+        const next = answer(name);
+        if (typeof next === 'number') return new Response(`status ${next}`, { status: next });
+        if (next instanceof Error) throw next;
+        if (next === 'silent') return neverAnswer(init?.signal);
+        return next;
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      return { fetchMock, sent };
+    }
+
+    const primary = (name: string, callScope = scope()) =>
+      getEdgarApiService().fetchText(READ(name), callScope);
+    const side = (name: string, signal?: AbortSignal) =>
+      getEdgarApiService().fetchText(READ(name), sideScope(signal));
+
+    /** Settle a call, recording its fake-clock time (ms after T0) beside its rejection. */
+    function timed(promise: Promise<unknown>) {
+      const outcome: { at?: number; error?: McpError | undefined } = {};
+      const settled = settle(promise).then((error) => {
+        outcome.at = Date.now() - T0;
+        outcome.error = error;
+      });
+      return Object.assign(outcome, { settled });
+    }
+
+    const range = (n: number) => Array.from({ length: n }, (_, i) => i);
+
+    it('starts a primary read arriving behind waiting side reads ahead of all of them', async () => {
+      // One call reads 10 companies' facts, then queues 10 feed reads; another call's
+      // primary read arrives 5 ms later.
+      const { sent } = recordSends();
+      const calls = [
+        ...range(10).map((i) => primary(`a-primary-${i}`)),
+        ...range(10).map((i) => side(`a-side-${i}`)),
+      ];
+      await vi.advanceTimersByTimeAsync(5);
+      calls.push(primary('b-primary'));
+      await vi.advanceTimersByTimeAsync(3_000);
+      await Promise.all(calls);
+
+      expect(sent).toEqual([
+        ...range(10).map((i) => `a-primary-${i}@${i * 100}`),
+        'b-primary@1000',
+        ...range(10).map((i) => `a-side-${i}@${1_100 + i * 100}`),
+      ]);
+    });
+
+    it('lets only the one side read already handed to the pacer start ahead of a later primary read', async () => {
+      const { sent } = recordSends();
+      const calls = [side('side-0'), side('side-1'), side('side-2')];
+      await vi.advanceTimersByTimeAsync(50);
+      calls.push(primary('primary'));
+      await vi.advanceTimersByTimeAsync(1_000);
+      await Promise.all(calls);
+
+      expect(sent).toEqual(['side-0@0', 'side-1@100', 'primary@200', 'side-2@300']);
+    });
+
+    it('sends a side read at the next slot when no primary read is waiting, as before', async () => {
+      const { sent } = recordSends();
+      const calls = [primary('primary'), side('side-0'), side('side-1')];
+      await vi.advanceTimersByTimeAsync(9_000);
+      calls.push(side('alone'));
+      await vi.advanceTimersByTimeAsync(1_000);
+      await Promise.all(calls);
+
+      expect(sent).toEqual(['primary@0', 'side-0@100', 'side-1@200', 'alone@9000']);
+    });
+
+    it('sends nothing for a side read whose deadline fires while it waits, and the next request starts one gap after the last real start', async () => {
+      const { sent } = recordSends();
+      const deadline = new AbortController();
+      const calls = [primary('p0'), primary('p1'), primary('p2')];
+      const dropped = timed(side('dropped', deadline.signal));
+      const behind = side('behind');
+      await vi.advanceTimersByTimeAsync(150);
+      deadline.abort(new DOMException('Side-read deadline passed', 'TimeoutError'));
+      await vi.advanceTimersByTimeAsync(1_000);
+      await Promise.all([...calls, behind, dropped.settled]);
+
+      expect(dropped.at).toBe(150);
+      expect((dropped.error as unknown as DOMException).name).toBe('TimeoutError');
+      expect(sent).toEqual(['p0@0', 'p1@100', 'p2@200', 'behind@300']);
+    });
+
+    it('sends nothing for a side read dropped after it was handed to the pacer, and hands the turn on: the next side read starts one gap after the last real start', async () => {
+      const { sent } = recordSends();
+      const deadline = new AbortController();
+      const first = side('s0');
+      const dropped = timed(side('s1', deadline.signal));
+      const next = side('s2');
+      // s0 went out at 0 and s1 was handed to the pacer for the 100 ms slot; s2 waits.
+      await vi.advanceTimersByTimeAsync(50);
+      deadline.abort(new DOMException('Side-read deadline passed', 'TimeoutError'));
+      await vi.advanceTimersByTimeAsync(1_000);
+      await Promise.all([first, next, dropped.settled]);
+
+      expect(dropped.at).toBe(50);
+      expect(sent).toEqual(['s0@0', 's2@100']);
+    });
+
+    it('ends only the cancelled caller’s reads: another caller’s queued primary and side reads go out at the pacing rate', async () => {
+      const { sent } = recordSends();
+      const a = new AbortController();
+      const c = new AbortController();
+      const aScope = new CallScope(a.signal);
+      // As the best-effort callers build it: the caller's signal beside a deadline of its own.
+      const sideOf = (caller: AbortController) =>
+        AbortSignal.any([caller.signal, new AbortController().signal]);
+
+      const b = [primary('b-p0'), primary('b-p1')];
+      const aOwn = [timed(primary('a-p0', aScope)), timed(primary('a-p1', aScope))];
+      const aSide = timed(side('a-s0', sideOf(a)));
+      const bSide = [side('b-s0'), side('b-s1')];
+      const cSide = timed(side('c-s0', sideOf(c)));
+      const bLast = side('b-s2');
+
+      // b-p0, b-p1, a-p0 out at 0/100/200; a-p1 queued for 300; every side read waits.
+      await vi.advanceTimersByTimeAsync(250);
+      a.abort(CANCELLED);
+      await vi.advanceTimersByTimeAsync(0);
+      // b-s0 out at 300, b-s1 at 400, c-s0 handed to the pacer for 500; b-s2 waits.
+      await vi.advanceTimersByTimeAsync(200);
+      c.abort(CANCELLED);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await Promise.all([...b, ...bSide, bLast, aSide.settled, cSide.settled]);
+      await Promise.all(aOwn.map((call) => call.settled));
+
+      expect(aOwn[0]?.error).toBeUndefined();
+      expect(aOwn[1]?.error as unknown).toBe(CANCELLED);
+      expect(aSide.error as unknown).toBe(CANCELLED);
+      expect(cSide.error as unknown).toBe(CANCELLED);
+      expect([aOwn[1]?.at, aSide.at, cSide.at]).toEqual([250, 250, 450]);
+      expect(sent).toEqual(['b-p0@0', 'b-p1@100', 'a-p0@200', 'b-s0@300', 'b-s1@400', 'b-s2@500']);
+    });
+
+    it('refuses the side reads waiting when a 429 closes the gate at once, sending nothing, while queued primary reads are refused at their slots as before', async () => {
+      const answer = deferred<Response>();
+      const { fetchMock, sent } = recordSends((name) => (name === 'p0' ? answer.promise : 200));
+      const p0 = timed(primary('p0'));
+      const p1 = timed(primary('p1'));
+      const s0 = timed(side('s0'));
+      const s1 = timed(side('s1'));
+      await vi.advanceTimersByTimeAsync(50);
+      answer.resolve(new Response('blocked', { status: 429 }));
+      await vi.advanceTimersByTimeAsync(1_000);
+      await Promise.all([p0, p1, s0, s1].map((call) => call.settled));
+
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(sent).toEqual(['p0@0']);
+      expect(data(p0.error)).toMatchObject({ reason: 'rate_limited', status: 429 });
+      expect([s0.at, s1.at, p1.at]).toEqual([50, 50, 100]);
+      for (const refused of [s0.error, s1.error, p1.error]) {
+        expect(refused?.code).toBe(JsonRpcErrorCode.RateLimited);
+        expect(refused?.message).toContain('not sent');
+        expect(data(refused)).toMatchObject({
+          reason: 'rate_limited',
+          retryable: true,
+          retryAfter: 600,
+        });
+        expect(data(refused).status).toBeUndefined();
+      }
+
+      // After the cool-down a side read probes alone, and its answer reopens the gate.
+      await vi.advanceTimersByTimeAsync(COOLDOWN_MS);
+      const probe = side('probe');
+      const waiter = primary('waiter');
+      await vi.advanceTimersByTimeAsync(1_000);
+      await Promise.all([probe, waiter]);
+      expect(sent.slice(1)).toEqual(['probe@601050', 'waiter@601150']);
+    });
+
+    it('ends a side read still waiting after 100 pacer gaps, whatever its own signal, unsent', async () => {
+      const { sent } = recordSends();
+      const load = range(150).map((i) => primary(`p${i}`));
+      const starved = timed(side('starved'));
+      await vi.advanceTimersByTimeAsync(16_000);
+      await Promise.all([...load, starved.settled]);
+
+      // 100 gaps of 100 ms at 10 requests a second.
+      expect(starved.at).toBe(10_000);
+      expect(starved.error?.code).toBe(JsonRpcErrorCode.Timeout);
+      expect(starved.error?.message).toContain('not sent');
+      expect(sent).toHaveLength(150);
+      expect(sent.at(-1)).toBe('p149@14900');
+    });
+
+    it('schedules a fresh service and one primed by other calls the same', async () => {
+      /** Two primaries, two side reads, and a primary 50 ms in, as ms after the first start. */
+      async function schedule(sent: string[]): Promise<string[]> {
+        const from = sent.length;
+        const calls = [primary('p0'), primary('p1'), side('s0'), side('s1')];
+        await vi.advanceTimersByTimeAsync(50);
+        calls.push(primary('p2'));
+        await vi.advanceTimersByTimeAsync(2_000);
+        await Promise.all(calls);
+        const ran = sent.slice(from).map((entry) => entry.split('@') as [string, string]);
+        const t0 = Number(ran[0]?.[1]);
+        return ran.map(([name, at]) => `${name}@${Number(at) - t0}`);
+      }
+
+      const fresh = await schedule(recordSends().sent);
+      expect(fresh).toEqual(['p0@0', 'p1@100', 'p2@200', 's0@300', 's1@400']);
+
+      initEdgarApiService();
+      const { sent } = recordSends((name) => {
+        if (name === 'missing') return 404;
+        if (name === 'failing') return 503;
+        return 200;
+      });
+      const caller = new AbortController();
+      const deadline = new AbortController();
+      const priming = [
+        // A side read answered 503, a 404, a primary cancelled in the pacer, a side read
+        // dropped while it waits, and one ended at the wait bound behind 120 primaries.
+        settle(side('failing')),
+        settle(primary('missing')),
+        settle(primary('cancelled-p', new CallScope(caller.signal))),
+        settle(side('dropped-waiting', deadline.signal)),
+        ...range(120).map((i) => settle(primary(`load-${i}`))),
+        settle(side('starved')),
+      ];
+      await vi.advanceTimersByTimeAsync(50);
+      caller.abort(CANCELLED);
+      deadline.abort(new DOMException('Side-read deadline passed', 'TimeoutError'));
+      await vi.advanceTimersByTimeAsync(15_000);
+      // A side read handed to the pacer behind a primary that just went out, then dropped.
+      const handedOver = new AbortController();
+      const handing = [
+        settle(primary('prior')),
+        settle(side('handed-over', handedOver.signal)),
+        settle(side('after-handed-over')),
+      ];
+      await vi.advanceTimersByTimeAsync(0);
+      handedOver.abort(CANCELLED);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await Promise.all([...priming, ...handing]);
+
+      for (const dropped of ['cancelled-p', 'dropped-waiting', 'starved', 'handed-over']) {
+        expect(sent.some((entry) => entry.startsWith(`${dropped}@`))).toBe(false);
+      }
+      expect(sent).toContain('failing@2050');
+      expect(await schedule(sent)).toEqual(fresh);
+    });
+
+    it('rejects the side reads waiting when the service is disposed, sending none', async () => {
+      const slow = deferred<Response>();
+      const { sent } = recordSends((name) => (name === 'p0' ? slow.promise : 200));
+      const inFlight = primary('p0');
+      const queued = timed(primary('p1'));
+      const waiting = [timed(side('s0')), timed(side('s1'))];
+      await vi.advanceTimersByTimeAsync(50);
+      disposeEdgarApiService();
+      await vi.advanceTimersByTimeAsync(0);
+      await Promise.all([queued, ...waiting].map((call) => call.settled));
+
+      for (const call of [queued, ...waiting]) {
+        expect(call.at).toBe(50);
+        expect(call.error?.code).toBe(JsonRpcErrorCode.RequestCancelled);
+      }
+      expect((await settle(side('after')))?.code).toBe(JsonRpcErrorCode.RequestCancelled);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(sent).toEqual(['p0@0']);
+      slow.resolve(new Response('finished', { status: 200 }));
+      await expect(inFlight).resolves.toBe('finished');
     });
   });
 

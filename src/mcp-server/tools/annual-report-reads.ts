@@ -32,12 +32,15 @@ function pacerGapMs(): number {
  * feed per filer, only under `ifrs-full` — where SEC's XBRL data lacks IFRS annual
  * reports filed from late March 2026 — and never in strict mirror mode, which sends
  * nothing to SEC for these tools. Build it right after starting the call's own
- * reads, so its reads queue behind them in the pacer; with the local mirror on they
- * start once those settle instead, since a point read for a filer the store holds
- * reads the same feed into the service's cache first. Each request gets one attempt
- * under a scope of its own — the caller's signal beside a deadline armed when the
- * call's own reads settle — so a failure, a 404, or a stall only leaves a filer
- * without a report, while the caller's cancel still fails the call.
+ * reads; with the local mirror on they start once those settle instead, since a
+ * point read for a filer the store holds reads the same feed into the service's
+ * cache first. Each request is a side read (#283): it waits behind the call's own
+ * reads and every other primary read queued in the pacer, so under contention it can
+ * wait out the deadline unsent and the call answers without the caveat, logging the
+ * same warning as a failed read. Each gets one attempt under a scope of its own — the
+ * caller's signal beside a deadline armed when the call's own reads settle — so a
+ * failure, a 404, or a stall only leaves a filer without a report, while the
+ * caller's cancel still fails the call.
  */
 export class AnnualReportReads {
   readonly #ctx: Context;
@@ -58,6 +61,7 @@ export class AnnualReportReads {
     this.#ciks = read ? ciks : [];
     this.#scope = new CallScope(AbortSignal.any([ctx.signal, this.#deadline.signal]), {
       singleAttempt: true,
+      sideRead: true,
     });
     if (!mirror) this.#start();
   }

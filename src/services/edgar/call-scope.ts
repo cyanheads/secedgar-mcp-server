@@ -23,6 +23,13 @@ const UNOWNED_SIGNAL = new AbortController().signal;
 /** How a scope's requests run. */
 export interface CallScopeOptions {
   /**
+   * Send each request as a side read: a best-effort read the call answers without
+   * (#283). It takes a pacer slot only while no primary read is queued there, one side
+   * read at a time, and one still waiting when its signal fires or the block gate
+   * closes leaves unsent, costing no slot.
+   */
+  sideRead?: boolean;
+  /**
    * Give each request one attempt: a 5xx, an attempt that got no response, or an
    * unreadable body fails the request at once instead of retrying. For a best-effort
    * side read the call absorbs when it fails, where a retry would only add requests
@@ -41,11 +48,14 @@ export class CallScope {
   readonly signal: AbortSignal;
   /** Each request gets one attempt, never retried ({@link CallScopeOptions.singleAttempt}). */
   readonly singleAttempt: boolean;
+  /** Each request yields its pacer slot to primary reads ({@link CallScopeOptions.sideRead}). */
+  readonly sideRead: boolean;
   #spentMs = 0;
 
   constructor(signal: AbortSignal, options: CallScopeOptions = {}) {
     this.signal = signal;
     this.singleAttempt = options.singleAttempt ?? false;
+    this.sideRead = options.sideRead ?? false;
   }
 
   /**
