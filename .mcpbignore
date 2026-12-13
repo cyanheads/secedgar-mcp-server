@@ -35,6 +35,7 @@
 /wrangler.toml
 /biome.json
 /tsconfig*.json
+/.tsbuildinfo*
 /vitest.config.ts
 # Local EDGAR mirror databases (EDGAR_MIRROR_PATH default) and storage
 /data/
