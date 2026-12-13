@@ -1,6 +1,6 @@
 # secedgar-mcp-server - Directory Structure
 
-Generated on: 2026-12-06 11:47:24
+Generated on: 2026-12-13 17:38:31
 
 ```text
 secedgar-mcp-server/
@@ -396,6 +396,7 @@ secedgar-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
