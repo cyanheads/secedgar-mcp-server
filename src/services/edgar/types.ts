@@ -246,11 +246,7 @@ export interface FrameEntry {
 
 /** Financial statement grouping for XBRL concepts. */
 export type ConceptGroup =
-  | 'income_statement'
-  | 'balance_sheet'
-  | 'cash_flow'
-  | 'per_share'
-  | 'entity_info';
+  'income_statement' | 'balance_sheet' | 'cash_flow' | 'per_share' | 'entity_info';
 
 /** XBRL taxonomy a concept belongs to. */
 export type ConceptTaxonomy = 'us-gaap' | 'ifrs-full' | 'dei';
