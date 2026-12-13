@@ -1001,25 +1001,34 @@ describe('fetchFramesTool', () => {
     expect(text).toContain('IndefiniteLivedIntangibleAssetsExcludingGoodwill');
   });
 
-  it('reads notes_payable with NotesPayable unqueried and no LongTermDebt (#292)', async () => {
+  it('reads notes_payable from NotesPayable with component tags as related only and no LongTermDebt (#292, #313)', async () => {
     const result = await runToolContract(fetchFramesTool, {
       concept: 'notes_payable',
       period: 'CY2024Q4I',
     });
 
     expect(result.isError).toBeFalsy();
+    expect(mockApi.tryGetFrames).toHaveBeenCalledTimes(1);
     expect(mockApi.tryGetFrames).toHaveBeenCalledWith(
       'us-gaap',
-      'LongTermNotesPayable',
+      'NotesPayable',
       'USD',
       'CY2024Q4I',
       expect.any(CallScope),
     );
     const output = fetchFramesTool.output.parse(result.structuredContent);
-    expect(output.concept).toBe('LongTermNotesPayable');
-    expect(output.unqueried_tags).toEqual(['NotesPayable']);
-    expect(output.related_tags).toEqual([]);
-    expect(blockText(result.content)).not.toContain('LongTermDebt');
+    expect(output.concept).toBe('NotesPayable');
+    expect(output.unqueried_tags).toEqual([]);
+    expect(output.related_tags.map((r) => r.tag)).toEqual([
+      'LongTermNotesPayable',
+      'NotesPayableCurrent',
+    ]);
+    const text = blockText(result.content);
+    expect(text).toContain('[XBRL: us-gaap:NotesPayable]');
+    expect(text).toContain('Coverage: 1 of 1 XBRL tags queried');
+    expect(text).toContain('LongTermNotesPayable');
+    expect(text).toContain('NotesPayableCurrent');
+    expect(text).not.toContain('LongTermDebt');
   });
 
   // ---- #49: artifact caveat for high max/p95 ratio ----

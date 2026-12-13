@@ -278,6 +278,25 @@ describe('searchConceptsTool', () => {
       expect(blockText(result.content)).toContain(`\`${tag}\``);
     }
   });
+
+  it('reverse-maps NotesPayable, LongTermNotesPayable, and NotesPayableCurrent to notes_payable (#313)', async () => {
+    for (const tag of ['NotesPayable', 'LongTermNotesPayable', 'NotesPayableCurrent']) {
+      const result = await runToolContract(searchConceptsTool, { search: tag });
+      const output = searchConceptsTool.output.parse(result.structuredContent);
+      expect(output.concepts.map((c) => c.name)).toEqual(['notes_payable']);
+      const entry = output.concepts[0];
+      expect(entry?.tags).toEqual(['NotesPayable']);
+      expect(entry?.related_tags?.map((r) => r.tag)).toEqual([
+        'LongTermNotesPayable',
+        'NotesPayableCurrent',
+      ]);
+      expect(entry?.ifrs_tags).toBeUndefined();
+      const text = blockText(result.content);
+      expect(text).toContain('`NotesPayable`');
+      expect(text).toContain('`LongTermNotesPayable`');
+      expect(text).toContain('`NotesPayableCurrent`');
+    }
+  });
 });
 
 describe('searchConceptsTool — the tools its names feed (#129)', () => {

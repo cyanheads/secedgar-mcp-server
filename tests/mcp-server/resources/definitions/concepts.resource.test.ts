@@ -81,12 +81,15 @@ describe('conceptsResource', () => {
     expect(row).toContain('`IndefiniteLivedIntangibleAssetsExcludingGoodwill`');
   });
 
-  it('lists notes_payable on notes-specific tags without LongTermDebt (#292)', () => {
+  it('lists notes_payable on NotesPayable with LongTermNotesPayable and NotesPayableCurrent alternates (#292, #313)', () => {
     const text = conceptsResource.handler({}, createMockContext()) as string;
     const row = text.split('\n').find((line) => line.startsWith('| `notes_payable` |'));
-    expect(row).toBe(
-      '| `notes_payable` | Notes Payable | `LongTermNotesPayable`, `NotesPayable` | us-gaap | USD |',
-    );
+    expect(row).toBeDefined();
+    expect(row).toContain('| `notes_payable` | Notes Payable | `NotesPayable`<br>');
+    expect(row).toContain('_alt (different definition, query separately):_ `LongTermNotesPayable`');
+    expect(row).toContain('`NotesPayableCurrent`');
+    expect(row).not.toContain('_ifrs-full:_');
+    expect(row).not.toContain('LongTermDebt');
   });
 
   it('lists dividends_per_share under Per Share (#278)', () => {

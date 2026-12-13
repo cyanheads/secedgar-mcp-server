@@ -118,11 +118,11 @@ describe('resolveConcept', () => {
     }
   });
 
-  it('resolves notes_payable with notes-specific tags only (#292)', () => {
+  it('resolves notes_payable to NotesPayable with component tags as relatedTags (#292, #313)', () => {
     const mapping = resolveConcept('notes_payable');
     expect(mapping).toBeDefined();
     expect(mapping!.group).toBe('balance_sheet');
-    expect(mapping!.tags).toEqual(['LongTermNotesPayable', 'NotesPayable']);
+    expect(mapping!.tags).toEqual(['NotesPayable']);
   });
 });
 
@@ -1133,18 +1133,32 @@ describe('intangible_assets (#291)', () => {
   });
 });
 
-describe('notes_payable (#292)', () => {
-  it('maps notes_payable to notes-specific tags only, with no LongTermDebt and no relatedTags', () => {
+describe('notes_payable (#292, #313)', () => {
+  it('maps notes_payable to NotesPayable alone with LongTermNotesPayable and NotesPayableCurrent as relatedTags', () => {
     const mapping = resolveConcept('notes_payable');
     expect(mapping).toMatchObject({
       group: 'balance_sheet',
-      tags: ['LongTermNotesPayable', 'NotesPayable'],
+      tags: ['NotesPayable'],
       taxonomy: 'us-gaap',
       unit: 'USD',
       label: 'Notes Payable',
     });
-    expect(mapping?.relatedTags).toBeUndefined();
+    expect(mapping?.relatedTags?.map((r) => r.tag)).toEqual([
+      'LongTermNotesPayable',
+      'NotesPayableCurrent',
+    ]);
+    for (const rel of mapping?.relatedTags ?? []) {
+      expect(rel.note.length).toBeGreaterThan(20);
+    }
     expect(mapping?.ifrsTags).toBeUndefined();
+    expect(resolveConceptTarget('notes_payable', 'us-gaap').tags).toEqual(['NotesPayable']);
+    expect(resolveConceptTarget('notes_payable', 'ifrs-full').tags).toEqual(['NotesPayable']);
+  });
+
+  it('reverse-maps NotesPayable, LongTermNotesPayable, and NotesPayableCurrent to notes_payable', () => {
+    for (const tag of ['NotesPayable', 'LongTermNotesPayable', 'NotesPayableCurrent']) {
+      expect(searchConcepts(tag).map((entry) => entry.name)).toEqual(['notes_payable']);
+    }
   });
 
   it('reverse-maps LongTermDebt to debt only, never notes_payable', () => {

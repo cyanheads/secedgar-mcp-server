@@ -4403,6 +4403,220 @@ describe('compareCompaniesTool — #290, #291, #301', () => {
     ).toBe(true);
   });
 
+  it('resolves notes_payable to NotesPayable for BIIB/LOW and points ADSK/ORCL gaps to component tags without JPM fallback (#313)', async () => {
+    wireFilers({
+      BIIB: {
+        cik: '0000875045',
+        name: 'BIOGEN INC.',
+        facts: {
+          facts: {
+            'us-gaap': {
+              LongTermNotesPayable: {
+                label: 'Long-Term Notes Payable',
+                units: {
+                  USD: [
+                    fact({
+                      frame: 'CY2024Q4I',
+                      end: '2024-12-31',
+                      form: '10-K',
+                      val: 4_547_200_000,
+                    }),
+                  ],
+                },
+              },
+              NotesPayableCurrent: {
+                label: 'Notes Payable, Current',
+                units: {
+                  USD: [
+                    fact({
+                      frame: 'CY2024Q4I',
+                      end: '2024-12-31',
+                      form: '10-Q',
+                      val: 1_748_600_000,
+                    }),
+                  ],
+                },
+              },
+              NotesPayable: {
+                label: 'Notes Payable',
+                units: {
+                  USD: [
+                    fact({
+                      frame: 'CY2024Q3I',
+                      end: '2024-09-30',
+                      form: '10-Q',
+                      val: 6_293_900_000,
+                    }),
+                    fact({
+                      frame: 'CY2024Q4I',
+                      end: '2024-12-31',
+                      form: '10-Q',
+                      val: 6_295_800_000,
+                    }),
+                    fact({
+                      frame: 'CY2025Q1I',
+                      end: '2025-03-31',
+                      form: '10-Q',
+                      val: 6_297_800_000,
+                    }),
+                  ],
+                },
+              },
+            },
+          },
+        },
+      },
+      LOW: {
+        cik: '0000060667',
+        name: "LOWE'S COMPANIES, INC.",
+        facts: {
+          facts: {
+            'us-gaap': {
+              NotesPayable: {
+                label: 'Notes Payable',
+                units: {
+                  USD: [
+                    fact({
+                      frame: 'CY2024Q4I',
+                      end: '2025-01-31',
+                      form: '10-Q',
+                      val: 35_012_000_000,
+                    }),
+                  ],
+                },
+              },
+            },
+          },
+        },
+      },
+      ADSK: {
+        cik: '0000769397',
+        name: 'AUTODESK, INC.',
+        facts: {
+          facts: {
+            'us-gaap': {
+              LongTermNotesPayable: {
+                label: 'Long-Term Notes Payable',
+                units: {
+                  USD: [
+                    fact({
+                      frame: 'CY2024Q4I',
+                      end: '2025-01-31',
+                      form: '10-K',
+                      val: 1_987_000_000,
+                    }),
+                  ],
+                },
+              },
+              NotesPayableCurrent: {
+                label: 'Notes Payable, Current',
+                units: {
+                  USD: [
+                    fact({ frame: 'CY2024Q4I', end: '2025-01-31', form: '10-K', val: 300_000_000 }),
+                  ],
+                },
+              },
+            },
+          },
+        },
+      },
+      ORCL: {
+        cik: '0001341439',
+        name: 'ORACLE CORP',
+        facts: {
+          facts: {
+            'us-gaap': {
+              NotesPayableCurrent: {
+                label: 'Notes Payable, Current',
+                units: {
+                  USD: [
+                    fact({
+                      frame: 'CY2024Q4I',
+                      end: '2024-11-30',
+                      form: '10-Q',
+                      val: 8_162_000_000,
+                    }),
+                  ],
+                },
+              },
+            },
+          },
+        },
+      },
+      JPM: {
+        cik: '0000019617',
+        name: 'JPMORGAN CHASE & CO',
+        facts: {
+          facts: {
+            'us-gaap': {
+              LongTermDebt: {
+                label: 'Long-term Debt',
+                units: {
+                  USD: [
+                    fact({
+                      frame: 'CY2024Q4I',
+                      end: '2024-12-31',
+                      form: '10-K',
+                      val: 269_929_000_000,
+                    }),
+                  ],
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    const result = await runToolContract(compareCompaniesTool, {
+      companies: ['BIIB', 'LOW', 'ADSK', 'ORCL', 'JPM'],
+      concepts: ['notes_payable'],
+      period_type: 'quarterly',
+      periods: 10,
+    });
+    const output = compareCompaniesTool.output.parse(result.structuredContent);
+
+    expect(
+      output.cells.find((c) => c.company === 'BIOGEN INC.' && c.frame === 'CY2024Q4I'),
+    ).toMatchObject({
+      period: 'CY2024Q4',
+      tag: 'NotesPayable',
+      value: 6_295_800_000,
+    });
+    expect(
+      output.cells.find((c) => c.company === "LOWE'S COMPANIES, INC." && c.frame === 'CY2024Q4I'),
+    ).toMatchObject({
+      period: 'CY2024Q4',
+      tag: 'NotesPayable',
+      value: 35_012_000_000,
+    });
+    expect(output.gaps.map((g) => g.company)).toEqual([
+      'AUTODESK, INC.',
+      'ORACLE CORP',
+      'JPMORGAN CHASE & CO',
+    ]);
+    expect(
+      output.caveats.some(
+        (c) =>
+          c.startsWith('AUTODESK, INC. / notes_payable: ') &&
+          c.includes('LongTermNotesPayable') &&
+          !c.includes('NotesPayableCurrent'),
+      ),
+    ).toBe(true);
+    expect(
+      output.caveats.some(
+        (c) => c.startsWith('ORACLE CORP / notes_payable: ') && c.includes('NotesPayableCurrent'),
+      ),
+    ).toBe(true);
+    expect(output.caveats.some((c) => c.startsWith('JPMORGAN CHASE & CO / notes_payable:'))).toBe(
+      false,
+    );
+    const text = blockText(result.content);
+    expect(text).toContain('LongTermNotesPayable');
+    expect(text).toContain('NotesPayableCurrent');
+    expect(mockApi.tryGetCompanyFacts).toHaveBeenCalledTimes(5);
+  });
+
   it('resolves shares_outstanding under dei when taxonomy is ifrs-full (#301)', async () => {
     wireFilers({
       SAP: {

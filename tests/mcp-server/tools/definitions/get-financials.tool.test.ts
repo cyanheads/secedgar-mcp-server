@@ -695,9 +695,10 @@ describe('getFinancialsTool', () => {
     );
   });
 
-  it('falls back to standard tags for ifrs-full when concept has no ifrsTags (#19)', async () => {
+  it('falls back to standard tags for ifrs-full when concept has no ifrsTags with no related side-reads (#19, #313)', async () => {
     // notes_payable has no ifrsTags — IFRS has no element for the notes/debt
-    // split — so the standard tags are used under the requested taxonomy.
+    // split — so the standard tag is queried under the requested taxonomy with no
+    // us-gaap related-tag side-reads.
     const ctx = createMockContext({ errors: getFinancialsTool.errors });
     const input = getFinancialsTool.input.parse({
       company: 'SPOT',
@@ -706,12 +707,15 @@ describe('getFinancialsTool', () => {
     });
     await getFinancialsTool.handler(input, ctx);
 
+    expect(mockApi.tryGetCompanyConcept).toHaveBeenCalledTimes(1);
     expect(mockApi.tryGetCompanyConcept).toHaveBeenCalledWith(
       '0000320193',
       'ifrs-full',
-      'LongTermNotesPayable',
+      'NotesPayable',
       expect.any(CallScope),
     );
+    const scopeArg = mockApi.tryGetCompanyConcept.mock.calls[0]?.[3] as CallScope;
+    expect(scopeArg.sideRead).toBe(false);
   });
 
   it('throws notFound when no XBRL data exists', async () => {
@@ -5504,29 +5508,262 @@ describe('getFinancialsTool — #290, #291, #292, #301', () => {
     );
   });
 
-  it('sends only 2 requests for notes_payable and never falls back to LongTermDebt (#292)', async () => {
+  it('resolves notes_payable to NotesPayable for BIIB/LOW, points ADSK/ORCL to component related tags, and never queries LongTermDebt (#292, #313)', async () => {
+    const biibTotal = conceptPayload('NotesPayable', 'Notes Payable', {
+      USD: [
+        {
+          accn: '0000875045-25-000018',
+          end: '2025-03-31',
+          filed: '2025-05-01',
+          form: '10-Q',
+          fp: 'Q1',
+          fy: 2025,
+          frame: 'CY2025Q1I',
+          val: 6_297_800_000,
+        },
+        {
+          accn: '0000875045-25-000049',
+          end: '2024-12-31',
+          filed: '2025-10-30',
+          form: '10-Q',
+          fp: 'Q3',
+          fy: 2025,
+          frame: 'CY2024Q4I',
+          val: 6_295_800_000,
+        },
+      ],
+    });
+    const biibLongTerm = conceptPayload('LongTermNotesPayable', 'Long-Term Notes Payable', {
+      USD: [
+        {
+          accn: '0000875045-26-000013',
+          end: '2024-12-31',
+          filed: '2026-02-06',
+          form: '10-K',
+          fp: 'FY',
+          fy: 2025,
+          frame: 'CY2024Q4I',
+          val: 4_547_200_000,
+        },
+      ],
+    });
+    const biibCurrent = conceptPayload('NotesPayableCurrent', 'Notes Payable, Current', {
+      USD: [
+        {
+          accn: '0000875045-25-000049',
+          end: '2024-12-31',
+          filed: '2025-10-30',
+          form: '10-Q',
+          fp: 'Q3',
+          fy: 2025,
+          frame: 'CY2024Q4I',
+          val: 1_748_600_000,
+        },
+      ],
+    });
+
+    // Both-tags filer (BIIB): 1 primary read (NotesPayable) + 2 side-reads (LongTermNotesPayable, NotesPayableCurrent).
+    mockApi.resolveCik.mockResolvedValue({
+      cik: '0000875045',
+      name: 'BIOGEN INC.',
+      ticker: 'BIIB',
+    });
+    mockApi.tryGetCompanyConcept.mockImplementation(
+      async (_cik: string, _tax: string, tag: string) =>
+        ({
+          NotesPayable: biibTotal,
+          LongTermNotesPayable: biibLongTerm,
+          NotesPayableCurrent: biibCurrent,
+        })[tag] ?? null,
+    );
+    const biibRes = await runToolContract(getFinancialsTool, {
+      company: 'BIIB',
+      concept: 'notes_payable',
+      period_type: 'quarterly',
+    });
+    const biib = getFinancialsTool.output.parse(biibRes.structuredContent);
+    expect(biib.concept).toBe('NotesPayable');
+    expect(biib.tags_tried).toBeUndefined();
+    expect(biib.data.find((d) => d.period === 'CY2024Q4I')?.value).toBe(6_295_800_000);
+    expect(biib.caveats).toBeUndefined();
+    expect(blockText(biibRes.content)).toContain('NotesPayable');
+    expect(blockText(biibRes.content)).toContain('(raw 6295800000)');
+
+    expect(mockApi.tryGetCompanyConcept).toHaveBeenCalledTimes(3);
+    const callsByTag = new Map(
+      mockApi.tryGetCompanyConcept.mock.calls.map((c) => [c[2] as string, c[3] as CallScope]),
+    );
+    expect([...callsByTag.keys()]).toEqual([
+      'NotesPayable',
+      'LongTermNotesPayable',
+      'NotesPayableCurrent',
+    ]);
+    expect(callsByTag.get('NotesPayable')?.sideRead).toBe(false);
+    expect(callsByTag.get('LongTermNotesPayable')?.sideRead).toBe(true);
+    expect(callsByTag.get('LongTermNotesPayable')?.singleAttempt).toBe(true);
+    expect(callsByTag.get('NotesPayableCurrent')?.sideRead).toBe(true);
+    expect(callsByTag.get('NotesPayableCurrent')?.singleAttempt).toBe(true);
+
+    // Side-read failure degrades cleanly without failing the primary NotesPayable call.
+    mockApi.tryGetCompanyConcept.mockImplementation(
+      async (_cik: string, _tax: string, tag: string) => {
+        if (tag === 'NotesPayable') return biibTotal;
+        throw new Error('transient side-read failure');
+      },
+    );
+    const degradedRes = await runToolContract(getFinancialsTool, {
+      company: 'BIIB',
+      concept: 'notes_payable',
+      period_type: 'quarterly',
+    });
+    expect(degradedRes.isError).toBeFalsy();
+    const degraded = getFinancialsTool.output.parse(degradedRes.structuredContent);
+    expect(degraded.data.find((d) => d.period === 'CY2024Q4I')?.value).toBe(6_295_800_000);
+
+    // Total-only filer (LOW): returns NotesPayable cleanly.
+    const lowTotal = conceptPayload('NotesPayable', 'Notes Payable', {
+      USD: [
+        {
+          accn: '0000060667-25-000174',
+          end: '2025-01-31',
+          filed: '2025-08-28',
+          form: '10-Q',
+          fp: 'Q2',
+          fy: 2025,
+          frame: 'CY2024Q4I',
+          val: 35_012_000_000,
+        },
+      ],
+    });
+    mockApi.resolveCik.mockResolvedValue({
+      cik: '0000060667',
+      name: "LOWE'S COMPANIES, INC.",
+      ticker: 'LOW',
+    });
+    mockApi.tryGetCompanyConcept.mockImplementation(
+      async (_cik: string, _tax: string, tag: string) => (tag === 'NotesPayable' ? lowTotal : null),
+    );
+    const lowRes = await runToolContract(getFinancialsTool, {
+      company: 'LOW',
+      concept: 'notes_payable',
+    });
+    const low = getFinancialsTool.output.parse(lowRes.structuredContent);
+    expect(low.concept).toBe('NotesPayable');
+    expect(low.data[0]?.value).toBe(35_012_000_000);
+
+    // Dual-component filer (ADSK): reports both LongTermNotesPayable and NotesPayableCurrent on the
+    // same end date without NotesPayable -> tie-breaks pointer to LongTermNotesPayable.
+    const adskLt = conceptPayload('LongTermNotesPayable', 'Long-Term Notes Payable', {
+      USD: [
+        {
+          accn: '0000769397-26-000015',
+          end: '2025-01-31',
+          filed: '2026-03-03',
+          form: '10-K',
+          fp: 'FY',
+          fy: 2026,
+          frame: 'CY2024Q4I',
+          val: 1_987_000_000,
+        },
+      ],
+    });
+    const adskCurr = conceptPayload('NotesPayableCurrent', 'Notes Payable, Current', {
+      USD: [
+        {
+          accn: '0000769397-26-000015',
+          end: '2025-01-31',
+          filed: '2026-03-03',
+          form: '10-K',
+          fp: 'FY',
+          fy: 2026,
+          frame: 'CY2024Q4I',
+          val: 300_000_000,
+        },
+      ],
+    });
+    mockApi.resolveCik.mockResolvedValue({
+      cik: '0000769397',
+      name: 'AUTODESK, INC.',
+      ticker: 'ADSK',
+    });
+    mockApi.tryGetCompanyConcept.mockImplementation(
+      async (_cik: string, _tax: string, tag: string) =>
+        ({ LongTermNotesPayable: adskLt, NotesPayableCurrent: adskCurr })[tag] ?? null,
+    );
+    const adskErr = await runToolContract(getFinancialsTool, {
+      company: 'ADSK',
+      concept: 'notes_payable',
+    });
+    expect(wireError(adskErr).data).toMatchObject({
+      reason: 'no_concept_data',
+      tags_tried: ['NotesPayable'],
+    });
+    const adskHint = String(bag(wireError(adskErr).data.recovery).hint);
+    expect(adskHint).toContain('LongTermNotesPayable');
+    expect(adskHint).not.toContain('NotesPayableCurrent');
+    expect(blockText(adskErr.content)).toContain('LongTermNotesPayable');
+
+    // Current-only filer (ORCL): no_concept_data pointing to NotesPayableCurrent.
+    const orclCurr = conceptPayload('NotesPayableCurrent', 'Notes Payable, Current', {
+      USD: [
+        {
+          accn: '0000950170-24-134973',
+          end: '2024-11-30',
+          filed: '2024-12-10',
+          form: '10-Q',
+          fp: 'Q2',
+          fy: 2025,
+          frame: 'CY2024Q4I',
+          val: 8_162_000_000,
+        },
+      ],
+    });
+    mockApi.resolveCik.mockResolvedValue({
+      cik: '0001341439',
+      name: 'ORACLE CORP',
+      ticker: 'ORCL',
+    });
+    mockApi.tryGetCompanyConcept.mockImplementation(
+      async (_cik: string, _tax: string, tag: string) =>
+        tag === 'NotesPayableCurrent' ? orclCurr : null,
+    );
+    const orclErr = await runToolContract(getFinancialsTool, {
+      company: 'ORCL',
+      concept: 'notes_payable',
+    });
+    expect(wireError(orclErr).data).toMatchObject({
+      reason: 'no_concept_data',
+      tags_tried: ['NotesPayable'],
+    });
+    expect(String(bag(wireError(orclErr).data.recovery).hint)).toContain('NotesPayableCurrent');
+    expect(blockText(orclErr.content)).toContain('NotesPayableCurrent');
+
+    // No-notes filer (JPM): 1 primary + 2 side-reads, never queries LongTermDebt, no component pointer.
+    mockApi.tryGetCompanyConcept.mockClear();
     mockApi.resolveCik.mockResolvedValue({
       cik: '0000019617',
       name: 'JPMORGAN CHASE & CO',
       ticker: 'JPM',
     });
     mockApi.tryGetCompanyConcept.mockResolvedValue(null);
-
-    const err = await runToolContract(getFinancialsTool, {
+    const jpmErr = await runToolContract(getFinancialsTool, {
       company: 'JPM',
       concept: 'notes_payable',
     });
-    expect(wireError(err).data).toMatchObject({
+    expect(wireError(jpmErr).data).toMatchObject({
       reason: 'no_concept_data',
-      tags_tried: ['LongTermNotesPayable', 'NotesPayable'],
+      tags_tried: ['NotesPayable'],
     });
-    expect(mockApi.tryGetCompanyConcept).toHaveBeenCalledTimes(2);
+    expect(mockApi.tryGetCompanyConcept).toHaveBeenCalledTimes(3);
     expect(mockApi.tryGetCompanyConcept).not.toHaveBeenCalledWith(
       expect.any(String),
       expect.any(String),
       'LongTermDebt',
       expect.anything(),
     );
+    const jpmHint = String(bag(wireError(jpmErr).data.recovery).hint);
+    expect(jpmHint).not.toContain('LongTermNotesPayable');
+    expect(jpmHint).not.toContain('NotesPayableCurrent');
   });
 
   it('resolves shares_outstanding under ifrs-full to dei without a submissions side-read (#301)', async () => {

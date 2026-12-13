@@ -322,9 +322,14 @@ const CONCEPT_MAP: Record<string, ConceptMapping> = {
     aliases: ['depreciation_and_amortization'],
   },
   /**
-   * Distinct from `debt`, which reads the noncurrent line alone. `notes_payable` reads
-   * only the notes-specific tags: `LongTermDebt` is total long-term debt (already
-   * `debt`'s related tag), so it stays out of both `tags` and `relatedTags` (#292).
+   * `NotesPayable` is the combined current and noncurrent notes payable total.
+   * `LongTermNotesPayable` excludes the current portion and disagreed with
+   * `NotesPayable` for 87 of 101 CY2024Q4I filers framing both, so both component
+   * tags sit in `relatedTags` rather than `tags` (#313, following #291).
+   * `LongTermNotesPayable` leads `relatedTags` so filers reporting both components
+   * tie-break to noncurrent. Distinct from `debt`: `LongTermDebt` is total long-term
+   * debt (already `debt`'s related tag), so it stays out of both `tags` and
+   * `relatedTags` (#292).
    *
    * No `ifrsTags`: IFRS presents borrowings as one caption and has no balance-sheet
    * element for the notes/debt split this concept expresses. Left unmapped rather than
@@ -333,7 +338,17 @@ const CONCEPT_MAP: Record<string, ConceptMapping> = {
    */
   notes_payable: {
     group: 'balance_sheet',
-    tags: ['LongTermNotesPayable', 'NotesPayable'],
+    tags: ['NotesPayable'],
+    relatedTags: [
+      {
+        tag: 'LongTermNotesPayable',
+        note: 'Noncurrent notes payable only — excludes current maturities; the primary line for filers that split current and noncurrent notes without tagging the combined total.',
+      },
+      {
+        tag: 'NotesPayableCurrent',
+        note: 'Current notes payable only — excludes noncurrent maturities; the primary line for filers with only short-term notes or that tag only the current portion.',
+      },
+    ],
     taxonomy: 'us-gaap',
     unit: 'USD',
     label: 'Notes Payable',

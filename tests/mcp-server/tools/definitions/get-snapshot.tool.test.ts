@@ -1474,7 +1474,7 @@ describe('getSnapshotTool — revenue ASC 606 below Revenues caveat (#290)', () 
   });
 });
 
-describe('getSnapshotTool — intangible_assets (#291) & notes_payable (#292)', () => {
+describe('getSnapshotTool — intangible_assets (#291) & notes_payable (#292, #313)', () => {
   it('resolves KHC intangible_assets to IntangibleAssetsNetExcludingGoodwill and points GM/T gaps to related tags (#291)', async () => {
     mockApi.tryGetCompanyFacts.mockResolvedValue({
       facts: {
@@ -1545,7 +1545,130 @@ describe('getSnapshotTool — intangible_assets (#291) & notes_payable (#292)', 
     ).toBe(true);
   });
 
-  it('puts JPM notes_payable in gaps with no notes_payable caveat while debt keeps LongTermDebt pointer (#292)', async () => {
+  it('resolves notes_payable to NotesPayable for BIIB/LOW and points ADSK/ORCL gaps to related tags (#313)', async () => {
+    // Both-tags filer (BIIB) -> NotesPayable total, not LongTermNotesPayable.
+    mockApi.resolveCik.mockResolvedValue({
+      cik: '0000875045',
+      name: 'BIOGEN INC.',
+      ticker: 'BIIB',
+    });
+    mockApi.tryGetCompanyFacts.mockResolvedValue({
+      facts: {
+        'us-gaap': {
+          LongTermNotesPayable: {
+            label: 'Long-Term Notes Payable',
+            units: { USD: [fact({ frame: 'CY2024Q4I', end: '2024-12-31', val: 4_547_200_000 })] },
+          },
+          NotesPayableCurrent: {
+            label: 'Notes Payable, Current',
+            units: { USD: [fact({ frame: 'CY2024Q4I', end: '2024-12-31', val: 1_748_600_000 })] },
+          },
+          NotesPayable: {
+            label: 'Notes Payable',
+            units: { USD: [fact({ frame: 'CY2024Q4I', end: '2024-12-31', val: 6_295_800_000 })] },
+          },
+        },
+      },
+    });
+    const biibRes = await runToolContract(getSnapshotTool, { company: 'BIIB' });
+    const biib = getSnapshotTool.output.parse(biibRes.structuredContent);
+    const biibLine = biib.lines.find((l) => l.concept === 'notes_payable');
+    expect(biibLine?.tag).toBe('NotesPayable');
+    expect(biibLine?.instant?.value).toBe(6_295_800_000);
+    expect(biib.caveats.some((c) => c.startsWith('notes_payable:'))).toBe(false);
+    expect(blockText(biibRes.content)).toContain('NotesPayable');
+    expect(mockApi.tryGetCompanyFacts).toHaveBeenCalledTimes(1);
+
+    // Total-only filer (LOW) -> NotesPayable total.
+    mockApi.tryGetCompanyFacts.mockClear();
+    mockApi.resolveCik.mockResolvedValue({
+      cik: '0000060667',
+      name: "LOWE'S COMPANIES, INC.",
+      ticker: 'LOW',
+    });
+    mockApi.tryGetCompanyFacts.mockResolvedValue({
+      facts: {
+        'us-gaap': {
+          NotesPayable: {
+            label: 'Notes Payable',
+            units: { USD: [fact({ frame: 'CY2024Q4I', end: '2025-01-31', val: 35_012_000_000 })] },
+          },
+        },
+      },
+    });
+    const low = getSnapshotTool.output.parse(
+      (await runToolContract(getSnapshotTool, { company: 'LOW' })).structuredContent,
+    );
+    expect(low.lines.find((l) => l.concept === 'notes_payable')).toMatchObject({
+      tag: 'NotesPayable',
+      instant: expect.objectContaining({ value: 35_012_000_000 }),
+    });
+
+    // Dual-component filer (ADSK) -> gap with caveat tie-breaking to LongTermNotesPayable.
+    mockApi.resolveCik.mockResolvedValue({
+      cik: '0000769397',
+      name: 'AUTODESK, INC.',
+      ticker: 'ADSK',
+    });
+    mockApi.tryGetCompanyFacts.mockResolvedValue({
+      facts: {
+        'us-gaap': {
+          LongTermNotesPayable: {
+            label: 'Long-Term Notes Payable',
+            units: { USD: [fact({ frame: 'CY2024Q4I', end: '2025-01-31', val: 1_987_000_000 })] },
+          },
+          NotesPayableCurrent: {
+            label: 'Notes Payable, Current',
+            units: { USD: [fact({ frame: 'CY2024Q4I', end: '2025-01-31', val: 300_000_000 })] },
+          },
+        },
+      },
+    });
+    const adskRes = await runToolContract(getSnapshotTool, { company: 'ADSK' });
+    const adsk = getSnapshotTool.output.parse(adskRes.structuredContent);
+    expect(adsk.gaps.find((g) => g.concept === 'notes_payable')?.tags_tried).toEqual([
+      'NotesPayable',
+    ]);
+    expect(
+      adsk.caveats.some(
+        (c) =>
+          c.startsWith('notes_payable: ') &&
+          c.includes('LongTermNotesPayable') &&
+          !c.includes('NotesPayableCurrent'),
+      ),
+    ).toBe(true);
+    expect(blockText(adskRes.content)).toContain('LongTermNotesPayable');
+
+    // Current-only filer (ORCL) -> gap with caveat pointing to NotesPayableCurrent.
+    mockApi.resolveCik.mockResolvedValue({
+      cik: '0001341439',
+      name: 'ORACLE CORP',
+      ticker: 'ORCL',
+    });
+    mockApi.tryGetCompanyFacts.mockResolvedValue({
+      facts: {
+        'us-gaap': {
+          NotesPayableCurrent: {
+            label: 'Notes Payable, Current',
+            units: { USD: [fact({ frame: 'CY2024Q4I', end: '2024-11-30', val: 8_162_000_000 })] },
+          },
+        },
+      },
+    });
+    const orclRes = await runToolContract(getSnapshotTool, { company: 'ORCL' });
+    const orcl = getSnapshotTool.output.parse(orclRes.structuredContent);
+    expect(orcl.gaps.find((g) => g.concept === 'notes_payable')?.tags_tried).toEqual([
+      'NotesPayable',
+    ]);
+    expect(
+      orcl.caveats.some(
+        (c) => c.startsWith('notes_payable: ') && c.includes('NotesPayableCurrent'),
+      ),
+    ).toBe(true);
+    expect(blockText(orclRes.content)).toContain('NotesPayableCurrent');
+  });
+
+  it('puts JPM notes_payable in gaps with no notes_payable caveat while debt keeps LongTermDebt pointer (#292, #313)', async () => {
     mockApi.resolveCik.mockResolvedValue({
       cik: '0000019617',
       name: 'JPMORGAN CHASE & CO',
@@ -1568,7 +1691,7 @@ describe('getSnapshotTool — intangible_assets (#291) & notes_payable (#292)', 
     expect(output.lines.find((l) => l.concept === 'notes_payable')).toBeUndefined();
     expect(output.gaps.find((g) => g.concept === 'notes_payable')).toMatchObject({
       concept: 'notes_payable',
-      tags_tried: ['LongTermNotesPayable', 'NotesPayable'],
+      tags_tried: ['NotesPayable'],
     });
     expect(output.caveats.some((c) => c.startsWith('notes_payable:'))).toBe(false);
     expect(output.caveats.some((c) => c.startsWith('debt: ') && c.includes('LongTermDebt'))).toBe(
