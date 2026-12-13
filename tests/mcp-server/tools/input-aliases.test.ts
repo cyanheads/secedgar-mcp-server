@@ -139,6 +139,17 @@ describe('parameter names across tools (#115)', () => {
     expect(companySearch?.aliases).not.toHaveProperty('limit');
   });
 
+  it('aliases accession and max_chars on secedgar_get_filing, leaving ambiguous keys out (#317)', () => {
+    const getFiling = tools.find((tool) => tool.name === 'secedgar_get_filing');
+    expect(getFiling?.aliases).toEqual({
+      accession: 'accession_number',
+      max_chars: 'content_limit',
+    });
+    for (const excluded of ['query', 'company', 'ticker', 'ticker_or_cik', 'limit']) {
+      expect(getFiling?.aliases, excluded).not.toHaveProperty(excluded);
+    }
+  });
+
   it('keeps every alias with the limit clamps switched off', () => {
     const off = buildToolDefinitions({ dropEnabled: true, clampOversizedLimits: false });
     for (const tool of tools) {

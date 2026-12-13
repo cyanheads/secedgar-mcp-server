@@ -6672,3 +6672,150 @@ describe('later filings that amend or withdraw the filing read (#268)', () => {
     expect(blockText(getFilingTool.format!(base))).not.toContain('Later filings');
   });
 });
+
+// ── Input aliases: accession and max_chars (#317) ────────────────────────────
+
+describe('inputAliases on secedgar_get_filing (#317)', () => {
+  beforeEach(async () => {
+    const actual = await vi.importActual<typeof import('@/services/edgar/filing-to-text.js')>(
+      '@/services/edgar/filing-to-text.js',
+    );
+    // Unbroken run so content_limit / max_chars cuts at exact requested length.
+    vi.mocked(filingToExtract).mockReturnValue('A'.repeat(300_000));
+    vi.mocked(windowText).mockImplementation(actual.windowText);
+  });
+
+  const call = (args: Record<string, unknown>, def = getFilingTool) =>
+    runToolContract(def, args as never);
+
+  it('preserves framework camelCase aliases (accessionNumber, contentLimit)', async () => {
+    const canonical = await call({ accession_number: ACCN, cik: '320193', content_limit: 5000 });
+    const camel = await call({ accessionNumber: ACCN, cik: '320193', contentLimit: 5000 });
+
+    expect(camel.isError).toBeFalsy();
+    expect(camel).toEqual(canonical);
+  });
+
+  it('answers accession alone, max_chars alone, and both paired identically to canonical keys', async () => {
+    const canonical = await call({ accession_number: ACCN, cik: '320193', content_limit: 5000 });
+    const accessionOnly = await call({ accession: ACCN, cik: '320193', content_limit: 5000 });
+    const maxCharsOnly = await call({ accession_number: ACCN, cik: '320193', max_chars: 5000 });
+    const both = await call({ accession: ACCN, cik: '320193', max_chars: 5000 });
+
+    expect(canonical.isError).toBeFalsy();
+    expect(accessionOnly).toEqual(canonical);
+    expect(maxCharsOnly).toEqual(canonical);
+    expect(both).toEqual(canonical);
+    expect(bag(both.structuredContent)).toMatchObject({
+      accession_number: ACCN,
+      shown: 5000,
+      cap: 5000,
+    });
+    expect(blockText(both.content)).toContain(ACCN);
+  });
+
+  it('clamps max_chars above 200,000 to 200,000 when EDGAR_CLAMP_OVERSIZED_LIMITS is on', async () => {
+    const atCap = await call({ accession_number: ACCN, cik: '320193', content_limit: 200_000 });
+    const viaAlias = await call({ accession: ACCN, cik: '320193', max_chars: 200_001 });
+
+    expect(viaAlias.isError).toBeFalsy();
+    expect(viaAlias).toEqual(atCap);
+    expect(bag(viaAlias.structuredContent)).toMatchObject({
+      next_offset: 200_000,
+      cap: 200_000,
+      shown: 200_000,
+    });
+  });
+
+  it.each([
+    ['above the 1,000,000 bound', 1_000_001],
+    ['below the 1,000 minimum', 999],
+  ] as const)(
+    'rejects max_chars %s with -32602, data.input.aliased, and Validated max_chars as content_limit.',
+    async (_label, value) => {
+      const result = await call({ accession_number: ACCN, cik: '320193', max_chars: value });
+
+      const error = wireError(result);
+      expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(error.data.reason).toBe('invalid_arguments');
+      expect(error.data.input).toEqual({
+        aliased: [{ alias: 'max_chars', target: 'content_limit' }],
+        ignored: [],
+      });
+      expect(blockText(result.content)).toContain('Validated max_chars as content_limit.');
+      expect(mockApi.tryGetFilingIndex).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects a malformed accession alias with -32602, data.input.aliased, and Validated accession as accession_number.', async () => {
+    const result = await call({ accession: 'not-an-accession' });
+
+    const error = wireError(result);
+    expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(error.data.reason).toBe('invalid_arguments');
+    expect(error.data.input).toEqual({
+      aliased: [{ alias: 'accession', target: 'accession_number' }],
+      ignored: [],
+    });
+    expect(blockText(result.content)).toContain('Validated accession as accession_number.');
+    expect(mockApi.tryGetFilingIndex).not.toHaveBeenCalled();
+  });
+
+  it('keeps aliases active when EDGAR_CLAMP_OVERSIZED_LIMITS is off and rejects max_chars 200,001', async () => {
+    const off = createGetFilingTool({ clampOversizedLimits: false });
+
+    const ok = await call({ accession: ACCN, cik: '320193', max_chars: 5000 }, off);
+    expect(ok.isError).toBeFalsy();
+    expect(bag(ok.structuredContent)).toMatchObject({ accession_number: ACCN, shown: 5000 });
+
+    const rejected = await call({ accession_number: ACCN, cik: '320193', max_chars: 200_001 }, off);
+    const error = wireError(rejected);
+    expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(error.data.reason).toBe('invalid_arguments');
+    expect(error.data.input).toEqual({
+      aliased: [{ alias: 'max_chars', target: 'content_limit' }],
+      ignored: [],
+    });
+    expect(blockText(rejected.content)).toContain('Validated max_chars as content_limit.');
+  });
+
+  it.each([
+    [
+      'accession beside accession_number',
+      { accession: ACCN, accession_number: ACCN },
+      'accession is an alias of accession_number',
+    ],
+    [
+      'max_chars beside content_limit',
+      { accession_number: ACCN, max_chars: 5000, content_limit: 5000 },
+      'max_chars is an alias of content_limit',
+    ],
+  ] as const)(
+    'rejects dual keys (%s) with -32602 and zero SEC calls',
+    async (_label, args, note) => {
+      const result = await call(args);
+
+      const error = wireError(result);
+      expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(error.data.reason).toBe('invalid_arguments');
+      expect(blockText(result.content)).toContain(note);
+      expect(mockApi.tryGetFilingIndex).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['query', { accession_number: ACCN, query: 'revenue' }],
+    ['company', { accession_number: ACCN, company: 'AAPL' }],
+    ['ticker', { accession_number: ACCN, ticker: 'AAPL' }],
+    ['ticker_or_cik', { accession_number: ACCN, ticker_or_cik: 'AAPL' }],
+    ['limit', { accession_number: ACCN, limit: 10 }],
+  ] as const)('keeps %s rejected with -32602 and zero SEC calls', async (key, args) => {
+    const result = await call(args);
+
+    const error = wireError(result);
+    expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(error.data.reason).toBe('invalid_arguments');
+    expect(blockText(result.content)).toContain(key);
+    expect(mockApi.tryGetFilingIndex).not.toHaveBeenCalled();
+  });
+});

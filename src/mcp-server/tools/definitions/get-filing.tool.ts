@@ -348,6 +348,10 @@ export const getFilingTool = tool('secedgar_get_filing', {
         "Open the page at a phrase (e.g. 'net revenue retention') and list up to 20 occurrences from there. A substring match ignoring case, whitespace runs, and quote style; no patterns. The search starts at offset, so leave find out when paging with next_offset; section outranks it. Blank is omitted.",
       ),
   }),
+  inputAliases: {
+    accession: 'accession_number',
+    max_chars: 'content_limit',
+  },
 
   output: z.object({
     accession_number: z.string().describe('Filing accession number, normalized to dash format.'),
