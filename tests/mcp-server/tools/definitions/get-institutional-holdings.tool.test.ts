@@ -28,7 +28,8 @@ vi.mock('@/config/server-config.js', async (importOriginal) => ({
   }),
 }));
 
-vi.mock('@/services/edgar/edgar-api-service.js', () => ({
+vi.mock('@/services/edgar/edgar-api-service.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/services/edgar/edgar-api-service.js')>()),
   getEdgarApiService: vi.fn(),
   initEdgarApiService: vi.fn(),
 }));
@@ -1451,8 +1452,8 @@ describe('getInstitutionalHoldingsTool — entity resolution & routing', () => {
 
 /**
  * A ticker spelling EDGAR does not list, read as one it does (#235): the note reaches both
- * surfaces as `resolvedAs`, and a non-US listing's miss says why, once entity search also finds
- * nothing. Values are tabled at their own seams; these cases prove the wiring, one per side.
+ * surfaces as `resolvedAs`, and a non-US listing's miss says why without calling EDGAR entity
+ * search (#314). Values are tabled at their own seams; these cases prove the wiring, one per side.
  */
 describe('getInstitutionalHoldingsTool — ticker readings (#235)', () => {
   const NON_US =
@@ -1500,6 +1501,7 @@ describe('getInstitutionalHoldingsTool — ticker readings (#235)', () => {
       },
     });
     expect(readCommonMark(blockText(result.content))).toContain(NON_US);
+    expect(mockApi.resolveEntityByName).not.toHaveBeenCalled();
     expect(mockApi.getSubmissions).not.toHaveBeenCalled();
   });
 
@@ -1510,6 +1512,147 @@ describe('getInstitutionalHoldingsTool — ticker readings (#235)', () => {
 
     expect(error.message).toBe("Entity 'Nonexistent Fund Managers' not found.");
     expect(error.data).toMatchObject({ reason: 'company_not_found' });
+  });
+});
+
+describe('getInstitutionalHoldingsTool — entity-index fallback guards & resolvedAs (#314)', () => {
+  const call = (args: Record<string, unknown>) =>
+    runToolContract(getInstitutionalHoldingsTool, args as never);
+
+  it.each([
+    ['Tokyo (.T)', '7203.T', '.T'],
+    ['trimmed Tokyo (.T)', '  7203.T  ', '.T'],
+    ['Moscow (.ME)', 'ROSN.ME', '.ME'],
+    ['London (.L)', 'BARC.L', '.L'],
+    ['Hong Kong (.HK)', '0700.HK', '.HK'],
+    ['Toronto (.TO)', 'RY.TO', '.TO'],
+  ] as const)(
+    'sends zero EFTS requests for non-US listing %s and preserves its note',
+    async (_label, company, suffix) => {
+      mockApi.resolveCik.mockResolvedValue([]);
+
+      const result = await call({ company });
+
+      const error = wireError(result);
+      expect(error.code).toBe(JsonRpcErrorCode.NotFound);
+      expect(error.data.reason).toBe('company_not_found');
+      const note = `The ${suffix} suffix marks a non-US listing; EDGAR indexes SEC registrants by US ticker, name, or CIK.`;
+      expect(error.message).toBe(`Entity '${company}' not found. ${note}`);
+      expect(readCommonMark(blockText(result.content))).toContain(note);
+      expect(mockApi.resolveEntityByName).not.toHaveBeenCalled();
+      expect(mockApi.getSubmissions).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['punctuation-only dots', '...'],
+    ['whitespace-only spaces', '   '],
+    ['punctuation-only dashes', '---'],
+  ] as const)(
+    'sends zero EFTS requests for %s and fails company_not_found without a non-US note',
+    async (_label, company) => {
+      mockApi.resolveCik.mockResolvedValue([]);
+
+      const result = await call({ company });
+
+      const error = wireError(result);
+      expect(error.code).toBe(JsonRpcErrorCode.NotFound);
+      expect(error.data.reason).toBe('company_not_found');
+      expect(error.message).toBe(`Entity '${company}' not found.`);
+      expect(mockApi.resolveEntityByName).not.toHaveBeenCalled();
+      expect(mockApi.getSubmissions).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['mixed-case .t name', 'elliott.t'],
+    ['trailing-dot name', 'A.G. Edwards.'],
+  ] as const)('still queries EFTS for %s', async (_label, company) => {
+    mockApi.resolveCik.mockResolvedValue([]);
+    mockApi.resolveEntityByName.mockResolvedValue({
+      matches: [],
+      total: { value: 0, relation: 'eq' },
+    });
+
+    const result = await call({ company });
+
+    const error = wireError(result);
+    expect(error.code).toBe(JsonRpcErrorCode.NotFound);
+    expect(error.data.reason).toBe('company_not_found');
+    expect(mockApi.resolveEntityByName).toHaveBeenCalledWith(company, expect.any(CallScope));
+  });
+
+  it('trims padded whitespace before EFTS lookup and surfaces tickerless resolvedAs on both surfaces', async () => {
+    mockApi.resolveCik.mockResolvedValue([]);
+    mockApi.resolveEntityByName.mockResolvedValue({
+      matches: [{ cik: '0001791786', name: 'Elliott Investment Management L.P.' }],
+      total: { value: 1, relation: 'eq' },
+    });
+    mockApi.getSubmissions.mockResolvedValue(
+      buildSubmissions({
+        name: 'Elliott Investment Management L.P.',
+        filings: [
+          {
+            form: '13F-HR',
+            accessionNumber: '0001791786-25-000001',
+            filingDate: '2025-02-14',
+            reportDate: '2024-12-31',
+          },
+        ],
+      }),
+    );
+
+    const result = await call({ company: '  Elliott Investment Management  ' });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockApi.resolveEntityByName).toHaveBeenCalledWith(
+      'Elliott Investment Management',
+      expect.any(CallScope),
+    );
+    const expectedReading =
+      "'Elliott Investment Management' matched Elliott Investment Management L.P. (CIK 0001791786) in EDGAR's entity index, with no listed ticker";
+    expect(bag(result.structuredContent)).toMatchObject({
+      filer_cik: '0001791786',
+      resolvedAs: expectedReading,
+    });
+    expect(readCommonMark(allText(result))).toContain(
+      `⟨strong⟩Resolved as:⟨/strong⟩ ⟨code_inline:${expectedReading}⟩`,
+    );
+  });
+
+  it('surfaces tickered EFTS match in resolvedAs on both surfaces', async () => {
+    mockApi.resolveCik.mockResolvedValue([]);
+    mockApi.resolveEntityByName.mockResolvedValue({
+      matches: [{ cik: '0001067983', name: 'BERKSHIRE HATHAWAY INC', ticker: 'BRK-B' }],
+      total: { value: 1, relation: 'eq' },
+    });
+
+    const result = await call({ company: 'Berkshire Hathaway' });
+
+    expect(result.isError).toBeFalsy();
+    const expectedReading =
+      "'Berkshire Hathaway' matched BERKSHIRE HATHAWAY INC (BRK-B, CIK 0001067983) in EDGAR's entity index";
+    expect(bag(result.structuredContent).resolvedAs).toBe(expectedReading);
+    expect(readCommonMark(allText(result))).toContain(
+      `⟨strong⟩Resolved as:⟨/strong⟩ ⟨code_inline:${expectedReading}⟩`,
+    );
+  });
+
+  it.each([
+    ['efts_degraded_response', JsonRpcErrorCode.ServiceUnavailable],
+    ['sec_unavailable', JsonRpcErrorCode.ServiceUnavailable],
+    ['rate_limited', JsonRpcErrorCode.RateLimited],
+  ] as const)('propagates %s from resolveEntityByName', async (reason, code) => {
+    mockApi.resolveCik.mockResolvedValue([]);
+    mockApi.resolveEntityByName.mockRejectedValue(
+      new McpError(code, `upstream ${reason}`, { reason, retryable: true }),
+    );
+
+    const result = await call({ company: 'Elliott Investment Management' });
+
+    const error = wireError(result);
+    expect(error.code).toBe(code);
+    expect(error.data.reason).toBe(reason);
   });
 });
 
