@@ -249,7 +249,7 @@ function undatedNote(
   const unread = undated.length - tooEarly - noPeriod;
   const reasons = [
     tooEarly > 0 && `${tooEarly} filed before ${wanted}, too early to cover it`,
-    unread > 0 && `${unread} not read, as a call reads at most ${SERIES_SCAN_LIMIT}`,
+    unread > 0 && `${unread} not read, as the search stops after ${SERIES_SCAN_LIMIT} reports`,
     noPeriod > 0 && `${noPeriod} whose header gave no period`,
   ].filter(Boolean);
   return ` Not listed, period unknown: ${undated.length} of its ${candidates.length} reports (${reasons.join('; ')}).`;

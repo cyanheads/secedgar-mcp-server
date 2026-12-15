@@ -1025,11 +1025,23 @@ describe('getFundHoldingsTool — an older report_date, dated by reading headers
       available_report_periods: periods,
     });
     expect(error.message).toBe(
-      `No NPORT-P report for period 2020-05-31 found under iSHARES TRUST. Reported periods: ${periods.join(', ')}. Not listed, period unknown: 5 of its 30 reports (2 filed before 2020-05-31, too early to cover it; 3 not read, as a call reads at most 20).`,
+      `No NPORT-P report for period 2020-05-31 found under iSHARES TRUST. Reported periods: ${periods.join(', ')}. Not listed, period unknown: 5 of its 30 reports (2 filed before 2020-05-31, too early to cover it; 3 not read, as the search stops after 20 reports).`,
     );
     expect(allText(result)).toContain(
-      'Not listed, period unknown: 5 of its 30 reports (2 filed before 2020-05-31, too early to cover it; 3 not read, as a call reads at most 20).',
+      'Not listed, period unknown: 5 of its 30 reports (2 filed before 2020-05-31, too early to cover it; 3 not read, as the search stops after 20 reports).',
     );
+  });
+
+  it('counts only the reads that look for the date, not the one that found the series', async () => {
+    serve(IVV);
+    mockApi.resolveCik.mockResolvedValue({ cik: '0001100663', name: 'iSHARES TRUST' });
+    const { message } = wireError(
+      await runToolContract(getFundHoldingsTool, { fund: '0001100663', report_date: '2020-05-31' }),
+    );
+
+    // One read of the newest report names the series, then 20 look for the date.
+    expect(headersRead()).toEqual(['P-2026-09-30', ...IVV_REPORTS.slice(2, 22).map((r) => r.id)]);
+    expect(message).toContain('3 not read, as the search stops after 20 reports');
   });
 
   it('reads nothing for a date after every report was filed', async () => {
