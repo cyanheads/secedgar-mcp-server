@@ -48,7 +48,7 @@ export interface FootnoteRef {
 export interface InsiderTransaction {
   /** Every footnote the row cites, in document order; absent when it cites none. */
   footnotes?: FootnoteRef[];
-  /** True for nonDerivative, false for derivative (options, RSUs, etc.). */
+  /** True for derivative (options, RSUs, etc.), false for nonDerivative. */
   is_derivative: boolean;
   /** Nature of indirect ownership (e.g. "By Trust", "By Spouse"). */
   ownership_nature: string | undefined;
