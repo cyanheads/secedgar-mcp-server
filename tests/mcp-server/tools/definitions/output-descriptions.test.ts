@@ -18,9 +18,11 @@ import { buildToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
  * then for the insider `rule10b5_1`, `footnotes`, and `footnote_texts` fields, the
  * `ytd` period, and the beneficial-owner window and continuation, then for
  * `secedgar_search_concepts` company-mode output (`company`, `cik`, `reported_tags`,
- * truncation/resolvedAs enrichment) and the updated caveat/archive-cap descriptions.
+ * truncation/resolvedAs enrichment) and the updated caveat/archive-cap descriptions, then
+ * for that mode's `dataset` (#321), `related_tags` naming the parts of a total (#319), and
+ * the fund `available_report_periods` saying it is partial (#320).
  */
-const TOTAL_BYTE_BUDGET = 42_636;
+const TOTAL_BYTE_BUDGET = 43_018;
 /**
  * Combined UTF-8 bytes, across every definition, of the tool description plus the
  * serialized `z.toJSONSchema` of its input schema (as clients see it, `io: 'input'`)
@@ -29,10 +31,13 @@ const TOTAL_BYTE_BUDGET = 42_636;
  * after the 0.21.0 output fields and inputs, trimmed, then raised for the insider footnote
  * fields, the `ytd` period, the beneficial-owner `filed_after`, `filed_before`, and
  * `offset` inputs, and the `secedgar_search_concepts` `company`/`limit` mode, `get_financials`
- * limit clamp, 8-K item `6.10`, and updated input/output descriptions. A change that adds
- * bytes pays for itself in the same change: trim elsewhere, or raise this constant deliberately.
+ * limit clamp, 8-K item `6.10`, and updated input/output descriptions, then for the
+ * `secedgar_search_concepts` `dataset` and the sentence naming it in its description (#321),
+ * and the `related_tags` (#319) and `available_report_periods` (#320) wording. A change that
+ * adds bytes pays for itself in the same change: trim elsewhere, or raise this constant
+ * deliberately.
  */
-const SURFACE_BYTE_BUDGET = 130_323;
+const SURFACE_BYTE_BUDGET = 131_157;
 /** UTF-8 bytes any one description may take, input and output alike. */
 const DESCRIPTION_BYTE_LIMIT = 300;
 /** Sentences at least this long may appear in only one description string per tool. */

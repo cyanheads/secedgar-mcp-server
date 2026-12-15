@@ -23,6 +23,7 @@ import { getFundHoldingsTool } from '@/mcp-server/tools/definitions/get-fund-hol
 import { getInsiderTransactionsTool } from '@/mcp-server/tools/definitions/get-insider-transactions.tool.js';
 import { getInstitutionalHoldingsTool } from '@/mcp-server/tools/definitions/get-institutional-holdings.tool.js';
 import { getMaterialEventsTool } from '@/mcp-server/tools/definitions/get-material-events.tool.js';
+import { searchConceptsTool } from '@/mcp-server/tools/definitions/search-concepts.tool.js';
 import { searchFilingsTool } from '@/mcp-server/tools/definitions/search-filings.tool.js';
 import { dataframeGuidance } from '@/services/canvas-bridge/canvas-bridge.js';
 
@@ -39,6 +40,7 @@ const PRODUCERS = [
   findHoldersTool,
   getBeneficialOwnersTool,
   getFundHoldingsTool,
+  searchConceptsTool,
 ] as const;
 
 /** `.describe()` text of `dataset.name`, reached through the optional wrapper. */
@@ -62,9 +64,9 @@ function positionOf(text: string, needle: string): number {
 }
 
 describe('staged dataframe pointers', () => {
-  it('covers eleven producers', () => {
-    expect(PRODUCERS).toHaveLength(11);
-    expect(new Set(PRODUCERS.map((t) => t.name)).size).toBe(11);
+  it('covers twelve producers', () => {
+    expect(PRODUCERS).toHaveLength(12);
+    expect(new Set(PRODUCERS.map((t) => t.name)).size).toBe(12);
   });
 
   describe.each(PRODUCERS.map((tool) => [tool.name, tool] as const))('%s', (_name, tool) => {

@@ -10,6 +10,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { ambiguousMatches } from '@/mcp-server/tools/ambiguous-matches.js';
+import { datasetSchema } from '@/mcp-server/tools/dataset-schema.js';
 import {
   type LimitClampOptions,
   limitClamp,
@@ -17,6 +18,11 @@ import {
 } from '@/mcp-server/tools/limit-clamp.js';
 import { resolvedAsField } from '@/mcp-server/tools/resolved-as.js';
 import { SEC_UPSTREAM_ERRORS } from '@/mcp-server/tools/sec-upstream-errors.js';
+import {
+  dataframeGuidance,
+  getCanvasBridge,
+  toDatasetField,
+} from '@/services/canvas-bridge/canvas-bridge.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
 import { CALLABLE_TAXONOMIES, searchCompanyTags } from '@/services/edgar/company-tags.js';
 import { searchConcepts } from '@/services/edgar/concept-map.js';
@@ -38,12 +44,14 @@ const TAXONOMY_VALUES = CALLABLE_TAXONOMIES;
 /** Default number of reported tags returned inline when `company` is set (#307). */
 const DEFAULT_COMPANY_LIMIT = 50;
 
-/** `limit`: company-mode tag list caps at 100 (#307). */
+/** Most reported tags returned inline when `company` is set (#307). */
+const COMPANY_LIMIT_CAP = 100;
+
 const searchConceptsLimit = limitClamp({
   tool: 'secedgar_search_concepts',
   field: 'limit',
   min: 1,
-  cap: 100,
+  cap: COMPANY_LIMIT_CAP,
   bound: 1000,
   shape: (n) => n.optional(),
   description:
@@ -52,7 +60,7 @@ const searchConceptsLimit = limitClamp({
 
 export const searchConceptsTool = tool('secedgar_search_concepts', {
   description:
-    'Search supported XBRL concepts by keyword, statement group, or taxonomy, or pass company to search the raw XBRL tags a specific filer actually reports. Use before secedgar_get_financials, secedgar_compare_companies, or secedgar_fetch_frames to discover friendly names, reverse-lookup a raw tag (e.g., "NetIncomeLoss"), or find industry-specific tags on a filer.',
+    'Search supported XBRL concepts by keyword, statement group, or taxonomy, or pass company to search the raw XBRL tags a specific filer actually reports. Use before secedgar_get_financials, secedgar_compare_companies, or secedgar_fetch_frames to discover friendly names, reverse-lookup a raw tag (e.g., "NetIncomeLoss"), or find industry-specific tags on a filer. When limit cuts a filer\'s tag list, the full list is staged as df_<id> if a canvas is available — inspect it with secedgar_dataframe_describe, then analyze it with secedgar_dataframe_query.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   errors: [
@@ -168,9 +176,7 @@ export const searchConceptsTool = tool('secedgar_search_concepts', {
                   .object({
                     tag: z
                       .string()
-                      .describe(
-                        'Alternate-definition XBRL tag some filers use as their primary line.',
-                      ),
+                      .describe('Alternate-definition XBRL tag some filers report instead.'),
                     note: z
                       .string()
                       .describe('How this tag differs in definition from the mapped tags.'),
@@ -179,7 +185,7 @@ export const searchConceptsTool = tool('secedgar_search_concepts', {
               )
               .optional()
               .describe(
-                'Alternate-definition tags (not synonyms) many filers report this metric under, as secedgar_fetch_frames flags them (e.g., cash including restricted cash). Query them separately, never blindly unioned. Absent when none is known.',
+                'Alternate-definition tags (not synonyms) many filers report instead, as secedgar_fetch_frames flags them (e.g., cash including restricted cash, or one part of a total). Query them separately, never blindly unioned. Absent when none is known.',
               ),
             taxonomy: z
               .enum(TAXONOMY_VALUES)
@@ -234,6 +240,11 @@ export const searchConceptsTool = tool('secedgar_search_concepts', {
       )
       .optional()
       .describe('Matching tags reported by the company, ranked by match tier then tag name.'),
+    dataset: datasetSchema
+      .optional()
+      .describe(
+        'Dataframe of every matching reported tag, one row each, 1-based rank in reported_tags order; units is comma-separated. Absent when reported_tags holds every match, canvas is unavailable, or staging failed.',
+      ),
   }),
 
   async handler(input, ctx) {
@@ -275,12 +286,35 @@ export const searchConceptsTool = tool('secedgar_search_concepts', {
       const limit = searchConceptsLimit.apply(input.limit ?? DEFAULT_COMPANY_LIMIT, ctx);
       const shownTags = matches.slice(0, limit);
 
+      // Only a cut list is staged: a whole one is already in reported_tags (#321).
+      let dataset: z.infer<typeof datasetSchema> | undefined;
+      const bridge = getCanvasBridge();
+      if (bridge && matches.length > limit) {
+        const registered = await bridge.registerDataframe(ctx, {
+          rows: matches.map((tag, i) => ({
+            cik: match.cik,
+            company_name: companyName,
+            rank: i + 1,
+            taxonomy: tag.taxonomy,
+            tag: tag.tag,
+            label: tag.label ?? null,
+            units: tag.units.join(','),
+            newest_period_end: tag.newest_period_end ?? null,
+            fact_count: tag.fact_count,
+          })),
+          sourceTool: 'secedgar_search_concepts',
+          queryParams: { cik: match.cik, search: input.search, taxonomy: input.taxonomy },
+        });
+        if (registered) dataset = toDatasetField(registered);
+      }
+
       ctx.log.info('Company XBRL tag search completed', {
         cik: match.cik,
         search: input.search,
         taxonomy: input.taxonomy,
         matches: matches.length,
         shown: shownTags.length,
+        datasetName: dataset?.name,
       });
 
       if (matches.length === 0) {
@@ -303,10 +337,16 @@ export const searchConceptsTool = tool('secedgar_search_concepts', {
           `${lead} for ${escapeMarkdownInline(companyName)} (CIK ${match.cik})${taxSuffix}. ${actionHint}`,
         );
       } else if (matches.length > shownTags.length) {
+        // `ctx.enrich` notices are last-wins, so the levers and the dataframe pointer ride in one.
+        const levers = cutListLevers(limit, input.taxonomy !== undefined, dataset !== undefined);
         ctx.enrich.truncated({
           shown: shownTags.length,
           cap: limit,
-          guidance: `Showing ${shownTags.length} of ${matches.length} matching reported tags. Narrow search, pass taxonomy, or raise limit (up to 100) to see more.`,
+          guidance: [
+            `Showing ${shownTags.length} of ${matches.length} matching reported tags.`,
+            ...(levers ? [levers] : []),
+            ...(dataset ? [dataframeGuidance(dataset)] : []),
+          ].join(' '),
         });
       }
 
@@ -316,6 +356,7 @@ export const searchConceptsTool = tool('secedgar_search_concepts', {
         company: companyName,
         cik: match.cik,
         reported_tags: shownTags,
+        ...(dataset ? { dataset } : {}),
       };
     }
 
@@ -400,6 +441,11 @@ export const searchConceptsTool = tool('secedgar_search_concepts', {
           );
         }
       }
+      if (result.dataset) {
+        lines.push(
+          `\nDataset: ${result.dataset.name} (${result.dataset.row_count} rows, expires ${result.dataset.expires_at}) — query with secedgar_dataframe_query.`,
+        );
+      }
     }
 
     if (result.concepts.length > 0) {
@@ -433,6 +479,19 @@ export const searchConceptsTool = tool('secedgar_search_concepts', {
 /** `secedgar_search_concepts` as this deployment's `EDGAR_CLAMP_OVERSIZED_LIMITS` builds it. */
 export function createSearchConceptsTool(options: LimitClampOptions) {
   return withLimitClamps(searchConceptsTool, [searchConceptsLimit], options);
+}
+
+/**
+ * The inputs that still reach tags a cut list left out, or `undefined` when the staged
+ * dataframe is the route (#321): `limit` only below its cap, `taxonomy` only when the
+ * call set none, and at the cap narrowing only without a dataframe.
+ */
+function cutListLevers(limit: number, taxonomySet: boolean, staged: boolean): string | undefined {
+  const narrowing = taxonomySet ? 'search' : 'search or taxonomy';
+  if (limit < COMPANY_LIMIT_CAP) {
+    return `Raise limit (up to ${COMPANY_LIMIT_CAP}), or narrow with ${narrowing}, to see more.`;
+  }
+  return staged ? undefined : `Narrow with ${narrowing} to see the rest.`;
 }
 
 function formatGroup(group: ConceptGroup): string {

@@ -1,5 +1,5 @@
 /**
- * @fileoverview The `dataset` output object the eleven dataframe-producing tools share: the
+ * @fileoverview The `dataset` output object the twelve dataframe-producing tools share: the
  * handle of the staged `df_<id>` table, its row count, and its expiry. A tool that also
  * reports truncation extends it with its own `truncated` field.
  * @module mcp-server/tools/dataset-schema

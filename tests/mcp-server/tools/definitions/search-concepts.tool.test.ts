@@ -3,6 +3,10 @@
  * @module tests/mcp-server/tools/definitions/search-concepts.tool
  */
 
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { CanvasRegistry, DataCanvas, DuckdbProvider } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -20,6 +24,15 @@ vi.mock('@/services/edgar/edgar-api-service.js', () => ({
 
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 
+// Partial mock: only the accessor is stubbed, so the staged-dataframe pointer and the
+// `dataset` field are asserted against the shipped wording and shape.
+vi.mock('@/services/canvas-bridge/canvas-bridge.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/services/canvas-bridge/canvas-bridge.js')>()),
+  getCanvasBridge: vi.fn(),
+}));
+
+import { CanvasBridge, getCanvasBridge } from '@/services/canvas-bridge/canvas-bridge.js';
+
 const mockApi = {
   resolveCik: vi.fn(),
   tryGetCompanyFacts: vi.fn(),
@@ -29,6 +42,7 @@ const mockCtx = () => createMockContext({ errors: searchConceptsTool.errors });
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(getCanvasBridge).mockReturnValue(undefined);
   vi.mocked(getEdgarApiService).mockReturnValue(mockApi as never);
 });
 
@@ -296,6 +310,37 @@ describe('searchConceptsTool', () => {
       expect(text).toContain('`LongTermNotesPayable`');
       expect(text).toContain('`NotesPayableCurrent`');
     }
+  });
+});
+
+describe('searchConceptsTool — related tags that are the parts of a total (#319)', () => {
+  it('lists each part with its tag and note alone, on both surfaces', async () => {
+    const result = await runToolContract(searchConceptsTool, { search: 'notes_payable' });
+
+    // The raw structuredContent: parsing it would drop a key the schema does not declare.
+    const [entry] = bag(result.structuredContent).concepts as Array<Record<string, unknown>>;
+    expect(Object.keys(entry ?? {}).sort()).toEqual([
+      'group',
+      'label',
+      'name',
+      'related_tags',
+      'tags',
+      'taxonomy',
+      'unit',
+    ]);
+    expect(entry?.related_tags).toEqual([
+      {
+        tag: 'LongTermNotesPayable',
+        note: 'Noncurrent notes payable only — excludes current maturities.',
+      },
+      {
+        tag: 'NotesPayableCurrent',
+        note: 'Current notes payable only — excludes noncurrent maturities.',
+      },
+    ]);
+    expect(blockText(result.content)).toContain(
+      'related (alternate definition): `LongTermNotesPayable` (Noncurrent notes payable only — excludes current maturities.); `NotesPayableCurrent` (Current notes payable only — excludes noncurrent maturities.)',
+    );
   });
 });
 
@@ -739,6 +784,289 @@ describe('searchConceptsTool — company-scoped XBRL tag search (#307)', () => {
       expect(blankNotice).not.toContain('matched ""');
       expect(blankNotice).not.toContain('broader keywords');
       expect(blankNotice).toContain('Omit taxonomy');
+    }
+  });
+});
+
+describe('searchConceptsTool — the whole tag list behind a cut page (#321)', () => {
+  /** A filer reporting `count` tags, `MetricTag001` onward. */
+  function filerWithTags(count: number): CompanyFactsResponse {
+    return {
+      cik: 719739,
+      entityName: 'SVB Financial Group',
+      facts: {
+        'us-gaap': Object.fromEntries(
+          Array.from({ length: count }, (_, i) => [
+            `MetricTag${String(i + 1).padStart(3, '0')}`,
+            { label: `Metric Tag ${i + 1}`, units: { USD: [sampleFact('2022-12-31', i)] } },
+          ]),
+        ),
+      },
+    };
+  }
+
+  function reports(facts: CompanyFactsResponse) {
+    mockApi.resolveCik.mockResolvedValue({ cik: '0000719739', name: 'SVB FINANCIAL GROUP' });
+    mockApi.tryGetCompanyFacts.mockResolvedValue(facts);
+  }
+
+  function stubBridge() {
+    const bridge = {
+      registerDataframe: vi.fn(
+        async (_ctx: unknown, opts: { rows: Array<Record<string, unknown>> }) => ({
+          tableName: 'df_TEST0_TEST1',
+          rowCount: opts.rows.length,
+          expiresAt: '2026-12-31T00:00:00.000Z',
+          columnSchema: [],
+        }),
+      ),
+    };
+    vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+    return bridge;
+  }
+
+  const noticeOf = (result: { structuredContent?: unknown }) =>
+    bag(result.structuredContent).notice;
+
+  const STAGED = (rows: number) =>
+    `Full set staged as df_TEST0_TEST1 (${rows} rows) — use secedgar_dataframe_describe to inspect its columns, then secedgar_dataframe_query to analyze it with SQL.`;
+
+  it.each([
+    ['limit 100 against exactly 100 matches', 100, { limit: 100 }],
+    ['the default limit against exactly 50 matches', 50, {}],
+    ['a limit past the cap that 100 matches fit', 100, { limit: 200 }],
+    ['no match at all', 0, { search: 'nothing here' }],
+  ])('stages nothing when the list is whole: %s', async (_name, count, args) => {
+    const bridge = stubBridge();
+    reports(filerWithTags(Math.max(count, 1)));
+
+    const result = await runToolContract(searchConceptsTool, { company: '719739', ...args });
+
+    expect(result.isError).toBeFalsy();
+    expect(bridge.registerDataframe).not.toHaveBeenCalled();
+    const structured = bag(result.structuredContent);
+    expect(Object.keys(structured).sort()).toEqual([
+      'cik',
+      'company',
+      'concepts',
+      ...(count === 0 ? ['notice'] : []),
+      'reported_tags',
+      'total',
+    ]);
+    expect(structured.total).toBe(count);
+    expect(allText(result)).not.toContain('Dataset:');
+  });
+
+  it('never cuts or stages the offline catalog, whatever the limit', async () => {
+    const bridge = stubBridge();
+    const result = await runToolContract(searchConceptsTool, { limit: 1 });
+
+    expect(Number(bag(result.structuredContent).total)).toBeGreaterThan(1);
+    expect(bridge.registerDataframe).not.toHaveBeenCalled();
+    expect(Object.keys(bag(result.structuredContent)).sort()).toEqual(['concepts', 'total']);
+  });
+
+  it('stages every match in rank order, a missing label or period null, and returns the handle on both surfaces', async () => {
+    const bridge = stubBridge();
+    reports({
+      cik: 719739,
+      entityName: 'SVB Financial Group',
+      facts: {
+        'us-gaap': {
+          // Alphabetically first, but ranked by tier: whole token, then substring.
+          AccruedDeposits: {
+            label: 'Accrued Deposits',
+            units: { USD: [sampleFact('2020-12-31'), sampleFact('2021-12-31')] },
+          },
+          BankDepositsheld: { units: { USD: [{ ...sampleFact(''), end: '' }] } },
+          Deposits: {
+            label: 'Deposits',
+            units: { pure: [sampleFact('2019-12-31')], USD: [sampleFact('2022-12-31')] },
+          },
+          Goodwill: { label: 'Goodwill', units: { USD: [sampleFact('2022-12-31')] } },
+        },
+      },
+    });
+
+    const result = await runToolContract(searchConceptsTool, {
+      company: 'SIVB',
+      search: 'deposits',
+      taxonomy: 'us-gaap',
+      limit: 1,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const output = searchConceptsTool.output.parse(result.structuredContent);
+    expect(output.reported_tags?.map((t) => t.tag)).toEqual(['Deposits']);
+    expect(output.dataset).toEqual({
+      name: 'df_TEST0_TEST1',
+      row_count: 3,
+      expires_at: '2026-12-31T00:00:00.000Z',
+    });
+    expect(blockText(result.content)).toContain(
+      'Dataset: df_TEST0_TEST1 (3 rows, expires 2026-12-31T00:00:00.000Z) — query with secedgar_dataframe_query.',
+    );
+
+    const filer = { cik: '0000719739', company_name: 'SVB FINANCIAL GROUP' };
+    expect(bridge.registerDataframe).toHaveBeenCalledTimes(1);
+    expect(bridge.registerDataframe.mock.calls[0]?.[1]).toEqual({
+      rows: [
+        {
+          ...filer,
+          rank: 1,
+          taxonomy: 'us-gaap',
+          tag: 'Deposits',
+          label: 'Deposits',
+          units: 'USD,pure',
+          newest_period_end: '2022-12-31',
+          fact_count: 2,
+        },
+        {
+          ...filer,
+          rank: 2,
+          taxonomy: 'us-gaap',
+          tag: 'AccruedDeposits',
+          label: 'Accrued Deposits',
+          units: 'USD',
+          newest_period_end: '2021-12-31',
+          fact_count: 2,
+        },
+        {
+          ...filer,
+          rank: 3,
+          taxonomy: 'us-gaap',
+          tag: 'BankDepositsheld',
+          label: null,
+          units: 'USD',
+          newest_period_end: null,
+          fact_count: 1,
+        },
+      ],
+      sourceTool: 'secedgar_search_concepts',
+      queryParams: { cik: '0000719739', search: 'deposits', taxonomy: 'us-gaap' },
+    });
+  });
+
+  /** Each lever on and off: the cap, the canvas, and a taxonomy the call already set. */
+  it.each([
+    [
+      'below the cap, staged',
+      { args: {}, canvas: true },
+      `Showing 50 of 120 matching reported tags. Raise limit (up to 100), or narrow with search or taxonomy, to see more. ${STAGED(120)}`,
+    ],
+    [
+      'below the cap, staged, taxonomy already set',
+      { args: { limit: 99, taxonomy: 'us-gaap' }, canvas: true },
+      `Showing 99 of 120 matching reported tags. Raise limit (up to 100), or narrow with search, to see more. ${STAGED(120)}`,
+    ],
+    [
+      'below the cap, no canvas',
+      { args: { limit: 5 }, canvas: false },
+      'Showing 5 of 120 matching reported tags. Raise limit (up to 100), or narrow with search or taxonomy, to see more.',
+    ],
+    [
+      'at the cap, staged',
+      { args: { limit: 100 }, canvas: true },
+      `Showing 100 of 120 matching reported tags. ${STAGED(120)}`,
+    ],
+    [
+      'clamped to the cap, staged',
+      { args: { limit: 200 }, canvas: true },
+      `Showing 100 of 120 matching reported tags. ${STAGED(120)}`,
+    ],
+    [
+      'at the cap, no canvas',
+      { args: { limit: 100 }, canvas: false },
+      'Showing 100 of 120 matching reported tags. Narrow with search or taxonomy to see the rest.',
+    ],
+    [
+      'clamped to the cap, no canvas, taxonomy already set',
+      { args: { limit: 200, taxonomy: 'us-gaap' }, canvas: false },
+      'Showing 100 of 120 matching reported tags. Narrow with search to see the rest.',
+    ],
+  ])('names only the levers still open: %s', async (_name, { args, canvas }, notice) => {
+    if (canvas) stubBridge();
+    reports(filerWithTags(120));
+
+    const result = await runToolContract(searchConceptsTool, {
+      company: '719739',
+      ...args,
+    } as never);
+
+    expect(result.isError).toBeFalsy();
+    expect(noticeOf(result)).toBe(notice);
+    // The trailer carries the same notice, its Markdown escapes aside.
+    expect(readCommonMark(allText(result))).toContain(notice);
+    expect('dataset' in bag(result.structuredContent)).toBe(canvas);
+  });
+
+  it('promises no dataframe when staging fails, and points to narrowing', async () => {
+    const bridge = stubBridge();
+    bridge.registerDataframe.mockResolvedValue(undefined as never);
+    reports(filerWithTags(120));
+
+    const result = await runToolContract(searchConceptsTool, { company: '719739', limit: 100 });
+
+    expect(bridge.registerDataframe).toHaveBeenCalledTimes(1);
+    expect('dataset' in bag(result.structuredContent)).toBe(false);
+    expect(allText(result)).not.toContain('secedgar_dataframe');
+    expect(noticeOf(result)).toBe(
+      'Showing 100 of 120 matching reported tags. Narrow with search or taxonomy to see the rest.',
+    );
+  });
+
+  it('reads the tags past the cap back out of the staged table by rank', async () => {
+    process.env.EDGAR_USER_AGENT ??= 'test test@example.com';
+    const exportRoot = mkdtempSync(join(tmpdir(), 'secedgar-search-concepts-'));
+    const provider = new DuckdbProvider({
+      memoryLimitMb: 256,
+      exportRootPath: exportRoot,
+      defaultRowLimit: 1000,
+      schemaSniffRows: 100,
+    });
+    const canvas = new DataCanvas(
+      provider,
+      new CanvasRegistry(provider, {
+        ttlMs: 60_000,
+        absoluteCapMs: 600_000,
+        maxCanvasesPerTenant: 100,
+        sweeperIntervalMs: 0,
+      }),
+    );
+    const ctx = createMockContext({ errors: searchConceptsTool.errors, tenantId: 'default' });
+    try {
+      const bridge = new CanvasBridge(canvas, { listingEnabled: true });
+      vi.mocked(getCanvasBridge).mockReturnValue(bridge);
+      // The first 120 rows carry neither a label nor a period, past the 100 rows a schema is read from.
+      const facts = filerWithTags(643);
+      for (const [i, concept] of Object.values(facts.facts['us-gaap'] ?? {}).entries()) {
+        if (i >= 120) continue;
+        delete concept.label;
+        concept.units = { USD: [{ ...sampleFact(''), end: '' }] };
+      }
+      reports(facts);
+
+      const input = searchConceptsTool.input.parse({ company: '719739', limit: 100 });
+      const { dataset } = await searchConceptsTool.handler(input, ctx);
+      expect(dataset?.row_count).toBe(643);
+
+      const { result } = await bridge.query(
+        ctx,
+        `SELECT tag, label, units, newest_period_end FROM ${dataset?.name} WHERE rank IN (1, 101, 643) ORDER BY rank`,
+      );
+      expect(result.rows).toEqual([
+        { tag: 'MetricTag001', label: null, units: 'USD', newest_period_end: null },
+        { tag: 'MetricTag101', label: null, units: 'USD', newest_period_end: null },
+        {
+          tag: 'MetricTag643',
+          label: 'Metric Tag 643',
+          units: 'USD',
+          newest_period_end: '2022-12-31',
+        },
+      ]);
+    } finally {
+      await canvas.shutdown(ctx);
+      rmSync(exportRoot, { recursive: true, force: true });
     }
   });
 });
