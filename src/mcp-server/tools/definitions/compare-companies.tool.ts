@@ -44,8 +44,9 @@ import {
   newerTaxonomy,
   newestReportedPeriod,
   type RelatedTagReading,
-  relatedTagAhead,
+  relatedTagDefinitions,
   relatedTagReadings,
+  relatedTagsAhead,
   relatedTagsFor,
   resolveYtdSeriesByUnit,
   revenueSubsetCaveat,
@@ -53,6 +54,7 @@ import {
   seriesStalenessCaveats,
   type TagPrioritizedUnit,
   taxonomyRetry,
+  totalPartsFor,
   type YtdUnit,
 } from '@/services/edgar/concept-series.js';
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
@@ -67,6 +69,7 @@ import type {
   CompanyFactsResponse,
   ConceptMapping,
   ConceptTaxonomy,
+  RelatedTag,
   TagSelection,
 } from '@/services/edgar/types.js';
 
@@ -307,6 +310,54 @@ function ytdSeriesFromCompanyFacts(
     }
   }
   return resolveYtdSeriesByUnit(units, tagSelection).get(unitKey) ?? new Map();
+}
+
+/** One company-concept pair as read, held until the caveats about its series can be worded. */
+interface CheckedLine {
+  concept: string;
+  /** The concept's own newest value; absent for a gap whose tags hold none. */
+  newest: FramedUnit | undefined;
+  /** The related tags that are the parts of the concept's total ({@link totalPartsFor}). */
+  parts: readonly string[];
+  related: RelatedTagReading[];
+  /** The tag describing the line; absent for a gap. */
+  resolved?: { tag: string; label: string };
+}
+
+/** A related tag a gap's company reports, with the period type that reaches it when the requested one cannot. */
+interface LeverTag extends RelatedTag {
+  periodType?: 'annual' | 'quarterly';
+}
+
+/** The related tags that answer a concept's gap, and the companies they answer it for. */
+interface RelatedLever {
+  companies: string[];
+  concept: string;
+  parts: readonly string[];
+  tags: LeverTag[];
+}
+
+/**
+ * One sentence group per lever for the `no_comparable_data` hint: who reports which
+ * related tags, what each covers, and the call that compares them. Several tags naming a
+ * concept's whole total carry the sum once per concept, however many levers it has (#319).
+ */
+function relatedLeverSentences(levers: readonly RelatedLever[]): string[] {
+  const summed = new Set<string>();
+  return levers.map(({ companies, concept, parts, tags }) => {
+    const reporters = `${listNames(companies)} ${companies.length === 1 ? 'reports' : 'report'}`;
+    const calls = [...Map.groupBy(tags, ({ periodType }) => periodType)].map(
+      ([periodType, group]) =>
+        `${listNames(group.map(({ tag }) => `"${tag}"`))} in concepts${periodType ? ` with period_type: "${periodType}"` : ''}`,
+    );
+    const [first] = tags;
+    if (tags.length === 1 && first) {
+      return `${reporters} ${first.tag}, which has a different definition and is never substituted for ${concept}: ${first.note} Pass ${calls[0]} to compare it.`;
+    }
+    const definitions = relatedTagDefinitions(tags, summed.has(concept) ? [] : parts);
+    summed.add(concept);
+    return `${reporters} ${listNames(tags.map(({ tag }) => tag))}. Each has a different definition, and none is substituted for ${concept}. ${definitions} Pass ${calls.join(', and ')}${calls.length > 1 ? ',' : ''} to compare them.`;
+  });
 }
 
 /** One aligned value in the comparison matrix. */
@@ -694,20 +745,11 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
     /**
      * What `no_comparable_data`'s hint names, since caveats never reach an error: the
      * companies each other taxonomy answers (#271), and the related tags the gaps'
-     * companies report, keyed by concept, tag, and the period type that reaches the tag
-     * when the requested one cannot (#258, #270).
+     * companies report, keyed by concept and the tags a company reports, each with the
+     * period type that reaches it when the requested one cannot (#258, #270, #319).
      */
     const retryCompanies = new Map<Taxonomy, string[]>();
-    const relatedLevers = new Map<
-      string,
-      {
-        concept: string;
-        tag: string;
-        note: string;
-        periodType?: 'annual' | 'quarterly';
-        companies: string[];
-      }
-    >();
+    const relatedLevers = new Map<string, RelatedLever>();
     for (const reading of readings) caveatSet.add(reading);
     for (const { input: first, merged } of resolvedCompanies) {
       if (merged.length === 0) continue;
@@ -853,17 +895,15 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
       /**
        * A gap names the taxonomy that answers it — only for a concept with no framed
        * value under the requested one, so a gap the annual matrix or `period_type`
-       * emptied names none (#271) — and keeps the related tag the company reports past
-       * the concept for the error hint, with the period type that reaches the tag when
-       * the requested one holds none of it, so the hint's call returns it (#270).
+       * emptied names none (#271) — and keeps every related tag the company reports past
+       * the concept for the error hint, each with the period type that reaches it when
+       * the requested one holds none of it, so the hint's call returns it (#270, #319).
        */
       const gap = (
-        concept: string,
+        { concept, newest, related, parts }: CheckedLine,
         effectiveConcept: string,
         usedFallback: boolean,
         tagsTried: string[],
-        newest: FramedUnit | undefined,
-        related: readonly RelatedTagReading[],
       ) => {
         const retry =
           taxonomyRetry(concept, input.taxonomy, facts.facts, TAXONOMIES) ??
@@ -878,25 +918,20 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
           ...(retry ? { retry_taxonomy: retry.input, retry_tag: retry.tag } : {}),
         });
         if (retry) retryUnder(retry.input);
-        const ahead = relatedTagAhead(newest, related);
-        if (!ahead) return;
-        const series = seriesFromCompanyFacts(facts, 'us-gaap', [ahead.tag])?.series ?? [];
-        const reached = series.some(
-          (unit) => periodKey(unit, input.period_type, fiscalYearKey) !== undefined,
-        );
-        const periodType = reached
-          ? undefined
-          : input.period_type === 'annual'
-            ? 'quarterly'
-            : 'annual';
-        const key = `${concept}\u0000${ahead.tag}\u0000${periodType ?? ''}`;
-        const lever = relatedLevers.get(key) ?? {
+        const otherType = input.period_type === 'annual' ? 'quarterly' : 'annual';
+        const tags = relatedTagsAhead(newest, related).map(({ tag, note }) => {
+          const series = seriesFromCompanyFacts(facts, 'us-gaap', [tag])?.series ?? [];
+          const reached = series.some(
+            (unit) => periodKey(unit, input.period_type, fiscalYearKey) !== undefined,
+          );
+          return { tag, note, ...(reached ? {} : { periodType: otherType }) } satisfies LeverTag;
+        });
+        if (tags.length === 0) return;
+        const key = [
           concept,
-          tag: ahead.tag,
-          note: ahead.note,
-          ...(periodType ? { periodType } : {}),
-          companies: [],
-        };
+          ...tags.flatMap(({ tag, periodType }) => [tag, periodType ?? '']),
+        ].join('\u0000');
+        const lever = relatedLevers.get(key) ?? { concept, tags, parts, companies: [] };
         lever.companies.push(name);
         relatedLevers.set(key, lever);
       };
@@ -905,12 +940,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
        * see the reference below. A gap has no series to call stale and keeps only the
        * related-tag pointer, read from the same payload (#258).
        */
-      const checkedLines: Array<{
-        concept: string;
-        newest: FramedUnit | undefined;
-        related: RelatedTagReading[];
-        resolved?: { tag: string; label: string };
-      }> = [];
+      const checkedLines: CheckedLine[] = [];
       for (const { concept, effectiveConcept, target, related, usedFallback } of resolvedTargets) {
         const series = seriesFromCompanyFacts(
           facts,
@@ -919,20 +949,14 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
           target.tagSelection,
         );
         // series[] is sorted newest-first by period end.
-        const checked = {
+        const checked: CheckedLine = {
           concept,
           newest: series?.series[0],
           related: relatedTagReadings(facts, related),
+          parts: totalPartsFor(effectiveConcept, input.taxonomy),
         };
         if (!series || series.series.length === 0) {
-          gap(
-            concept,
-            effectiveConcept,
-            usedFallback,
-            series?.tagsTried ?? target.tags,
-            checked.newest,
-            checked.related,
-          );
+          gap(checked, effectiveConcept, usedFallback, series?.tagsTried ?? target.tags);
           checkedLines.push(checked);
           continue;
         }
@@ -973,14 +997,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
         }
 
         if (seen.size === 0) {
-          gap(
-            concept,
-            effectiveConcept,
-            usedFallback,
-            series.tagsTried,
-            checked.newest,
-            checked.related,
-          );
+          gap(checked, effectiveConcept, usedFallback, series.tagsTried);
           // The gap alone would read as "never reported" for a cover-date or interim-only line.
           if (offYearEnd) {
             caveatSet.add(
@@ -1023,22 +1040,22 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
        * business fact unless the gap is named — whether the cause is a retired tag
        * (#98) or a current one the filer stopped tagging (#102). Measured against
        * this company's own newest reported period, so a filer that is simply
-       * behind on everything is not flagged concept by concept. A related tag the
-       * company reports past the concept's own series is named in its place (#258).
+       * behind on everything is not flagged concept by concept. Every related tag the
+       * company reports past the concept's own series is named in its place (#258, #319).
        */
       const reference = newestReportedPeriod(facts, input.taxonomy);
       // The newest annual report SEC's XBRL data lacks, named once per company (#269).
       const report = reports.get(company.cik);
       const reportGap = report && annualReportGapCaveat(facts, report, reference);
       if (reportGap) caveatSet.add(`${name}: ${reportGap}`);
-      for (const { concept, newest, related, resolved } of checkedLines) {
+      for (const { concept, newest, related, parts, resolved } of checkedLines) {
         const staleness = resolved
           ? seriesStalenessCaveats(resolved.tag, resolved.label, newest, {
               date: reference,
               kind: 'reported-period',
             })
           : [];
-        for (const caveat of conceptLineCaveats(newest, related, staleness)) {
+        for (const caveat of conceptLineCaveats(newest, related, staleness, parts)) {
           caveatSet.add(`${name} / ${concept}: ${caveat}`);
         }
       }
@@ -1077,10 +1094,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
           ([taxonomy, names]) =>
             `Retry with taxonomy: "${taxonomy}" — ${listNames(names)} ${names.length === 1 ? 'reports' : 'report'} under ${taxonomy}.`,
         ),
-        ...[...relatedLevers.values()].map(
-          ({ concept, tag, note, periodType, companies }) =>
-            `${listNames(companies)} ${companies.length === 1 ? 'reports' : 'report'} ${tag}, which has a different definition and is never substituted for ${concept}: ${note} Pass "${tag}" in concepts${periodType ? ` with period_type: "${periodType}"` : ''} to compare it.`,
-        ),
+        ...relatedLeverSentences([...relatedLevers.values()]),
         ...(offYearEndPairs.length > 0 ? [QUARTERLY_SNAPSHOT_HINT] : []),
       ];
       throw ctx.fail(
@@ -1100,7 +1114,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
         {
           literals: [
             ...retryCompanies.keys(),
-            ...[...relatedLevers.values()].map(({ tag }) => tag),
+            ...[...relatedLevers.values()].flatMap(({ tags }) => tags.map(({ tag }) => tag)),
           ],
         },
       );

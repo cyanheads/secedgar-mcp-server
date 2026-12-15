@@ -909,6 +909,17 @@ export function relatedTagsFor(concept: string, taxonomy: ConceptTaxonomy): read
   return resolveConcept(concept)?.relatedTags ?? [];
 }
 
+/**
+ * The related tags that are together the two parts of a concept's total (#319) — current
+ * and noncurrent notes for `notes_payable` — where the catalog marks them
+ * (`relatedTagsAreParts`), under the taxonomies {@link relatedTagsFor} answers; empty for
+ * any other concept.
+ */
+export function totalPartsFor(concept: string, taxonomy: ConceptTaxonomy): readonly string[] {
+  if (!resolveConcept(concept)?.relatedTagsAreParts) return [];
+  return relatedTagsFor(concept, taxonomy).map(({ tag }) => tag);
+}
+
 /** A related tag with the newest standard-period value this filer reports under it. */
 export interface RelatedTagReading extends RelatedTag {
   newest: FramedUnit;
@@ -933,27 +944,50 @@ export function relatedTagReadings(
 }
 
 /**
- * The related tag a filer reports past a concept's own series (#258), or `undefined`:
- * the one reaching furthest, when the concept's own tags hold no standard-period value
- * (`newest` undefined) or their newest value ends before it — a filer that moved its
- * figure to the related tag (Broadcom's and Ford's net income to `ProfitLoss`) or tags
- * only it (Illinois Tool Works).
+ * The related tags a filer reports past a concept's own series (#258), in the order
+ * given, which is the catalog's: every one when the concept's own tags hold no
+ * standard-period value (`newest` undefined), else those whose newest period ends after
+ * the concept's own — a filer that moved its figure to a related tag (Broadcom's and
+ * Ford's net income to `ProfitLoss`), tags only it (Illinois Tool Works), or tags the
+ * parts of a total without the total (Oracle's notes payable, #319).
  */
-export function relatedTagAhead(
+export function relatedTagsAhead(
   newest: FramedUnit | YtdUnit | undefined,
   related: readonly RelatedTagReading[],
-): RelatedTagReading | undefined {
-  let ahead: RelatedTagReading | undefined;
-  for (const reading of related) {
-    if (newest && reading.newest.end <= newest.end) continue;
-    if (!ahead || reading.newest.end > ahead.newest.end) ahead = reading;
-  }
-  return ahead;
+): RelatedTagReading[] {
+  return related.filter((reading) => !newest || reading.newest.end > newest.end);
 }
 
 /**
- * Pointer to the related tag {@link relatedTagAhead} picks, or `undefined`. It names
- * the tag, its note, its newest period, and the call that reads it. That call's
+ * What each of several related tags covers, then, when every part of the concept's total
+ * is among them (`parts`, from {@link totalPartsFor}), that the combined amount is their
+ * sum (#319). Conditional on a shared period end, since a filer's parts can end on
+ * different ones (Oracle's current notes are a quarter past its noncurrent), and on two
+ * different values, since some filers tag one balance under both parts: 9 of the 186
+ * CY2024Q4I filers framing both and no total (First Interstate's intangibles, Harrow's
+ * notes), where the sum is twice the balance sheet's figure.
+ */
+export function relatedTagDefinitions(
+  named: readonly RelatedTag[],
+  parts: readonly string[],
+): string {
+  const whole = parts.length > 0 && parts.every((part) => named.some(({ tag }) => tag === part));
+  return [
+    ...named.map(({ tag, note }) => `${tag}: ${note}`),
+    ...(whole
+      ? [
+          'The combined amount is their sum at a period end both report, unless both carry the same value there: some filers tag one balance under both.',
+        ]
+      : []),
+  ].join(' ');
+}
+
+const AND = new Intl.ListFormat('en', { type: 'conjunction' });
+const OR = new Intl.ListFormat('en', { type: 'disjunction' });
+
+/**
+ * Pointer to the related tags {@link relatedTagsAhead} picks, or `undefined` for none. It
+ * names each tag, its note, its newest period, and the call that reads it. That call's
  * `period_type` defaults to annual whatever the concept's own series ends on, so a
  * newest period that is a duration quarter is named with the period type that reaches
  * it (Ford's `NetIncomeLoss` ends at a quarter too).
@@ -961,18 +995,32 @@ export function relatedTagAhead(
 function relatedTagCaveat(
   newest: FramedUnit | YtdUnit | undefined,
   related: readonly RelatedTagReading[],
+  parts: readonly string[],
 ): string | undefined {
-  const ahead = relatedTagAhead(newest, related);
-  if (!ahead) return;
-  const { tag, note } = ahead;
-  const reach = `${ahead.newest.frame} (period ending ${ahead.newest.end})`;
+  const ahead = relatedTagsAhead(newest, related);
+  const [first] = ahead;
+  if (!first) return;
+  const several = ahead.length > 1;
+
+  const reach = AND.format(
+    ahead.map(
+      ({ tag, newest: last }) => `${tag} through ${last.frame} (period ending ${last.end})`,
+    ),
+  );
   const lead = newest
-    ? `This series ends at ${periodName(newest)} (period ending ${newest.end}), but this filer reports ${tag} through ${reach}.`
-    : `None of this concept’s tags carries a standard-period value for this filer, but it reports ${tag} through ${reach}.`;
-  const quarterly = DURATION_QUARTER_FRAME.test(ahead.newest.frame)
-    ? ` (period_type "quarterly" reaches ${ahead.newest.frame})`
-    : '';
-  return `${lead} ${tag} has a different definition and is never substituted for this concept: ${note} Pass "${tag}" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, to read it${quarterly}.`;
+    ? `This series ends at ${periodName(newest)} (period ending ${newest.end}), but this filer reports ${reach}.`
+    : `None of this concept’s tags carries a standard-period value for this filer, but it reports ${reach}.`;
+  const quarters = ahead.filter((reading) => DURATION_QUARTER_FRAME.test(reading.newest.frame));
+  const quarterly =
+    quarters.length > 0
+      ? ` (period_type "quarterly" reaches ${AND.format(quarters.map(({ tag, newest: last }) => (several ? `${last.frame} for ${tag}` : last.frame)))})`
+      : '';
+
+  if (!several) {
+    const { tag, note } = first;
+    return `${lead} ${tag} has a different definition and is never substituted for this concept: ${note} Pass "${tag}" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, to read it${quarterly}.`;
+  }
+  return `${lead} Each has a different definition, and none is substituted for this concept. ${relatedTagDefinitions(ahead, parts)} Pass ${OR.format(ahead.map(({ tag }) => `"${tag}"`))} as concept to secedgar_get_financials, or ${ahead.length === 2 ? 'both' : 'all'} in concepts to secedgar_compare_companies, to read them${quarterly}.`;
 }
 
 /**
@@ -981,16 +1029,17 @@ function relatedTagCaveat(
  * `staleness` caveats the caller computed ({@link seriesStalenessCaveats}) — both
  * explain a series that stops short, and the pointer names where the filer's figure
  * is — else those caveats unchanged. `newest` is the concept's own newest value,
- * undefined when its tags hold none; `related` comes from {@link relatedTagReadings}.
- * A filer whose own tags reach every related tag's newest period reads exactly as
- * without it.
+ * undefined when its tags hold none; `related` comes from {@link relatedTagReadings}
+ * and `parts` from {@link totalPartsFor}. A filer whose own tags reach every related
+ * tag's newest period reads exactly as without it.
  */
 export function conceptLineCaveats(
   newest: FramedUnit | YtdUnit | undefined,
   related: readonly RelatedTagReading[],
   staleness: readonly string[] = [],
+  parts: readonly string[] = [],
 ): string[] {
-  const pointer = relatedTagCaveat(newest, related);
+  const pointer = relatedTagCaveat(newest, related, parts);
   return pointer ? [pointer] : [...staleness];
 }
 

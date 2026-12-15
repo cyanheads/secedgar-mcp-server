@@ -1031,6 +1031,28 @@ describe('fetchFramesTool', () => {
     expect(text).not.toContain('LongTermDebt');
   });
 
+  it('lists the parts of a total with their tag and note alone, on both surfaces (#319)', async () => {
+    const result = await runToolContract(fetchFramesTool, {
+      concept: 'intangible_assets',
+      period: 'CY2024Q4I',
+    });
+
+    // The raw structuredContent: parsing it would drop a key the schema does not declare.
+    expect((result.structuredContent as { related_tags: unknown }).related_tags).toEqual([
+      {
+        tag: 'FiniteLivedIntangibleAssetsNet',
+        note: 'Finite-lived intangible assets only — excludes indefinite-lived intangibles.',
+      },
+      {
+        tag: 'IndefiniteLivedIntangibleAssetsExcludingGoodwill',
+        note: 'Indefinite-lived intangible assets (excluding goodwill) only — excludes finite-lived intangibles.',
+      },
+    ]);
+    expect(blockText(result.content)).toContain(
+      'FiniteLivedIntangibleAssetsNet (Finite-lived intangible assets only — excludes indefinite-lived intangibles.); IndefiniteLivedIntangibleAssetsExcludingGoodwill (Indefinite-lived intangible assets (excluding goodwill) only — excludes finite-lived intangibles.)',
+    );
+  });
+
   // ---- #49: artifact caveat for high max/p95 ratio ----
 
   it('appends artifact caveat when max/p95 ratio > 50 for per-share unit (#49)', async () => {

@@ -1166,6 +1166,38 @@ describe('notes_payable (#292, #313)', () => {
   });
 });
 
+describe('concepts whose related tags are the parts of their total (#319)', () => {
+  it('marks intangible_assets and notes_payable alone, each with exactly two related tags', () => {
+    const marked = Object.entries(getAllConcepts()).filter(([, m]) => m.relatedTagsAreParts);
+    expect(marked.map(([name]) => name).sort()).toEqual(['intangible_assets', 'notes_payable']);
+    // The sum sentence says "both", so a marked concept lists two parts and nothing else.
+    for (const [name, mapping] of marked) expect(mapping.relatedTags, name).toHaveLength(2);
+  });
+
+  it('notes what each part leaves out and calls none the primary line', () => {
+    expect(resolveConcept('notes_payable')?.relatedTags).toEqual([
+      {
+        tag: 'LongTermNotesPayable',
+        note: 'Noncurrent notes payable only — excludes current maturities.',
+      },
+      {
+        tag: 'NotesPayableCurrent',
+        note: 'Current notes payable only — excludes noncurrent maturities.',
+      },
+    ]);
+    expect(resolveConcept('intangible_assets')?.relatedTags).toEqual([
+      {
+        tag: 'FiniteLivedIntangibleAssetsNet',
+        note: 'Finite-lived intangible assets only — excludes indefinite-lived intangibles.',
+      },
+      {
+        tag: 'IndefiniteLivedIntangibleAssetsExcludingGoodwill',
+        note: 'Indefinite-lived intangible assets (excluding goodwill) only — excludes finite-lived intangibles.',
+      },
+    ]);
+  });
+});
+
 describe('resolveConceptTarget — dei concepts under ifrs-full (#301)', () => {
   it('keeps dei taxonomy for shares_outstanding under ifrs-full, matching us-gaap', () => {
     expect(resolveConceptTarget('shares_outstanding', 'ifrs-full')).toEqual({

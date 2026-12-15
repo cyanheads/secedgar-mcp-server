@@ -24,8 +24,8 @@ import {
   preferredTagIndex,
   type RelatedTagReading,
   rankSeriesUnits,
-  relatedTagAhead,
   relatedTagReadings,
+  relatedTagsAhead,
   relatedTagsFor,
   resolveFrameSeries,
   resolveFrameSeriesByUnit,
@@ -35,6 +35,7 @@ import {
   seriesStalenessCaveats,
   type TagPrioritizedUnit,
   taxonomyRetry,
+  totalPartsFor,
   type YtdUnit,
 } from '@/services/edgar/concept-series.js';
 import type {
@@ -1786,6 +1787,36 @@ describe('relatedTagsFor (#258)', () => {
   it('gives a raw tag none', () => {
     expect(relatedTagsFor('NetIncomeLoss', 'us-gaap')).toEqual([]);
   });
+
+  it('gives each entry its tag and note alone, whatever else the catalog marks (#319)', () => {
+    for (const concept of ['notes_payable', 'intangible_assets', 'net_income']) {
+      const related = relatedTagsFor(concept, 'us-gaap');
+      expect(related.length, concept).toBeGreaterThan(0);
+      for (const entry of related) expect(Object.keys(entry).sort()).toEqual(['note', 'tag']);
+    }
+  });
+});
+
+describe('totalPartsFor (#319)', () => {
+  it('gives the two parts of a concept whose related tags add up to its total', () => {
+    expect(totalPartsFor('notes_payable', 'us-gaap')).toEqual([
+      'LongTermNotesPayable',
+      'NotesPayableCurrent',
+    ]);
+    expect(totalPartsFor('intangible_assets', 'us-gaap')).toEqual([
+      'FiniteLivedIntangibleAssetsNet',
+      'IndefiniteLivedIntangibleAssetsExcludingGoodwill',
+    ]);
+  });
+
+  it('gives none for a concept whose related tag is another definition, a raw tag, or another taxonomy', () => {
+    for (const concept of ['net_income', 'cash', 'debt', 'equity', 'ppe_net', 'revenue']) {
+      expect(totalPartsFor(concept, 'us-gaap'), concept).toEqual([]);
+    }
+    expect(totalPartsFor('NotesPayable', 'us-gaap')).toEqual([]);
+    expect(totalPartsFor('notes_payable', 'ifrs-full')).toEqual([]);
+    expect(totalPartsFor('intangible_assets', 'ifrs-full')).toEqual([]);
+  });
 });
 
 describe('relatedTagReadings (#258)', () => {
@@ -1935,41 +1966,150 @@ describe('conceptLineCaveats (#258)', () => {
     ]);
   });
 
-  it('names the related tag reaching furthest', () => {
-    const [caveat] = conceptLineCaveats(framed('CY2023', '2023-12-31'), [
-      reading('EarlierTag', 'CY2025', '2025-12-31'),
-      reading('LaterTag', 'CY2026Q1', '2026-03-31'),
-      reading('MiddleTag', 'CY2025Q3', '2025-09-30'),
-    ]);
+  it('names every related tag past the series in catalog order, the quarterly reach of each, and no sum for tags that are not parts (#319)', () => {
+    const several = (readings: RelatedTagReading[]) =>
+      conceptLineCaveats(framed('CY2023', '2023-12-31'), readings, ['generic staleness']);
+    const note = PROFIT_LOSS_NOTE;
+
     expect(
-      caveat?.startsWith(
-        'This series ends at CY2023 (period ending 2023-12-31), but this filer reports LaterTag through CY2026Q1 (period ending 2026-03-31). LaterTag has',
-      ),
-    ).toBe(true);
+      several([
+        reading('EarlierTag', 'CY2025', '2025-12-31'),
+        reading('StoppedTag', 'CY2022', '2022-12-31'),
+        reading('LaterTag', 'CY2026Q1', '2026-03-31'),
+        reading('MiddleTag', 'CY2025Q3', '2025-09-30'),
+      ]),
+    ).toEqual([
+      `This series ends at CY2023 (period ending 2023-12-31), but this filer reports EarlierTag through CY2025 (period ending 2025-12-31), LaterTag through CY2026Q1 (period ending 2026-03-31), and MiddleTag through CY2025Q3 (period ending 2025-09-30). Each has a different definition, and none is substituted for this concept. EarlierTag: ${note} LaterTag: ${note} MiddleTag: ${note} Pass "EarlierTag", "LaterTag", or "MiddleTag" as concept to secedgar_get_financials, or all in concepts to secedgar_compare_companies, to read them (period_type "quarterly" reaches CY2026Q1 for LaterTag and CY2025Q3 for MiddleTag).`,
+    ]);
+    // With one left past the series, the wording is the single tag's, as before.
+    expect(
+      several([
+        reading('StoppedTag', 'CY2022', '2022-12-31'),
+        reading('ProfitLoss', 'CY2026Q2', '2026-06-30'),
+      ]),
+    ).toEqual([
+      `This series ends at CY2023 (period ending 2023-12-31), but this filer reports ProfitLoss through CY2026Q2 (period ending 2026-06-30). ${tail}`,
+    ]);
   });
 });
 
-describe('relatedTagAhead (#258)', () => {
+/**
+ * The two concepts whose related tags are the parts of their total. Sentences are literals:
+ * every tool that carries the pointer quotes them from here.
+ */
+describe('conceptLineCaveats — the parts of a total (#319)', () => {
+  const instant = (tag: string, frame: string, end: string): FramedUnit => ({
+    ...framed(frame, end),
+    tag,
+  });
+  /** The concept's catalog tags as a filer reports them; a tag given no period is left out. */
+  const reported = (
+    concept: string,
+    newest: Record<string, [frame: string, end: string]>,
+  ): RelatedTagReading[] =>
+    relatedTagsFor(concept, 'us-gaap').flatMap((related) => {
+      const at = newest[related.tag];
+      return at ? [{ ...related, newest: instant(related.tag, ...at) }] : [];
+    });
+  const pointer = (
+    concept: string,
+    own: FramedUnit | undefined,
+    newest: Record<string, [string, string]>,
+  ) =>
+    conceptLineCaveats(
+      own,
+      reported(concept, newest),
+      ['generic staleness'],
+      totalPartsFor(concept, 'us-gaap'),
+    );
+
+  const NOTES =
+    'Each has a different definition, and none is substituted for this concept. LongTermNotesPayable: Noncurrent notes payable only — excludes current maturities. NotesPayableCurrent: Current notes payable only — excludes noncurrent maturities. The combined amount is their sum at a period end both report, unless both carry the same value there: some filers tag one balance under both. Pass "LongTermNotesPayable" or "NotesPayableCurrent" as concept to secedgar_get_financials, or both in concepts to secedgar_compare_companies, to read them.';
+
+  it('names both parts and their sum when the total holds nothing, the parts ending apart (Oracle)', () => {
+    expect(
+      pointer('notes_payable', undefined, {
+        // The shorter-reaching part leads: catalog order, not recency.
+        LongTermNotesPayable: ['CY2026Q2I', '2026-05-31'],
+        NotesPayableCurrent: ['CY2026Q3I', '2026-08-31'],
+      }),
+    ).toEqual([
+      `None of this concept’s tags carries a standard-period value for this filer, but it reports LongTermNotesPayable through CY2026Q2I (period ending 2026-05-31) and NotesPayableCurrent through CY2026Q3I (period ending 2026-08-31). ${NOTES}`,
+    ]);
+  });
+
+  it('names both parts when the total stops while they continue', () => {
+    expect(
+      pointer('notes_payable', framed('CY2022Q4I', '2022-12-31'), {
+        LongTermNotesPayable: ['CY2026Q3I', '2026-09-30'],
+        NotesPayableCurrent: ['CY2026Q3I', '2026-09-30'],
+      }),
+    ).toEqual([
+      `This series ends at CY2022Q4I (period ending 2022-12-31), but this filer reports LongTermNotesPayable through CY2026Q3I (period ending 2026-09-30) and NotesPayableCurrent through CY2026Q3I (period ending 2026-09-30). ${NOTES}`,
+    ]);
+  });
+
+  it('names one part alone, with no sum, when the other is unreported or ends with the total', () => {
+    const CURRENT_ONLY =
+      'NotesPayableCurrent has a different definition and is never substituted for this concept: Current notes payable only — excludes noncurrent maturities. Pass "NotesPayableCurrent" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, to read it.';
+    expect(
+      pointer('notes_payable', undefined, { NotesPayableCurrent: ['CY2024Q4I', '2024-11-30'] }),
+    ).toEqual([
+      `None of this concept’s tags carries a standard-period value for this filer, but it reports NotesPayableCurrent through CY2024Q4I (period ending 2024-11-30). ${CURRENT_ONLY}`,
+    ]);
+    expect(
+      pointer('notes_payable', framed('CY2022Q4I', '2022-12-31'), {
+        LongTermNotesPayable: ['CY2022Q4I', '2022-12-31'],
+        NotesPayableCurrent: ['CY2024Q4I', '2024-12-31'],
+      }),
+    ).toEqual([
+      `This series ends at CY2022Q4I (period ending 2022-12-31), but this filer reports NotesPayableCurrent through CY2024Q4I (period ending 2024-12-31). ${CURRENT_ONLY}`,
+    ]);
+  });
+
+  it('names both intangible parts and their sum (PepsiCo)', () => {
+    expect(
+      pointer('intangible_assets', undefined, {
+        FiniteLivedIntangibleAssetsNet: ['CY2024Q4I', '2024-12-28'],
+        IndefiniteLivedIntangibleAssetsExcludingGoodwill: ['CY2024Q4I', '2024-12-28'],
+      }),
+    ).toEqual([
+      'None of this concept’s tags carries a standard-period value for this filer, but it reports FiniteLivedIntangibleAssetsNet through CY2024Q4I (period ending 2024-12-28) and IndefiniteLivedIntangibleAssetsExcludingGoodwill through CY2024Q4I (period ending 2024-12-28). Each has a different definition, and none is substituted for this concept. FiniteLivedIntangibleAssetsNet: Finite-lived intangible assets only — excludes indefinite-lived intangibles. IndefiniteLivedIntangibleAssetsExcludingGoodwill: Indefinite-lived intangible assets (excluding goodwill) only — excludes finite-lived intangibles. The combined amount is their sum at a period end both report, unless both carry the same value there: some filers tag one balance under both. Pass "FiniteLivedIntangibleAssetsNet" or "IndefiniteLivedIntangibleAssetsExcludingGoodwill" as concept to secedgar_get_financials, or both in concepts to secedgar_compare_companies, to read them.',
+    ]);
+  });
+
+  it('keeps the staleness caveats when the total reaches both parts', () => {
+    expect(
+      pointer('notes_payable', framed('CY2026Q3I', '2026-09-30'), {
+        LongTermNotesPayable: ['CY2026Q3I', '2026-09-30'],
+        NotesPayableCurrent: ['CY2026Q2I', '2026-06-30'],
+      }),
+    ).toEqual(['generic staleness']);
+  });
+});
+
+describe('relatedTagsAhead (#258, #319)', () => {
   const reading = (tag: string, frame: string, end: string): RelatedTagReading => ({
     tag,
     note: 'n',
     newest: framed(frame, end),
   });
+  const earlier = reading('EarlierTag', 'CY2025', '2025-12-31');
+  const later = reading('LaterTag', 'CY2026Q1I', '2026-03-31');
 
-  it('takes the related tag reaching furthest when the concept’s own tags hold nothing', () => {
-    expect(
-      relatedTagAhead(undefined, [
-        reading('EarlierTag', 'CY2025', '2025-12-31'),
-        reading('LaterTag', 'CY2026Q1I', '2026-03-31'),
-      ])?.tag,
-    ).toBe('LaterTag');
+  it('takes every reported related tag, in the order given, when the concept’s own tags hold nothing', () => {
+    expect(relatedTagsAhead(undefined, [earlier, later])).toEqual([earlier, later]);
+    expect(relatedTagsAhead(undefined, [later, earlier])).toEqual([later, earlier]);
+    expect(relatedTagsAhead(undefined, [])).toEqual([]);
   });
 
-  it('takes one only when it reaches past the concept’s own newest period', () => {
-    const later = reading('LaterTag', 'CY2026Q1', '2026-03-31');
-    expect(relatedTagAhead(framed('CY2025', '2025-12-31'), [later])).toBe(later);
-    expect(relatedTagAhead(framed('CY2026Q1', '2026-03-31'), [later])).toBeUndefined();
-    expect(relatedTagAhead(undefined, [])).toBeUndefined();
+  it('takes only those ending after the concept’s own newest period', () => {
+    expect(relatedTagsAhead(framed('CY2024', '2024-12-31'), [earlier, later])).toEqual([
+      earlier,
+      later,
+    ]);
+    expect(relatedTagsAhead(framed('CY2025', '2025-12-31'), [earlier, later])).toEqual([later]);
+    expect(relatedTagsAhead(framed('CY2026Q1', '2026-03-31'), [earlier, later])).toEqual([]);
   });
 });
 

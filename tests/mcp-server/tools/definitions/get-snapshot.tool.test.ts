@@ -1604,7 +1604,7 @@ describe('getSnapshotTool — intangible_assets (#291) & notes_payable (#292, #3
       instant: expect.objectContaining({ value: 35_012_000_000 }),
     });
 
-    // Dual-component filer (ADSK) -> gap with caveat tie-breaking to LongTermNotesPayable.
+    // Dual-component filer (ADSK) -> gap with one caveat naming both components and their sum (#319).
     mockApi.resolveCik.mockResolvedValue({
       cik: '0000769397',
       name: 'AUTODESK, INC.',
@@ -1629,15 +1629,10 @@ describe('getSnapshotTool — intangible_assets (#291) & notes_payable (#292, #3
     expect(adsk.gaps.find((g) => g.concept === 'notes_payable')?.tags_tried).toEqual([
       'NotesPayable',
     ]);
-    expect(
-      adsk.caveats.some(
-        (c) =>
-          c.startsWith('notes_payable: ') &&
-          c.includes('LongTermNotesPayable') &&
-          !c.includes('NotesPayableCurrent'),
-      ),
-    ).toBe(true);
-    expect(blockText(adskRes.content)).toContain('LongTermNotesPayable');
+    const adskCaveat =
+      'notes_payable: None of this concept’s tags carries a standard-period value for this filer, but it reports LongTermNotesPayable through CY2024Q4I (period ending 2025-01-31) and NotesPayableCurrent through CY2024Q4I (period ending 2025-01-31). Each has a different definition, and none is substituted for this concept. LongTermNotesPayable: Noncurrent notes payable only — excludes current maturities. NotesPayableCurrent: Current notes payable only — excludes noncurrent maturities. The combined amount is their sum at a period end both report, unless both carry the same value there: some filers tag one balance under both. Pass "LongTermNotesPayable" or "NotesPayableCurrent" as concept to secedgar_get_financials, or both in concepts to secedgar_compare_companies, to read them.';
+    expect(adsk.caveats.filter((c) => c.startsWith('notes_payable: '))).toEqual([adskCaveat]);
+    expect(readCommonMark(blockText(adskRes.content))).toContain(adskCaveat);
 
     // Current-only filer (ORCL) -> gap with caveat pointing to NotesPayableCurrent.
     mockApi.resolveCik.mockResolvedValue({

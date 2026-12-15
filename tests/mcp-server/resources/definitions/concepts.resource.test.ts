@@ -92,6 +92,13 @@ describe('conceptsResource', () => {
     expect(row).not.toContain('LongTermDebt');
   });
 
+  it('notes what each part of a total leaves out, as the tools do (#319)', () => {
+    const text = conceptsResource.handler({}, createMockContext()) as string;
+    expect(text.split('\n').find((line) => line.startsWith('| `notes_payable` |'))).toBe(
+      '| `notes_payable` | Notes Payable | `NotesPayable`<br>_alt (different definition, query separately):_ `LongTermNotesPayable` (Noncurrent notes payable only — excludes current maturities.); `NotesPayableCurrent` (Current notes payable only — excludes noncurrent maturities.) | us-gaap | USD |',
+    );
+  });
+
   it('lists dividends_per_share under Per Share (#278)', () => {
     const text = conceptsResource.handler({}, createMockContext()) as string;
     const start = text.indexOf('## Per Share');

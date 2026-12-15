@@ -5652,7 +5652,7 @@ describe('getFinancialsTool — #290, #291, #292, #301', () => {
     expect(low.data[0]?.value).toBe(35_012_000_000);
 
     // Dual-component filer (ADSK): reports both LongTermNotesPayable and NotesPayableCurrent on the
-    // same end date without NotesPayable -> tie-breaks pointer to LongTermNotesPayable.
+    // same end date without NotesPayable -> the pointer names both and their sum (#319).
     const adskLt = conceptPayload('LongTermNotesPayable', 'Long-Term Notes Payable', {
       USD: [
         {
@@ -5699,9 +5699,10 @@ describe('getFinancialsTool — #290, #291, #292, #301', () => {
       tags_tried: ['NotesPayable'],
     });
     const adskHint = String(bag(wireError(adskErr).data.recovery).hint);
-    expect(adskHint).toContain('LongTermNotesPayable');
-    expect(adskHint).not.toContain('NotesPayableCurrent');
-    expect(blockText(adskErr.content)).toContain('LongTermNotesPayable');
+    const adskPointer =
+      'None of this concept’s tags carries a standard-period value for this filer, but it reports LongTermNotesPayable through CY2024Q4I (period ending 2025-01-31) and NotesPayableCurrent through CY2024Q4I (period ending 2025-01-31). Each has a different definition, and none is substituted for this concept. LongTermNotesPayable: Noncurrent notes payable only — excludes current maturities. NotesPayableCurrent: Current notes payable only — excludes noncurrent maturities. The combined amount is their sum at a period end both report, unless both carry the same value there: some filers tag one balance under both. Pass "LongTermNotesPayable" or "NotesPayableCurrent" as concept to secedgar_get_financials, or both in concepts to secedgar_compare_companies, to read them.';
+    expect(adskHint.startsWith(adskPointer)).toBe(true);
+    expect(readCommonMark(blockText(adskErr.content))).toContain(adskPointer);
 
     // Current-only filer (ORCL): no_concept_data pointing to NotesPayableCurrent.
     const orclCurr = conceptPayload('NotesPayableCurrent', 'Notes Payable, Current', {

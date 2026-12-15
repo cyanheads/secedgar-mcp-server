@@ -4002,6 +4002,130 @@ describe('no_comparable_data names the related tag the gaps’ companies report'
     );
   });
 
+  describe('a total whose parts the gaps’ companies report (#319)', () => {
+    const SUM =
+      'The combined amount is their sum at a period end both report, unless both carry the same value there: some filers tag one balance under both.';
+    const LONG_TERM =
+      'LongTermNotesPayable: Noncurrent notes payable only — excludes current maturities.';
+    const CURRENT =
+      'NotesPayableCurrent: Current notes payable only — excludes noncurrent maturities.';
+    /** A December filer reporting each tag at the period ends given: a year, or an interim fact. */
+    const filer = (
+      prefix: string,
+      tags: Record<string, CompanyConceptUnit[]>,
+    ): CompanyFactsResponse => ({
+      facts: {
+        'us-gaap': {
+          Revenues: { label: 'Revenues', units: { USD: [decemberYear(prefix, 2025, 110)] } },
+          ...Object.fromEntries(
+            Object.entries(tags).map(([tag, USD]) => [tag, { label: tag, units: { USD } }]),
+          ),
+        },
+      },
+    });
+    const interim = (val: number) =>
+      fact({ frame: 'CY2026Q1I', end: '2026-03-31', filed: '2026-05-01', form: '10-Q', val });
+    const hintOf = async (args: { companies: string[]; concepts: string[] }) => {
+      const result = await runToolContract(compareCompaniesTool, args);
+      const error = wireError(result);
+      expect(error.data.reason).toBe('no_comparable_data');
+      return { hint: String(bag(error.data.recovery).hint), text: blockText(result.content) };
+    };
+
+    beforeEach(() => {
+      wireFilers({
+        ADSK: {
+          cik: '0000769397',
+          name: 'AUTODESK, INC.',
+          facts: filer('adsk', {
+            LongTermNotesPayable: [decemberBalance('adsk', 2025, 1_987)],
+            NotesPayableCurrent: [decemberBalance('adsk', 2025, 499)],
+          }),
+        },
+        PEP: {
+          cik: '0000077476',
+          name: 'PEPSICO INC',
+          facts: filer('pep', {
+            LongTermNotesPayable: [decemberBalance('pep', 2025, 40)],
+            NotesPayableCurrent: [decemberBalance('pep', 2025, 7)],
+            FiniteLivedIntangibleAssetsNet: [decemberBalance('pep', 2025, 1_100)],
+            IndefiniteLivedIntangibleAssetsExcludingGoodwill: [
+              decemberBalance('pep', 2025, 13_700),
+            ],
+          }),
+        },
+        ORCL: {
+          cik: '0001341439',
+          name: 'ORACLE CORP',
+          facts: filer('orcl', {
+            LongTermNotesPayable: [decemberBalance('orcl', 2025, 122_300)],
+            NotesPayableCurrent: [interim(7_600)],
+          }),
+        },
+        CUR: {
+          cik: '0000000009',
+          name: 'CURRENT ONLY CO',
+          facts: filer('cur', { NotesPayableCurrent: [decemberBalance('cur', 2025, 12)] }),
+        },
+      });
+    });
+
+    it('names both parts and their sum once for the companies reporting both, and the call compares them', async () => {
+      const { hint, text } = await hintOf({
+        companies: ['ADSK', 'PEP'],
+        concepts: ['notes_payable'],
+      });
+
+      const lever = `AUTODESK, INC. and PEPSICO INC report LongTermNotesPayable and NotesPayableCurrent. Each has a different definition, and none is substituted for notes_payable. ${LONG_TERM} ${CURRENT} ${SUM} Pass "LongTermNotesPayable" and "NotesPayableCurrent" in concepts to compare them.`;
+      expect(hint).toBe(lever);
+      expect(readCommonMark(text)).toContain(
+        `Recovery: ${lever.replaceAll(/LongTermNotesPayable|NotesPayableCurrent/g, '⟨code_inline:$&⟩')}`,
+      );
+
+      const recalled = await runToolContract(compareCompaniesTool, {
+        companies: ['ADSK', 'PEP'],
+        concepts: ['LongTermNotesPayable', 'NotesPayableCurrent'],
+      });
+      const { cells } = compareCompaniesTool.output.parse(recalled.structuredContent);
+      expect(cells.map((c) => [c.company, c.concept, c.period, c.value])).toEqual(
+        expect.arrayContaining([
+          ['AUTODESK, INC.', 'LongTermNotesPayable', 'CY2025', 1_987],
+          ['AUTODESK, INC.', 'NotesPayableCurrent', 'CY2025', 499],
+          ['PEPSICO INC', 'LongTermNotesPayable', 'CY2025', 40],
+          ['PEPSICO INC', 'NotesPayableCurrent', 'CY2025', 7],
+        ]),
+      );
+    });
+
+    it('gives each part the period type that reaches it, states the sum once per concept, and leaves a one-part company its own wording', async () => {
+      const { hint } = await hintOf({
+        companies: ['ORCL', 'ADSK', 'CUR'],
+        concepts: ['notes_payable'],
+      });
+
+      const both = `LongTermNotesPayable and NotesPayableCurrent. Each has a different definition, and none is substituted for notes_payable. ${LONG_TERM} ${CURRENT}`;
+      expect(hint).toBe(
+        [
+          `ORACLE CORP reports ${both} ${SUM} Pass "LongTermNotesPayable" in concepts, and "NotesPayableCurrent" in concepts with period_type: "quarterly", to compare them.`,
+          `AUTODESK, INC. reports ${both} Pass "LongTermNotesPayable" and "NotesPayableCurrent" in concepts to compare them.`,
+          'CURRENT ONLY CO reports NotesPayableCurrent, which has a different definition and is never substituted for notes_payable: Current notes payable only — excludes noncurrent maturities. Pass "NotesPayableCurrent" in concepts to compare it.',
+        ].join(' '),
+      );
+    });
+
+    it('states a sum for each concept whose parts it names', async () => {
+      const { hint } = await hintOf({
+        companies: ['PEP', 'CUR'],
+        concepts: ['notes_payable', 'intangible_assets'],
+      });
+
+      expect(hint.split(SUM)).toHaveLength(3);
+      expect(hint).toContain(
+        `PEPSICO INC reports FiniteLivedIntangibleAssetsNet and IndefiniteLivedIntangibleAssetsExcludingGoodwill. Each has a different definition, and none is substituted for intangible_assets. FiniteLivedIntangibleAssetsNet: Finite-lived intangible assets only — excludes indefinite-lived intangibles. IndefiniteLivedIntangibleAssetsExcludingGoodwill: Indefinite-lived intangible assets (excluding goodwill) only — excludes finite-lived intangibles. ${SUM} Pass "FiniteLivedIntangibleAssetsNet" and "IndefiniteLivedIntangibleAssetsExcludingGoodwill" in concepts to compare them.`,
+      );
+    });
+  });
+
   it('keeps the plain hint when nothing the payloads hold would answer', async () => {
     const result = await runToolContract(compareCompaniesTool, {
       companies: ['BAC', 'C'],
@@ -4595,14 +4719,13 @@ describe('compareCompaniesTool — #290, #291, #301', () => {
       'ORACLE CORP',
       'JPMORGAN CHASE & CO',
     ]);
-    expect(
-      output.caveats.some(
-        (c) =>
-          c.startsWith('AUTODESK, INC. / notes_payable: ') &&
-          c.includes('LongTermNotesPayable') &&
-          !c.includes('NotesPayableCurrent'),
-      ),
-    ).toBe(true);
+    // Both components and their sum, in the words get_financials and get_snapshot use (#319).
+    const adskCaveat =
+      'AUTODESK, INC. / notes_payable: None of this concept’s tags carries a standard-period value for this filer, but it reports LongTermNotesPayable through CY2024Q4I (period ending 2025-01-31) and NotesPayableCurrent through CY2024Q4I (period ending 2025-01-31). Each has a different definition, and none is substituted for this concept. LongTermNotesPayable: Noncurrent notes payable only — excludes current maturities. NotesPayableCurrent: Current notes payable only — excludes noncurrent maturities. The combined amount is their sum at a period end both report, unless both carry the same value there: some filers tag one balance under both. Pass "LongTermNotesPayable" or "NotesPayableCurrent" as concept to secedgar_get_financials, or both in concepts to secedgar_compare_companies, to read them.';
+    expect(output.caveats.filter((c) => c.startsWith('AUTODESK, INC. / notes_payable: '))).toEqual([
+      adskCaveat,
+    ]);
+    expect(readCommonMark(blockText(result.content))).toContain(adskCaveat);
     expect(
       output.caveats.some(
         (c) => c.startsWith('ORACLE CORP / notes_payable: ') && c.includes('NotesPayableCurrent'),

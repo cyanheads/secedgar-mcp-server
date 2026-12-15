@@ -46,6 +46,7 @@ import {
   type RelatedTagReading,
   rankSeriesUnits,
   relatedTagReadings,
+  relatedTagsAhead,
   relatedTagsFor,
   resolveFrameSeriesByUnit,
   resolveYtdSeriesByUnit,
@@ -55,6 +56,7 @@ import {
   seriesStalenessCaveats,
   type TagPrioritizedUnit,
   taxonomyRetry,
+  totalPartsFor,
   type YtdUnit,
 } from '@/services/edgar/concept-series.js';
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
@@ -120,19 +122,26 @@ function describeUnitPeriods(
 /** How long the related-tag reads may take, queue time included, before they are dropped. */
 const RELATED_READ_DEADLINE_MS = 3_000;
 
+/** What the related-tag reads brought back. */
+interface RelatedReads {
+  /** The facts of each tag SEC answered, under `facts['us-gaap']` as companyfacts holds them. */
+  facts: CompanyFactsResponse;
+  /** Tags whose read failed or ran out of time, so whether the filer reports them is unknown. */
+  unread: string[];
+}
+
 /**
- * The filer's related-tag facts (#258), one companyconcept read per tag gathered
- * under `facts['us-gaap']` as companyfacts holds them. Best-effort: each read gets
- * one attempt as a side read, yielding its pacer slot to primary reads (#283), under
- * its own deadline beside the caller's signal, so a 404, a failure, a stall, or a
- * wait for a slot that outlasts the deadline only leaves that tag out — a cancelled
- * call still fails. `undefined` when the concept has no related tags.
+ * The filer's related-tag facts (#258), one companyconcept read per tag. Best-effort:
+ * each read gets one attempt as a side read, yielding its pacer slot to primary reads
+ * (#283), under its own deadline beside the caller's signal, so a 404, a failure, a
+ * stall, or a wait for a slot that outlasts the deadline only leaves that tag out — a
+ * cancelled call still fails. `undefined` when the concept has no related tags.
  */
 async function readRelatedFacts(
   cik: string,
   related: readonly RelatedTag[],
   ctx: Context,
-): Promise<CompanyFactsResponse | undefined> {
+): Promise<RelatedReads | undefined> {
   if (related.length === 0) return;
   const deadline = new AbortController();
   const timer = setTimeout(
@@ -151,10 +160,12 @@ async function readRelatedFacts(
     );
     // Keyed by the catalog's own tag names, never by a string from the response.
     const namespace: Record<string, CompanyFactsConcept> = {};
+    const unread: string[] = [];
     for (const [index, { tag }] of related.entries()) {
       const read = reads[index];
       if (read?.status === 'rejected') {
         if (ctx.signal.aborted) throw read.reason;
+        unread.push(tag);
         ctx.log.warning('related-tag companyconcept read failed', {
           cik,
           tag,
@@ -165,7 +176,7 @@ async function readRelatedFacts(
         namespace[tag] = { label, units, ...(description ? { description } : {}) };
       }
     }
-    return { facts: { 'us-gaap': namespace } };
+    return { facts: { facts: { 'us-gaap': namespace } }, unread };
   } finally {
     clearTimeout(timer);
   }
@@ -523,8 +534,8 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       readRelatedFacts(match.cik, related, ctx),
     ]).then(([settled, relatedRead]) => [unwrapSettled(settled), relatedRead] as const);
     const reportReads = new AnnualReportReads([match.cik], taxonomy, ctx);
-    const [[conceptReads, primaryRelatedFacts], reports] = await reportReads.settle(ownReads);
-    let relatedFacts = primaryRelatedFacts;
+    const [[conceptReads, primaryRelatedReads], reports] = await reportReads.settle(ownReads);
+    let relatedReads = primaryRelatedReads;
     const report = reports.get(match.cik);
     await ingestConceptReads(tags, conceptReads, taxonomy);
 
@@ -544,7 +555,7 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
         ({ label, tagSelection, tags, taxonomy } = fallback.target);
         related = relatedTagsFor(effectiveConcept, input.taxonomy);
         const alreadyTried = taxonomy === rawTaxonomy ? rawTag : undefined;
-        const [fbSettled, fbRelatedFacts] = await Promise.all([
+        const [fbSettled, fbRelatedReads] = await Promise.all([
           Promise.allSettled(
             tags.map((tag) =>
               tag === alreadyTried
@@ -555,7 +566,7 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
           readRelatedFacts(match.cik, related, ctx),
         ]);
         const fbReads = unwrapSettled(fbSettled);
-        relatedFacts = fbRelatedFacts;
+        relatedReads = fbRelatedReads;
         await ingestConceptReads(tags, fbReads, taxonomy);
       }
     }
@@ -586,8 +597,30 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
      * this call read it, else from the related-tag reads; none when neither is in hand.
      */
     const relatedReadings = (): RelatedTagReading[] => {
-      const source = facts ?? relatedFacts;
+      const source = facts ?? relatedReads?.facts;
       return source ? relatedTagReadings(source, related) : [];
+    };
+
+    /**
+     * Where the concept's own series stands ({@link conceptLineCaveats}). A pointer built
+     * from the related-tag reads also names any of them that failed, so one part of a
+     * total never reads as all this filer reports (#319).
+     */
+    const seriesCaveats = (
+      newest: FramedUnit | YtdUnit | undefined,
+      staleness: readonly string[] = [],
+    ): string[] => {
+      const readings = relatedReadings();
+      const parts = totalPartsFor(effectiveConcept, input.taxonomy);
+      const unread =
+        !facts && relatedTagsAhead(newest, readings).length > 0 ? (relatedReads?.unread ?? []) : [];
+      return [
+        ...conceptLineCaveats(newest, readings, staleness, parts),
+        ...unread.map(
+          (tag) =>
+            `Reading ${tag}, another related tag of this concept, failed, so whether this filer reports it too is unknown. Retry to check.`,
+        ),
+      ];
     };
 
     /**
@@ -692,8 +725,7 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
             ? 'Try a raw XBRL tag instead of a friendly name, or check the company uses IFRS.'
             : "This company may use a different tag or taxonomy. Try 'ifrs-full' for foreign filers.";
       }
-      const pointer = conceptLineCaveats(undefined, relatedReadings())[0];
-      const hint = [retry, pointer, summary].filter(Boolean).join(' ');
+      const hint = [retry, ...seriesCaveats(undefined), summary].filter(Boolean).join(' ');
 
       throw ctx.fail(
         'no_concept_data',
@@ -766,7 +798,6 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       shownUnit = newest.unit;
     } else {
       if (!newestFramed) {
-        const pointer = conceptLineCaveats(undefined, relatedReadings())[0];
         const hasYtd =
           input.unit !== undefined
             ? ytdClean.size > 0
@@ -774,7 +805,7 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
         const ytdHint = hasYtd
           ? 'This concept has cumulative interim values that SEC does not frame — try period_type: "ytd".'
           : undefined;
-        const hint = [ytdHint, pointer].filter(Boolean).join(' ');
+        const hint = [ytdHint, ...seriesCaveats(undefined)].filter(Boolean).join(' ');
         throw ctx.fail(
           'no_frame_data',
           `'${conceptTag}' exists for this company but has no standard-period data.`,
@@ -972,13 +1003,11 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
        * tag whose series simply stops carries no tell at all, so the gap to
        * today is the signal — the concept's companyconcept payloads hold no
        * filer-wide period to compare against (#102), unless the #269 read above
-       * brought one. A related tag the filer
-       * reports past the concept's own newest value is named in their place
-       * (#258).
+       * brought one. Every related tag the filer reports past the concept's own
+       * newest value is named in their place (#258, #319).
        */
-      ...conceptLineCaveats(
+      ...seriesCaveats(
         seriesNewest,
-        relatedReadings(),
         conceptStopped
           ? seriesStalenessCaveats(
               conceptTag,

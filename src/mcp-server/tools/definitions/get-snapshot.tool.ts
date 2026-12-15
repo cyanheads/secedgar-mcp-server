@@ -29,6 +29,7 @@ import {
   seriesFromCompanyFacts,
   seriesStalenessCaveats,
   taxonomyRetry,
+  totalPartsFor,
 } from '@/services/edgar/concept-series.js';
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 import { missingQuarterCaveats } from '@/services/edgar/fiscal-periods.js';
@@ -378,6 +379,7 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
                   kind: 'reported-period',
                 })
               : [],
+            totalPartsFor(concept, input.taxonomy),
           ),
           ...(revenueSubset ? [revenueSubset] : []),
         ].map((caveat) => `${concept}: ${caveat}`),

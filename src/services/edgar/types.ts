@@ -318,17 +318,24 @@ export interface ConceptMapping {
   ifrsTags?: string[];
   label: string;
   /**
-   * Alternate-semantics us-gaap tags a meaningful share of filers use as their
-   * primary line for this metric. NOT pure synonyms of `tags` (those differ
+   * Alternate-semantics us-gaap tags a meaningful share of filers report instead of
+   * this metric's own. NOT pure synonyms of `tags` (those differ
    * historically but mean the same thing) — these carry a different definition
    * (e.g. cash incl. restricted cash, equity incl. noncontrolling interest), so they
    * are deliberately kept OUT of `tags` to avoid conflating them into
    * `secedgar_get_financials`' first-non-null fallback chain. Never read in the
    * concept's place: `secedgar_fetch_frames` and `secedgar_search_concepts` list
-   * them, and `get_financials`, `get_snapshot`, and `compare_companies` name one in
-   * a caveat when the filer reports it past where the concept's own tags stop (#258).
+   * them, and `get_financials`, `get_snapshot`, and `compare_companies` name each one
+   * the filer reports past where the concept's own tags stop, in this order (#258, #319).
    */
   relatedTags?: RelatedTag[];
+  /**
+   * Set when `relatedTags` holds exactly the two parts of the total `tags` names
+   * (current and noncurrent notes), so the two add up to the concept at a period end
+   * both report. A caveat naming both says so (#319). Read through `totalPartsFor`;
+   * no tool output carries it.
+   */
+  relatedTagsAreParts?: true;
   tags: string[];
   taxonomy: ConceptTaxonomy;
   unit: string;

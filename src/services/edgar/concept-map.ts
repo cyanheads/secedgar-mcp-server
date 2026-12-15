@@ -325,11 +325,12 @@ const CONCEPT_MAP: Record<string, ConceptMapping> = {
    * `NotesPayable` is the combined current and noncurrent notes payable total.
    * `LongTermNotesPayable` excludes the current portion and disagreed with
    * `NotesPayable` for 87 of 101 CY2024Q4I filers framing both, so both component
-   * tags sit in `relatedTags` rather than `tags` (#313, following #291).
-   * `LongTermNotesPayable` leads `relatedTags` so filers reporting both components
-   * tie-break to noncurrent. Distinct from `debt`: `LongTermDebt` is total long-term
-   * debt (already `debt`'s related tag), so it stays out of both `tags` and
-   * `relatedTags` (#292).
+   * tags sit in `relatedTags` rather than `tags` (#313, following #291). A filer
+   * reporting both is pointed to both, in the order listed, and told they add up to the
+   * combined amount (#319) — what the elements mean, not a promise about one filer's
+   * total: they add up to it exactly for 60 of 82 CY2024Q4I filers framing all three.
+   * Distinct from `debt`: `LongTermDebt` is total long-term debt (already `debt`'s
+   * related tag), so it stays out of both `tags` and `relatedTags` (#292).
    *
    * No `ifrsTags`: IFRS presents borrowings as one caption and has no balance-sheet
    * element for the notes/debt split this concept expresses. Left unmapped rather than
@@ -342,13 +343,14 @@ const CONCEPT_MAP: Record<string, ConceptMapping> = {
     relatedTags: [
       {
         tag: 'LongTermNotesPayable',
-        note: 'Noncurrent notes payable only — excludes current maturities; the primary line for filers that split current and noncurrent notes without tagging the combined total.',
+        note: 'Noncurrent notes payable only — excludes current maturities.',
       },
       {
         tag: 'NotesPayableCurrent',
-        note: 'Current notes payable only — excludes noncurrent maturities; the primary line for filers with only short-term notes or that tag only the current portion.',
+        note: 'Current notes payable only — excludes noncurrent maturities.',
       },
     ],
+    relatedTagsAreParts: true,
     taxonomy: 'us-gaap',
     unit: 'USD',
     label: 'Notes Payable',
@@ -599,19 +601,21 @@ const CONCEPT_MAP: Record<string, ConceptMapping> = {
      * matching `ifrsTags` (`IntangibleAssetsOtherThanGoodwill`). `FiniteLivedIntangibleAssetsNet`
      * excludes indefinite-lived intangibles and disagreed with the total for 729 of
      * 1,666 CY2024Q4I filers framing both, so both component tags sit in `relatedTags`
-     * rather than `tags` (#291, following #270).
+     * rather than `tags` (#291, following #270). The two add up to the total exactly for
+     * 239 of 295 CY2024Q4I filers framing all three (#319).
      */
     tags: ['IntangibleAssetsNetExcludingGoodwill'],
     relatedTags: [
       {
         tag: 'FiniteLivedIntangibleAssetsNet',
-        note: 'Finite-lived intangible assets only — excludes indefinite-lived intangibles; the primary line for filers that do not report the combined total.',
+        note: 'Finite-lived intangible assets only — excludes indefinite-lived intangibles.',
       },
       {
         tag: 'IndefiniteLivedIntangibleAssetsExcludingGoodwill',
-        note: 'Indefinite-lived intangible assets (excluding goodwill) only — excludes finite-lived intangibles; the primary line for filers with only indefinite-lived intangibles.',
+        note: 'Indefinite-lived intangible assets (excluding goodwill) only — excludes finite-lived intangibles.',
       },
     ],
+    relatedTagsAreParts: true,
     ifrsTags: ['IntangibleAssetsOtherThanGoodwill'],
     taxonomy: 'us-gaap',
     unit: 'USD',

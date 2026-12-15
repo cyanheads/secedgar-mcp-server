@@ -330,11 +330,16 @@ describe('getFinancialsTool — related-tag reads (#258)', () => {
   });
 
   /** Run one call to completion, the clock advanced past every stubbed answer and deadline. */
-  async function run(concept: string, taxonomy?: 'us-gaap' | 'ifrs-full' | 'dei') {
+  async function run(
+    concept: string,
+    taxonomy?: 'us-gaap' | 'ifrs-full' | 'dei',
+    period_type?: 'quarterly',
+  ) {
     const call = runToolContract(getFinancialsTool, {
       company: 'AAA',
       concept,
       ...(taxonomy ? { taxonomy } : {}),
+      ...(period_type ? { period_type } : {}),
     });
     await vi.advanceTimersByTimeAsync(30_000);
     return call;
@@ -587,6 +592,73 @@ describe('getFinancialsTool — related-tag reads (#258)', () => {
     expect(bag(error.data.recovery).hint).toBe(
       `None of this concept’s tags carries a standard-period value for this filer, but it reports ProfitLoss through CY2026Q2 (period ending 2026-05-03). ${profitLossTail('CY2026Q2')}`,
     );
+  });
+
+  describe('a notes_payable total that stops while its parts continue (#319)', () => {
+    const TOTAL: Fact[] = [
+      ['CY2022Q4I', undefined, '2022-12-31', 900, '10-K'],
+      ['CY2022Q3I', undefined, '2022-09-30', 880, '10-Q'],
+    ];
+    const LONG_TERM: Fact[] = [['CY2026Q2I', undefined, '2026-06-30', 700, '10-Q'], ...TOTAL];
+    const CURRENT: Fact[] = [['CY2026Q3I', undefined, '2026-09-30', 150, '10-Q'], ...TOTAL];
+    const READS = [
+      'us-gaap/NotesPayable',
+      'us-gaap/LongTermNotesPayable',
+      'us-gaap/NotesPayableCurrent',
+    ];
+
+    it('names both parts and their sum from the reads beside its own, on both surfaces', async () => {
+      const { sent } = stubFiler({
+        'us-gaap/NotesPayable': TOTAL,
+        'us-gaap/LongTermNotesPayable': LONG_TERM,
+        'us-gaap/NotesPayableCurrent': CURRENT,
+      });
+      const result = await run('notes_payable', undefined, 'quarterly');
+
+      const pointer =
+        'This series ends at CY2022Q4I (period ending 2022-12-31), but this filer reports LongTermNotesPayable through CY2026Q2I (period ending 2026-06-30) and NotesPayableCurrent through CY2026Q3I (period ending 2026-09-30). Each has a different definition, and none is substituted for this concept. LongTermNotesPayable: Noncurrent notes payable only — excludes current maturities. NotesPayableCurrent: Current notes payable only — excludes noncurrent maturities. The combined amount is their sum at a period end both report, unless both carry the same value there: some filers tag one balance under both. Pass "LongTermNotesPayable" or "NotesPayableCurrent" as concept to secedgar_get_financials, or both in concepts to secedgar_compare_companies, to read them.';
+      expect(sent).toEqual(READS);
+      const structured = result.structuredContent as { caveats: string[]; data: unknown[] };
+      expect(structured.caveats).toEqual([pointer]);
+      expect(structured.data).toHaveLength(2);
+      expect(blockText(result.content)).toContain(`\nCaveat: ${escapeMarkdownInline(pointer)}`);
+    });
+
+    it('says the other part is unknown when its read failed, never that the one named is all there is', async () => {
+      const { sent } = stubFiler({
+        'us-gaap/NotesPayable': TOTAL,
+        'us-gaap/LongTermNotesPayable': 503,
+        'us-gaap/NotesPayableCurrent': CURRENT,
+      });
+      const result = await run('notes_payable', undefined, 'quarterly');
+
+      expect(sent).toEqual(READS);
+      expect((result.structuredContent as { caveats: string[] }).caveats).toEqual([
+        'This series ends at CY2022Q4I (period ending 2022-12-31), but this filer reports NotesPayableCurrent through CY2026Q3I (period ending 2026-09-30). NotesPayableCurrent has a different definition and is never substituted for this concept: Current notes payable only — excludes noncurrent maturities. Pass "NotesPayableCurrent" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, to read it.',
+        'Reading LongTermNotesPayable, another related tag of this concept, failed, so whether this filer reports it too is unknown. Retry to check.',
+      ]);
+    });
+
+    it('says so in the error hint too, when neither the total nor companyfacts answers', async () => {
+      stubFiler({ 'us-gaap/LongTermNotesPayable': 503, 'us-gaap/NotesPayableCurrent': CURRENT });
+      const error = wireError(await run('notes_payable'));
+
+      expect(error.data.reason).toBe('no_concept_data');
+      expect(bag(error.data.recovery).hint).toBe(
+        'None of this concept’s tags carries a standard-period value for this filer, but it reports NotesPayableCurrent through CY2026Q3I (period ending 2026-09-30). NotesPayableCurrent has a different definition and is never substituted for this concept: Current notes payable only — excludes noncurrent maturities. Pass "NotesPayableCurrent" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, to read it. Reading LongTermNotesPayable, another related tag of this concept, failed, so whether this filer reports it too is unknown. Retry to check. This company may use a different tag or taxonomy. Try \'ifrs-full\' for foreign filers.',
+      );
+    });
+
+    it('names one part, with no sum and no doubt, when the filer does not report the other (404)', async () => {
+      stubFiler({ 'us-gaap/NotesPayable': TOTAL, 'us-gaap/NotesPayableCurrent': CURRENT });
+      const result = await run('notes_payable', undefined, 'quarterly');
+
+      const { caveats } = result.structuredContent as { caveats: string[] };
+      expect(caveats).toHaveLength(1);
+      expect(caveats[0]).toContain('reports NotesPayableCurrent through CY2026Q3I');
+      expect(caveats[0]).not.toContain('LongTermNotesPayable');
+      expect(caveats[0]).not.toContain('sum');
+    });
   });
 });
 
