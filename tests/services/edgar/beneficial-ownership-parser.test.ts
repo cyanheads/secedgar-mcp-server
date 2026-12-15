@@ -14,6 +14,7 @@ import {
   parseSchedule13DXml,
   parseSchedule13GXml,
 } from '@/services/edgar/beneficial-ownership-parser.js';
+import { expectLinearTime } from '../../support/linear-time.js';
 
 const THIRTEEN_D = `<?xml version="1.0" encoding="UTF-8"?>
 <edgarSubmission xmlns="http://www.sec.gov/edgar/schedule13D">
@@ -215,11 +216,38 @@ describe('parseBeneficialOwnershipXml', () => {
     expect(parsed?.owners).toHaveLength(2);
   });
 
+  it.each(['n1', 'edgar-13.1'])(
+    'reads a schedule under the prefix %s as it reads the unprefixed one, header or not',
+    (prefix) => {
+      for (const xml of [THIRTEEN_D, THIRTEEN_G]) {
+        for (const document of [xml, xml.replace(/<headerData>.*<\/headerData>/, '')]) {
+          const prefixed = document.replace(/<(\/?)(?=[A-Za-z])/g, `<$1${prefix}:`);
+          const parsed = parseBeneficialOwnershipXml(prefixed);
+          expect(parsed?.owners).toHaveLength(2);
+          expect(parsed).toStrictEqual(parseBeneficialOwnershipXml(document));
+        }
+      }
+    },
+  );
+
   it('returns undefined for a document that is neither schedule', () => {
     expect(
       parseBeneficialOwnershipXml('<ownershipDocument><issuer/></ownershipDocument>'),
     ).toBeUndefined();
   });
+
+  it.each([
+    (n: number) => `<submissionType>${' '.repeat(n)}`,
+    (n: number) => `<${'a'.repeat(n)}`,
+    (n: number) => '<a:'.repeat(n / 3),
+    (n: number) => '<a\r\n'.repeat(n / 4),
+  ])(
+    'identifies the form in time linear in the document (%#)',
+    (build) => {
+      expectLinearTime((xml) => parseBeneficialOwnershipXml(xml), build, 200);
+    },
+    0,
+  );
 });
 
 describe('formNameToSchedule', () => {

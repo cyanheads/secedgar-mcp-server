@@ -184,14 +184,14 @@ export function parseBeneficialOwnershipXml(xml: string): ParsedBeneficialOwners
  * Identify the schedule from the submission type, falling back to whichever repeated
  * reporting-person element the document carries — those two tag names are unique to their
  * schema. A string scan rather than a parse, so dispatch does not build a DOM the chosen
- * branch immediately rebuilds.
+ * branch immediately rebuilds. Each pattern takes any namespace prefix, as the branches do.
  */
 function detectForm(xml: string): BeneficialOwnershipForm | undefined {
-  const submissionType = xml.match(/<(?:\w+:)?submissionType>\s*([^<]+)</i)?.[1]?.toUpperCase();
+  const submissionType = xml.match(/<(?:[^\s<>/:]+:)?submissionType>([^<]+)</i)?.[1]?.toUpperCase();
   if (submissionType?.includes('13D')) return '13D';
   if (submissionType?.includes('13G')) return '13G';
-  if (xml.includes('<reportingPersonInfo')) return '13D';
-  if (xml.includes('<coverPageHeaderReportingPersonDetails')) return '13G';
+  if (/<(?:[^\s<>/:]+:)?reportingPersonInfo/.test(xml)) return '13D';
+  if (/<(?:[^\s<>/:]+:)?coverPageHeaderReportingPersonDetails/.test(xml)) return '13G';
   return;
 }
 
