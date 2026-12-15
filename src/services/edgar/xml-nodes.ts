@@ -19,8 +19,8 @@ export function localName(name: string): string {
 
 /**
  * Predicate matching any element whose local tag name equals `tagName`, whatever its case. Each
- * lookup runs it on every node it passes, so a name of another length is turned away before any
- * string is built: on a 13F table of tens of megabytes, lowercasing every name costs more.
+ * lookup runs it on every node it passes, so a local name of another length is turned away
+ * before any string is built.
  */
 export function isTag(tagName: string): (node: AnyNode) => node is Element {
   const wanted = tagName.toLowerCase();
