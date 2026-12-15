@@ -42,8 +42,11 @@ import type { FilingsRecent } from '@/services/edgar/types.js';
 /** SEC fund series identifier — the letter S followed by nine digits. */
 const SERIES_ID_PATTERN = /^S\d{9}$/i;
 
+/** The amendment's form name, as the submissions feed and the series browse both spell it. */
+const NPORT_AMENDMENT = 'NPORT-P/A';
+
 /** Public quarterly portfolio report, plus its amendment. */
-const NPORT_FORMS = ['NPORT-P', 'NPORT-P/A'];
+const NPORT_FORMS = ['NPORT-P', NPORT_AMENDMENT];
 
 /**
  * Filings requested from the series-scoped browse. EDGAR's company browse serves fixed page
@@ -54,10 +57,12 @@ const NPORT_FORMS = ['NPORT-P', 'NPORT-P/A'];
 const SERIES_FEED_COUNT = 40;
 
 /**
- * Ceiling on how many candidate reports the header scan reads. The scan is the fallback
- * routing path, so the bound trades completeness for a call that returns: it comfortably
- * covers a mid-size trust's per-period batch, and a trust large enough to exceed it lists
- * its series in the fund ticker file, which routes without any scan at all.
+ * Ceiling on how many candidate reports a header scan reads, trading completeness for a call
+ * that returns. Routing is one scan: the bound comfortably covers a mid-size trust's per-period
+ * batch, and a trust large enough to exceed it lists its series in the fund ticker file, which
+ * routes without any scan at all. Dating undated reports for `report_date` is the other: it
+ * starts at the first report filed since that date, so one published on the usual two-month lag
+ * is among its first reads however old it is, and twenty cover about five years of filings.
  */
 const SERIES_SCAN_LIMIT = 20;
 
@@ -84,7 +89,10 @@ interface NportCandidate {
   document: string;
   filingDate: string;
   form: string;
-  /** Last day of the period the report covers, from the submissions feed. Absent for filings older than that window. */
+  /**
+   * Last day of the period the report covers, from the submissions feed, or from the report's own
+   * header where `datePeriods` read it. Absent for a filing older than that window and not read.
+   */
   reportDate: string | undefined;
 }
 
@@ -118,9 +126,29 @@ function byReportPeriod(a: NportCandidate, b: NportCandidate): number {
 }
 
 /**
- * Read the identity block of up to `limit` candidates, stopping early once `stopWhen` is
- * satisfied. Each read cancels the response body after the header, so a candidate costs one
- * read chunk of a report that runs to megabytes rather than the whole file.
+ * Read one candidate's identity block, or undefined when SEC has no such document. The read
+ * cancels the response body after the header, so a candidate costs one read chunk of a report
+ * that runs to megabytes rather than the whole file.
+ */
+async function readHeader(
+  api: ReturnType<typeof getEdgarApiService>,
+  scope: CallScope,
+  cik: string,
+  candidate: NportCandidate,
+): Promise<NportHeader | undefined> {
+  const head = await api.tryGetFilingDocumentHead(
+    cik,
+    candidate.accessionNumber,
+    candidate.document,
+    { maxBytes: HEADER_MAX_BYTES, stopAt: HEADER_STOP_AT },
+    scope,
+  );
+  return head ? parseNportHeader(head) : undefined;
+}
+
+/**
+ * Read the identity block of up to `limit` candidates in the order given, stopping early once
+ * `stopWhen` is satisfied.
  */
 async function scanHeaders(
   api: ReturnType<typeof getEdgarApiService>,
@@ -136,15 +164,8 @@ async function scanHeaders(
   const scanned: Array<{ candidate: NportCandidate; header: NportHeader }> = [];
   const budget = candidates.slice(0, limit);
   for (const candidate of budget) {
-    const head = await api.tryGetFilingDocumentHead(
-      cik,
-      candidate.accessionNumber,
-      candidate.document,
-      { maxBytes: HEADER_MAX_BYTES, stopAt: HEADER_STOP_AT },
-      scope,
-    );
-    if (!head) continue;
-    const header = parseNportHeader(head);
+    const header = await readHeader(api, scope, cik, candidate);
+    if (!header) continue;
     scanned.push({ candidate, header });
     if (stopWhen?.(header)) return { scanned, complete: true };
   }
@@ -152,13 +173,25 @@ async function scanHeaders(
 }
 
 /**
- * Fill in the reporting period of candidates the submissions feed could not date, reading it
- * from each report's own identity block until `wanted` turns up.
+ * Fill in the reporting period of candidates the submissions feed could not date, reading up to
+ * `SERIES_SCAN_LIMIT` of their own identity blocks for the reports covering `wanted`. Returns
+ * the candidates read, whether or not the read gave a period.
  *
  * The feed dates only the filings inside the registrant's recent window, and a trust filing
  * thousands of reports a year outruns that window in months — so a series feed reaching back
- * three years routinely carries reports the window cannot date. Those reports exist and are
- * fetchable, so targeting one must not read as absent.
+ * years routinely carries reports the window cannot date. Those reports exist and are fetchable,
+ * so targeting one must not read as absent.
+ *
+ * A report is never filed before the period it covers ends, so the scan starts at the first one
+ * filed since `wanted` and reads oldest first. Finding a later period before `wanted` does not
+ * end it: a late filer's report can follow the next period's. A match does not end it either,
+ * since an amendment or a second original of the same period outranks the first. Once an original
+ * read after the match covers a later period, only amendments are read: a second original filed
+ * after that is missed, and none turned up in 2,386 reports of 109 series.
+ *
+ * A read SEC fails matters only when no match follows it, because a match filed later outranks
+ * whatever that report covers. So the scan holds one failure and throws it at the end unless a
+ * match came after it. A second failure while one is held ends the call at once.
  */
 async function datePeriods(
   api: ReturnType<typeof getEdgarApiService>,
@@ -166,20 +199,60 @@ async function datePeriods(
   cik: string,
   candidates: NportCandidate[],
   wanted: string,
-): Promise<void> {
-  const undated = candidates.filter((c) => !c.reportDate);
-  if (undated.length === 0) return;
-  const { scanned } = await scanHeaders(
-    api,
-    scope,
-    cik,
-    undated,
-    SERIES_SCAN_LIMIT,
-    (header) => header.report_period_date === wanted,
-  );
-  for (const { candidate, header } of scanned) {
-    candidate.reportDate = header.report_period_date;
+): Promise<Set<NportCandidate>> {
+  // The feed lists newest first, so reversing it puts reports filed on one day oldest first too.
+  const oldestFirst = candidates
+    .filter((c) => !c.reportDate && c.filingDate >= wanted)
+    .reverse()
+    .sort((a, b) => a.filingDate.localeCompare(b.filingDate));
+  const read = new Set<NportCandidate>();
+  let matched = false;
+  let amendmentsOnly = false;
+  let held: { error: unknown } | undefined;
+  for (const candidate of oldestFirst) {
+    if (read.size === SERIES_SCAN_LIMIT) break;
+    const isAmendment = candidate.form === NPORT_AMENDMENT;
+    if (amendmentsOnly && !isAmendment) continue;
+    read.add(candidate);
+    let period: string | undefined;
+    try {
+      period = (await readHeader(api, scope, cik, candidate))?.report_period_date;
+    } catch (error) {
+      if (held || scope.signal.aborted) throw error;
+      held = { error };
+      continue;
+    }
+    candidate.reportDate = period;
+    if (period === wanted) {
+      matched = true;
+      held = undefined;
+    } else if (matched && !isAmendment && period && period > wanted) amendmentsOnly = true;
   }
+  if (held) throw held.error;
+  return read;
+}
+
+/**
+ * The sentence counting the reports a failed `report_date` lookup could not list, and why each
+ * has no period: filed before the date, so never a match; never read, so possibly one; or read
+ * without giving a period. Empty when every report is dated.
+ */
+function undatedNote(
+  candidates: NportCandidate[],
+  read: ReadonlySet<NportCandidate>,
+  wanted: string,
+): string {
+  const undated = candidates.filter((c) => !c.reportDate);
+  if (undated.length === 0) return '';
+  const tooEarly = undated.filter((c) => c.filingDate < wanted).length;
+  const noPeriod = undated.filter((c) => read.has(c)).length;
+  const unread = undated.length - tooEarly - noPeriod;
+  const reasons = [
+    tooEarly > 0 && `${tooEarly} filed before ${wanted}, too early to cover it`,
+    unread > 0 && `${unread} not read, as a call reads at most ${SERIES_SCAN_LIMIT}`,
+    noPeriod > 0 && `${noPeriod} whose header gave no period`,
+  ].filter(Boolean);
+  return ` Not listed, period unknown: ${undated.length} of its ${candidates.length} reports (${reasons.join('; ')}).`;
 }
 
 /**
@@ -279,7 +352,7 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
     {
       reason: 'no_filings_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'No NPORT-P report exists for this fund, or none covers the report_date requested',
+      when: 'No NPORT-P report exists for this fund, or none was found for the report_date requested',
       recovery:
         'Drop report_date to take the newest report, or use secedgar_search_filings with forms ["NPORT-P"] to see what the registrant has filed.',
     },
@@ -387,7 +460,7 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
     available_report_periods: z
       .array(z.string())
       .describe(
-        "Period ends of this fund's reports, newest first, about a decade back: what report_date can address. For a trust filing thousands of reports a year, report_date also reaches periods missing here.",
+        "Period ends of this fund's reports that this call could date, newest first, about a decade back. For a trust with many funds the list is partial, and report_date also reaches periods missing here.",
       ),
     holdings: z
       .array(
@@ -687,24 +760,21 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
 
     // Phase 3 — pick the report. Ordering is by period reported, so an amendment restating
     // an older period never displaces the current portfolio.
-    if (input.report_date && !candidates.some((c) => c.reportDate === input.report_date)) {
-      await datePeriods(api, scope, registrantCik, candidates, input.report_date);
+    const wanted = input.report_date;
+    let unlisted = '';
+    if (wanted && !candidates.some((c) => c.reportDate === wanted)) {
+      const read = await datePeriods(api, scope, registrantCik, candidates, wanted);
+      unlisted = undatedNote(candidates, read, wanted);
     }
     const ordered = [...candidates].sort(byReportPeriod);
     const availablePeriods = [
       ...new Set(ordered.map((c) => c.reportDate).filter((d): d is string => Boolean(d))),
     ];
-    const matching = input.report_date
-      ? ordered.filter((c) => c.reportDate === input.report_date)
-      : ordered;
-    const target = matching[0];
+    const target = wanted ? ordered.find((c) => c.reportDate === wanted) : ordered[0];
     if (!target) {
-      const undatedNote = ordered.some((c) => !c.reportDate)
-        ? ` ${ordered.filter((c) => !c.reportDate).length} of its ${ordered.length} reports could not be dated and are not listed.`
-        : '';
       throw ctx.fail(
         'no_filings_found',
-        `No NPORT-P report for period ${input.report_date} under ${submissions.name}. Reported periods: ${availablePeriods.join(', ') || 'none identified'}.${undatedNote}`,
+        `No NPORT-P report for period ${wanted} found under ${submissions.name}. Reported periods: ${availablePeriods.join(', ') || 'none identified'}.${unlisted}`,
         { available_report_periods: availablePeriods },
       );
     }
@@ -879,7 +949,7 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
       lines.push(`Next offset: ${result.next_offset} — pass as offset to read the next page.`);
     }
     if (result.available_report_periods.length > 0) {
-      lines.push(`Reported periods available: ${result.available_report_periods.join(', ')}`);
+      lines.push(`Reported periods identified: ${result.available_report_periods.join(', ')}`);
     }
 
     for (const h of result.holdings) {

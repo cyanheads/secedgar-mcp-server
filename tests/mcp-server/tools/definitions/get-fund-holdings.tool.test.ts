@@ -9,9 +9,9 @@
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, notFound } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, notFound, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createGetFundHoldingsTool,
   getFundHoldingsTool,
@@ -726,6 +726,339 @@ describe('getFundHoldingsTool — report selection', () => {
       code: JsonRpcErrorCode.ValidationError,
       data: { reason: 'ambiguous_fund' },
     });
+  });
+});
+
+/**
+ * An older report_date on a trust whose submissions window dates only its newest reports (#320).
+ * The history is IVV's own: each quarterly report's filing date and period, and one amendment.
+ */
+describe('getFundHoldingsTool — an older report_date, dated by reading headers (#320)', () => {
+  interface SeriesReport {
+    filed: string;
+    form?: 'NPORT-P' | 'NPORT-P/A';
+    id: string;
+    /** The period its header states: null when the header states none, undefined when SEC has no document. */
+    period: string | null | undefined;
+  }
+
+  const IVV_REPORTS: SeriesReport[] = [
+    ['2019-11-25', '2019-09-30'],
+    ['2020-02-27', '2019-12-31'],
+    ['2020-06-01', '2020-03-31'],
+    ['2020-08-27', '2020-06-30'],
+    ['2020-11-25', '2020-09-30'],
+    ['2021-02-25', '2020-12-31'],
+    ['2021-05-27', '2021-03-31'],
+    ['2021-08-26', '2021-06-30'],
+    ['2021-11-24', '2021-09-30'],
+    ['2022-02-25', '2021-12-31'],
+    ['2022-05-26', '2022-03-31'],
+    ['2022-08-25', '2022-06-30'],
+    ['2022-11-28', '2022-09-30'],
+    ['2023-02-24', '2022-12-31'],
+    ['2023-05-26', '2023-03-31'],
+    ['2023-08-25', '2023-06-30'],
+    ['2023-11-22', '2023-09-30'],
+    ['2024-02-27', '2023-12-31'],
+    ['2024-05-28', '2024-03-31'],
+    ['2024-08-27', '2024-06-30'],
+    ['2024-11-26', '2024-09-30'],
+    ['2025-02-27', '2024-12-31'],
+    ['2025-05-27', '2025-03-31'],
+    ['2025-08-28', '2025-06-30'],
+    ['2025-11-26', '2025-09-30'],
+    ['2026-02-25', '2025-12-31'],
+    ['2026-05-28', '2026-03-31'],
+    ['2026-08-25', '2026-06-30'],
+    ['2026-11-27', '2026-09-30'],
+  ].map(([filed = '', period = '']) => ({ id: `P-${period}`, filed, period }));
+  const IVV: SeriesReport[] = [
+    ...IVV_REPORTS,
+    { id: 'A-2025-09-30', filed: '2026-07-13', form: 'NPORT-P/A', period: '2025-09-30' },
+  ];
+  /** The periods the submissions window dates: those of the five newest filings. */
+  const IN_WINDOW = ['2026-09-30', '2026-06-30', '2026-03-31', '2025-12-31', '2025-09-30'];
+
+  /** Serve `history` as a series feed, its `inWindow` newest filings dated by the submissions window. */
+  function serve(history: SeriesReport[], inWindow = 5) {
+    const feed = [...history].sort((a, b) => b.filed.localeCompare(a.filed));
+    const read = async (_cik: string, id: string) => {
+      const found = history.find((r) => r.id === id);
+      return found?.period === undefined
+        ? null
+        : report({
+            seriesId: 'S000004310',
+            seriesName: 'iShares Core S&amp;P 500 ETF',
+            reportDate: found.period ?? '',
+            holdings: [{ name: 'Apple Inc', pct: 7, value: 5 }],
+          });
+    };
+    mockApi.resolveCik.mockResolvedValue({
+      cik: '0001100663',
+      ticker: 'IVV',
+      seriesId: 'S000004310',
+    });
+    mockApi.getFundSeriesFilings.mockResolvedValue({
+      registrantCik: '0001100663',
+      registrantName: 'iSHARES TRUST',
+      filings: feed.map((r) => ({
+        accessionNumber: r.id,
+        filingDate: r.filed,
+        form: r.form ?? 'NPORT-P',
+      })),
+    });
+    mockApi.getSubmissions.mockResolvedValue({
+      name: 'iSHARES TRUST',
+      filings: {
+        recent: recent(
+          feed.slice(0, inWindow).map((r) => ({
+            accessionNumber: r.id,
+            filingDate: r.filed,
+            form: r.form ?? 'NPORT-P',
+            reportDate: r.period ?? '',
+          })),
+        ),
+      },
+    });
+    mockApi.tryGetFilingDocumentHead.mockImplementation(read);
+    mockApi.tryGetFilingDocument.mockImplementation(read);
+  }
+
+  /** Serve `history`, with the header reads of `failing` answered as an SEC outage. */
+  function serveFailing(history: SeriesReport[], failing: string[]) {
+    serve(history);
+    const readHeader = mockApi.tryGetFilingDocumentHead.getMockImplementation();
+    mockApi.tryGetFilingDocumentHead.mockImplementation(async (cik: string, id: string) => {
+      if (failing.includes(id))
+        throw serviceUnavailable('SEC is down.', { reason: 'sec_unavailable' });
+      return readHeader?.(cik, id);
+    });
+  }
+
+  const call = (report_date: string) =>
+    runToolContract(getFundHoldingsTool, { fund: 'IVV', report_date });
+  /** Accession numbers whose headers the call read, in order. */
+  const headersRead = () => mockApi.tryGetFilingDocumentHead.mock.calls.map((args) => args[1]);
+
+  afterEach(() => {
+    mockApi.tryGetFilingDocumentHead.mockReset();
+  });
+
+  it('finds the oldest report behind more than 20 newer undated ones, in two reads', async () => {
+    serve(IVV);
+    const result = await call('2019-09-30');
+
+    expect(headersRead()).toEqual(['P-2019-09-30', 'P-2019-12-31']);
+    expect(bag(result.structuredContent)).toMatchObject({
+      accession_number: 'P-2019-09-30',
+      report_period_date: '2019-09-30',
+      // The window's periods, then only the two the call read: none it did not establish.
+      available_report_periods: [...IN_WINDOW, '2019-12-31', '2019-09-30'],
+    });
+    expect(allText(result)).toContain(
+      `Reported periods identified: ${IN_WINDOW.join(', ')}, 2019-12-31, 2019-09-30`,
+    );
+  });
+
+  it('reads nothing filed before the date, and a report filed on it', async () => {
+    serve(IVV);
+    await call('2020-02-27');
+
+    expect(headersRead()[0]).toBe('P-2019-12-31');
+    expect(headersRead()).not.toContain('P-2019-09-30');
+  });
+
+  it('returns an amendment filed after several later originals, reading only amendments past the next period', async () => {
+    serve([
+      ...IVV,
+      { id: 'A-2019-09-30', filed: '2021-03-15', form: 'NPORT-P/A', period: '2019-09-30' },
+      { id: 'A-2021-12-31', filed: '2022-07-01', form: 'NPORT-P/A', period: '2021-12-31' },
+    ]);
+    const result = await call('2019-09-30');
+
+    expect(headersRead()).toEqual(['P-2019-09-30', 'P-2019-12-31', 'A-2019-09-30', 'A-2021-12-31']);
+    expect(bag(result.structuredContent)).toMatchObject({
+      accession_number: 'A-2019-09-30',
+      form: 'NPORT-P/A',
+      filing_date: '2021-03-15',
+    });
+  });
+
+  /** IVV with its 2020-06-30 report filed in December, after the 2020-09-30 one. */
+  const LATE = IVV.map((r) => (r.id === 'P-2020-06-30' ? { ...r, filed: '2020-12-10' } : r));
+
+  it('finds a report filed after the next period’s', async () => {
+    serve(LATE);
+    const result = await call('2020-06-30');
+
+    expect(headersRead()).toEqual(['P-2020-09-30', 'P-2020-06-30', 'P-2020-12-31']);
+    expect(bag(result.structuredContent).accession_number).toBe('P-2020-06-30');
+  });
+
+  it.each([
+    ['before the next period’s report', IVV, '2020-09-15'],
+    ['after a report that itself followed the next period’s', LATE, '2020-12-20'],
+  ])('returns a second original of the period, filed %s', async (_when, history, filed) => {
+    serve([...history, { id: 'P2-2020-06-30', filed, period: '2020-06-30' }]);
+    const result = await call('2020-06-30');
+
+    expect(bag(result.structuredContent)).toMatchObject({
+      accession_number: 'P2-2020-06-30',
+      filing_date: filed,
+    });
+  });
+
+  it('reads past a report with no document or no stated period, before and after the match', async () => {
+    serve([
+      ...IVV,
+      { id: 'missing', filed: '2019-11-20', period: undefined },
+      { id: 'undated', filed: '2019-12-20', period: null },
+    ]);
+    const result = await call('2019-09-30');
+
+    expect(headersRead()).toEqual(['missing', 'P-2019-09-30', 'undated', 'P-2019-12-31']);
+    expect(bag(result.structuredContent).accession_number).toBe('P-2019-09-30');
+  });
+
+  it('counts the reads after a match against the same 20', async () => {
+    serve([
+      ...IVV,
+      ...Array.from({ length: 25 }, (_, i) => ({
+        id: `A-${i}`,
+        filed: `2020-03-${String(i + 1).padStart(2, '0')}`,
+        form: 'NPORT-P/A' as const,
+        period: '2019-12-31',
+      })),
+    ]);
+    const result = await call('2019-09-30');
+
+    expect(headersRead()).toHaveLength(20);
+    expect(bag(result.structuredContent).accession_number).toBe('P-2019-09-30');
+  });
+
+  it('fails a call whose read for a later amendment fails, rather than returning the original unchecked', async () => {
+    serveFailing(IVV, ['P-2019-12-31']);
+    const result = await call('2019-09-30');
+
+    expect(wireError(result).data.reason).toBe('sec_unavailable');
+    expect(mockApi.tryGetFilingDocument).not.toHaveBeenCalled();
+  });
+
+  const AMENDED: SeriesReport[] = [
+    ...IVV,
+    { id: 'A-2020-03-31', filed: '2020-07-20', form: 'NPORT-P/A', period: '2020-03-31' },
+    { id: 'A-2020-06-30', filed: '2021-03-15', form: 'NPORT-P/A', period: '2020-06-30' },
+  ];
+
+  it.each([
+    ['an earlier period’s amendment', 'A-2020-03-31'],
+    ['the original the amendment supersedes', 'P-2020-06-30'],
+    ['the next period’s report', 'P-2020-09-30'],
+  ])(
+    'returns the amendment when the one failed read is of %s, filed before it',
+    async (_what, failing) => {
+      serveFailing(AMENDED, [failing]);
+      const result = await call('2020-06-30');
+
+      expect(headersRead()).toContain(failing);
+      expect(bag(result.structuredContent).accession_number).toBe('A-2020-06-30');
+    },
+  );
+
+  it('fails when the failed read is of an amendment filed the same day as the original', async () => {
+    serveFailing(
+      [
+        { id: 'A-2020-06-30', filed: '2020-08-27', form: 'NPORT-P/A', period: '2020-06-30' },
+        ...IVV,
+      ],
+      ['A-2020-06-30'],
+    );
+    const result = await call('2020-06-30');
+
+    expect(wireError(result).data.reason).toBe('sec_unavailable');
+  });
+
+  it('fails as SEC failed, not as a miss, when a read failed and no report was found', async () => {
+    serveFailing(IVV, ['P-2020-09-30']);
+
+    expect(wireError(await call('2020-05-31')).data.reason).toBe('sec_unavailable');
+  });
+
+  it('stops at a second failed read', async () => {
+    serveFailing(AMENDED, ['A-2020-03-31', 'P-2020-06-30']);
+    const result = await call('2020-06-30');
+
+    expect(headersRead()).toEqual(['A-2020-03-31', 'P-2020-06-30']);
+    expect(wireError(result).data.reason).toBe('sec_unavailable');
+  });
+
+  it.each([
+    ['2025-12-31', 'P-2025-12-31'],
+    ['2025-09-30', 'A-2025-09-30'],
+  ])('reads no header for %s, which the window dates', async (date, accession) => {
+    serve(IVV);
+    const result = await call(date);
+
+    expect(headersRead()).toEqual([]);
+    expect(bag(result.structuredContent)).toMatchObject({
+      accession_number: accession,
+      available_report_periods: IN_WINDOW,
+    });
+  });
+
+  it('fails after 20 reads for a date no report covers, saying which reports it never read', async () => {
+    serve(IVV);
+    const result = await call('2020-05-31');
+
+    // Oldest first from the first report filed since the date; the three newest stay unread.
+    expect(headersRead()).toEqual(IVV_REPORTS.slice(2, 22).map((r) => r.id));
+    const error = wireError(result);
+    const periods = [
+      ...IN_WINDOW,
+      ...IVV_REPORTS.slice(2, 22)
+        .map((r) => r.period)
+        .reverse(),
+    ];
+    expect(error.data).toMatchObject({
+      reason: 'no_filings_found',
+      available_report_periods: periods,
+    });
+    expect(error.message).toBe(
+      `No NPORT-P report for period 2020-05-31 found under iSHARES TRUST. Reported periods: ${periods.join(', ')}. Not listed, period unknown: 5 of its 30 reports (2 filed before 2020-05-31, too early to cover it; 3 not read, as a call reads at most 20).`,
+    );
+    expect(allText(result)).toContain(
+      'Not listed, period unknown: 5 of its 30 reports (2 filed before 2020-05-31, too early to cover it; 3 not read, as a call reads at most 20).',
+    );
+  });
+
+  it('reads nothing for a date after every report was filed', async () => {
+    serve(IVV);
+    const { message } = wireError(await call('2026-12-31'));
+
+    expect(headersRead()).toEqual([]);
+    expect(message).toContain(
+      'Not listed, period unknown: 25 of its 30 reports (25 filed before 2026-12-31, too early to cover it).',
+    );
+  });
+
+  it('says a report it read gave no period, and nothing of unlisted reports when every one is dated', async () => {
+    serve(
+      [
+        { id: 'P-2020-03-31', filed: '2020-06-01', period: '2020-03-31' },
+        { id: 'missing', filed: '2020-07-01', period: undefined },
+        { id: 'undated', filed: '2020-08-01', period: null },
+      ],
+      0,
+    );
+    expect(wireError(await call('2020-05-31')).message).toBe(
+      'No NPORT-P report for period 2020-05-31 found under iSHARES TRUST. Reported periods: 2020-03-31. Not listed, period unknown: 2 of its 3 reports (2 whose header gave no period).',
+    );
+
+    serve(IVV.slice(0, 3), 3);
+    expect(wireError(await call('2020-05-31')).message).toBe(
+      'No NPORT-P report for period 2020-05-31 found under iSHARES TRUST. Reported periods: 2020-03-31, 2019-12-31, 2019-09-30.',
+    );
   });
 });
 
