@@ -1,15 +1,16 @@
 /**
  * @fileoverview Pure parsers for SEC ownership form XML — Form 3/4/5 (ownershipDocument)
- * and 13F-HR information tables (informationTable). Uses htmlparser2 + domutils (direct
- * dependencies). External entity expansion and
- * DTD processing are disabled by default in htmlparser2's xmlMode, preventing XXE.
+ * and 13F-HR information tables (informationTable). Elements are matched by local name through
+ * `xml-nodes`, so a document parses the same under any namespace prefix or none. Uses
+ * htmlparser2 + domutils (direct dependencies). External entity expansion and DTD processing
+ * are disabled by default in htmlparser2's xmlMode, preventing XXE.
  * @module services/edgar/ownership-parser
  */
 
-import type { ChildNode, Element } from 'domhandler';
-import { findAll, findOne, textContent } from 'domutils';
+import type { Element } from 'domhandler';
+import { textContent } from 'domutils';
 import { parseDocument } from 'htmlparser2';
-import { findTag, childText as nodeText } from './xml-nodes.js';
+import { childText, findTag, findTags, isTag, localName, parseNumber } from './xml-nodes.js';
 
 /** Transaction type codes used in Form 4 nonDerivativeTransaction/derivativeTransaction. */
 const TRANSACTION_CODE_MAP: Record<string, string> = {
@@ -138,44 +139,14 @@ export interface ThirteenFCoverPage {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/** Return the trimmed text content of the first matching tag under `parent`, or undefined. */
-function childText(parent: Element, tagName: string): string | undefined {
-  const child = findOne(
-    (e): e is Element => e.type === 'tag' && e.name.toLowerCase() === tagName.toLowerCase(),
-    parent.children,
-    true,
-  );
-  if (!child) return;
-  const t = textContent(child).trim();
-  return t || undefined;
-}
-
-/** Return the trimmed `<value>` child text of a tag, or undefined. */
+/**
+ * Trimmed `<value>` text of the first descendant with this tag name, or undefined. Some older
+ * filings omit the `<value>` wrapper, so a tag without one gives its own text.
+ */
 function valueChild(parent: Element, tagName: string): string | undefined {
-  const wrapper = findOne(
-    (e): e is Element => e.type === 'tag' && e.name.toLowerCase() === tagName.toLowerCase(),
-    parent.children,
-    true,
-  );
+  const wrapper = findTag(parent.children, tagName);
   if (!wrapper) return;
-  const valueEl = findOne(
-    (e): e is Element => e.type === 'tag' && e.name.toLowerCase() === 'value',
-    wrapper.children,
-    true,
-  );
-  if (valueEl) {
-    const t = textContent(valueEl).trim();
-    return t || undefined;
-  }
-  // Some older filings omit the <value> wrapper — use the tag text directly.
-  const t = textContent(wrapper).trim();
-  return t || undefined;
-}
-
-function parseFloat2(s: string | undefined): number | undefined {
-  if (!s) return;
-  const n = Number(s.replace(/,/g, ''));
-  return Number.isFinite(n) ? n : undefined;
+  return textContent(findTag(wrapper.children, 'value') ?? wrapper).trim() || undefined;
 }
 
 function parseBool(s: string | undefined): boolean {
@@ -222,18 +193,11 @@ function snakeCase(name: string): string {
  */
 function footnoteRefs(el: Element): FootnoteRef[] {
   const refs: FootnoteRef[] = [];
-  const cites = findAll(
-    (e): e is Element => e.type === 'tag' && e.name.toLowerCase() === 'footnoteid',
-    el.children,
-  );
-  for (const cite of cites) {
+  for (const cite of findTags(el.children, 'footnoteId')) {
     const id = cite.attribs.id?.trim();
-    const citing = cite.parent as Element;
     if (!id) continue;
-    refs.push({
-      id,
-      field: FOOTNOTE_FIELDS.get(citing.name.toLowerCase()) ?? snakeCase(citing.name),
-    });
+    const citing = localName((cite.parent as Element).name);
+    refs.push({ id, field: FOOTNOTE_FIELDS.get(citing.toLowerCase()) ?? snakeCase(citing) });
   }
   return refs;
 }
@@ -245,12 +209,8 @@ function footnoteRefs(el: Element): FootnoteRef[] {
  */
 function footnoteTexts(root: Element): Map<string, string> {
   const texts = new Map<string, string>();
-  const isTag = (node: ChildNode, name: string): node is Element =>
-    node.type === 'tag' && (node as Element).name.toLowerCase() === name;
-  for (const block of root.children) {
-    if (!isTag(block, 'footnotes')) continue;
-    for (const note of block.children) {
-      if (!isTag(note, 'footnote')) continue;
+  for (const block of root.children.filter(isTag('footnotes'))) {
+    for (const note of block.children.filter(isTag('footnote'))) {
       const id = note.attribs.id?.trim();
       if (id && !texts.has(id)) texts.set(id, textContent(note).trim());
     }
@@ -267,15 +227,11 @@ function parseTransaction(el: Element, isDerivative: boolean): InsiderTransactio
   // transactionCode may be nested: <transactionCoding><transactionCode><value>S</value>...
   // The valueChild call on 'transactionCoding' finds the text of the whole sub-tree if no <value>
   // directly under it — we need just the transactionCode value inside transactionCoding.
-  const codingEl = findOne(
-    (e): e is Element => e.type === 'tag' && e.name.toLowerCase() === 'transactioncoding',
-    el.children,
-    true,
-  );
+  const codingEl = findTag(el.children, 'transactionCoding');
   const rawCode = codingEl ? (valueChild(codingEl, 'transactionCode') ?? '') : code;
 
   const acqDispCode = valueChild(el, 'transactionAcquiredDisposedCode') ?? 'A';
-  const sharesRaw = parseFloat2(valueChild(el, 'transactionShares'));
+  const sharesRaw = parseNumber(valueChild(el, 'transactionShares'));
   const shares =
     sharesRaw !== undefined
       ? acqDispCode.toUpperCase() === 'D'
@@ -297,33 +253,25 @@ function parseTransaction(el: Element, isDerivative: boolean): InsiderTransactio
     transaction_type: TRANSACTION_CODE_MAP[rawCode.toUpperCase()] ?? 'other',
     is_derivative: isDerivative,
     shares_traded: shares,
-    price_per_share: parseFloat2(valueChild(el, 'transactionPricePerShare')),
-    shares_owned_after: parseFloat2(valueChild(el, 'sharesOwnedFollowingTransaction')),
+    price_per_share: parseNumber(valueChild(el, 'transactionPricePerShare')),
+    shares_owned_after: parseNumber(valueChild(el, 'sharesOwnedFollowingTransaction')),
     ownership_type: ownershipType,
     ownership_nature: ownershipNature,
   };
 }
 
 function parseReportingOwner(el: Element): ReportingOwner {
-  const idEl = findOne(
-    (e): e is Element => e.type === 'tag' && e.name.toLowerCase() === 'reportingownerid',
-    el.children,
-    true,
-  );
-  const relEl = findOne(
-    (e): e is Element => e.type === 'tag' && e.name.toLowerCase() === 'reportingownerrelationship',
-    el.children,
-    true,
-  );
+  const idEl = findTag(el.children, 'reportingOwnerId');
+  const relEl = findTag(el.children, 'reportingOwnerRelationship');
 
   return {
-    cik: (idEl ? childText(idEl, 'rptOwnerCik') : undefined) ?? '',
-    name: (idEl ? childText(idEl, 'rptOwnerName') : undefined) ?? '',
-    is_director: parseBool(relEl ? childText(relEl, 'isDirector') : undefined),
-    is_officer: parseBool(relEl ? childText(relEl, 'isOfficer') : undefined),
-    is_ten_percent_owner: parseBool(relEl ? childText(relEl, 'isTenPercentOwner') : undefined),
-    is_other: parseBool(relEl ? childText(relEl, 'isOther') : undefined),
-    officer_title: relEl ? childText(relEl, 'officerTitle') : undefined,
+    cik: childText(idEl, 'rptOwnerCik') ?? '',
+    name: childText(idEl, 'rptOwnerName') ?? '',
+    is_director: parseBool(childText(relEl, 'isDirector')),
+    is_officer: parseBool(childText(relEl, 'isOfficer')),
+    is_ten_percent_owner: parseBool(childText(relEl, 'isTenPercentOwner')),
+    is_other: parseBool(childText(relEl, 'isOther')),
+    officer_title: childText(relEl, 'officerTitle'),
   };
 }
 
@@ -334,52 +282,20 @@ function parseReportingOwner(el: Element): ReportingOwner {
 export function parseForm4Xml(xml: string): ParsedForm4 {
   const doc = parseDocument(xml, { xmlMode: true, decodeEntities: true });
 
-  const rootEl = findOne(
-    (e): e is Element => e.type === 'tag' && e.name.toLowerCase() === 'ownershipdocument',
-    doc.children,
-    true,
-  );
-
-  const issuerEl = rootEl
-    ? findOne(
-        (e): e is Element => e.type === 'tag' && e.name.toLowerCase() === 'issuer',
-        rootEl.children,
-        false,
-      )
-    : null;
-
-  const ownerEls = rootEl
-    ? findAll(
-        (e): e is Element => e.type === 'tag' && e.name.toLowerCase() === 'reportingowner',
-        rootEl.children,
-      )
-    : [];
-
-  // Collect both nonDerivativeTransaction and derivativeTransaction elements
-  const nonDerivTxEls = rootEl
-    ? findAll(
-        (e): e is Element =>
-          e.type === 'tag' && e.name.toLowerCase() === 'nonderivativetransaction',
-        rootEl.children,
-      )
-    : [];
-
-  const derivTxEls = rootEl
-    ? findAll(
-        (e): e is Element => e.type === 'tag' && e.name.toLowerCase() === 'derivativetransaction',
-        rootEl.children,
-      )
-    : [];
+  const rootEl = findTag(doc.children, 'ownershipDocument');
+  const issuerEl = findTag(rootEl?.children, 'issuer', false);
 
   const transactions: InsiderTransaction[] = [
-    ...nonDerivTxEls.map((el) => parseTransaction(el, false)),
-    ...derivTxEls.map((el) => parseTransaction(el, true)),
+    ...findTags(rootEl?.children, 'nonDerivativeTransaction').map((el) =>
+      parseTransaction(el, false),
+    ),
+    ...findTags(rootEl?.children, 'derivativeTransaction').map((el) => parseTransaction(el, true)),
   ];
 
   // An xs:date, which may carry a timezone suffix (`2026-05-29-05:00`); the day is the first ten characters.
-  const originalSubmission = rootEl ? childText(rootEl, 'dateOfOriginalSubmission') : undefined;
+  const originalSubmission = childText(rootEl, 'dateOfOriginalSubmission');
   // Tri-state, unlike parseBool: a filing without the element has no answer, not a "no".
-  const aff10b5One = rootEl ? childText(rootEl, 'aff10b5One') : undefined;
+  const aff10b5One = childText(rootEl, 'aff10b5One');
   const rule10b5_1 = aff10b5One === undefined ? undefined : RULE_10B5_1_VALUES.get(aff10b5One);
   const footnotes = rootEl ? footnoteTexts(rootEl) : undefined;
 
@@ -387,11 +303,11 @@ export function parseForm4Xml(xml: string): ParsedForm4 {
     date_of_original_submission: originalSubmission?.match(/^\d{4}-\d{2}-\d{2}/)?.[0],
     ...(footnotes && footnotes.size > 0 && { footnotes }),
     ...(rule10b5_1 !== undefined && { rule10b5_1 }),
-    issuer_cik: (issuerEl ? childText(issuerEl, 'issuerCik') : undefined) ?? '',
-    issuer_name: (issuerEl ? childText(issuerEl, 'issuerName') : undefined) ?? '',
-    issuer_ticker: (issuerEl ? childText(issuerEl, 'issuerTradingSymbol') : undefined) || undefined,
-    period_of_report: rootEl ? childText(rootEl, 'periodOfReport') : undefined,
-    reporting_owners: ownerEls.map(parseReportingOwner),
+    issuer_cik: childText(issuerEl, 'issuerCik') ?? '',
+    issuer_name: childText(issuerEl, 'issuerName') ?? '',
+    issuer_ticker: childText(issuerEl, 'issuerTradingSymbol'),
+    period_of_report: childText(rootEl, 'periodOfReport'),
+    reporting_owners: findTags(rootEl?.children, 'reportingOwner').map(parseReportingOwner),
     transactions,
   };
 }
@@ -401,47 +317,17 @@ export function parseForm4Xml(xml: string): ParsedForm4 {
 // ---------------------------------------------------------------------------
 
 /**
- * Parse a 13F-HR information table XML string.
- * Handles both the default namespace (xmlns="...") and ns1-prefixed variants
- * (xmlns:ns1="...") used by different filers.
+ * Parse a 13F-HR information table XML string. Filers write the table in the default namespace
+ * or under a prefix of their own (`ns1:`, `n1:`), and every spelling gives the same rows.
  */
 export function parseInfoTableXml(xml: string): ParsedInfoTable {
   const doc = parseDocument(xml, { xmlMode: true, decodeEntities: true });
 
-  // infoTable elements may appear under <informationTable> or <ns1:informationTable>
-  // htmlparser2 in xmlMode preserves namespace prefixes as part of tag names.
-  const infoTableEls = findAll(
-    (e): e is Element =>
-      e.type === 'tag' &&
-      (e.name.toLowerCase() === 'infotable' || e.name.toLowerCase() === 'ns1:infotable'),
-    doc.children,
-  );
-
-  const holdings: HoldingRow[] = infoTableEls.map((el) => {
-    const nameOfIssuer = childText(el, 'nameOfIssuer') ?? childText(el, 'ns1:nameOfIssuer') ?? '';
-    const titleOfClass = childText(el, 'titleOfClass') ?? childText(el, 'ns1:titleOfClass');
-    const cusip = childText(el, 'cusip') ?? childText(el, 'ns1:cusip');
-    const valueStr = childText(el, 'value') ?? childText(el, 'ns1:value');
-    const putCallStr = childText(el, 'putCall') ?? childText(el, 'ns1:putCall');
-    const investDisc =
-      childText(el, 'investmentDiscretion') ?? childText(el, 'ns1:investmentDiscretion');
-
-    // shrsOrPrnAmt block
-    const amtEl =
-      findOne(
-        (e): e is Element =>
-          e.type === 'tag' &&
-          (e.name.toLowerCase() === 'shrsorprnamt' || e.name.toLowerCase() === 'ns1:shrsorprnamt'),
-        el.children,
-        true,
-      ) ?? null;
-
-    const sshPrnamt = amtEl
-      ? (childText(amtEl, 'sshPrnamt') ?? childText(amtEl, 'ns1:sshPrnamt'))
-      : undefined;
-    const sshPrnamtType = amtEl
-      ? (childText(amtEl, 'sshPrnamtType') ?? childText(amtEl, 'ns1:sshPrnamtType'))
-      : undefined;
+  const holdings: HoldingRow[] = findTags(doc.children, 'infoTable').map((el) => {
+    const putCallStr = childText(el, 'putCall');
+    const investDisc = childText(el, 'investmentDiscretion');
+    const amtEl = findTag(el.children, 'shrsOrPrnAmt');
+    const sshPrnamtType = childText(amtEl, 'sshPrnamtType');
 
     const putCallNorm = putCallStr === 'Put' ? 'Put' : putCallStr === 'Call' ? 'Call' : undefined;
     const typeNorm: 'SH' | 'PRN' | undefined =
@@ -461,13 +347,13 @@ export function parseInfoTableXml(xml: string): ParsedInfoTable {
             : undefined;
 
     return {
-      issuer_name: nameOfIssuer,
-      title_of_class: titleOfClass || undefined,
-      cusip: cusip || undefined,
-      value_reported: parseFloat2(valueStr),
-      shares_or_principal_amount: parseFloat2(sshPrnamt),
+      issuer_name: childText(el, 'nameOfIssuer') ?? '',
+      title_of_class: childText(el, 'titleOfClass'),
+      cusip: childText(el, 'cusip'),
+      value_reported: parseNumber(childText(el, 'value')),
+      shares_or_principal_amount: parseNumber(childText(amtEl, 'sshPrnamt')),
       shares_or_principal_type: typeNorm,
-      put_call: putCallNorm as 'Put' | 'Call' | undefined,
+      put_call: putCallNorm,
       investment_discretion: investDiscNorm,
     };
   });
@@ -488,12 +374,12 @@ export function parseThirteenFCoverPage(xml: string): ThirteenFCoverPage {
   const period = [findTag(nodes, 'periodOfReport'), findTag(nodes, 'reportCalendarOrQuarter')]
     .map((el) => (el ? textContent(el).trim() : ''))
     .find((text) => /^\d{2}-\d{2}-\d{4}$/.test(text));
-  const amendmentType = nodeText(findTag(nodes, 'amendmentInfo'), 'amendmentType');
+  const amendmentType = childText(findTag(nodes, 'amendmentInfo'), 'amendmentType');
   return {
     ...(amendmentType === 'RESTATEMENT' || amendmentType === 'NEW HOLDINGS'
       ? { amendmentType }
       : {}),
-    filerName: nodeText(findTag(nodes, 'filingManager'), 'name'),
+    filerName: childText(findTag(nodes, 'filingManager'), 'name'),
     reportingPeriod: period && `${period.slice(6)}-${period.slice(0, 2)}-${period.slice(3, 5)}`,
   };
 }

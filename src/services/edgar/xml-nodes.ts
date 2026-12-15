@@ -11,16 +11,25 @@
 import type { AnyNode, Element } from 'domhandler';
 import { findAll, findOne, textContent } from 'domutils';
 
-/** Strip any namespace prefix and lowercase, so `ns1:infoTable` matches `infotable`. */
-function localName(name: string): string {
+/** A tag name without its namespace prefix, in the filer's own case: `ns1:infoTable` → `infoTable`. */
+export function localName(name: string): string {
   const colon = name.lastIndexOf(':');
-  return (colon === -1 ? name : name.slice(colon + 1)).toLowerCase();
+  return colon === -1 ? name : name.slice(colon + 1);
 }
 
-/** Predicate matching any element whose local tag name equals `tagName`. */
-function isTag(tagName: string): (node: AnyNode) => node is Element {
+/**
+ * Predicate matching any element whose local tag name equals `tagName`, whatever its case. Each
+ * lookup runs it on every node it passes, so a name of another length is turned away before any
+ * string is built: on a 13F table of tens of megabytes, lowercasing every name costs more.
+ */
+export function isTag(tagName: string): (node: AnyNode) => node is Element {
   const wanted = tagName.toLowerCase();
-  return (node): node is Element => node.type === 'tag' && localName(node.name) === wanted;
+  return (node): node is Element => {
+    if (node.type !== 'tag') return false;
+    const { name } = node;
+    const start = name.length - wanted.length;
+    return (start === 0 || name[start - 1] === ':') && name.slice(start).toLowerCase() === wanted;
+  };
 }
 
 /**

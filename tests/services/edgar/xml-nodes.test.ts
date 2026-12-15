@@ -13,6 +13,8 @@ import {
   childTexts,
   findTag,
   findTags,
+  isTag,
+  localName,
   parseNumber,
   toIsoDate,
 } from '@/services/edgar/xml-nodes.js';
@@ -26,6 +28,23 @@ function root(xml: string): Element {
   if (!el) throw new Error('fixture has no <root>');
   return el;
 }
+
+describe('localName', () => {
+  it.each([
+    ['exerciseDate', 'exerciseDate'],
+    ['n1:exerciseDate', 'exerciseDate'],
+    ['edgar-own.1:Sole', 'Sole'],
+  ])('reads %s as %s, in the case the filer wrote', (name, local) => {
+    expect(localName(name)).toBe(local);
+  });
+});
+
+describe('isTag', () => {
+  it('picks the matching direct children under any prefix, text and other tags left out', () => {
+    const block = root('<root>a<n1:Note>1</n1:Note><note>2</note><note:x/><notes/></root>');
+    expect(block.children.filter(isTag('note')).map((el) => el.name)).toEqual(['n1:Note', 'note']);
+  });
+});
 
 describe('findTag / findTags', () => {
   it('matches a tag written under a namespace prefix', () => {

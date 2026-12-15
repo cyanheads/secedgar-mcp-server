@@ -12,6 +12,10 @@ import {
 import { expectLinearTime } from '../../support/linear-time.js';
 import { NVDA_FOOTNOTES, NVDA_FORM4_XML } from '../../support/nvda-form4.js';
 
+/** `xml` with every element written under the namespace prefix `prefix`. */
+const underPrefix = (xml: string, prefix: string) =>
+  xml.replace(/<(\/?)(?=[A-Za-z])/g, `<$1${prefix}:`);
+
 // ---------------------------------------------------------------------------
 // Form 4 parsing
 // ---------------------------------------------------------------------------
@@ -238,6 +242,37 @@ function transactionXml(inner: string, footnotes = ''): string {
   ).replace('</ownershipDocument>', `${footnotes}</ownershipDocument>`);
 }
 
+/** FORM4_SIMPLE with an option exercise beside its sale, footnotes on elements no row field reads. */
+const FORM4_OPTION = FORM4_SIMPLE.replace(
+  '</nonDerivativeTable>',
+  `</nonDerivativeTable>
+  <derivativeTable>
+    <derivativeTransaction>
+      <securityTitle><value>Stock Option</value></securityTitle>
+      <conversionOrExercisePrice><value>12.5</value><footnoteId id="F1"/></conversionOrExercisePrice>
+      <transactionDate><value>2026-05-27</value></transactionDate>
+      <deemedExecutionDate><footnoteId id="F2"/></deemedExecutionDate>
+      <transactionCoding><transactionCode>M</transactionCode></transactionCoding>
+      <transactionTimeliness><value>L</value><footnoteId id="F3"/></transactionTimeliness>
+      <transactionAmounts>
+        <transactionShares><value>100</value></transactionShares>
+        <transactionTotalValue><footnoteId id="F4"/></transactionTotalValue>
+        <transactionAcquiredDisposedCode><value>D</value></transactionAcquiredDisposedCode>
+      </transactionAmounts>
+      <exerciseDate><footnoteId id="F5"/></exerciseDate>
+      <expirationDate><value>2030-01-01</value><footnoteId id="F5"/></expirationDate>
+      <underlyingSecurity>
+        <underlyingSecurityTitle><value>Common Stock</value><footnoteId id="F6"/></underlyingSecurityTitle>
+        <underlyingSecurityShares><value>100</value><footnoteId id="F7"/></underlyingSecurityShares>
+        <underlyingSecurityValue><footnoteId id="F8"/></underlyingSecurityValue>
+      </underlyingSecurity>
+      <postTransactionAmounts>
+        <valueOwnedFollowingTransaction><footnoteId id="F9"/></valueOwnedFollowingTransaction>
+      </postTransactionAmounts>
+    </derivativeTransaction>
+  </derivativeTable>`,
+);
+
 describe('parseForm4Xml — the Rule 10b5-1 checkbox (#285)', () => {
   it.each([
     ['1', true],
@@ -346,38 +381,7 @@ describe('parseForm4Xml — footnotes (#285)', () => {
   });
 
   it('names an element with no row field by its name in snake_case, through nested wrappers', () => {
-    const parsed = parseForm4Xml(
-      FORM4_SIMPLE.replace(
-        '</nonDerivativeTable>',
-        `</nonDerivativeTable>
-  <derivativeTable>
-    <derivativeTransaction>
-      <securityTitle><value>Stock Option</value></securityTitle>
-      <conversionOrExercisePrice><value>12.5</value><footnoteId id="F1"/></conversionOrExercisePrice>
-      <transactionDate><value>2026-05-27</value></transactionDate>
-      <deemedExecutionDate><footnoteId id="F2"/></deemedExecutionDate>
-      <transactionCoding><transactionCode>M</transactionCode></transactionCoding>
-      <transactionTimeliness><value>L</value><footnoteId id="F3"/></transactionTimeliness>
-      <transactionAmounts>
-        <transactionShares><value>100</value></transactionShares>
-        <transactionTotalValue><footnoteId id="F4"/></transactionTotalValue>
-        <transactionAcquiredDisposedCode><value>D</value></transactionAcquiredDisposedCode>
-      </transactionAmounts>
-      <exerciseDate><footnoteId id="F5"/></exerciseDate>
-      <expirationDate><value>2030-01-01</value><footnoteId id="F5"/></expirationDate>
-      <underlyingSecurity>
-        <underlyingSecurityTitle><value>Common Stock</value><footnoteId id="F6"/></underlyingSecurityTitle>
-        <underlyingSecurityShares><value>100</value><footnoteId id="F7"/></underlyingSecurityShares>
-        <underlyingSecurityValue><footnoteId id="F8"/></underlyingSecurityValue>
-      </underlyingSecurity>
-      <postTransactionAmounts>
-        <valueOwnedFollowingTransaction><footnoteId id="F9"/></valueOwnedFollowingTransaction>
-      </postTransactionAmounts>
-    </derivativeTransaction>
-  </derivativeTable>`,
-      ),
-    );
-    const option = parsed.transactions.find((tx) => tx.is_derivative);
+    const option = parseForm4Xml(FORM4_OPTION).transactions.find((tx) => tx.is_derivative);
 
     expect(option?.footnotes).toEqual([
       { id: 'F1', field: 'conversion_or_exercise_price' },
@@ -451,6 +455,84 @@ describe('parseForm4Xml — footnotes (#285)', () => {
     expect(parseForm4Xml(transactionXml('', '<footnotes></footnotes>'))).not.toHaveProperty(
       'footnotes',
     );
+  });
+});
+
+describe('parseForm4Xml — a document under a namespace prefix (#295)', () => {
+  /** The 4/A spelling of FORM4_OPTION, with the checkbox off and footnotes defined. */
+  const amendment = FORM4_OPTION.replace(
+    '<documentType>4</documentType>',
+    '<documentType>4/A</documentType><dateOfOriginalSubmission>2026-05-29</dateOfOriginalSubmission>',
+  )
+    .replace('</reportingOwner>', '</reportingOwner><aff10b5One>0</aff10b5One>')
+    .replace(
+      '</ownershipDocument>',
+      '<footnotes><footnote id="F5">Vests &amp; expires.</footnote></footnotes></ownershipDocument>',
+    );
+
+  it.each([
+    ['the NVIDIA filing', NVDA_FORM4_XML],
+    ['a filing with a holding row', FORM4_GIFT],
+    ['a 4/A with an option exercise', amendment],
+  ])('reads %s as it reads the unprefixed document', (_label, xml) => {
+    const unprefixed = parseForm4Xml(xml);
+    expect(parseForm4Xml(underPrefix(xml, 'n1'))).toStrictEqual(unprefixed);
+    expect(parseForm4Xml(underPrefix(xml, 'edgar-own.1'))).toStrictEqual(unprefixed);
+  });
+
+  it('reads the issuer, owner, amendment date, checkbox, and footnote text', () => {
+    const parsed = parseForm4Xml(underPrefix(amendment, 'n1'));
+    expect(parsed).toMatchObject({
+      issuer_cik: '0000320193',
+      issuer_name: 'Apple Inc.',
+      issuer_ticker: 'AAPL',
+      period_of_report: '2026-05-27',
+      date_of_original_submission: '2026-05-29',
+      rule10b5_1: false,
+    });
+    expect(parsed.reporting_owners).toEqual([
+      expect.objectContaining({ cik: '0001214128', name: 'LEVINSON ARTHUR D', is_director: true }),
+    ]);
+    expect([...(parsed.footnotes ?? [])]).toEqual([['F5', 'Vests & expires.']]);
+  });
+
+  it('reads the rows, and names a footnoted element without its prefix', () => {
+    const [sale, option] = parseForm4Xml(underPrefix(amendment, 'n1')).transactions;
+    expect(sale).toMatchObject({
+      is_derivative: false,
+      security_title: 'Common Stock',
+      transaction_date: '2026-05-27',
+      transaction_code: 'S',
+      shares_traded: -50000,
+      price_per_share: 311.02,
+      shares_owned_after: 3764576,
+      ownership_type: 'direct',
+    });
+    expect(option).toMatchObject({ is_derivative: true, transaction_code: 'M' });
+    expect(option?.footnotes?.map((ref) => ref.field)).toEqual([
+      'conversion_or_exercise_price',
+      'deemed_execution_date',
+      'transaction_timeliness',
+      'transaction_total_value',
+      'exercise_date',
+      'expiration_date',
+      'underlying_security_title',
+      'underlying_security_shares',
+      'underlying_security_value',
+      'value_owned_following_transaction',
+    ]);
+  });
+
+  it('reads only the document’s own footnotes block, not one nested below it', () => {
+    const nested = underPrefix(
+      transactionXml(
+        '',
+        '<wrap><footnotes><footnote id="F1">Nested.</footnote></footnotes></wrap>',
+      ),
+      'n1',
+    );
+    expect(parseForm4Xml(nested).issuer_cik).toBe('0000320193');
+    expect(parseForm4Xml(nested)).not.toHaveProperty('footnotes');
   });
 });
 
@@ -607,6 +689,43 @@ describe('parseInfoTableXml', () => {
     expect(h.cusip).toBe('922908363');
     expect(h.shares_or_principal_amount).toBe(2201);
     expect(h.investment_discretion).toBe('SOLE');
+  });
+
+  it.each(['n1', 'ns2', 'ns1', 'thirteen-f.1'])(
+    'reads every row of a table under the prefix %s (#295)',
+    (prefix) => {
+      expect(parseInfoTableXml(underPrefix(INFO_TABLE_XML, prefix)).holdings).toEqual([
+        {
+          issuer_name: '1 800 FLOWERS COM INC',
+          title_of_class: 'CL A',
+          cusip: '68243Q106',
+          value_reported: 412257,
+          shares_or_principal_amount: 104900,
+          shares_or_principal_type: 'SH',
+          put_call: 'Call',
+          investment_discretion: 'DFND',
+        },
+        {
+          issuer_name: 'APPLE INC',
+          title_of_class: 'COM',
+          cusip: '037833100',
+          value_reported: 5000000,
+          shares_or_principal_amount: 26000,
+          shares_or_principal_type: 'SH',
+          put_call: undefined,
+          investment_discretion: 'SOLE',
+        },
+      ]);
+    },
+  );
+
+  it('matches the whole local name, never a prefix or part of one (#295)', () => {
+    const xml = `<n1:informationTable>
+      <infoTable:row><n1:cusip>000000000</n1:cusip></infoTable:row>
+      <n1:infoTableNote><n1:cusip>111111111</n1:cusip></n1:infoTableNote>
+      <n1:infoTable><n1:cusipNote>222222222</n1:cusipNote><n1:cusip>037833100</n1:cusip></n1:infoTable>
+    </n1:informationTable>`;
+    expect(parseInfoTableXml(xml).holdings.map((row) => row.cusip)).toEqual(['037833100']);
   });
 
   it('returns empty holdings for empty table', () => {

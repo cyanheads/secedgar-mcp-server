@@ -8,7 +8,11 @@
 
 import { describe, expect, it } from 'vitest';
 import { pairAmendments, rowKey, type ScannedForm4 } from '@/services/edgar/form4-amendments.js';
-import type { InsiderTransaction, ParsedForm4 } from '@/services/edgar/ownership-parser.js';
+import {
+  type InsiderTransaction,
+  type ParsedForm4,
+  parseForm4Xml,
+} from '@/services/edgar/ownership-parser.js';
 
 const ISSUER = '0001652044';
 const PORAT = '0001232582';
@@ -262,6 +266,34 @@ describe('pairAmendments', () => {
     expect(result.pairs.map(({ amendment, original }) => [amendment, original])).toEqual([
       ['amend-walker', 'orig-walker'],
       ['amend-porat', 'orig-porat'],
+    ]);
+  });
+
+  it('pairs a 4/A filed under a namespace prefix with its unprefixed Form 4 (#295)', () => {
+    const prefixed = parseForm4Xml(`<n1:ownershipDocument>
+      <n1:dateOfOriginalSubmission>2026-01-15</n1:dateOfOriginalSubmission>
+      <n1:issuer><n1:issuerCik>${ISSUER}</n1:issuerCik></n1:issuer>
+      <n1:reportingOwner>
+        <n1:reportingOwnerId><n1:rptOwnerCik>${PORAT}</n1:rptOwnerCik></n1:reportingOwnerId>
+      </n1:reportingOwner>
+      <n1:nonDerivativeTable><n1:nonDerivativeTransaction>
+        <n1:securityTitle><n1:value>Class C Capital Stock</n1:value></n1:securityTitle>
+        <n1:transactionDate><n1:value>2026-01-13</n1:value></n1:transactionDate>
+        <n1:transactionCoding><n1:transactionCode>A</n1:transactionCode></n1:transactionCoding>
+      </n1:nonDerivativeTransaction></n1:nonDerivativeTable>
+    </n1:ownershipDocument>`);
+    const result = pairAmendments([
+      { accession: 'amend', filingDate: '2026-02-20', form: '4/A', parsed: prefixed },
+      filing('orig', '2026-01-15', [AWARD, WITHHOLDING]),
+    ]);
+
+    expect(result.unpaired).toEqual([]);
+    expect(result.pairs).toEqual([
+      expect.objectContaining({
+        amendment: 'amend',
+        original: 'orig',
+        restated: new Set([rowKey(AWARD)]),
+      }),
     ]);
   });
 
