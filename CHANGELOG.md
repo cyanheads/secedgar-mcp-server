@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.23.1](changelog/0.23.x/0.23.1.md) — 2026-12-15
+
+Older fund report dates resolve on large multi-series trusts, 13F, Form 4, and Schedule 13D/13G XML parse under any namespace prefix, related-tag pointers name every part of a total, and secedgar_search_concepts stages a filer's full tag list.
+
 ## [0.23.0](changelog/0.23.x/0.23.0.md) — 2026-12-13 · ⚠️ Breaking
 
 notes_payable narrows to NotesPayable with component relatedTags (breaking), secedgar_get_institutional_holdings guards its entity-index fallback and surfaces resolvedAs, secedgar_get_filing accepts accession and max_chars aliases, and @cyanheads/mcp-ts-core updates to ^0.13.27.
