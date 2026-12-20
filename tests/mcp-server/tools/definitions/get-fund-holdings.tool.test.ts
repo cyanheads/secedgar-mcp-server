@@ -9,7 +9,12 @@
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, notFound, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import {
+  JsonRpcErrorCode,
+  McpError,
+  notFound,
+  serviceUnavailable,
+} from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -17,7 +22,7 @@ import {
   getFundHoldingsTool,
 } from '@/mcp-server/tools/definitions/get-fund-holdings.tool.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
-import type { FilingsRecent } from '@/services/edgar/types.js';
+import type { EftsHit, FilingsRecent } from '@/services/edgar/types.js';
 
 vi.mock('@/services/edgar/edgar-api-service.js', async (importActual) => {
   const actual = await importActual<typeof import('@/services/edgar/edgar-api-service.js')>();
@@ -131,6 +136,7 @@ const mockApi = {
   listFundSeries: vi.fn(),
   getFundSeriesFilings: vi.fn(),
   getSubmissions: vi.fn(),
+  searchFilings: vi.fn(),
   tryGetFilingDocument: vi.fn(),
   tryGetFilingDocumentHead: vi.fn(),
 };
@@ -172,6 +178,10 @@ beforeEach(() => {
         },
       ]),
     },
+  });
+  mockApi.searchFilings.mockResolvedValue({
+    hits: { hits: [], total: { value: 0, relation: 'eq' } },
+    query: { from: 0, size: 100, query: '' },
   });
   mockApi.tryGetFilingDocument.mockResolvedValue(VOO_REPORT);
 });
@@ -730,7 +740,8 @@ describe('getFundHoldingsTool — report selection', () => {
 });
 
 /**
- * An older report_date on a trust whose submissions window dates only its newest reports (#320).
+ * An older report_date on a trust whose submissions window dates only its newest reports (#320),
+ * exercising the EFTS-unavailable fallback path where `datePeriods` reads candidate headers.
  * The history is IVV's own: each quarterly report's filing date and period, and one amendment.
  */
 describe('getFundHoldingsTool — an older report_date, dated by reading headers (#320)', () => {
@@ -821,6 +832,9 @@ describe('getFundHoldingsTool — an older report_date, dated by reading headers
         ),
       },
     });
+    mockApi.searchFilings.mockRejectedValue(
+      serviceUnavailable('EFTS is unavailable.', { reason: 'efts_degraded_response' }),
+    );
     mockApi.tryGetFilingDocumentHead.mockImplementation(read);
     mockApi.tryGetFilingDocument.mockImplementation(read);
   }
@@ -1071,6 +1085,764 @@ describe('getFundHoldingsTool — an older report_date, dated by reading headers
     expect(wireError(await call('2020-05-31')).message).toBe(
       'No NPORT-P report for period 2020-05-31 found under iSHARES TRUST. Reported periods: 2020-03-31, 2019-12-31, 2019-09-30.',
     );
+  });
+});
+
+/**
+ * Full-text series dating (#324): one EFTS `searchFilings` call dates every undated candidate on
+ * large multi-series trusts (QQQM, IVV), skips small trusts already covered by `recent` (VOO),
+ * isolates its failure budget and pacer priority, degrades cleanly on non-fatal EFTS errors, and
+ * falls back to scoped `datePeriods` header reads for unindexed or lagging amendments.
+ */
+describe('getFundHoldingsTool — full-text series dating (#324)', () => {
+  interface CapturedFiling {
+    accessionNumber: string;
+    filingDate: string;
+    form: 'NPORT-P' | 'NPORT-P/A';
+    period: string;
+  }
+
+  // Real captured QQQM (S000069448 / CIK 0001378872) NPORT-P history: 24 reports, newest 7 in `recent`.
+  const QQQM_FILINGS: CapturedFiling[] = [
+    ['0001378872-26-001969', '2026-10-30', '2026-08-31'],
+    ['0001378872-26-001400', '2026-07-30', '2026-05-31'],
+    ['0001378872-26-000874', '2026-04-29', '2026-02-28'],
+    ['0001378872-26-000337', '2026-01-29', '2025-11-30'],
+    ['0001378872-25-000392', '2025-10-30', '2025-08-31'],
+    ['0001752724-25-181710', '2025-07-29', '2025-05-31'],
+    ['0001752724-25-097286', '2025-04-29', '2025-02-28'],
+    ['0001752724-25-017905', '2025-01-29', '2024-11-30'],
+    ['0001752724-24-244651', '2024-10-30', '2024-08-31'],
+    ['0001752724-24-169333', '2024-07-30', '2024-05-31'],
+    ['0001752724-24-089904', '2024-04-25', '2024-02-29'],
+    ['0001752724-24-016926', '2024-01-29', '2023-11-30'],
+    ['0001752724-23-241955', '2023-10-30', '2023-08-31'],
+    ['0001752724-23-166918', '2023-07-28', '2023-05-31'],
+    ['0001752724-23-092045', '2023-05-01', '2023-02-28'],
+    ['0001752724-23-017298', '2023-01-30', '2022-11-30'],
+    ['0001752724-22-243822', '2022-10-31', '2022-08-31'],
+    ['0001752724-22-164037', '2022-07-25', '2022-05-31'],
+    ['0001752724-22-097760', '2022-04-29', '2022-02-28'],
+    ['0001752724-22-017408', '2022-01-31', '2021-11-30'],
+    ['0001752724-21-231941', '2021-10-29', '2021-08-31'],
+    ['0001752724-21-161212', '2021-07-30', '2021-05-31'],
+    ['0001752724-21-088233', '2021-04-29', '2021-02-28'],
+    ['0001752724-21-016822', '2021-01-29', '2020-11-30'],
+  ].map(([accessionNumber = '', filingDate = '', period = '']) => ({
+    accessionNumber,
+    filingDate,
+    form: 'NPORT-P' as const,
+    period,
+  }));
+
+  // Real captured IVV (S000004310 / CIK 0001100663) NPORT-P history: 30 reports (29 periods + 1 NPORT-P/A), newest 5 in `recent`.
+  const IVV_FILINGS: CapturedFiling[] = [
+    ['0002071691-26-029094', '2026-11-27', '2026-09-30', 'NPORT-P'],
+    ['0002071691-26-019760', '2026-08-25', '2026-06-30', 'NPORT-P'],
+    ['0002071691-26-015790', '2026-07-13', '2025-09-30', 'NPORT-P/A'],
+    ['0002071691-26-012459', '2026-05-28', '2026-03-31', 'NPORT-P'],
+    ['0002071691-26-004238', '2026-02-25', '2025-12-31', 'NPORT-P'],
+    ['0002071691-25-007634', '2025-11-26', '2025-09-30', 'NPORT-P'],
+    ['0001752724-25-210389', '2025-08-28', '2025-06-30', 'NPORT-P'],
+    ['0001752724-25-119791', '2025-05-27', '2025-03-31', 'NPORT-P'],
+    ['0001752724-25-043800', '2025-02-27', '2024-12-31', 'NPORT-P'],
+    ['0001752724-24-269943', '2024-11-26', '2024-09-30', 'NPORT-P'],
+    ['0001752724-24-194289', '2024-08-27', '2024-06-30', 'NPORT-P'],
+    ['0001752724-24-123331', '2024-05-28', '2024-03-31', 'NPORT-P'],
+    ['0001752724-24-043113', '2024-02-27', '2023-12-31', 'NPORT-P'],
+    ['0001752724-23-264277', '2023-11-22', '2023-09-30', 'NPORT-P'],
+    ['0001752724-23-191503', '2023-08-25', '2023-06-30', 'NPORT-P'],
+    ['0001752724-23-123220', '2023-05-26', '2023-03-31', 'NPORT-P'],
+    ['0001752724-23-039243', '2023-02-24', '2022-12-31', 'NPORT-P'],
+    ['0001752724-22-268673', '2022-11-28', '2022-09-30', 'NPORT-P'],
+    ['0001752724-22-193652', '2022-08-25', '2022-06-30', 'NPORT-P'],
+    ['0001752724-22-122805', '2022-05-26', '2022-03-31', 'NPORT-P'],
+    ['0001752724-22-046281', '2022-02-25', '2021-12-31', 'NPORT-P'],
+    ['0001752724-21-255857', '2021-11-24', '2021-09-30', 'NPORT-P'],
+    ['0001752724-21-186201', '2021-08-26', '2021-06-30', 'NPORT-P'],
+    ['0001752724-21-116363', '2021-05-27', '2021-03-31', 'NPORT-P'],
+    ['0001752724-21-040719', '2021-02-25', '2020-12-31', 'NPORT-P'],
+    ['0001752724-20-247818', '2020-11-25', '2020-09-30', 'NPORT-P'],
+    ['0001752724-20-176909', '2020-08-27', '2020-06-30', 'NPORT-P'],
+    ['0001752724-20-112027', '2020-06-01', '2020-03-31', 'NPORT-P'],
+    ['0001752724-20-038725', '2020-02-27', '2019-12-31', 'NPORT-P'],
+    ['0001752724-19-177847', '2019-11-25', '2019-09-30', 'NPORT-P'],
+  ].map(([accessionNumber = '', filingDate = '', period = '', form = 'NPORT-P']) => ({
+    accessionNumber,
+    filingDate,
+    form: form as 'NPORT-P' | 'NPORT-P/A',
+    period,
+  }));
+
+  function eftsHit(
+    f: CapturedFiling,
+    cik: string,
+    overrides?: { adsh?: string; file_type?: string | undefined; period_ending?: string | null },
+  ): EftsHit {
+    const fileType = overrides && 'file_type' in overrides ? overrides.file_type : f.form;
+    return {
+      _id: `${f.accessionNumber}:primary_doc.xml`,
+      _score: 15.5,
+      _source: {
+        adsh: overrides?.adsh ?? f.accessionNumber,
+        ciks: [cik],
+        file_date: f.filingDate,
+        form: f.form,
+        root_forms: ['NPORT-P'],
+        ...(fileType !== undefined ? { file_type: fileType } : {}),
+        period_ending:
+          overrides && 'period_ending' in overrides ? overrides.period_ending : f.period,
+      },
+    };
+  }
+
+  function eftsResponse(hits: EftsHit[]) {
+    return {
+      hits: { hits, total: { value: hits.length, relation: 'eq' } },
+      query: { from: 0, size: 100, query: '' },
+    };
+  }
+
+  function serveSeries(opts: {
+    cik: string;
+    ticker: string;
+    seriesId: string;
+    seriesName: string;
+    registrantName: string;
+    filings: CapturedFiling[];
+    inWindow: number;
+    recentFilings?: CapturedFiling[];
+    eftsHits?: EftsHit[];
+  }) {
+    const feed = [...opts.filings].sort((a, b) => b.filingDate.localeCompare(a.filingDate));
+    const recentRows = opts.recentFilings ?? feed.slice(0, opts.inWindow);
+    const readDoc = async (_cik: string, accession: string) => {
+      const found = feed.find((f) => f.accessionNumber === accession);
+      return found
+        ? report({
+            seriesId: opts.seriesId,
+            seriesName: opts.seriesName,
+            reportDate: found.period,
+            holdings: [{ name: 'Apple Inc', pct: 7, value: 5 }],
+          })
+        : null;
+    };
+    mockApi.resolveCik.mockResolvedValue({
+      cik: opts.cik,
+      ticker: opts.ticker,
+      seriesId: opts.seriesId,
+    });
+    mockApi.getFundSeriesFilings.mockResolvedValue({
+      registrantCik: opts.cik,
+      registrantName: opts.registrantName,
+      filings: feed.map((f) => ({
+        accessionNumber: f.accessionNumber,
+        filingDate: f.filingDate,
+        form: f.form,
+      })),
+    });
+    mockApi.getSubmissions.mockResolvedValue({
+      name: opts.registrantName,
+      filings: {
+        recent: recent(
+          recentRows.map((f) => ({
+            accessionNumber: f.accessionNumber,
+            filingDate: f.filingDate,
+            form: f.form,
+            reportDate: f.period,
+          })),
+        ),
+      },
+    });
+    mockApi.searchFilings.mockResolvedValue(
+      eftsResponse(opts.eftsHits ?? feed.map((f) => eftsHit(f, opts.cik))),
+    );
+    mockApi.tryGetFilingDocumentHead.mockImplementation(readDoc);
+    mockApi.tryGetFilingDocument.mockImplementation(readDoc);
+  }
+
+  const serveQqqm = (eftsHits?: EftsHit[]) =>
+    serveSeries({
+      cik: '0001378872',
+      ticker: 'QQQM',
+      seriesId: 'S000069448',
+      seriesName: 'Invesco NASDAQ 100 ETF',
+      registrantName: 'Invesco Exchange-Traded Fund Trust II',
+      filings: QQQM_FILINGS,
+      inWindow: 7,
+      ...(eftsHits ? { eftsHits } : {}),
+    });
+
+  const serveIvv = (
+    filings = IVV_FILINGS,
+    eftsHits?: EftsHit[],
+    recentFilings?: CapturedFiling[],
+  ) =>
+    serveSeries({
+      cik: '0001100663',
+      ticker: 'IVV',
+      seriesId: 'S000004310',
+      seriesName: 'iShares Core S&amp;P 500 ETF',
+      registrantName: 'iSHARES TRUST',
+      filings,
+      inWindow: 5,
+      ...(recentFilings ? { recentFilings } : {}),
+      ...(eftsHits ? { eftsHits } : {}),
+    });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    mockApi.tryGetFilingDocumentHead.mockReset();
+  });
+
+  it('dates all 24 QQQM periods in one EFTS call with zero headers and one getSubmissions call on no-report_date, historical hit, and miss', async () => {
+    const allPeriods = QQQM_FILINGS.map((f) => f.period);
+
+    // 1. Undated call — optional EFTS sideRead: true
+    serveQqqm();
+    const undated = await runToolContract(getFundHoldingsTool, { fund: 'QQQM' });
+    expect(mockApi.getSubmissions).toHaveBeenCalledTimes(1);
+    expect(mockApi.tryGetFilingDocumentHead).not.toHaveBeenCalled();
+    expect(mockApi.searchFilings).toHaveBeenCalledTimes(1);
+    expect(mockApi.searchFilings).toHaveBeenCalledWith(
+      { query: '"S000069448"', forms: ['NPORT-P'], ciks: ['0001378872'], size: 100 },
+      expect.objectContaining({ singleAttempt: true, sideRead: true }),
+    );
+    expect(bag(undated.structuredContent)).toMatchObject({
+      accession_number: '0001378872-26-001969',
+      report_period_date: '2026-08-31',
+      available_report_periods: allPeriods,
+    });
+    expect(allText(undated)).toContain(`Reported periods identified: ${allPeriods.join(', ')}`);
+
+    // 2. Historical report_date outside recent — primary EFTS sideRead: false
+    vi.clearAllMocks();
+    serveQqqm();
+    const historical = await runToolContract(getFundHoldingsTool, {
+      fund: 'QQQM',
+      report_date: '2024-02-29',
+    });
+    expect(mockApi.getSubmissions).toHaveBeenCalledTimes(1);
+    expect(mockApi.tryGetFilingDocumentHead).not.toHaveBeenCalled();
+    expect(mockApi.searchFilings).toHaveBeenCalledTimes(1);
+    expect(mockApi.searchFilings).toHaveBeenCalledWith(
+      { query: '"S000069448"', forms: ['NPORT-P'], ciks: ['0001378872'], size: 100 },
+      expect.objectContaining({ singleAttempt: true, sideRead: false }),
+    );
+    expect(bag(historical.structuredContent)).toMatchObject({
+      accession_number: '0001752724-24-089904',
+      report_period_date: '2024-02-29',
+      available_report_periods: allPeriods,
+    });
+    expect(bag(historical.structuredContent).available_report_periods).toContain('2024-11-30');
+    expect(bag(historical.structuredContent).available_report_periods).toContain('2024-08-31');
+    expect(allText(historical)).toContain('2024-11-30, 2024-08-31');
+
+    // 3. Unmatched report_date miss — 0 header reads, complete period list, no undatedNote
+    vi.clearAllMocks();
+    serveQqqm();
+    const miss = await runToolContract(getFundHoldingsTool, {
+      fund: 'QQQM',
+      report_date: '2024-01-31',
+    });
+    expect(mockApi.getSubmissions).toHaveBeenCalledTimes(1);
+    expect(mockApi.tryGetFilingDocumentHead).not.toHaveBeenCalled();
+    expect(mockApi.searchFilings).toHaveBeenCalledTimes(1);
+    const err = wireError(miss);
+    expect(err.data).toMatchObject({
+      reason: 'no_filings_found',
+      available_report_periods: allPeriods,
+    });
+    expect(err.message).not.toContain('Not listed, period unknown');
+  });
+
+  it('dates all 29 IVV periods on undated, recent-matched, and historical report_date calls with correct sideRead priority', async () => {
+    const allPeriods = [...new Set(IVV_FILINGS.map((f) => f.period))].sort((a, b) =>
+      b.localeCompare(a),
+    );
+    expect(allPeriods).toHaveLength(29);
+
+    // Historical target (2020-06-30) — sideRead: false, returns 0001752724-20-176909
+    serveIvv();
+    const historical = await runToolContract(getFundHoldingsTool, {
+      fund: 'IVV',
+      report_date: '2020-06-30',
+    });
+    expect(mockApi.getSubmissions).toHaveBeenCalledTimes(1);
+    expect(mockApi.tryGetFilingDocumentHead).not.toHaveBeenCalled();
+    expect(mockApi.searchFilings).toHaveBeenCalledWith(
+      { query: '"S000004310"', forms: ['NPORT-P'], ciks: ['0001100663'], size: 100 },
+      expect.objectContaining({ singleAttempt: true, sideRead: false }),
+    );
+    expect(bag(historical.structuredContent)).toMatchObject({
+      accession_number: '0001752724-20-176909',
+      report_period_date: '2020-06-30',
+      available_report_periods: allPeriods,
+    });
+
+    // Recent-matched report_date (2025-12-31) — optional enrichment, sideRead: true
+    vi.clearAllMocks();
+    serveIvv();
+    const inRecent = await runToolContract(getFundHoldingsTool, {
+      fund: 'IVV',
+      report_date: '2025-12-31',
+    });
+    expect(mockApi.tryGetFilingDocumentHead).not.toHaveBeenCalled();
+    expect(mockApi.searchFilings).toHaveBeenCalledWith(
+      { query: '"S000004310"', forms: ['NPORT-P'], ciks: ['0001100663'], size: 100 },
+      expect.objectContaining({ singleAttempt: true, sideRead: true }),
+    );
+    expect(bag(inRecent.structuredContent)).toMatchObject({
+      accession_number: '0002071691-26-004238',
+      available_report_periods: allPeriods,
+    });
+
+    // Undated call — newest period wins (not the later-filed NPORT-P/A for 2025-09-30), sideRead: true
+    vi.clearAllMocks();
+    serveIvv();
+    const latest = await runToolContract(getFundHoldingsTool, { fund: 'IVV' });
+    expect(mockApi.searchFilings).toHaveBeenCalledWith(
+      { query: '"S000004310"', forms: ['NPORT-P'], ciks: ['0001100663'], size: 100 },
+      expect.objectContaining({ singleAttempt: true, sideRead: true }),
+    );
+    expect(bag(latest.structuredContent)).toMatchObject({
+      accession_number: '0002071691-26-029094',
+      report_period_date: '2026-09-30',
+      available_report_periods: allPeriods,
+    });
+  });
+
+  it('skips EFTS completely when submissions.recent already dates every feed candidate (VOO shape)', async () => {
+    // Default beforeEach fixture is VOO with both feed filings dated in `recent`.
+    const undated = await runToolContract(getFundHoldingsTool, { fund: 'VOO' });
+    expect(undated.isError).toBeFalsy();
+    expect(mockApi.searchFilings).not.toHaveBeenCalled();
+    expect(mockApi.getSubmissions).toHaveBeenCalledTimes(1);
+    expect(mockApi.tryGetFilingDocumentHead).not.toHaveBeenCalled();
+
+    vi.clearAllMocks();
+    const dated = await runToolContract(getFundHoldingsTool, {
+      fund: 'VOO',
+      report_date: '2025-12-31',
+    });
+    expect(dated.isError).toBeFalsy();
+    expect(mockApi.searchFilings).not.toHaveBeenCalled();
+    expect(mockApi.getSubmissions).toHaveBeenCalledTimes(1);
+    expect(mockApi.tryGetFilingDocumentHead).not.toHaveBeenCalled();
+  });
+
+  it('reuses submissions once on the header-discovered single-series path and dates undated rows via EFTS', async () => {
+    mockApi.resolveCik.mockResolvedValue({ cik: '0000803013', name: 'GARRISON STREET TRUST' });
+    mockApi.listFundSeries.mockResolvedValue([]);
+    mockApi.getSubmissions.mockResolvedValue({
+      name: 'GARRISON STREET TRUST',
+      filings: {
+        recent: recent([
+          { accessionNumber: 'A-26-000002', filingDate: '2026-07-24', reportDate: '2026-05-31' },
+        ]),
+      },
+    });
+    mockApi.tryGetFilingDocumentHead.mockResolvedValueOnce(
+      report({
+        seriesId: 'S000071949',
+        seriesName: 'Fund A',
+        reportDate: '2026-05-31',
+        holdings: [],
+      }),
+    );
+    mockApi.getFundSeriesFilings.mockResolvedValue({
+      registrantCik: '0000803013',
+      registrantName: 'GARRISON STREET TRUST',
+      filings: [
+        { accessionNumber: 'A-26-000002', filingDate: '2026-07-24', form: 'NPORT-P' },
+        { accessionNumber: 'A-24-000001', filingDate: '2024-04-24', form: 'NPORT-P' },
+      ],
+    });
+    mockApi.searchFilings.mockResolvedValue(
+      eftsResponse([
+        eftsHit(
+          {
+            accessionNumber: 'A-24-000001',
+            filingDate: '2024-04-24',
+            form: 'NPORT-P',
+            period: '2024-02-29',
+          },
+          '0000803013',
+        ),
+      ]),
+    );
+    mockApi.tryGetFilingDocument.mockResolvedValue(
+      report({
+        seriesId: 'S000071949',
+        seriesName: 'Fund A',
+        reportDate: '2026-05-31',
+        holdings: [{ name: 'Apple Inc', pct: 7, value: 5 }],
+      }),
+    );
+
+    const result = await runToolContract(getFundHoldingsTool, { fund: '0000803013' });
+    expect(mockApi.getSubmissions).toHaveBeenCalledTimes(1);
+    expect(mockApi.searchFilings).toHaveBeenCalledTimes(1);
+    expect(bag(result.structuredContent).available_report_periods).toEqual([
+      '2026-05-31',
+      '2024-02-29',
+    ]);
+  });
+
+  it('selects an NPORT-P/A amendment and a second original NPORT-P filed after later periods regardless of filing order', async () => {
+    const withLaterOriginalsAndAmendment: CapturedFiling[] = [
+      ...IVV_FILINGS,
+      // Amendment for 2020-06-30 filed years later
+      {
+        accessionNumber: '0001752724-23-999001',
+        filingDate: '2023-06-15',
+        form: 'NPORT-P/A',
+        period: '2020-06-30',
+      },
+      // Second original NPORT-P for 2021-06-30 filed after the 2021-09-30 and 2021-12-31 originals
+      {
+        accessionNumber: '0001752724-22-999002',
+        filingDate: '2022-04-01',
+        form: 'NPORT-P',
+        period: '2021-06-30',
+      },
+    ];
+    serveIvv(withLaterOriginalsAndAmendment);
+
+    const amended = await runToolContract(getFundHoldingsTool, {
+      fund: 'IVV',
+      report_date: '2020-06-30',
+    });
+    expect(mockApi.tryGetFilingDocumentHead).not.toHaveBeenCalled();
+    expect(bag(amended.structuredContent)).toMatchObject({
+      accession_number: '0001752724-23-999001',
+      form: 'NPORT-P/A',
+      filing_date: '2023-06-15',
+    });
+
+    const secondOriginal = await runToolContract(getFundHoldingsTool, {
+      fund: 'IVV',
+      report_date: '2021-06-30',
+    });
+    expect(mockApi.tryGetFilingDocumentHead).not.toHaveBeenCalled();
+    expect(bag(secondOriginal.structuredContent)).toMatchObject({
+      accession_number: '0001752724-22-999002',
+      form: 'NPORT-P',
+      filing_date: '2022-04-01',
+    });
+  });
+
+  it('ignores non-feed hits, falls back to _id when adsh is empty, deduplicates preferring primary file_type, and ignores invalid period_ending', async () => {
+    const qqqmPeriod = (period: string): CapturedFiling => {
+      const match = QQQM_FILINGS.find((f) => f.period === period);
+      if (!match) throw new Error(`missing QQQM fixture for ${period}`);
+      return match;
+    };
+    const targetOld = qqqmPeriod('2024-02-29');
+    const targetPrev = qqqmPeriod('2023-11-30');
+    const targetNoFileType = qqqmPeriod('2023-08-31');
+    const targetBadPeriod = qqqmPeriod('2023-05-31');
+    const targetInRecent = qqqmPeriod('2026-08-31');
+
+    const hits: EftsHit[] = [
+      // Extra non-feed accession from another series/filing — must be ignored
+      eftsHit(
+        {
+          accessionNumber: '0009999999-24-000001',
+          filingDate: '2024-06-01',
+          form: 'NPORT-P',
+          period: '2018-12-31',
+        },
+        '0001378872',
+      ),
+      // Recent-dated accession with conflicting EFTS period — must NOT overwrite recent
+      eftsHit(targetInRecent, '0001378872', { period_ending: '1999-12-31' }),
+      // Duplicate hits for targetOld: exhibit arrives BEFORE primary — primary must win
+      eftsHit(targetOld, '0001378872', {
+        file_type: 'EX-99.1',
+        period_ending: '2024-01-15',
+      }),
+      eftsHit(targetOld, '0001378872', {
+        adsh: '', // empty adsh -> must fall back to _id.split(':')[0]
+        file_type: 'NPORT-P',
+        period_ending: '2024-02-29',
+      }),
+      // Duplicate hits for targetPrev: primary arrives BEFORE exhibit — primary stays
+      eftsHit(targetPrev, '0001378872', {
+        file_type: 'NPORT-P/A',
+        period_ending: '2023-11-30',
+      }),
+      eftsHit(targetPrev, '0001378872', {
+        file_type: 'EX-99.1',
+        period_ending: '2023-10-15',
+      }),
+      // Duplicate hits without file_type — first valid period_ending wins
+      eftsHit(targetNoFileType, '0001378872', {
+        file_type: undefined,
+        period_ending: '2023-08-31',
+      }),
+      eftsHit(targetNoFileType, '0001378872', {
+        file_type: undefined,
+        period_ending: '2023-07-15',
+      }),
+      // Null, empty, and malformed period_ending — leave undated safely
+      eftsHit(targetBadPeriod, '0001378872', { period_ending: null }),
+      eftsHit(targetBadPeriod, '0001378872', { period_ending: '' }),
+      eftsHit(targetBadPeriod, '0001378872', { period_ending: '2023-02-30' }),
+      eftsHit(targetBadPeriod, '0001378872', { period_ending: 'not-a-date' }),
+    ];
+
+    serveQqqm(hits);
+    const result = await runToolContract(getFundHoldingsTool, {
+      fund: 'QQQM',
+      report_date: '2024-02-29',
+    });
+
+    expect(bag(result.structuredContent)).toMatchObject({
+      accession_number: targetOld.accessionNumber,
+      report_period_date: '2024-02-29',
+    });
+    const periods = bag(result.structuredContent).available_report_periods as string[];
+    expect(periods).not.toContain('2018-12-31'); // non-feed ignored
+    expect(periods).not.toContain('1999-12-31'); // recent preserved
+    expect(periods).toContain('2026-08-31');
+    expect(periods).toContain('2024-02-29'); // primary over exhibit + _id fallback
+    expect(periods).not.toContain('2024-01-15');
+    expect(periods).toContain('2023-11-30'); // primary kept over later exhibit
+    expect(periods).not.toContain('2023-10-15');
+    expect(periods).toContain('2023-08-31'); // first valid when file_type absent
+    expect(periods).not.toContain('2023-07-15');
+    expect(periods).not.toContain('2023-02-30');
+    expect(periods).not.toContain('not-a-date');
+  });
+
+  it('bounds optional EFTS enrichment with a 5 s deadline that degrades cleanly even if AbortError is thrown', async () => {
+    vi.useFakeTimers();
+    serveQqqm();
+    let capturedScope: CallScope | undefined;
+    mockApi.searchFilings.mockImplementation((_params: unknown, scope: CallScope) => {
+      capturedScope = scope;
+      return new Promise((_resolve, reject) => {
+        scope.signal.addEventListener(
+          'abort',
+          () => reject(new DOMException('The operation was aborted.', 'AbortError')),
+          { once: true },
+        );
+      });
+    });
+
+    const ctx = createMockContext({ errors: getFundHoldingsTool.errors });
+    const warn = vi.spyOn(ctx.log, 'warning');
+    const input = getFundHoldingsTool.input.parse({ fund: 'QQQM' });
+    const pending = getFundHoldingsTool.handler(input, ctx);
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    const result = await pending;
+
+    expect(capturedScope?.sideRead).toBe(true);
+    expect(capturedScope?.singleAttempt).toBe(true);
+    expect(capturedScope?.signal.aborted).toBe(true);
+    expect(ctx.signal.aborted).toBe(false);
+    expect(result.accession_number).toBe('0001378872-26-001969');
+    expect(result.available_report_periods).toHaveLength(7);
+    expect(warn).toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      'efts_degraded_response',
+      () => serviceUnavailable('EFTS degraded.', { reason: 'efts_degraded_response' }),
+    ],
+    ['sec_unavailable', () => serviceUnavailable('SEC 503.', { reason: 'sec_unavailable' })],
+    [
+      'sec_unreachable',
+      () => serviceUnavailable('SEC unreachable.', { reason: 'sec_unreachable' }),
+    ],
+    ['Timeout', () => new McpError(JsonRpcErrorCode.Timeout, 'EFTS timed out')],
+    ['404 NotFound', () => notFound('EFTS 404')],
+    ['403 Forbidden', () => new McpError(JsonRpcErrorCode.Forbidden, 'EFTS 403')],
+    ['400 ValidationError', () => new McpError(JsonRpcErrorCode.ValidationError, 'EFTS 400')],
+    ['422 ValidationError', () => new McpError(JsonRpcErrorCode.ValidationError, 'EFTS 422')],
+    ['malformed payload', () => ({ hits: { hits: 'not-an-array' } })],
+  ] as const)(
+    'degrades %s in one attempt without charging main scope budget and falls back to datePeriods',
+    async (_label, makeOutcome) => {
+      serveQqqm();
+      let eftsScope: CallScope | undefined;
+      mockApi.searchFilings.mockImplementation(async (_params: unknown, scope: CallScope) => {
+        eftsScope = scope;
+        scope.charge(40_000);
+        const outcome = makeOutcome();
+        if (outcome instanceof Error) throw outcome;
+        return outcome;
+      });
+
+      const ctx = createMockContext({ errors: getFundHoldingsTool.errors });
+      const warn = vi.spyOn(ctx.log, 'warning');
+      const input = getFundHoldingsTool.input.parse({ fund: 'QQQM', report_date: '2024-02-29' });
+      const result = await getFundHoldingsTool.handler(input, ctx);
+
+      const mainScope = mockApi.getFundSeriesFilings.mock.calls[0]?.[3] as CallScope | undefined;
+      expect(eftsScope).not.toBe(mainScope);
+      expect(eftsScope?.singleAttempt).toBe(true);
+      expect(eftsScope?.sideRead).toBe(false);
+      expect(mainScope?.spentMs).toBe(0);
+      expect(warn).toHaveBeenCalled();
+      expect(result.accession_number).toBe('0001752724-24-089904');
+      expect(mockApi.tryGetFilingDocumentHead).toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    [
+      'rate_limited by code',
+      () =>
+        new McpError(JsonRpcErrorCode.RateLimited, 'SEC rate limit', {
+          reason: 'rate_limited',
+          retryable: true,
+          retryAfter: 600,
+        }),
+      JsonRpcErrorCode.RateLimited,
+    ],
+    [
+      'rate_limited by reason',
+      () =>
+        new McpError(JsonRpcErrorCode.ServiceUnavailable, 'SEC rate limit', {
+          reason: 'rate_limited',
+          retryable: true,
+        }),
+      JsonRpcErrorCode.ServiceUnavailable,
+    ],
+    [
+      'RequestCancelled without deadline',
+      () => new McpError(JsonRpcErrorCode.RequestCancelled, 'Cancelled'),
+      JsonRpcErrorCode.RequestCancelled,
+    ],
+  ] as const)(
+    'propagates %s immediately without falling back to header reads',
+    async (_label, makeErr, expectedCode) => {
+      for (const args of [{ fund: 'QQQM' }, { fund: 'QQQM', report_date: '2024-02-29' }] as const) {
+        vi.clearAllMocks();
+        serveQqqm();
+        mockApi.searchFilings.mockRejectedValue(makeErr());
+
+        const ctx = createMockContext({ errors: getFundHoldingsTool.errors });
+        const input = getFundHoldingsTool.input.parse(args);
+        await expect(getFundHoldingsTool.handler(input, ctx)).rejects.toMatchObject({
+          code: expectedCode,
+        });
+        expect(mockApi.tryGetFilingDocumentHead).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it('propagates caller cancellation immediately on both optional and primary EFTS paths', async () => {
+    for (const args of [{ fund: 'QQQM' }, { fund: 'QQQM', report_date: '2024-02-29' }] as const) {
+      vi.clearAllMocks();
+      serveQqqm();
+      const ac = new AbortController();
+      const cancelReason = new DOMException('Caller aborted', 'AbortError');
+      mockApi.searchFilings.mockImplementation(async () => {
+        ac.abort(cancelReason);
+        throw cancelReason;
+      });
+
+      const ctx = createMockContext({ errors: getFundHoldingsTool.errors, signal: ac.signal });
+      const input = getFundHoldingsTool.input.parse(args);
+      await expect(getFundHoldingsTool.handler(input, ctx)).rejects.toBe(cancelReason);
+      expect(mockApi.tryGetFilingDocumentHead).not.toHaveBeenCalled();
+    }
+  });
+
+  it('scans only undated candidates filed >= latestMatch.filingDate for lagging unindexed amendments or second originals', async () => {
+    const laggingAmendment: CapturedFiling = {
+      accessionNumber: '0002071691-26-999999',
+      filingDate: '2026-12-19',
+      form: 'NPORT-P/A',
+      period: '2020-06-30',
+    };
+    const filingsWithLag = [laggingAmendment, ...IVV_FILINGS];
+    // EFTS has every filing EXCEPT the freshly filed amendment AND an older 2019-09-30 filing.
+    const hits = IVV_FILINGS.filter((f) => f.period !== '2019-09-30').map((f) =>
+      eftsHit(f, '0001100663'),
+    );
+    const cachedRecent = IVV_FILINGS.slice(0, 5);
+    // Keep `recent` as the cached 5 filings BEFORE the lagging amendment arrived.
+    serveIvv(filingsWithLag, hits, cachedRecent);
+
+    const result = await runToolContract(getFundHoldingsTool, {
+      fund: 'IVV',
+      report_date: '2020-06-30',
+    });
+
+    // Only the lagging amendment (filed >= 2020-08-27) is scanned; older undated 2019-09-30 is NOT read!
+    expect(mockApi.tryGetFilingDocumentHead.mock.calls.map((c) => c[1])).toEqual([
+      '0002071691-26-999999',
+    ]);
+    expect(bag(result.structuredContent)).toMatchObject({
+      accession_number: '0002071691-26-999999',
+      form: 'NPORT-P/A',
+      filing_date: '2026-12-19',
+    });
+
+    // When ONLY an older filing (< latestMatch.filingDate) is undated, zero headers are read.
+    vi.clearAllMocks();
+    serveIvv(IVV_FILINGS, hits);
+    const noLag = await runToolContract(getFundHoldingsTool, {
+      fund: 'IVV',
+      report_date: '2020-06-30',
+    });
+    expect(mockApi.tryGetFilingDocumentHead).not.toHaveBeenCalled();
+    expect(bag(noLag.structuredContent).accession_number).toBe('0001752724-20-176909');
+
+    // A freshly filed second original NPORT-P absent from cached submissions and EFTS is also found.
+    vi.clearAllMocks();
+    const laggingSecondOriginal: CapturedFiling = {
+      accessionNumber: '0002071691-26-999998',
+      filingDate: '2026-12-19',
+      form: 'NPORT-P',
+      period: '2020-06-30',
+    };
+    serveIvv([laggingSecondOriginal, ...IVV_FILINGS], hits, cachedRecent);
+    const secondOrig = await runToolContract(getFundHoldingsTool, {
+      fund: 'IVV',
+      report_date: '2020-06-30',
+    });
+    expect(mockApi.tryGetFilingDocumentHead.mock.calls.map((c) => c[1])).toEqual([
+      '0002071691-26-999998',
+    ]);
+    expect(bag(secondOrig.structuredContent)).toMatchObject({
+      accession_number: '0002071691-26-999998',
+      form: 'NPORT-P',
+      filing_date: '2026-12-19',
+    });
+  });
+
+  it('sends zero EFTS requests for a single-fund seriesless registrant (SPY shape)', async () => {
+    mockApi.resolveCik.mockResolvedValue({ cik: '0000884394', name: 'SPDR S&P 500 ETF TRUST' });
+    mockApi.listFundSeries.mockResolvedValue([]);
+    mockApi.getSubmissions.mockResolvedValue({
+      name: 'SPDR S&P 500 ETF TRUST',
+      filings: {
+        recent: recent([
+          {
+            accessionNumber: '0001410368-26-055357',
+            filingDate: '2026-05-28',
+            reportDate: '2026-03-31',
+          },
+        ]),
+      },
+    });
+    mockApi.tryGetFilingDocumentHead.mockResolvedValue(
+      report({ reportDate: '2026-03-31', holdings: [] }),
+    );
+    mockApi.tryGetFilingDocument.mockResolvedValue(
+      report({ reportDate: '2026-03-31', holdings: [{ name: 'Apple Inc', pct: 7, value: 5 }] }),
+    );
+
+    const result = await runToolContract(getFundHoldingsTool, { fund: '0000884394' });
+    expect(result.isError).toBeFalsy();
+    expect(mockApi.searchFilings).not.toHaveBeenCalled();
   });
 });
 

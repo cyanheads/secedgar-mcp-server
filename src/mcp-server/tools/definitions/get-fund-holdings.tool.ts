@@ -9,12 +9,12 @@
  * @module mcp-server/tools/definitions/get-fund-holdings
  */
 
-import { tool, z } from '@cyanheads/mcp-ts-core';
+import { type Context, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { ambiguousMatches } from '@/mcp-server/tools/ambiguous-matches.js';
 import { datasetSchema } from '@/mcp-server/tools/dataset-schema.js';
-import { calendarDateString } from '@/mcp-server/tools/filing-dates.js';
+import { calendarDateString, isCalendarDate } from '@/mcp-server/tools/filing-dates.js';
 import { fixedPoint } from '@/mcp-server/tools/fixed-point.js';
 import { formatUsd, groupedDigits } from '@/mcp-server/tools/format-usd.js';
 import {
@@ -30,7 +30,11 @@ import {
   toDatasetField,
 } from '@/services/canvas-bridge/canvas-bridge.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
-import { getEdgarApiService, rawDocumentName } from '@/services/edgar/edgar-api-service.js';
+import {
+  getEdgarApiService,
+  rawDocumentName,
+  type SeriesFilingFeed,
+} from '@/services/edgar/edgar-api-service.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
 import {
   type NportHeader,
@@ -79,6 +83,13 @@ const HEADER_MAX_BYTES = 65_536;
 /** Closing tag of the NPORT-P identity block — everything after it is the report body. */
 const HEADER_STOP_AT = '</genInfo>';
 
+/**
+ * Bounded deadline for optional EFTS series dating (no `report_date`, or `report_date` already
+ * matched in `recent`), matching the side-read pattern (#283): yields pacer slots to primary
+ * reads and degrades cleanly if SEC search stalls or queues past this cap (#324).
+ */
+const EFTS_ENRICHMENT_DEADLINE_MS = 5_000;
+
 /** Registrant series named in a `series_required` error, capped so the message stays readable. */
 const SERIES_HINT_LIMIT = 12;
 
@@ -90,8 +101,9 @@ interface NportCandidate {
   filingDate: string;
   form: string;
   /**
-   * Last day of the period the report covers, from the submissions feed, or from the report's own
-   * header where `datePeriods` read it. Absent for a filing older than that window and not read.
+   * Last day of the period the report covers, from the submissions feed, full-text series dating,
+   * or the report's own header where `datePeriods` read it. Absent for an unread filing neither
+   * source dated.
    */
   reportDate: string | undefined;
 }
@@ -199,14 +211,16 @@ async function datePeriods(
   cik: string,
   candidates: NportCandidate[],
   wanted: string,
+  latestMatch?: NportCandidate,
 ): Promise<Set<NportCandidate>> {
+  const minFilingDate = latestMatch?.filingDate ?? wanted;
   // The feed lists newest first, so reversing it puts reports filed on one day oldest first too.
   const oldestFirst = candidates
-    .filter((c) => !c.reportDate && c.filingDate >= wanted)
+    .filter((c) => !c.reportDate && c.filingDate >= minFilingDate)
     .reverse()
     .sort((a, b) => a.filingDate.localeCompare(b.filingDate));
   const read = new Set<NportCandidate>();
-  let matched = false;
+  let matched = latestMatch !== undefined;
   let amendmentsOnly = false;
   let held: { error: unknown } | undefined;
   for (const candidate of oldestFirst) {
@@ -255,24 +269,124 @@ function undatedNote(
   return ` Not listed, period unknown: ${undated.length} of its ${candidates.length} reports (${reasons.join('; ')}).`;
 }
 
+interface SeriesDatingOptions {
+  api: ReturnType<typeof getEdgarApiService>;
+  ctx: Context;
+  registrantCik: string;
+  scope: CallScope;
+  seriesId: string;
+  wanted: string | undefined;
+}
+
 /**
- * Turn series-browse rows into candidates. The browse feed carries no reporting period, so
- * each row is dated from the registrant's submissions window where that window still reaches
- * it, and left undated where it does not.
+ * Fill missing `reportDate` values on feed candidates from one EDGAR full-text search (#324).
+ *
+ * Skips the network call when `submissions.filings.recent` already dates every candidate. Runs
+ * under an isolated `singleAttempt` child scope so a search failure never spends the main call's
+ * 40 s failure budget; optional enrichment (no `report_date`, or `report_date` already matched in
+ * `recent`) additionally marks `sideRead: true` with a bounded 5 s deadline so it yields pacer
+ * slots to primary reads (#283). Propagates only caller cancellation and `rate_limited`, degrading
+ * every other failure cleanly to `submissions` and `datePeriods` header reads.
+ */
+async function dateCandidatesFromEfts(
+  candidates: NportCandidate[],
+  { api, scope, ctx, seriesId, registrantCik, wanted }: SeriesDatingOptions,
+): Promise<void> {
+  const undatedAccessions = new Set(
+    candidates.filter((c) => !c.reportDate).map((c) => c.accessionNumber),
+  );
+  if (undatedAccessions.size === 0) return;
+
+  const isOptional = !wanted || candidates.some((c) => c.reportDate === wanted);
+  const deadline = isOptional ? new AbortController() : undefined;
+  const timer = deadline
+    ? setTimeout(
+        () =>
+          deadline.abort(new DOMException('EFTS series dating deadline passed', 'TimeoutError')),
+        EFTS_ENRICHMENT_DEADLINE_MS,
+      )
+    : undefined;
+  const eftsScope = new CallScope(
+    deadline ? AbortSignal.any([scope.signal, deadline.signal]) : scope.signal,
+    { singleAttempt: true, sideRead: isOptional },
+  );
+
+  try {
+    const response = await api.searchFilings(
+      {
+        query: `"${seriesId}"`,
+        forms: ['NPORT-P'],
+        ciks: [registrantCik],
+        size: 100,
+      },
+      eftsScope,
+    );
+    const hits = response?.hits?.hits;
+    if (!Array.isArray(hits)) {
+      ctx.log.warning('EFTS series dating returned unexpected response shape', {
+        registrantCik,
+        seriesId,
+        optional: isOptional,
+      });
+      return;
+    }
+
+    const periods = new Map<string, { period: string; isPrimary: boolean }>();
+    for (const hit of hits) {
+      const source = hit?._source;
+      if (!source) continue;
+      const accession =
+        source.adsh || (typeof hit._id === 'string' ? hit._id.split(':')[0] : '') || '';
+      if (!accession || !undatedAccessions.has(accession)) continue;
+      const period = source.period_ending;
+      if (typeof period !== 'string' || !isCalendarDate(period)) continue;
+      const isPrimary = NPORT_FORMS.includes(source.file_type?.trim().toUpperCase() ?? '');
+      const existing = periods.get(accession);
+      if (!existing || (!existing.isPrimary && isPrimary)) {
+        periods.set(accession, { period, isPrimary });
+      }
+    }
+
+    for (const candidate of candidates) {
+      if (!candidate.reportDate) {
+        candidate.reportDate = periods.get(candidate.accessionNumber)?.period;
+      }
+    }
+  } catch (err) {
+    const isCallerCancel =
+      scope.signal.aborted ||
+      (!deadline?.signal.aborted &&
+        ((err instanceof Error && err.name === 'AbortError') ||
+          (err instanceof McpError && err.code === JsonRpcErrorCode.RequestCancelled)));
+    const isRateLimited =
+      err instanceof McpError &&
+      (err.code === JsonRpcErrorCode.RateLimited || err.data?.reason === 'rate_limited');
+    if (isCallerCancel || isRateLimited) throw err;
+
+    ctx.log.warning('EFTS series dating failed; continuing with submissions and header fallback', {
+      registrantCik,
+      seriesId,
+      optional: isOptional,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Turn series-browse rows into candidates. The browse feed carries no reporting period, so each
+ * row is dated from the registrant's submissions window where that window still reaches it, then
+ * from one EFTS series query for any older rows it misses (#324).
  */
 async function datedCandidates(
-  api: ReturnType<typeof getEdgarApiService>,
-  scope: CallScope,
-  filings: Array<{ accessionNumber: string; filingDate: string; form: string }>,
-  registrantCik: string,
+  opts: SeriesDatingOptions & {
+    filings: SeriesFilingFeed['filings'];
+    recent: FilingsRecent;
+  },
 ): Promise<NportCandidate[]> {
-  const byAccession = new Map(
-    nportRows((await api.getSubmissions(registrantCik, scope)).filings.recent).map((row) => [
-      row.accessionNumber,
-      row,
-    ]),
-  );
-  return filings.map((f) => {
+  const byAccession = new Map(nportRows(opts.recent).map((row) => [row.accessionNumber, row]));
+  const candidates: NportCandidate[] = opts.filings.map((f) => {
     const known = byAccession.get(f.accessionNumber);
     return {
       accessionNumber: f.accessionNumber,
@@ -282,6 +396,8 @@ async function datedCandidates(
       document: rawDocumentName(known?.document),
     };
   });
+  await dateCandidatesFromEfts(candidates, opts);
+  return candidates;
 }
 
 /** Distinct series seen across scanned headers, in first-seen order. */
@@ -460,7 +576,7 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
     available_report_periods: z
       .array(z.string())
       .describe(
-        "Period ends of this fund's reports that this call could date, newest first, about a decade back. For a trust with many funds the list is partial, and report_date also reaches periods missing here.",
+        "Period ends of this fund's reports dated from submissions and full-text search, newest first, about a decade back. If any remain undated, report_date still reads headers.",
       ),
     holdings: z
       .array(
@@ -631,6 +747,7 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
     // Phase 2 — candidate reports for the fund. Series-scoped browse answers in one call;
     // reading candidate headers is the fallback for a series it does not index.
     let candidates: NportCandidate[] = [];
+    let seriesFilings: SeriesFilingFeed['filings'] = [];
     if (targetSeries) {
       const feed = await api.getFundSeriesFilings(
         targetSeries,
@@ -642,9 +759,7 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
       // files for this series. It outranks the one the fund input implied, which is a
       // different trust whenever series_id overrides that input.
       registrantCik = feed.registrantCik ?? registrantCik;
-      if (feed.filings.length > 0 && registrantCik) {
-        candidates = await datedCandidates(api, scope, feed.filings, registrantCik);
-      }
+      seriesFilings = feed.filings;
     }
 
     if (!registrantCik) {
@@ -670,6 +785,19 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
         );
       }
       throw err;
+    }
+
+    if (seriesFilings.length > 0 && targetSeries) {
+      candidates = await datedCandidates({
+        api,
+        scope,
+        ctx,
+        filings: seriesFilings,
+        recent: submissions.filings.recent,
+        seriesId: targetSeries,
+        registrantCik,
+        wanted: input.report_date,
+      });
     }
 
     if (candidates.length === 0) {
@@ -749,7 +877,16 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
             scope,
           );
           if (feed.filings.length > 0) {
-            candidates = await datedCandidates(api, scope, feed.filings, registrantCik);
+            candidates = await datedCandidates({
+              api,
+              scope,
+              ctx,
+              filings: feed.filings,
+              recent: submissions.filings.recent,
+              seriesId: targetSeries,
+              registrantCik,
+              wanted: input.report_date,
+            });
           }
         }
         // A registrant that files as a single fund carries no series in the document at all,
@@ -762,9 +899,17 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
     // an older period never displaces the current portfolio.
     const wanted = input.report_date;
     let unlisted = '';
-    if (wanted && !candidates.some((c) => c.reportDate === wanted)) {
-      const read = await datePeriods(api, scope, registrantCik, candidates, wanted);
-      unlisted = undatedNote(candidates, read, wanted);
+    if (wanted) {
+      const latestMatch = candidates
+        .filter((c) => c.reportDate === wanted)
+        .sort((a, b) => b.filingDate.localeCompare(a.filingDate))[0];
+      if (
+        !latestMatch ||
+        candidates.some((c) => !c.reportDate && c.filingDate >= latestMatch.filingDate)
+      ) {
+        const read = await datePeriods(api, scope, registrantCik, candidates, wanted, latestMatch);
+        unlisted = undatedNote(candidates, read, wanted);
+      }
     }
     const ordered = [...candidates].sort(byReportPeriod);
     const availablePeriods = [

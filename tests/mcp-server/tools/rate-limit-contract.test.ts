@@ -306,8 +306,9 @@ describe('efts_degraded_response on the tool contracts (#206)', () => {
     // get_beneficial_owners (role: filer), and get_insider_transactions (role: reporting_owner)
     // resolve a name outside the ticker file through EDGAR's entity search on the same
     // endpoint (#236, #309). get_filing's filer lookup searches too, but a failed lookup falls back
-    // to the accession-prefix CIK rather than failing the call (#215), as a failed
-    // company_search subsidiaries-exhibit search keeps its no_match.
+    // to the accession-prefix CIK rather than failing the call (#215), get_fund_holdings' series
+    // dating degrades to header reads (#324), and a failed company_search subsidiaries-exhibit
+    // search keeps its no_match.
     expect(entries.map((e) => e.tool).sort()).toEqual([
       'secedgar_company_search',
       'secedgar_find_holders',
