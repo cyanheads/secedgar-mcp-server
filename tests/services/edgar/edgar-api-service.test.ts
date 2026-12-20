@@ -1,7 +1,8 @@
 /**
  * @fileoverview Tests for EdgarApiService helpers — `pickPreferredTicker` (CIK
  * tie-breaker), `normalizeCompanySuffix` (corporate-suffix comparison form),
- * `foldNamePunctuation` (the comma, period, apostrophe, and whitespace-run fold),
+ * `foldNamePunctuation` (the comma, period, apostrophe, word-internal hyphen, whitespace,
+ * and leading `the` fold),
  * `joinSpacedInitials` and `containsFromWordStart` (the name passes' initials join and
  * word-start substring test, with their linear-time bounds),
  * `trigramScorer`/`suggestCompanies` (near-match suggestions),
@@ -147,7 +148,7 @@ describe('normalizeCompanySuffix', () => {
 });
 
 // ---------------------------------------------------------------------------
-// foldNamePunctuation (#210)
+// foldNamePunctuation (#210, #219, #326)
 // ---------------------------------------------------------------------------
 
 describe('foldNamePunctuation', () => {
@@ -160,10 +161,53 @@ describe('foldNamePunctuation', () => {
     expect(foldNamePunctuation(input)).toBe(expected);
   });
 
+  it('replaces word-internal hyphens with a space (#326)', () => {
+    expect(foldNamePunctuation('coca-cola co / ltd')).toBe('coca cola co / ltd');
+    expect(foldNamePunctuation('colgate-palmolive')).toBe('colgate palmolive');
+    expect(foldNamePunctuation('kimberly-clark')).toBe('kimberly clark');
+    // Periods delete before hyphen folding, so `a.-b.` becomes `a-b` then `a b`.
+    expect(foldNamePunctuation('a.-b.')).toBe('a b');
+    expect(foldNamePunctuation('A.-B.')).toBe('A B');
+    expect(foldNamePunctuation('3-m co')).toBe('3 m co');
+    expect(foldNamePunctuation('a-b-c')).toBe('a b c');
+    expect(foldNamePunctuation('é-è holdings')).toBe('é è holdings');
+  });
+
+  it('leaves leading, trailing, double, and spaced hyphens untouched (#326)', () => {
+    expect(foldNamePunctuation('-foo')).toBe('-foo');
+    expect(foldNamePunctuation('foo-')).toBe('foo-');
+    expect(foldNamePunctuation('a--b')).toBe('a--b');
+    expect(foldNamePunctuation('foo - bar')).toBe('foo - bar');
+  });
+
+  it('drops a leading "the " case-insensitively when the remainder has a letter or digit (#326)', () => {
+    expect(foldNamePunctuation('the home depot')).toBe('home depot');
+    expect(foldNamePunctuation('The Home Depot')).toBe('Home Depot');
+    expect(foldNamePunctuation('THE COCA-COLA COMPANY')).toBe('COCA COLA COMPANY');
+    expect(foldNamePunctuation('The   Coca-Cola   Company')).toBe('Coca Cola Company');
+    expect(foldNamePunctuation('the, home depot')).toBe('home depot');
+    expect(foldNamePunctuation('the-gap')).toBe('gap');
+    expect(foldNamePunctuation('the the')).toBe('the');
+  });
+
+  it('keeps "the" when alone, mid-name, glued to digits, or followed only by symbols (#326)', () => {
+    expect(foldNamePunctuation('the')).toBe('the');
+    expect(foldNamePunctuation('The')).toBe('The');
+    expect(foldNamePunctuation('THE')).toBe('THE');
+    expect(foldNamePunctuation('the .')).toBe('the');
+    expect(foldNamePunctuation('the -')).toBe('the -');
+    expect(foldNamePunctuation('The -')).toBe('The -');
+    expect(foldNamePunctuation('the &')).toBe('the &');
+    expect(foldNamePunctuation('The &')).toBe('The &');
+    expect(foldNamePunctuation('THE9')).toBe('THE9');
+    expect(foldNamePunctuation('the9 ltd')).toBe('the9 ltd');
+    expect(foldNamePunctuation('beyond the sea')).toBe('beyond the sea');
+  });
+
   it('leaves every other character in place, spaced initials included', () => {
     expect(foldNamePunctuation('h&r block inc')).toBe('h&r block inc');
     expect(foldNamePunctuation('us bancorp \\de\\')).toBe('us bancorp \\de\\');
-    expect(foldNamePunctuation('coca-cola co / ltd')).toBe('coca-cola co / ltd');
+    expect(foldNamePunctuation('acme co / ltd')).toBe('acme co / ltd');
     expect(foldNamePunctuation('j m smucker co')).toBe('j m smucker co');
   });
 
@@ -255,7 +299,7 @@ describe('containsFromWordStart', () => {
 // Name-matching helpers over caller-sized text (#218, #219)
 // ---------------------------------------------------------------------------
 
-describe('name-matching helpers — linear in the text’s length (#218, #219)', () => {
+describe('name-matching helpers — linear in the text’s length (#218, #219, #326)', () => {
   const fill = (unit: string, chars: number) => unit.repeat(Math.ceil(chars / unit.length));
 
   /**
@@ -300,6 +344,9 @@ describe('name-matching helpers — linear in the text’s length (#218, #219)',
     ['marks that leave space runs once deleted', (n) => fill('a . ', n)],
     ['one long line ending in a break', (n) => `${fill('§1 x', n)}\ny`],
     ['breaks throughout', (n) => fill('  \r\n', n)],
+    ['repeated word-internal hyphens', (n) => fill('a-', n)],
+    ['leading the followed by spaces', (n) => `the ${fill(' ', n)}`],
+    ['leading the followed by hyphens', (n) => `the ${fill('-', n)}`],
   ];
 
   // Timeout 0: a sync body can't be interrupted; a wall-clock limit only fails it under load.

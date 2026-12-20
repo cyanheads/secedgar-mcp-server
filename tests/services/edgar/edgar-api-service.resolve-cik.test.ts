@@ -199,13 +199,32 @@ const REGISTRY: Array<{ cik_str: number; ticker: string; title: string }> = [
   { cik_str: 316709, ticker: 'SCHW', title: 'SCHWAB CHARLES CORP' },
   { cik_str: 316709, ticker: 'SCHW-PD', title: 'SCHWAB CHARLES CORP' },
   { cik_str: 316709, ticker: 'SCHW-PJ', title: 'SCHWAB CHARLES CORP' },
+  // Hyphenated names SEC lists space-separated and names SEC lists without leading "The" (#326),
+  // copied verbatim from `company_tickers.json`.
+  { cik_str: 21344, ticker: 'KO', title: 'COCA COLA CO' },
+  { cik_str: 1650107, ticker: 'CCEP', title: 'COCA-COLA EUROPACIFIC PARTNERS plc' },
+  { cik_str: 317540, ticker: 'COKE', title: 'Coca-Cola Consolidated, Inc.' },
+  { cik_str: 21665, ticker: 'CL', title: 'COLGATE PALMOLIVE CO' },
+  { cik_str: 55785, ticker: 'KMB', title: 'KIMBERLY CLARK CORP' },
+  { cik_str: 354950, ticker: 'HD', title: 'HOME DEPOT, INC.' },
+  { cik_str: 39911, ticker: 'GAP', title: 'GAP INC' },
+  { cik_str: 1699150, ticker: 'IR', title: 'Ingersoll Rand Inc.' },
+  { cik_str: 104169, ticker: 'WMT', title: 'Walmart Inc.' },
+  {
+    cik_str: 1340909,
+    ticker: 'GJO',
+    title: 'STRATS SM TRUST FOR WAL-MART STORES, INC. SECURITIES, SERIES 2005-4',
+  },
+  { cik_str: 1296774, ticker: 'NCTY', title: 'The9 LTD' },
 ];
 
 const jsonResponse = (body: unknown) =>
   new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } });
 
 /** Serve the registry fixture for company_tickers.json and an empty MF file. */
-function stubRegistryFetch() {
+function stubRegistryFetch(
+  registry: ReadonlyArray<{ cik_str: number; ticker: string; title: string }> = REGISTRY,
+) {
   vi.stubGlobal(
     'fetch',
     vi.fn(async (url: string) => {
@@ -213,7 +232,7 @@ function stubRegistryFetch() {
         return jsonResponse({ fields: ['cik', 'seriesId', 'classId', 'symbol'], data: [] });
       }
       if (url.includes('company_tickers.json')) {
-        return jsonResponse(Object.fromEntries(REGISTRY.map((row, i) => [String(i), row])));
+        return jsonResponse(Object.fromEntries(registry.map((row, i) => [String(i), row])));
       }
       throw new Error(`unexpected fetch: ${url}`);
     }),
@@ -885,6 +904,113 @@ describe('EdgarApiService.resolveCik', () => {
 
   it('sends no request for a word-order match beyond the ticker files (#236)', async () => {
     await resolveOne('Charles Schwab');
+    const urls = vi.mocked(globalThis.fetch).mock.calls.map(([url]) => String(url));
+    expect(urls.length).toBe(2);
+    expect(urls.every((url) => url.includes('company_tickers'))).toBe(true);
+  });
+
+  // --- Hyphenated names and leading "The" (#326) ---
+
+  it.each([
+    ['Coca-Cola', '0000021344'],
+    ['Coca-Cola Company', '0000021344'],
+    ['The Coca-Cola Company', '0000021344'],
+    ['Colgate-Palmolive', '0000021665'],
+    ['Kimberly-Clark', '0000055785'],
+    ['The Home Depot', '0000354950'],
+    ['The Gap', '0000039911'],
+    ['The Travelers Companies', '0000086312'],
+    ['The Goldman Sachs Group', '0000886982'],
+  ])(
+    'resolves %s to the SEC title listed without hyphens or leading "The" (#326)',
+    async (query, cik) => {
+      expect(await resolveCiks(query)).toEqual([cik]);
+    },
+  );
+
+  it('inherits hyphen and leading-"The" folding in the word-order tier (#236, #326)', async () => {
+    expect(await resolveCiks('The Charles Schwab')).toEqual(['0000316709']);
+    expect(await resolveCiks('The Charles Schwab Corp')).toEqual(['0000316709']);
+    expect(await resolveCiks('Cola-Coca')).toEqual(['0000021344']);
+  });
+
+  it('keeps hyphenated queries against hyphenated titles resolving as before (#326)', async () => {
+    expect(await resolveCiks('Coca-Cola Consolidated')).toEqual(['0000317540']);
+    expect(await resolveCiks('Coca-Cola Europacific Partners')).toEqual(['0001650107']);
+  });
+
+  it('keeps listed-symbol fast paths for BRK-B, BRK.B, COKE, and KO unchanged (#110, #326)', async () => {
+    expect(await resolveOne('BRK-B')).toMatchObject({ cik: '0001067983', ticker: 'BRK-B' });
+    expect(await resolveOne('BRK.B')).toMatchObject({ cik: '0001067983', ticker: 'BRK-B' });
+    expect(await resolveOne('COKE')).toMatchObject({ cik: '0000317540', ticker: 'COKE' });
+    expect(await resolveOne('KO')).toMatchObject({ cik: '0000021344', ticker: 'KO' });
+  });
+
+  it('lists current Ingersoll Rand ahead of former Ingersoll-Rand plc for bare Ingersoll-Rand, while preserving Ingersoll Rand and Ingersoll-Rand plc (#155, #326)', async () => {
+    expect(await resolveCiks('Ingersoll-Rand')).toEqual(['0001699150', '0001466258']);
+    expect(await resolveCiks('Ingersoll Rand')).toEqual(['0001699150']);
+    expect(await resolveCiks('Ingersoll-Rand plc')).toEqual(['0001466258']);
+  });
+
+  it('surfaces Walmart’s former "wal mart stores inc" beside GJO for Wal-Mart without matching Walmart Inc. (#326)', async () => {
+    expect(await resolveCiks('Wal-Mart')).toEqual(['0001340909', '0000104169']);
+    expect(await resolveCiks('Walmart')).toEqual(['0000104169']);
+    // Without the hyphenated trust or former name, a hyphenated query never joins into one word.
+    stubRegistryFetch([{ cik_str: 104169, ticker: 'WMT', title: 'Walmart Inc.' }]);
+    initEdgarApiService();
+    const matches = await getEdgarApiService().resolveCik('Wal-Mart', scope());
+    const ciks = (Array.isArray(matches) ? matches : [matches]).map((m) => m.cik);
+    // Only the committed former name `wal mart stores inc` (ticker undefined) matches, not Walmart Inc.
+    expect(ciks).toEqual(['0000104169']);
+    expect((Array.isArray(matches) ? matches[0] : matches)?.ticker).toBeUndefined();
+  });
+
+  it('ties two synthetic registrants differing only by a hyphen in folded comparison while keeping Tier 0 exact (#326)', async () => {
+    stubRegistryFetch([
+      { cik_str: 9000001, ticker: 'ACMN', title: 'ACME-NOVA, INC.' },
+      { cik_str: 9000002, ticker: 'ACNV', title: 'ACME NOVA, INC.' },
+    ]);
+    initEdgarApiService();
+    // Both reach Tier 1 (folded) when the comma or leading "The" keeps Tier 0 from matching.
+    expect(await resolveCiks('Acme-Nova Inc')).toEqual(['0009000001', '0009000002']);
+    expect(await resolveCiks('The Acme-Nova, Inc.')).toEqual(['0009000001', '0009000002']);
+    // Exact as-written Tier 0 still picks the matching registrant alone.
+    expect(await resolveCiks('ACME-NOVA, INC.')).toEqual(['0009000001']);
+    expect(await resolveCiks('ACME NOVA, INC.')).toEqual(['0009000002']);
+  });
+
+  it('handles "The" edge cases, THE9, A.-B., and non-word-internal hyphens safely (#326)', async () => {
+    // "The" alone never collapses to an empty string matching arbitrary registrants.
+    const theMatches = await resolveCiks('The');
+    expect(theMatches).not.toContain('0000354950');
+    expect(theMatches).not.toContain('0000320193');
+    // "The Inc" drops "the " to single-word "inc", which stripCompanySuffix never drops to empty.
+    expect(await resolveCiks('The Inc')).toEqual([]);
+    expect(await resolveCiks('The -')).toEqual([]);
+    expect(await resolveCiks('The &')).toEqual([]);
+    // Leading "the" must end at a space, never inside a token like THE9.
+    expect(await resolveCiks('THE9')).toEqual(['0001296774']);
+    expect(await resolveCiks('The9')).toEqual(['0001296774']);
+    expect(await resolveCiks('The9 Ltd')).toEqual(['0001296774']);
+    // Periods delete before hyphen folding, then initials join (`a.-b.` → `a b` → `ab`).
+    expect(await resolveCiks('A.-B.')).toEqual(['0001605331']);
+    // Leading, trailing, and double hyphens do not fold.
+    expect(await resolveCiks('-foo')).toEqual([]);
+    expect(await resolveCiks('foo-')).toEqual([]);
+    expect(await resolveCiks('a--b')).toEqual([]);
+  });
+
+  it('sends no request beyond the ticker files for hyphenated and leading-"The" matches (#326)', async () => {
+    for (const q of [
+      'Coca-Cola',
+      'Coca-Cola Company',
+      'The Coca-Cola Company',
+      'Colgate-Palmolive',
+      'Kimberly-Clark',
+      'The Home Depot',
+    ]) {
+      await resolveOne(q);
+    }
     const urls = vi.mocked(globalThis.fetch).mock.calls.map(([url]) => String(url));
     expect(urls.length).toBe(2);
     expect(urls.every((url) => url.includes('company_tickers'))).toBe(true);

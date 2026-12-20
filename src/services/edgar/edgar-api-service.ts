@@ -649,20 +649,35 @@ function stripCompanySuffix(name: string): string | undefined {
 }
 
 /**
- * Delete every comma, period, and apostrophe (`'` and `’`) from a company name, then
- * collapse each whitespace run to one space and trim the ends — the comparison form the
- * name passes' folded tiers read, so `QXO Inc` meets `QXO, Inc.`, `U.S. Bancorp` meets
- * `US BANCORP`, `Macys` meets `Macy's, Inc.` (#210), and `Forgent Networks Inc` meets the
- * former name `forgent networks  inc` (#219). A period is deleted, never turned into a
- * space, so a dotted initialism meets its undotted spelling. Nothing else changes — `&`,
- * `-`, `/`, and `\` stay, and so do spaced initials (`joinSpacedInitials` is a separate
- * step) — and the result is for comparison only: a returned name is never folded.
+ * A letter or digit: the characters a name's word boundary falls between (#218), and the
+ * word-char guard for leading-`the` stripping (#326). A query with none names no company.
+ */
+export const NAME_WORD_CHAR = /[\p{L}\p{N}]/u;
+
+/**
+ * Normalize a company name for the name passes' folded comparison tiers: delete every comma,
+ * period, and apostrophe (`'` and `’`) (#210), replace each word-internal hyphen (a letter
+ * or digit on both sides) with a space (#326), collapse each whitespace run to one space and
+ * trim the ends (#219), and drop a leading `the ` (case-insensitive) when the remainder
+ * contains a letter or digit (#326). That lets `QXO Inc` meet `QXO, Inc.`, `U.S. Bancorp`
+ * meet `US BANCORP`, `Macys` meet `Macy's, Inc.`, `Forgent Networks Inc` meet `forgent
+ * networks  inc`, `Coca-Cola` meet `COCA COLA CO`, and `The Home Depot` meet `HOME DEPOT,
+ * INC.`. A period is deleted, never turned into a space, so a dotted initialism meets its
+ * undotted spelling. Everything else stays — `&`, `/`, `\`, leading/trailing/double hyphens,
+ * and spaced initials (`joinSpacedInitials` is a separate step) — and the result is for
+ * comparison only: a returned name is never folded.
  */
 export function foldNamePunctuation(name: string): string {
-  return name
+  const folded = name
     .replace(/[,.'’]/g, '')
+    .replace(/(?<=[\p{L}\p{N}])-(?=[\p{L}\p{N}])/gu, ' ')
     .replace(/\s{2,}|[^\S ]/g, ' ')
     .trim();
+  if (folded.length > 4 && folded.slice(0, 4).toLowerCase() === 'the ') {
+    const rest = folded.slice(4);
+    if (NAME_WORD_CHAR.test(rest)) return rest;
+  }
+  return folded;
 }
 
 /**
@@ -676,12 +691,6 @@ export function foldNamePunctuation(name: string): string {
 export function joinSpacedInitials(name: string): string {
   return name.replace(/(?<=(?:^| )\p{L}) (?=\p{L}(?: |$))/gu, '');
 }
-
-/**
- * A letter or digit: the characters a name's word boundary falls between (#218). A query
- * with none names no company.
- */
-export const NAME_WORD_CHAR = /[\p{L}\p{N}]/u;
 
 /**
  * Whether index `at` of `text` is a word boundary — a letter or digit on exactly one side,
@@ -710,7 +719,7 @@ export function containsFromWordStart(name: string, query: string): boolean {
  * `stripCompanySuffix` included), exact once folded (`foldNamePunctuation` on both sides,
  * then the same two), exact once spaced initials join (`joinSpacedInitials` on the folded
  * forms, then the same two), prefix of the joined form ending at a word boundary of the
- * name, substring as written starting at a word boundary of the name (#210, #218, #219).
+ * name, substring as written starting at a word boundary of the name (#210, #218, #219, #326).
  */
 export type NameTier = 0 | 1 | 2 | 3 | 4;
 const NAME_TIERS: readonly NameTier[] = [0, 1, 2, 3, 4];
@@ -1187,10 +1196,10 @@ class EdgarApiService {
     // prefix → substring. The three exact tiers also accept a suffix-normalized equality
     // (#107) and the registry name minus its terminal suffix, so `Apple` names `Apple Inc.`
     // exactly (#155); the query's own suffix is never dropped, so `Toro Co` never meets
-    // `TORO CORP.`. The folded tier compares with commas, periods, and apostrophes deleted
-    // and whitespace runs collapsed on both sides (#210, #219); the joined tier and the
-    // prefix tier read that form with each run of one-letter words joined (`j m smucker co`
-    // → `jm smucker co`, #219). Each tier ranks above the looser one after it, so
+    // `TORO CORP.`. The folded tier compares with commas, periods, and apostrophes deleted,
+    // word-internal hyphens spaced, whitespace runs collapsed, and a leading "the " dropped
+    // on both sides (#210, #219, #326); the joined tier and the prefix tier read that form
+    // with each run of one-letter words joined (`j m smucker co` → `jm smucker co`, #219). Each tier ranks above the looser one after it, so
     // `McGraw Hill, Inc.` never ties a former name equal to it only once folded, and
     // `US Gold` (U.S. GOLD CORP.) never ties McEwen's former `u s gold corp`, equal only once
     // joined. No hit starts or ends inside a word of the name (#218): a prefix ends at a

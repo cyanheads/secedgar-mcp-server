@@ -2337,6 +2337,90 @@ describe('companySearchTool — a name SEC’s ticker file misses (#236)', () =>
       expect(error.data).not.toHaveProperty('parents');
       expect(sec.efts()).toEqual(['index']);
     });
+
+    it('ranks hyphenated entity-index hits at the exact folded tier ahead of prefix hits (#326)', async () => {
+      // Mirrors the live EFTS shape (space-separated parent + hyphenated subsidiary + trust) for an
+      // unlisted entity absent from both `company_tickers.json` and `former-names.json`.
+      const sec = stubSec({
+        index: entityIndex({ value: 3, relation: 'eq' }, [
+          ['9992165', 'MID ATLANTIC BIO CO', 'MAB'],
+          ['9992861', 'Mid-Atlantic Bio India Ltd/ADR'],
+          ['9992953', 'MID ATLANTIC BIO EMPLOYEE STOCK OWNERSHIP TRUST'],
+        ]),
+        submissions: {
+          '/submissions/CIK0009992165.json': bareSubmissions('0009992165', 'MID ATLANTIC BIO CO'),
+        },
+      });
+
+      const result = await search({ query: 'Mid-Atlantic Bio' });
+      const reading =
+        "'Mid-Atlantic Bio' matched MID ATLANTIC BIO CO (MAB, CIK 0009992165) in EDGAR's entity index";
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        cik: '0009992165',
+        name: 'MID ATLANTIC BIO CO',
+        resolvedAs: reading,
+      });
+      expect(readCommonMark(allText(result))).toContain(
+        `⟨strong⟩Resolved as:⟨/strong⟩ ⟨code_inline:${reading}⟩`,
+      );
+      expect(sec.efts()).toEqual(['index']);
+    });
+
+    it('ranks a leading-"The" entity-index query to the exact folded hit on both surfaces (#326)', async () => {
+      const sec = stubSec({
+        index: entityIndex({ value: 2, relation: 'eq' }, [
+          ['9991234', 'VANGUARD GROUP INC'],
+          ['9995678', 'VANGUARD GROUP HOLDINGS LLC'],
+        ]),
+        submissions: {
+          '/submissions/CIK0009991234.json': bareSubmissions('0009991234', 'VANGUARD GROUP INC'),
+        },
+      });
+
+      const result = await search({ query: 'The Vanguard Group' });
+      const reading =
+        "'The Vanguard Group' matched VANGUARD GROUP INC (CIK 0009991234) in EDGAR's entity index, with no listed ticker";
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        cik: '0009991234',
+        name: 'VANGUARD GROUP INC',
+        resolvedAs: reading,
+      });
+      expect(readCommonMark(allText(result))).toContain(
+        `⟨strong⟩Resolved as:⟨/strong⟩ ⟨code_inline:${reading}⟩`,
+      );
+      expect(sec.efts()).toEqual(['index']);
+    });
+
+    it('fails as ambiguous_company when two entity-index hits tie at the folded tier across hyphens (#326)', async () => {
+      const sec = stubSec({
+        index: entityIndex({ value: 2, relation: 'eq' }, [
+          ['9991001', 'ALPHA-BETA HOLDINGS, INC.'],
+          ['9991002', 'ALPHA BETA HOLDINGS, INC.'],
+        ]),
+      });
+
+      const result = await search({ query: 'The Alpha-Beta Holdings Inc' });
+      const error = wireError(result);
+      const message =
+        "'The Alpha-Beta Holdings Inc' matches multiple companies: 0009991001 ALPHA-BETA HOLDINGS, INC., 0009991002 ALPHA BETA HOLDINGS, INC.. Retry with one of these tickers or 10-digit CIKs.";
+
+      expect(error).toMatchObject({ code: JsonRpcErrorCode.ValidationError, message });
+      expect(error.data).toMatchObject({
+        reason: 'ambiguous_company',
+        query: 'The Alpha-Beta Holdings Inc',
+        matches: [
+          { cik: '0009991001', name: 'ALPHA-BETA HOLDINGS, INC.' },
+          { cik: '0009991002', name: 'ALPHA BETA HOLDINGS, INC.' },
+        ],
+        total_matches: 2,
+      });
+      expect(readCommonMark(blockText(result.content))).toContain(message);
+      expect(sec.efts()).toEqual(['index']);
+    });
   });
 
   describe('10-K subsidiaries exhibits', () => {
