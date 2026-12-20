@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.23.2](changelog/0.23.x/0.23.2.md) — 2026-12-20
+
+Fund-series NPORT-P filings now date in one EFTS search, company name lookup folds word-internal hyphens and leading The, and secedgar_search_concepts accepts query as an alias for search.
+
 ## [0.23.1](changelog/0.23.x/0.23.1.md) — 2026-12-15
 
 Older fund report dates resolve on large multi-series trusts, 13F, Form 4, and Schedule 13D/13G XML parse under any namespace prefix, related-tag pointers name every part of a total, and secedgar_search_concepts stages a filer's full tag list.
