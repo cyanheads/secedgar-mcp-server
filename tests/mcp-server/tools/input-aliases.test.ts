@@ -150,6 +150,16 @@ describe('parameter names across tools (#115)', () => {
     }
   });
 
+  it('aliases query onto search on secedgar_search_concepts (#325)', () => {
+    const searchConcepts = tools.find((tool) => tool.name === 'secedgar_search_concepts');
+    expect(searchConcepts?.aliases).toEqual({
+      ticker: 'company',
+      cik: 'company',
+      ticker_or_cik: 'company',
+      query: 'search',
+    });
+  });
+
   it('keeps every alias with the limit clamps switched off', () => {
     const off = buildToolDefinitions({ dropEnabled: true, clampOversizedLimits: false });
     for (const tool of tools) {

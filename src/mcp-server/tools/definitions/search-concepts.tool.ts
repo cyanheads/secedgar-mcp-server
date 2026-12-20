@@ -125,8 +125,8 @@ export const searchConceptsTool = tool('secedgar_search_concepts', {
         });
       }
     }),
-  // Other spellings of the company parameter in use across tools (#115, #307).
-  inputAliases: { ticker: 'company', cik: 'company', ticker_or_cik: 'company' },
+  // Other spellings of the company and search parameters in use across tools (#115, #307, #325).
+  inputAliases: { ticker: 'company', cik: 'company', ticker_or_cik: 'company', query: 'search' },
 
   // Agent-facing context — empty-result guidance, truncation metadata, and ticker reading
   // populated via ctx.enrich so they reach structuredContent and content[] automatically.

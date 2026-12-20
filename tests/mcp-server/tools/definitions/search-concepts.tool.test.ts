@@ -610,6 +610,46 @@ describe('searchConceptsTool — company-scoped XBRL tag search (#307)', () => {
     expect(getEdgarApiService).not.toHaveBeenCalled();
   });
 
+  it('accepts query as an inputAlias for search in catalog and company modes (#325)', async () => {
+    const bySearch = await runToolContract(searchConceptsTool, { search: 'goodwill' });
+    const byQuery = await runToolContract(searchConceptsTool, { query: 'goodwill' } as never);
+    expect(byQuery.isError).toBeFalsy();
+    expect(byQuery.structuredContent).toEqual(bySearch.structuredContent);
+    expect(byQuery.content).toEqual(bySearch.content);
+
+    // Passing both canonical `search` and its alias `query` is rejected with -32602.
+    const both = await runToolContract(searchConceptsTool, {
+      search: 'goodwill',
+      query: 'revenue',
+    } as never);
+    expect(both.isError).toBe(true);
+    const bothErr = wireError(both);
+    expect(bothErr.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(bothErr.data.reason).toBe('invalid_arguments');
+    expect(blockText(both.content)).toContain('query is an alias of search');
+
+    // Preserved when EDGAR_CLAMP_OVERSIZED_LIMITS is off too.
+    const unclamped = createSearchConceptsTool({ clampOversizedLimits: false });
+    const byQueryUnclamped = await runToolContract(unclamped, { query: 'goodwill' } as never);
+    expect(byQueryUnclamped.isError).toBeFalsy();
+    expect(byQueryUnclamped.structuredContent).toEqual(bySearch.structuredContent);
+
+    // Company mode with aliased company + aliased search.
+    mockApi.resolveCik.mockResolvedValue({ cik: '0000719739', name: 'SVB Financial Group' });
+    mockApi.tryGetCompanyFacts.mockResolvedValue(SVB_COMPANY_FACTS);
+    const companyBySearch = await runToolContract(searchConceptsTool, {
+      company: '0000719739',
+      search: 'deposits',
+    });
+    const companyByAliases = await runToolContract(searchConceptsTool, {
+      ticker: '0000719739',
+      query: 'deposits',
+    } as never);
+    expect(companyByAliases.isError).toBeFalsy();
+    expect(companyByAliases.structuredContent).toEqual(companyBySearch.structuredContent);
+    expect(companyByAliases.content).toEqual(companyBySearch.content);
+  });
+
   it('fails company_not_found (with nonUsListingNote), ambiguous_company, and no_company_facts', async () => {
     mockApi.resolveCik.mockResolvedValue([]);
     const notFound = await runToolContract(searchConceptsTool, { company: '7203.T' });
