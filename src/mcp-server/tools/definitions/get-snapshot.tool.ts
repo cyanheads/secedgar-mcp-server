@@ -32,7 +32,8 @@ import {
   totalPartsFor,
 } from '@/services/edgar/concept-series.js';
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
-import { missingQuarterCaveats } from '@/services/edgar/fiscal-periods.js';
+import { filerName } from '@/services/edgar/filer-name.js';
+import { missingQuarterCaveats, type QuarterlyLine } from '@/services/edgar/fiscal-periods.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
 import type { ConceptTaxonomy } from '@/services/edgar/types.js';
 
@@ -266,7 +267,7 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
         ...(retry ? { retry_taxonomy: retry.input, retry_tag: retry.tag } : {}),
       });
     };
-    const quarterFrames: string[] = [];
+    const quarterLines: QuarterlyLine[] = [];
     /**
      * One entry per concept, held until every concept is read: a resolved line's
      * staleness is measured against the newest period this filer reports
@@ -322,8 +323,13 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
         facts,
       });
 
-      for (const item of series.series) {
-        if (QUARTER.test(item.frame)) quarterFrames.push(item.frame);
+      if (quarterly) {
+        quarterLines.push({
+          concept: entry.name,
+          tag: series.tag,
+          unit,
+          frames: series.series.map((item) => item.frame),
+        });
       }
       checkedLines.push({
         ...checked,
@@ -367,7 +373,9 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
           ]
         : []),
       ...(reportGap ? [reportGap] : []),
-      ...(wantQuarterly ? missingQuarterCaveats(quarterFrames) : []),
+      ...missingQuarterCaveats(quarterLines).map(
+        ({ caveat, concepts }) => `${concepts.join(', ')}: ${caveat}`,
+      ),
       ...checkedLines.flatMap(({ concept, newest, related, resolved, revenueSubset }) =>
         [
           ...conceptLineCaveats(
@@ -393,7 +401,7 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
     });
 
     return {
-      company: match.name || input.company,
+      company: filerName(match, facts.entityName) ?? input.company,
       cik: match.cik,
       taxonomy: input.taxonomy,
       period_type: input.period_type,

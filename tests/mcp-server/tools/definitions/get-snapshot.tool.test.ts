@@ -258,6 +258,48 @@ describe('getSnapshotTool', () => {
     expect(result.caveats[0]).toContain('Calendar Q2');
   });
 
+  it('reads the missing quarters per concept, one caveat for concepts that share an answer (#332)', async () => {
+    /** Costco's shape: most lines frame two quarters a year, dividends three. */
+    const line = (label: string, unit: string, quarters: number[]) => ({
+      label,
+      units: {
+        [unit]: [2023, 2024, 2025].flatMap((year) =>
+          quarters.map((q) => fact({ frame: `CY${year}Q${q}`, end: `${year}-0${q}-28` })),
+        ),
+      },
+    });
+    mockApi.tryGetCompanyFacts.mockResolvedValue({
+      facts: {
+        'us-gaap': {
+          Revenues: line('Revenues', 'USD', [1, 4]),
+          NetIncomeLoss: line('Net Income', 'USD', [1, 4]),
+          EarningsPerShareDiluted: line('Diluted EPS', 'USD/shares', [1, 4]),
+          CommonStockDividendsPerShareDeclared: line('Dividends', 'USD/shares', [1, 3, 4]),
+          InterestExpense: line('Interest Expense', 'USD', [1, 2, 3, 4]),
+        },
+      },
+    });
+
+    const result = await runToolContract(getSnapshotTool, { company: 'COST' });
+    const { caveats } = getSnapshotTool.output.parse(result.structuredContent);
+
+    const pair =
+      "Calendar Q2 and Q3 carry no frame-tagged value in any of this filer's recent qualifying years. SEC XBRL reports fiscal Q4 as the 10-K residual rather than a discrete quarterly fact, and this filer's remaining fiscal quarters span durations that no standard calendar quarter matches, so both drop out of the quarterly series — the periods were reported, the frame tagging does not expose them.";
+    const quarterCaveats = caveats.filter((c) => c.includes('Calendar Q'));
+    expect(quarterCaveats).toHaveLength(3);
+    expect(quarterCaveats).toEqual(
+      expect.arrayContaining([
+        `net_income, revenue: ${pair} Use period_type='annual' for the full-year figure; the absent quarters can only be derived together, as the annual total minus the reported quarters, never one at a time.`,
+        `eps_diluted: ${pair} Use period_type='annual' for the full-year figure. The missing quarters of eps_diluted cannot be derived by subtraction, because its quarterly values do not sum to the annual one. Read them in the earnings releases (8-K item 2.02, or a 6-K for a foreign private issuer).`,
+        expect.stringMatching(
+          /^dividends_per_share: Calendar Q2 carries .* minus the three reported quarters\.$/,
+        ),
+      ]),
+    );
+    const text = readCommonMark(blockText(result.content));
+    for (const caveat of quarterCaveats) expect(text).toContain(`Caveat: ${caveat}`);
+  });
+
   it('names the concept whose line resolved to a retired XBRL tag (#98)', async () => {
     const retiredTagFiler: CompanyFactsResponse = {
       cik: 91419,
@@ -1755,6 +1797,38 @@ describe('getSnapshotTool — shares_outstanding under ifrs-full (#301)', () => 
     );
     expect(getSnapshotTool.input.shape.taxonomy.description).toContain(
       'dei entity-info concepts (shares_outstanding) resolve under both',
+    );
+  });
+});
+
+/** The precedence is tabled in tests/services/edgar/filer-name.test.ts; this is its wiring. */
+describe('the filer’s SEC name (#340)', () => {
+  it.each([
+    ['a bare CIK', '719739', { cik: '0000719739' }, 'SVB Financial Group', 'SVB Financial Group'],
+    [
+      'a former name',
+      'Tesla Motors Inc',
+      { cik: '0001318605', name: 'tesla motors inc' },
+      'Tesla, Inc.',
+      'Tesla, Inc.',
+    ],
+    [
+      'a listed company',
+      'INTC',
+      { cik: '0000050863', name: 'INTEL CORP', ticker: 'INTC' },
+      'Intel Corporation',
+      'INTEL CORP',
+    ],
+    ['a bare CIK the payload does not name', '719739', { cik: '0000719739' }, '', '719739'],
+  ])('names %s', async (_case, company, match, entityName, name) => {
+    mockApi.resolveCik.mockResolvedValue(match);
+    mockApi.tryGetCompanyFacts.mockResolvedValue({ ...appleFacts, entityName });
+
+    const result = await runToolContract(getSnapshotTool, { company });
+
+    expect(getSnapshotTool.output.parse(result.structuredContent).company).toBe(name);
+    expect(blockText(result.content)).toContain(
+      `**Financial snapshot** — ${escapeMarkdownInline(name)} (CIK ${match.cik},`,
     );
   });
 });

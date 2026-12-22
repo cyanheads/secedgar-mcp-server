@@ -15,7 +15,17 @@
  */
 
 import { listConcepts, resolveConcept, resolveConceptTarget } from './concept-map.js';
-import { DURATION_QUARTER_FRAME } from './fiscal-periods.js';
+import {
+  dayOfYear,
+  daysBetween,
+  filerFiscalYearEnds,
+  isProxyForm,
+  isQuarterlyForm,
+  isYearLong,
+  isYearToDate,
+  onFiscalYearEnd,
+} from './fact-periods.js';
+import { AND, DURATION_QUARTER_FRAME } from './fiscal-periods.js';
 import type {
   CompanyConceptUnit,
   CompanyFactsConcept,
@@ -61,64 +71,6 @@ function periodName(unit: FramedUnit | YtdUnit): string {
 }
 
 /**
- * Schedule 14A and 14C forms — proxy and information statements in every
- * variant EDGAR names (`DEF 14A`, `PRE 14A`, `DEFA14A`, `DEFM14A`, `PRER14A`,
- * `DEF 14C`, …).
- */
-const PROXY_FORM = /^[A-Z]{3,4} ?14[AC]$/;
-
-/**
- * Whether a fact comes from a proxy or information statement. Since the
- * pay-versus-performance rule a DEF 14A re-tags five fiscal years of
- * `NetIncomeLoss`, and SEC frames the latest-filed fact for a period, so the
- * proxy's figure — often rounded, sometimes mis-scaled or sign-flipped — holds
- * the annual frame over the 10-K's (#123).
- */
-export function isProxyForm(form: string): boolean {
-  return PROXY_FORM.test(form);
-}
-
-/** Quarterly reports — `10-Q` and the transition-period `10-QT`, with amendments. */
-const QUARTERLY_FORM = /^10-QT?(\/A)?$/;
-
-/**
- * Whether a fact comes from a quarterly report. SEC frames any roughly
- * year-long duration as `CY####`, including the trailing-twelve-month figure a
- * 10-Q discloses, so a 10-Q fact filed after the 10-K can hold an annual frame
- * for a year the filer has not closed (#142).
- */
-export function isQuarterlyForm(form: string): boolean {
-  return QUARTERLY_FORM.test(form);
-}
-
-/**
- * Interim reports — `10-Q`, `10-QT`, and a foreign private issuer's `6-K`, with
- * amendments: the forms whose cumulative durations are year to date.
- */
-const INTERIM_FORM = /^(10-QT?|6-K)(\/A)?$/;
-
-/**
- * SEC frames a duration of 91 ± 30 days as a quarter and 365 ± 30 days as a year
- * (its EDGAR API documentation), so a year-to-date duration is one longer than the
- * first and shorter than the second.
- */
-const MAX_QUARTER_DAYS = 121;
-const MIN_YEAR_DAYS = 335;
-
-/**
- * Whether a fact is a year-to-date value: a duration from an interim report longer
- * than any quarter and shorter than any year SEC frames. Its length follows the
- * filer's fiscal calendar — Costco's 24 and 36 weeks run 167 and 251 days, a 53-week
- * year's halves 188 and 279 — so no six- and nine-month band is used. The band also
- * keeps out every unframed copy of a quarter- or year-long fact (#284).
- */
-export function isYearToDate<T extends CompanyConceptUnit>(fact: T): fact is T & { start: string } {
-  if (!fact.start || !INTERIM_FORM.test(fact.form)) return false;
-  const days = (Date.parse(fact.end) - Date.parse(fact.start)) / 86_400_000;
-  return days > MAX_QUARTER_DAYS && days < MIN_YEAR_DAYS;
-}
-
-/**
  * Period filter applied to a frame series. Year-to-date values carry no frame and
  * are a series of their own ({@link resolveYtdSeriesByUnit}), never filtered here.
  */
@@ -158,141 +110,6 @@ function reportingFormTwin<T extends CompanyConceptUnit>(
     if (!twin || candidate.filed > twin.filed) twin = candidate;
   }
   return twin;
-}
-
-/** A 52/53-week filer's year end drifts by up to a week around its nominal date. */
-const FISCAL_YEAR_END_TOLERANCE_DAYS = 7;
-
-/** Day of year (1–366) of a YYYY-MM-DD date, compared circularly below. */
-function dayOfYear(date: string): number {
-  const at = Date.parse(date);
-  return Math.floor((at - Date.parse(`${date.slice(0, 4)}-01-01`)) / 86_400_000) + 1;
-}
-
-/** Whether a date falls within a week of a day of year, across the turn of the year. */
-function onFiscalYearEnd(end: string, holderDay: number): boolean {
-  const apart = Math.abs(dayOfYear(end) - holderDay);
-  return Math.min(apart, 366 - apart) <= FISCAL_YEAR_END_TOLERANCE_DAYS;
-}
-
-/** Whether a duration spans a fiscal year — 350 to 380 days, so a 53-week year counts. */
-function isYearLong(fact: CompanyConceptUnit): boolean {
-  if (!fact.start) return false;
-  const days = (Date.parse(fact.end) - Date.parse(fact.start)) / 86_400_000;
-  return days >= 350 && days <= 380;
-}
-
-/** Annual reports — `10-K`, the transition-period `10-KT`, `20-F`, and `40-F`, with amendments. */
-const ANNUAL_REPORT_FORM = /^(10-KT?|20-F|40-F)(\/A)?$/;
-
-/**
- * For every annual report accession, the ends of its year-long facts that ended
- * before it was filed, across every tag and unit. The before-filing guard drops a
- * forward-looking year-long figure (Walmart and P&G each carry one). Units served
- * as anything but an array are skipped (#141).
- */
-function annualReportYearEnds(
-  unitMaps: Iterable<Readonly<Record<string, unknown>>>,
-): Map<string, Set<string>> {
-  const endsByAccession = new Map<string, Set<string>>();
-  for (const units of unitMaps) {
-    for (const facts of Object.values(units)) {
-      if (!Array.isArray(facts)) continue;
-      for (const fact of facts as CompanyConceptUnit[]) {
-        if (!ANNUAL_REPORT_FORM.test(fact.form) || fact.end >= fact.filed || !isYearLong(fact)) {
-          continue;
-        }
-        const ends = endsByAccession.get(fact.accn) ?? new Set<string>();
-        ends.add(fact.end);
-        endsByAccession.set(fact.accn, ends);
-      }
-    }
-  }
-  return endsByAccession;
-}
-
-/** The latest of a report's year-long ends — its own fiscal year. */
-function ownYearEnd(ends: ReadonlySet<string>): string {
-  return [...ends].reduce((latest, end) => {
-    if (end > latest) return end;
-    return latest;
-  });
-}
-
-/** Each report's own year end, sorted and each listed once. */
-function ownYearEnds(endsByAccession: ReadonlyMap<string, ReadonlySet<string>>): string[] {
-  return [...new Set([...endsByAccession.values()].map(ownYearEnd))].sort();
-}
-
-/**
- * A filer's fiscal-year ends, sorted and each listed once: for every annual
- * report accession, the latest end among its year-long facts that ended before
- * it was filed ({@link annualReportYearEnds}). That is the report's own fiscal
- * year — the comparatives end earlier. Taking every year-long fact from an
- * annual report instead would admit off-cycle ends that sit on quarter ends
- * (Merck's and P&G's 09-30, Toyota's 06-30) and keep a trailing-twelve-month
- * figure ending there (#148).
- */
-export function fiscalYearEnds(unitMaps: Iterable<Readonly<Record<string, unknown>>>): string[] {
-  return ownYearEnds(annualReportYearEnds(unitMaps));
-}
-
-/** {@link annualReportYearEnds} per companyfacts payload, so one payload is scanned at most once. */
-const reportYearEndsByPayload = new WeakMap<CompanyFactsResponse, Map<string, Set<string>>>();
-
-function payloadReportYearEnds(facts: CompanyFactsResponse): Map<string, Set<string>> {
-  let ends = reportYearEndsByPayload.get(facts);
-  if (!ends) {
-    ends = annualReportYearEnds(
-      Object.values(facts.facts).flatMap((namespace) =>
-        Object.values(namespace).map((concept) => concept.units),
-      ),
-    );
-    reportYearEndsByPayload.set(facts, ends);
-  }
-  return ends;
-}
-
-/**
- * The fiscal-year ends a companyfacts payload shows ({@link fiscalYearEnds}),
- * scanned once per payload — `get_snapshot` resolves every catalog concept from
- * the same one.
- */
-export function filerFiscalYearEnds(facts: CompanyFactsResponse): string[] {
-  return ownYearEnds(payloadReportYearEnds(facts));
-}
-
-/**
- * Whether `end` falls a whole number of years before `yearEnd`, give or take a
- * week — zero years included, so a 52/53-week year end a few days before the
- * report's own counts as a year end in its own right.
- */
-function onEarlierYearEnd(end: string, yearEnd: string): boolean {
-  const days = (Date.parse(yearEnd) - Date.parse(end)) / 86_400_000;
-  const drift = days - Math.round(days / 365.25) * 365.25;
-  return days > 0 && Math.abs(drift) <= FISCAL_YEAR_END_TOLERANCE_DAYS;
-}
-
-/**
- * Every fiscal year a companyfacts payload closes, by its end date, sorted and
- * each listed once: each annual report's own year ({@link filerFiscalYearEnds})
- * plus the comparative years it restates — its year-long facts ending a whole
- * number of years before its own end, within a week — so the prior years of a
- * filer's first XBRL report count too (Microsoft's fiscal 2010 10-K closes 2009
- * and 2008 as well). A year-long figure ending anywhere else in the report's
- * year (a trailing twelve months to 09-30 in a December filer's 10-K) is no
- * fiscal-year end and stays out. This is the set a balance-sheet value is
- * selected on for an annual view (#167, #171). The 10-Q test of #148 keeps
- * {@link filerFiscalYearEnds}: it matches day of year only, where a comparative
- * year adds nothing but a wider tolerance.
- */
-export function filerFiscalYearEndsWithComparatives(facts: CompanyFactsResponse): string[] {
-  const ends = new Set<string>();
-  for (const reported of payloadReportYearEnds(facts).values()) {
-    const own = ownYearEnd(reported);
-    for (const end of reported) if (end === own || onEarlierYearEnd(end, own)) ends.add(end);
-  }
-  return [...ends].sort();
 }
 
 /**
@@ -878,7 +695,7 @@ export function seriesStalenessCaveats(
   }
   if (!newest) return [];
 
-  const gapDays = (Date.parse(reference.date) - Date.parse(newest.end)) / 86_400_000;
+  const gapDays = daysBetween(newest.end, reference.date);
   if (!(gapDays >= STALE_AFTER_DAYS)) return [];
 
   /**
@@ -920,15 +737,20 @@ export function totalPartsFor(concept: string, taxonomy: ConceptTaxonomy): reado
   return relatedTagsFor(concept, taxonomy).map(({ tag }) => tag);
 }
 
-/** A related tag with the newest standard-period value this filer reports under it. */
+/** A related tag with what this filer reports under it. */
 export interface RelatedTagReading extends RelatedTag {
+  /** Every value under the tag as filed, framed or not, in every unit. */
+  facts: readonly TagPrioritizedUnit[];
+  /** The newest standard-period value, in the tag's default unit ({@link rankSeriesUnits}). */
   newest: FramedUnit;
+  /** Every standard-period value in every unit, newest first. */
+  series: readonly FramedUnit[];
 }
 
 /**
- * Each related tag's newest standard-period value in a payload already in hand — a
+ * What a filer reports under each related tag in a payload already in hand — a
  * companyfacts read, or companyconcept reads gathered under `facts['us-gaap']` —
- * resolved by the rules every series follows ({@link seriesFromCompanyFacts}), so a
+ * resolved by the rules every series follows ({@link resolveFrameSeriesByUnit}), so a
  * proxy-held or trailing-twelve-month frame never stands in for the filer's own
  * period. A tag the filer does not report, or reports with no framed value, is left
  * out.
@@ -938,8 +760,14 @@ export function relatedTagReadings(
   related: readonly RelatedTag[],
 ): RelatedTagReading[] {
   return related.flatMap((relatedTag) => {
-    const newest = seriesFromCompanyFacts(facts, 'us-gaap', [relatedTag.tag])?.series[0];
-    return newest ? [{ ...relatedTag, newest }] : [];
+    const reported = companyFactsUnits(facts, 'us-gaap', [relatedTag.tag]);
+    const byUnit = resolveFrameSeriesByUnit(reported, 'priority', () => filerFiscalYearEnds(facts));
+    const [unitKey] = rankSeriesUnits(byUnit);
+    const series = [...byUnit.values()]
+      .flatMap((frames) => [...frames.values()])
+      .sort((a, b) => b.end.localeCompare(a.end));
+    const newest = series.find(({ unit }) => unit === unitKey);
+    return newest ? [{ ...relatedTag, facts: reported, newest, series }] : [];
   });
 }
 
@@ -982,8 +810,7 @@ export function relatedTagDefinitions(
   ].join(' ');
 }
 
-const AND = new Intl.ListFormat('en', { type: 'conjunction' });
-const OR = new Intl.ListFormat('en', { type: 'disjunction' });
+export const OR = new Intl.ListFormat('en', { type: 'disjunction' });
 
 /**
  * Pointer to the related tags {@link relatedTagsAhead} picks, or `undefined` for none. It
@@ -1069,7 +896,7 @@ export type RevenueComparisonSource =
   | { kind: 'facts'; facts: CompanyFactsResponse };
 
 /** Exact grouped number string with all fractional digits preserved. */
-function formatExactAmount(value: number): string {
+export function formatExactAmount(value: number): string {
   return value.toLocaleString('en-US', { maximumFractionDigits: 20 });
 }
 
@@ -1190,6 +1017,25 @@ export function describingTag(
 }
 
 /**
+ * Every value a companyfacts payload holds under `tags` in one taxonomy, framed or
+ * not, each naming its tag, that tag's position, and its unit key.
+ */
+export function companyFactsUnits(
+  facts: CompanyFactsResponse,
+  taxonomy: string,
+  tags: readonly string[],
+): TagPrioritizedUnit[] {
+  const namespace = facts.facts[taxonomy];
+  const units: TagPrioritizedUnit[] = [];
+  for (const [tagIndex, tag] of tags.entries()) {
+    for (const [unit, values] of Object.entries(namespace?.[tag]?.units ?? {})) {
+      for (const value of values) units.push({ ...value, tag, tagIndex, unit });
+    }
+  }
+  return units;
+}
+
+/**
  * Resolve one concept from a companyfacts payload, applying the same tag
  * selection, frame dedup, and default unit as {@link resolveFrameSeries}; other
  * units the tags report are not part of the result. Returns `undefined`
@@ -1211,8 +1057,7 @@ export function seriesFromCompanyFacts(
   const namespace = facts.facts[taxonomy];
   if (!namespace) return;
 
-  const units: TagPrioritizedUnit[] = [];
-  const tagsTried: string[] = [];
+  const units = companyFactsUnits(facts, taxonomy, tags);
   /**
    * Taxonomy metadata of every tag the filer reports, plus its first unit key.
    * SEC serves some tags with no label (`InterestExpenseNonoperating`); the label
@@ -1221,20 +1066,15 @@ export function seriesFromCompanyFacts(
    */
   const reported = new Map<string, { description?: string; label: string; unit: string }>();
 
-  for (const [tagIndex, tag] of tags.entries()) {
-    tagsTried.push(tag);
+  for (const tag of tags) {
     const concept = namespace[tag];
-    if (!concept?.units) continue;
-    for (const [unitKey, values] of Object.entries(concept.units)) {
-      if (!reported.has(tag)) {
-        reported.set(tag, {
-          label: concept.label ?? '',
-          unit: unitKey,
-          ...(concept.description !== undefined ? { description: concept.description } : {}),
-        });
-      }
-      for (const value of values) units.push({ ...value, tag, tagIndex, unit: unitKey });
-    }
+    const [unit] = Object.keys(concept?.units ?? {});
+    if (!concept || unit === undefined) continue;
+    reported.set(tag, {
+      label: concept.label ?? '',
+      unit,
+      ...(concept.description !== undefined ? { description: concept.description } : {}),
+    });
   }
 
   const series = [
@@ -1250,7 +1090,7 @@ export function seriesFromCompanyFacts(
     unit: series[0]?.unit ?? described.unit,
     tag,
     series,
-    tagsTried,
+    tagsTried: [...tags],
     taxonomy,
   };
 }

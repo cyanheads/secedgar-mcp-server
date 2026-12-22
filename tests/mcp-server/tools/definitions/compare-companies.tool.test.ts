@@ -137,6 +137,7 @@ const juneFiler: CompanyFactsResponse = {
 
 const mockApi = {
   resolveCik: vi.fn(),
+  cikToTicker: vi.fn(),
   tryGetCompanyFacts: vi.fn(),
   getSubmissions: vi.fn(),
 };
@@ -579,7 +580,7 @@ describe('compareCompaniesTool', () => {
             Revenues: {
               label: 'Revenues',
               units: {
-                USD: [2010, 2011].map((year) => fact({ frame: `CY${year}`, end: `${year}-12-31` })),
+                USD: [2013, 2014].map((year) => fact({ frame: `CY${year}`, end: `${year}-12-31` })),
               },
             },
           },
@@ -604,7 +605,7 @@ describe('compareCompaniesTool', () => {
       const output = compareCompaniesTool.output.parse(result.structuredContent);
       expect(output.periods).toEqual(['CY2025', 'CY2024', 'CY2023', 'CY2022', 'CY2021', 'CY2020']);
       expect(outsideWindow(output.caveats)).toEqual([
-        'revenue: no value inside the inline periods (CY2025, CY2024, CY2023, CY2022, CY2021, CY2020) for CO OLD (newest CY2011). It reports revenue for earlier periods only; those values are in dataframe df_WINDOW_ROWS1 — query it with secedgar_dataframe_query — or narrow companies or concepts to bring them inline.',
+        'revenue: no value inside the inline periods (CY2025, CY2024, CY2023, CY2022, CY2021, CY2020) for CO OLD (newest CY2014). It reports revenue for earlier periods only; those values are in dataframe df_WINDOW_ROWS1 — query it with secedgar_dataframe_query — or narrow companies or concepts to bring them inline.',
       ]);
     });
 
@@ -619,6 +620,129 @@ describe('compareCompaniesTool', () => {
       expect(output.periods).toEqual(['CY2026', 'CY2025']);
       expect(outsideWindow(output.caveats)).toEqual([]);
       expect(blockText(result.content)).not.toContain('no value inside the inline periods');
+    });
+
+    /**
+     * Wide filers report every concept for CY2012–CY2025, so a year's position among the aligned
+     * periods is 2025 − year; each `old` filer reports revenue alone, through its own year.
+     */
+    describe('offers an action only where it brings a value inline (#341)', () => {
+      const TAGS = {
+        revenue: 'Revenues',
+        net_income: 'NetIncomeLoss',
+        operating_income: 'OperatingIncomeLoss',
+        gross_profit: 'GrossProfit',
+        interest_expense: 'InterestExpense',
+        tax_expense: 'IncomeTaxExpenseBenefit',
+        rd_expense: 'ResearchAndDevelopmentExpense',
+        sga_expense: 'SellingGeneralAndAdministrativeExpense',
+      };
+
+      const throughYear = (year: number, count: number) => ({
+        label: 'Line',
+        units: {
+          USD: Array.from({ length: count }, (_, i) => calendarYear10K('acc', year - i, 1)),
+        },
+      });
+
+      async function compare(call: {
+        wide: number;
+        old?: Record<string, number>;
+        concepts: number;
+        periods: number;
+      }) {
+        const concepts = Object.keys(TAGS).slice(0, call.concepts);
+        const wide = Array.from({ length: call.wide }, (_, i) => `T${i}`);
+        const old = Object.entries(call.old ?? {});
+        const companies = [...wide, ...old.map(([name]) => name)];
+        mockApi.resolveCik.mockImplementation(async (q: string) => ({
+          cik: String(companies.indexOf(q) + 1).padStart(10, '0'),
+          name: q,
+          ticker: q,
+        }));
+        const everyLine = Object.fromEntries(
+          Object.values(TAGS).map((tag) => [tag, throughYear(2025, 14)]),
+        );
+        mockApi.tryGetCompanyFacts.mockImplementation(async (cik: string) => {
+          const [, year] = old[Number(cik) - 1 - wide.length] ?? [];
+          return { facts: { 'us-gaap': year ? { Revenues: throughYear(year, 1) } : everyLine } };
+        });
+
+        const result = await runToolContract(compareCompaniesTool, {
+          companies,
+          concepts,
+          periods: call.periods,
+        });
+        const output = compareCompaniesTool.output.parse(result.structuredContent);
+        const caveats = outsideWindow(output.caveats);
+        const text = allText(result);
+        for (const caveat of caveats) expect(text).toContain(`Caveat: ${caveat}`);
+        const { notice } = bag(result.structuredContent);
+        return {
+          inline: output.periods.length,
+          /** Each caveat past the part naming who reports what. */
+          advice: caveats.map((c) => c.replace(/^.*for earlier periods only; /, '')),
+          /** The truncation notice past its count. */
+          notice: String(notice).replace(/^Showing .*? aligned periods\. /, ''),
+        };
+      }
+
+      const HISTORY = 'secedgar_get_financials returns each company’s full history of the concept.';
+      const RAISE = 'raise periods to bring those values inline.';
+      const NARROW = 'narrow companies or concepts to bring those values inline.';
+
+      beforeEach(() => {
+        vi.mocked(getCanvasBridge).mockReturnValue(undefined);
+      });
+
+      // 9 × 2 + 1 cells a year fit six years inline: `reach` is 6, or 12 with one wide filer.
+      it.each([
+        // wide filers, concepts, periods, the old filer's year; then periods inline, advice
+        ['raise, the 12th period', 1, 1, 4, 2014, 4, RAISE],
+        ['neither, the 13th', 1, 1, 4, 2013, 4, HISTORY],
+        ['neither at the cap', 1, 1, 12, 2013, 12, HISTORY],
+        ['raise, the last the ceiling holds', 9, 2, 3, 2020, 3, RAISE],
+        ['neither, past the ceiling', 9, 2, 3, 2019, 3, HISTORY],
+        ['narrow, the last of periods', 9, 2, 9, 2017, 6, NARROW],
+        ['neither, past periods', 9, 2, 9, 2016, 6, HISTORY],
+        ['neither, the ceiling at periods', 9, 2, 6, 2019, 6, HISTORY],
+      ])('offers %s', async (_case, wide, concepts, periods, year, inline, advice) => {
+        const result = await compare({ wide, concepts, periods, old: { OLD: year } });
+        expect(result.inline).toBe(inline);
+        expect(result.advice).toEqual([advice]);
+      });
+
+      it('names the companies the action reaches when it misses others', async () => {
+        const old = { NEAR: 2016, FAR: 2010, MID: 2015 };
+        const call = { wide: 1, old, concepts: 1, periods: 4 };
+        expect((await compare(call)).advice).toEqual([
+          'raise periods to bring the values of NEAR and MID inline; secedgar_get_financials returns the full history of the concept for the rest.',
+        ]);
+
+        stageDataframe();
+        expect((await compare(call)).advice).toEqual([
+          'those values are in dataframe df_WINDOW_ROWS1 — query it with secedgar_dataframe_query — or raise periods to bring the values of NEAR and MID inline.',
+        ]);
+      });
+
+      it('points at the dataframe alone when no action reaches the company', async () => {
+        stageDataframe();
+        const { advice } = await compare({ wide: 1, old: { OLD: 2010 }, concepts: 1, periods: 4 });
+        expect(advice).toEqual([
+          'those values are in dataframe df_WINDOW_ROWS1 — query it with secedgar_dataframe_query.',
+        ]);
+      });
+
+      it('says neither action alone adds a period when the ceiling stops the window at periods', async () => {
+        // 80 cells a year, so the second year already passes the ceiling.
+        const result = await compare({ wide: 10, concepts: 8, periods: 1 });
+        expect(result).toEqual({
+          inline: 1,
+          advice: [],
+          notice:
+            'Narrow companies or concepts and raise periods (up to 12) to fit more periods inline; neither alone adds one.',
+        });
+      });
     });
   });
 
@@ -1067,6 +1191,69 @@ describe('compareCompaniesTool', () => {
     expect(result.caveats.some((c) => c.startsWith('JUNE CO: ') && c.includes('Calendar Q2'))).toBe(
       true,
     );
+  });
+
+  describe('the missing-quarter caveat per concept (#332)', () => {
+    const line = (label: string, unit: string, quarters: number[]) => ({
+      label,
+      units: {
+        [unit]: [2023, 2024, 2025].flatMap((year) =>
+          quarters.map((q) =>
+            fact({ frame: `CY${year}Q${q}`, end: `${year}-0${q}-30`, form: '10-Q' }),
+          ),
+        ),
+      },
+    });
+
+    /** A June filer that frames every quarter of its dividend alone, as Microsoft does. */
+    const facts: CompanyFactsResponse['facts'] = {
+      'us-gaap': {
+        Revenues: line('Revenues', 'USD', [1, 3, 4]),
+        NetIncomeLoss: line('Net Income', 'USD', [1, 3, 4]),
+        EarningsPerShareDiluted: line('Diluted EPS', 'USD/shares', [1, 3, 4]),
+        CommonStockDividendsPerShareDeclared: line('Dividends', 'USD/shares', [1, 2, 3, 4]),
+      },
+    };
+
+    async function quarterCaveats(concepts: string[]) {
+      mockApi.tryGetCompanyFacts.mockImplementation(async (cik: string) =>
+        cik === '0000789019' ? calendarFiler : { facts },
+      );
+      const result = await runToolContract(compareCompaniesTool, {
+        companies: ['CAL', 'JUN'],
+        concepts,
+        period_type: 'quarterly',
+      });
+      const caveats = compareCompaniesTool.output
+        .parse(result.structuredContent)
+        .caveats.filter((c) => c.includes('Calendar Q'));
+      const text = readCommonMark(blockText(result.content));
+      for (const caveat of caveats) expect(text).toContain(`Caveat: ${caveat}`);
+      return caveats;
+    }
+
+    const gap =
+      "Calendar Q2 carries no frame-tagged value in any of this filer's recent qualifying years. SEC XBRL reports fiscal Q4 as the 10-K residual rather than a discrete quarterly fact, so the calendar quarter that fiscal Q4 spans drops out of the quarterly series — the period was reported, the frame tagging does not expose it.";
+    const recipe =
+      "Use period_type='annual' for the full-year figure, or derive the missing quarter as the annual total minus the three reported quarters.";
+    const noRecipe =
+      "Use period_type='annual' for the full-year figure. The missing quarter of eps_diluted cannot be derived by subtraction, because its quarterly values do not sum to the annual one. Read it in the earnings release (8-K item 2.02, or a 6-K for a foreign private issuer).";
+
+    it.each([
+      ['additive', ['revenue', 'net_income'], `JUNE CO: ${gap} ${recipe}`],
+      ['not additive', ['eps_diluted'], `JUNE CO: ${gap} ${noRecipe}`],
+    ])('names the company alone when every concept is %s', async (_case, concepts, caveat) => {
+      expect(await quarterCaveats(concepts)).toEqual([caveat]);
+    });
+
+    it('names the concepts each caveat covers when they differ', async () => {
+      expect(
+        await quarterCaveats(['revenue', 'eps_diluted', 'net_income', 'dividends_per_share']),
+      ).toEqual([
+        `JUNE CO / revenue, net_income: ${gap} ${recipe}`,
+        `JUNE CO / eps_diluted: ${gap} ${noRecipe}`,
+      ]);
+    });
   });
 
   it('omits the period-end caveat when the filers close on the same date', async () => {
@@ -5165,6 +5352,10 @@ describe('compareCompaniesTool — #290, #291, #301', () => {
                 label: 'Revenues',
                 units: { USD: revSeries('m') },
               },
+              EarningsPerShareDiluted: {
+                label: 'Diluted EPS',
+                units: { 'USD/shares': ocfSeries('e') },
+              },
             },
           },
         },
@@ -5174,11 +5365,19 @@ describe('compareCompaniesTool — #290, #291, #301', () => {
     // Mixing revenue (3 quarters/yr) and operating_cash_flow (1 quarter/yr) still flags operating_cash_flow per company!
     const result = await runToolContract(compareCompaniesTool, {
       companies: ['GOOGL', 'META'],
-      concepts: ['revenue', 'operating_cash_flow'],
+      concepts: ['revenue', 'operating_cash_flow', 'eps_diluted'],
       period_type: 'quarterly',
       periods: 4,
     });
     const output = compareCompaniesTool.output.parse(result.structuredContent);
+
+    // The same shape on a concept whose quarters do not add up keeps the pointer alone (#332).
+    const eps = output.caveats.filter((c) => c.startsWith('Meta Platforms, Inc. / eps_diluted: '));
+    expect(eps).toEqual([
+      expect.stringMatching(
+        /Use secedgar_get_financials with period_type: "ytd" for them\. The other quarters of eps_diluted cannot be derived by subtraction, /,
+      ),
+    ]);
 
     for (const company of ['Alphabet Inc.', 'Meta Platforms, Inc.']) {
       expect(
@@ -5193,5 +5392,122 @@ describe('compareCompaniesTool — #290, #291, #301', () => {
     expect(blockText(result.content)).toContain(
       'Alphabet Inc. / operating_cash_flow: Only one quarter a year carries',
     );
+  });
+});
+
+/** The precedence is tabled in tests/services/edgar/filer-name.test.ts; this is its wiring. */
+describe('one SEC name per company (#340)', () => {
+  /** Revenue whose ASC 606 tag sits below `Revenues`, so the subset caveat fires. */
+  const facts = (entityName: string, year: number): CompanyFactsResponse => ({
+    entityName,
+    facts: {
+      'us-gaap': {
+        RevenueFromContractWithCustomerExcludingAssessedTax: {
+          label: 'Revenue from Contract with Customer',
+          units: { USD: [decemberYear('acc', year, 2_000)] },
+        },
+        Revenues: {
+          label: 'Revenues',
+          units: { USD: [decemberYear('acc', year, 77_000)] },
+        },
+      },
+    },
+  });
+
+  const filers = {
+    '719739': {
+      match: { cik: '0000719739' },
+      facts: facts('SVB Financial Group', 2022),
+    },
+    'Tesla Motors Inc': {
+      match: { cik: '0001318605', name: 'tesla motors inc' },
+      facts: facts('Tesla, Inc.', 2025),
+    },
+    INTC: {
+      match: { cik: '0000050863', name: 'INTEL CORP', ticker: 'INTC' },
+      facts: facts('Intel Corporation', 2025),
+    },
+    '36405': { match: { cik: '0000036405' }, facts: facts('', 2025) },
+  };
+
+  it('names cells, gaps, every caveat, and the dataframe from it, on both surfaces', async () => {
+    mockApi.resolveCik.mockImplementation(
+      async (q: string) => filers[q as keyof typeof filers].match,
+    );
+    mockApi.tryGetCompanyFacts.mockImplementation(
+      async (cik: string) => Object.values(filers).find((f) => f.match.cik === cik)?.facts,
+    );
+    const registerDataframe = vi.fn().mockResolvedValue(undefined);
+    vi.mocked(getCanvasBridge).mockReturnValueOnce({ registerDataframe } as never);
+
+    const result = await runToolContract(compareCompaniesTool, {
+      companies: Object.keys(filers),
+      concepts: ['revenue', 'assets'],
+      periods: 1,
+    });
+    const output = compareCompaniesTool.output.parse(result.structuredContent);
+
+    expect(output.companies.map((c) => c.name).sort()).toEqual([
+      '36405',
+      'INTEL CORP',
+      'SVB Financial Group',
+      'Tesla, Inc.',
+    ]);
+    const inWindow = ['36405', 'INTEL CORP', 'Tesla, Inc.'];
+    expect(output.cells.map((c) => c.company).sort()).toEqual(inWindow);
+    expect(output.gaps.map((g) => g.company).sort()).toEqual([
+      '36405',
+      'INTEL CORP',
+      'SVB Financial Group',
+      'Tesla, Inc.',
+    ]);
+    // The ASC 606 caveat, written after the per-company loop.
+    expect(
+      output.caveats.flatMap((c) => /^(.+) \/ revenue: .*"Revenues"/.exec(c)?.[1] ?? []).sort(),
+    ).toEqual(inWindow);
+    // The out-of-window caveat, which names the filer that stopped reporting.
+    expect(output.caveats).toContainEqual(
+      expect.stringContaining('for SVB Financial Group (newest CY2022)'),
+    );
+    const { rows } = at(registerDataframe.mock.calls, 0)[1];
+    expect([...new Set(rows.map((r: { company: string }) => r.company))].sort()).toEqual([
+      '36405',
+      'INTEL CORP',
+      'SVB Financial Group',
+      'Tesla, Inc.',
+    ]);
+    const text = blockText(result.content);
+    expect(text).toContain('SVB Financial Group [719739 → CIK 0000719739]');
+    for (const surface of [text, JSON.stringify(result.structuredContent)]) {
+      expect(surface).not.toContain('tesla motors inc');
+      expect(surface).not.toContain('Intel Corporation');
+    }
+  });
+
+  it('gives a former-name match its listed ticker, and an unlisted filer none', async () => {
+    mockApi.resolveCik.mockImplementation(
+      async (q: string) => filers[q as keyof typeof filers].match,
+    );
+    // The index answers for the former name alone; INTC's own match already carries its ticker.
+    mockApi.cikToTicker.mockImplementation(async (cik: string) =>
+      cik === '0001318605' ? 'TSLA' : undefined,
+    );
+    mockApi.tryGetCompanyFacts.mockImplementation(
+      async (cik: string) => Object.values(filers).find((f) => f.match.cik === cik)?.facts,
+    );
+
+    const result = await runToolContract(compareCompaniesTool, {
+      companies: ['Tesla Motors Inc', '719739', 'INTC'],
+      concepts: ['revenue'],
+    });
+
+    expect(compareCompaniesTool.output.parse(result.structuredContent).companies).toEqual([
+      { input: 'Tesla Motors Inc', cik: '0001318605', name: 'Tesla, Inc.', ticker: 'TSLA' },
+      { input: '719739', cik: '0000719739', name: 'SVB Financial Group' },
+      { input: 'INTC', cik: '0000050863', name: 'INTEL CORP', ticker: 'INTC' },
+    ]);
+    const text = blockText(result.content);
+    expect(text).toContain('Tesla, Inc. [Tesla Motors Inc → CIK 0001318605, TSLA]');
+    expect(text).toContain('SVB Financial Group [719739 → CIK 0000719739]');
   });
 });

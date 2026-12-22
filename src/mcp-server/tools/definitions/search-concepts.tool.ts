@@ -28,6 +28,7 @@ import { CALLABLE_TAXONOMIES, searchCompanyTags } from '@/services/edgar/company
 import { searchConcepts } from '@/services/edgar/concept-map.js';
 import { relatedTagsFor } from '@/services/edgar/concept-series.js';
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
+import { filerName } from '@/services/edgar/filer-name.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
 import type { ConceptGroup } from '@/services/edgar/types.js';
 
@@ -278,7 +279,7 @@ export const searchConceptsTool = tool('secedgar_search_concepts', {
         });
       }
 
-      const companyName = match.name || facts.entityName || input.company;
+      const companyName = filerName(match, facts.entityName) ?? input.company;
       const matches = searchCompanyTags(facts, {
         search: input.search,
         taxonomy: input.taxonomy,

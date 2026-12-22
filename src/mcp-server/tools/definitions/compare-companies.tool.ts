@@ -38,9 +38,9 @@ import {
 } from '@/services/edgar/concept-map.js';
 import {
   annualReportGapCaveat,
+  companyFactsUnits,
   conceptLineCaveats,
   type FramedUnit,
-  filerFiscalYearEndsWithComparatives,
   newerTaxonomy,
   newestReportedPeriod,
   type RelatedTagReading,
@@ -52,18 +52,25 @@ import {
   revenueSubsetCaveat,
   seriesFromCompanyFacts,
   seriesStalenessCaveats,
-  type TagPrioritizedUnit,
   taxonomyRetry,
   totalPartsFor,
   type YtdUnit,
 } from '@/services/edgar/concept-series.js';
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
+import { filerFiscalYearEndsWithComparatives } from '@/services/edgar/fact-periods.js';
+import { filerName } from '@/services/edgar/filer-name.js';
 import {
   DURATION_QUARTER_FRAME,
   missingQuarterCaveats,
+  type QuarterlyLine,
   singleQuarterCaveats,
 } from '@/services/edgar/fiscal-periods.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
+import {
+  basisBreakCaveat,
+  indexPeriodFacts,
+  type SeriesRow,
+} from '@/services/edgar/series-revisions.js';
 import type {
   CikMatch,
   CompanyFactsResponse,
@@ -106,6 +113,48 @@ const MAX_INLINE_CELLS = 120;
 
 /** Most recent periods the inline matrix can be asked for (`periods`). */
 const MAX_PERIODS = 12;
+
+/**
+ * How many of the newest periods a call for `periods` shows inline, given each period's cell
+ * count, newest first. It stops at the first period that would pass {@link MAX_INLINE_CELLS},
+ * and the newest period always shows.
+ */
+function inlinePeriodCount(cellCounts: readonly number[], periods: number): number {
+  const asked = cellCounts.slice(0, periods);
+  let total = 0;
+  const past = asked.findIndex((count, i) => {
+    total += count;
+    return i > 0 && total > MAX_INLINE_CELLS;
+  });
+  return past === -1 ? asked.length : past;
+}
+
+/**
+ * Where to read the values of the `outside` companies the inline window leaves out: `action`
+ * is offered for the `reached` ones alone, since it brings no other company's inline (#341).
+ */
+function readElsewhere(
+  outside: number,
+  reached: readonly string[],
+  action: string | undefined,
+  dataframe: string | undefined,
+): string {
+  const table =
+    dataframe &&
+    `those values are in dataframe ${dataframe} — query it with secedgar_dataframe_query`;
+  if (!action || reached.length === 0) {
+    return table ?? 'secedgar_get_financials returns each company’s full history of the concept';
+  }
+  if (reached.length === outside) {
+    return table
+      ? `${table} — or ${action} to bring them inline`
+      : `${action} to bring those values inline`;
+  }
+  const inline = `${action} to bring the values of ${listNames(reached)} inline`;
+  return table
+    ? `${table} — or ${inline}`
+    : `${inline}; secedgar_get_financials returns the full history of the concept for the rest`;
+}
 
 /** Company inputs one call reads, in input order (`companies`). */
 const MAX_COMPANIES = 10;
@@ -298,17 +347,7 @@ function ytdSeriesFromCompanyFacts(
   tagSelection: TagSelection,
   unitKey: string,
 ): ReadonlyMap<string, YtdUnit> {
-  const namespace = facts.facts[taxonomy];
-  if (!namespace) return new Map();
-  const units: TagPrioritizedUnit[] = [];
-  for (const [tagIndex, tag] of tags.entries()) {
-    const conceptData = namespace[tag];
-    if (!conceptData?.units) continue;
-    for (const [key, values] of Object.entries(conceptData.units)) {
-      if (!Array.isArray(values)) continue;
-      for (const value of values) units.push({ ...value, tag, tagIndex, unit: key });
-    }
-  }
+  const units = companyFactsUnits(facts, taxonomy, tags);
   return resolveYtdSeriesByUnit(units, tagSelection).get(unitKey) ?? new Map();
 }
 
@@ -586,7 +625,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
     caveats: z
       .array(z.string())
       .describe(
-        'Warnings, company ones prefixed by name: a newer taxonomy; an annual report missing XBRL statements; missing quarters; stale lines, related tags, or ASC 606 revenue below Revenues; annual instants off year-end; mixed period ends or units; merged inputs; ticker readings.',
+        'Warnings, company ones prefixed by name: a newer taxonomy; an annual report missing XBRL statements; missing quarters; mixed reporting bases, period ends, or units; stale lines, related tags, or ASC 606 revenue below Revenues; annual instants off year-end; merged inputs; ticker readings.',
       ),
     dataset: datasetSchema
       .optional()
@@ -669,8 +708,15 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
     const api = getEdgarApiService();
     const scope = new CallScope(ctx.signal);
 
-    /** `merged` holds later inputs naming the same company, read under this one (#217). */
-    const resolvedCompanies: Array<CikMatch & { input: string; merged: string[] }> = [];
+    /**
+     * `merged` holds later inputs naming the same company, read under this one (#217).
+     * `listedTicker` is the ticker the company's CIK is listed under, which a match made on a
+     * former name lacks. It stays apart from the match's own `ticker`, which tells
+     * {@link filerName} that the match carries the listed name.
+     */
+    const resolvedCompanies: Array<
+      CikMatch & { input: string; listedTicker: string | undefined; merged: string[] }
+    > = [];
     const failed: Array<{
       input: string;
       reason: 'not_found' | 'ambiguous' | 'no_company_facts';
@@ -704,8 +750,10 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
       if (!match) continue;
       if (match.reading) readings.push(match.reading);
       const earlier = resolvedCompanies.find((c) => c.cik === match.cik);
-      if (!earlier) resolvedCompanies.push({ ...match, input: supplied, merged: [] });
-      else if (supplied !== earlier.input && !earlier.merged.includes(supplied)) {
+      if (!earlier) {
+        const listedTicker = match.ticker ?? (await api.cikToTicker(match.cik, scope));
+        resolvedCompanies.push({ ...match, input: supplied, listedTicker, merged: [] });
+      } else if (supplied !== earlier.input && !earlier.merged.includes(supplied)) {
         earlier.merged.push(supplied);
       }
     }
@@ -728,6 +776,14 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
     }));
 
     const cells: Cell[] = [];
+    /** Each company-concept series behind the cells, newest first, with the facts it was read from. */
+    const alignedLines: Array<{
+      concept: string;
+      facts: CompanyFactsResponse;
+      name: string;
+      rows: SeriesRow[];
+      target: { tags: readonly string[]; taxonomy: string };
+    }> = [];
     const gaps: Array<{
       cik: string;
       company: string;
@@ -771,13 +827,14 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
      * slow answer SEC still gives is never charged to the failure budget, so reads one after
      * another could sum past the client's request timeout. They settle together, and a
      * failure fails the call as the first in input order once none is left running. Under
-     * ifrs-full each company's newest XBRL annual report is read behind them (#269).
+     * ifrs-full each company's newest XBRL annual report is read behind them (#269). `name` is
+     * the one name every cell, gap, caveat, and dataframe row gives the company (#340).
      */
     const factsReads = Promise.allSettled(
-      resolvedCompanies.map(async (company) => ({
-        company,
-        facts: await api.tryGetCompanyFacts(company.cik, scope),
-      })),
+      resolvedCompanies.map(async (company) => {
+        const facts = await api.tryGetCompanyFacts(company.cik, scope);
+        return { company, facts, name: filerName(company, facts?.entityName) ?? company.input };
+      }),
     ).then((reads) =>
       reads.map((read) => {
         if (read.status === 'rejected') throw read.reason;
@@ -850,8 +907,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
       });
     }
 
-    for (const { company, facts } of companyFacts) {
-      const name = company.name || company.input;
+    for (const { company, facts, name } of companyFacts) {
       if (!facts || Object.keys(facts.facts).length === 0) {
         failed.push({
           input: company.input,
@@ -864,7 +920,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
         input: company.input,
         cik: company.cik,
         name,
-        ...(company.ticker ? { ticker: company.ticker } : {}),
+        ...(company.listedTicker ? { ticker: company.listedTicker } : {}),
       });
 
       const retryUnder = (taxonomy: Taxonomy) => {
@@ -885,7 +941,8 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
         );
       }
 
-      const quarterFrames: string[] = [];
+      /** Each concept with single-quarter values, under quarterly alignment. */
+      const quarterLines: QuarterlyLine[] = [];
       /** Read once, and only when an annual matrix meets an instant. */
       let yearKeys: Map<string, string> | undefined;
       const fiscalYearKey = () => {
@@ -968,11 +1025,11 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
          * snapshot can take a year's place.
          */
         const seen = new Set<string>();
+        const aligned: SeriesRow[] = [];
         const units = unitsByConcept.get(concept) ?? new Set<string>();
         /** Newest instant an annual matrix left out for not falling on a fiscal-year end. */
         let offYearEnd: FramedUnit | undefined;
         for (const unit of series.series) {
-          if (QUARTER_FRAME.test(unit.frame)) quarterFrames.push(unit.frame);
           const period = periodKey(unit, input.period_type, fiscalYearKey);
           if (!period && input.period_type === 'annual' && INSTANT_FRAME.test(unit.frame)) {
             offYearEnd ??= unit;
@@ -980,6 +1037,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
           if (!period || seen.has(period)) continue;
           seen.add(period);
           units.add(unit.unit);
+          aligned.push({ ...unit, period });
           cells.push({
             cik: company.cik,
             company: name,
@@ -1017,6 +1075,13 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
           input.period_type === 'quarterly' &&
           series.series.some((u) => DURATION_QUARTER_FRAME.test(u.frame))
         ) {
+          const line: QuarterlyLine = {
+            concept,
+            tag: series.tag,
+            unit: series.unit,
+            frames: series.series.map((u) => u.frame),
+          };
+          quarterLines.push(line);
           const ytdUnits = ytdSeriesFromCompanyFacts(
             facts,
             target.taxonomy,
@@ -1024,13 +1089,14 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
             target.tagSelection,
             series.unit,
           );
-          for (const caveat of singleQuarterCaveats(series.series, ytdUnits.values(), {
+          for (const caveat of singleQuarterCaveats(line, series.series, ytdUnits.values(), {
             target: 'get_financials',
           })) {
             caveatSet.add(`${name} / ${concept}: ${caveat}`);
           }
         }
         unitsByConcept.set(concept, units);
+        alignedLines.push({ concept, facts, name, rows: aligned, target });
         checkedLines.push({ ...checked, resolved: { tag: series.tag, label: series.label } });
       }
 
@@ -1063,12 +1129,12 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
       /**
        * Prefixed per company: the missing quarter is a property of that filer's
        * fiscal calendar, not of the comparison as a whole. Annual alignment never
-       * surfaces it — the gap is invisible once quarters roll up to a year.
+       * surfaces it — the gap is invisible once quarters roll up to a year. The
+       * prefix names the concepts too unless the caveat covers every one compared (#332).
        */
-      if (input.period_type === 'quarterly') {
-        for (const caveat of missingQuarterCaveats(quarterFrames)) {
-          caveatSet.add(`${name}: ${caveat}`);
-        }
+      for (const { caveat, concepts } of missingQuarterCaveats(quarterLines)) {
+        const every = concepts.length === resolvedTargets.length;
+        caveatSet.add(`${name}${every ? '' : ` / ${concepts.join(', ')}`}: ${caveat}`);
       }
     }
 
@@ -1125,17 +1191,21 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
     for (const cell of cells) {
       cellsPerPeriod.set(cell.period, (cellsPerPeriod.get(cell.period) ?? 0) + 1);
     }
-    /** Newest-first, stopping when the next period would breach the cell ceiling. */
-    const inlinePeriods: string[] = [];
-    let budget = MAX_INLINE_CELLS;
-    for (const period of allPeriods.slice(0, periods)) {
-      const count = cellsPerPeriod.get(period) ?? 0;
-      if (inlinePeriods.length > 0 && count > budget) break;
-      inlinePeriods.push(period);
-      budget -= count;
-    }
+    /** Newest first, as {@link inlinePeriodCount} reads them. */
+    const cellCounts = allPeriods.map((period) => cellsPerPeriod.get(period) ?? 0);
+    const inlinePeriods = allPeriods.slice(0, inlinePeriodCount(cellCounts, periods));
     const inlineSet = new Set(inlinePeriods);
     const inlineCells = cells.filter((c) => inlineSet.has(c.period));
+
+    // Restatements separating values shown side by side (#337), per company and concept.
+    for (const { concept, facts, name, rows, target } of alignedLines) {
+      const caveat = basisBreakCaveat(
+        rows.filter(({ period }) => inlineSet.has(period)),
+        indexPeriodFacts(companyFactsUnits(facts, target.taxonomy, target.tags)),
+        input.period_type,
+      );
+      if (caveat) caveatSet.add(`${name} / ${concept}: ${caveat}`);
+    }
 
     /**
      * Period ends inside each inline period. An annual key holds each company's
@@ -1178,9 +1248,8 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
       }
     }
     // Check each company's newest shown inline revenue cell against broader `Revenues` (#290).
-    for (const { company, facts } of companyFacts) {
+    for (const { company, facts, name } of companyFacts) {
       if (!facts) continue;
-      const name = company.name || company.input;
       for (const { concept, effectiveConcept, target } of resolvedTargets) {
         const newestCell = inlineCells.find((c) => c.cik === company.cik && c.concept === concept);
         if (!newestCell) continue;
@@ -1237,33 +1306,33 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
     }
 
     /**
-     * What would widen the inline window, when anything would: the cell ceiling
-     * stopped it short of `periods` (narrowing the call helps, raising `periods`
-     * does not), or `periods` itself bounded it and can still go up. Read only
-     * when the window dropped periods.
+     * The one change to the call that widens the inline window, and how many of the newest
+     * periods it can bring inline (#341). `reach` is the window's length at the most
+     * `periods` allows: below it raising `periods` helps, and where the cell ceiling holds
+     * it under `periods` narrowing the call does. At `periods` equal to `reach`, neither
+     * does alone. Read only when the window dropped periods.
      */
-    const widen =
-      inlinePeriods.length < periods
-        ? 'narrow companies or concepts'
-        : periods < MAX_PERIODS
-          ? 'raise periods'
-          : undefined;
+    const reach = inlinePeriodCount(cellCounts, MAX_PERIODS);
+    let widen: { action: string; reaches: number } | undefined;
+    if (periods < reach) widen = { action: 'raise periods', reaches: reach };
+    else if (reach < periods) widen = { action: 'narrow companies or concepts', reaches: periods };
 
     // One line per concept in input order, after registration so it can name a table that exists.
-    const reach = dataset
-      ? `those values are in dataframe ${dataset.name} — query it with secedgar_dataframe_query${widen ? ` — or ${widen} to bring them inline` : ''}`
-      : widen
-        ? `${widen} to bring those values inline`
-        : 'secedgar_get_financials returns each company’s full history of the concept';
     for (const { concept } of resolvedTargets) {
-      const byCompany = outsideWindow.get(concept);
-      if (!byCompany) continue;
-      const named = [...byCompany.values()]
-        .map((m) => `${m.company} (newest ${m.newest})`)
-        .join(', ');
-      const subject = byCompany.size === 1 ? 'It' : 'Each';
+      const outside = [...(outsideWindow.get(concept)?.values() ?? [])];
+      if (outside.length === 0) continue;
+      const named = outside.map((m) => `${m.company} (newest ${m.newest})`).join(', ');
+      const subject = outside.length === 1 ? 'It' : 'Each';
+      const reaches = widen?.reaches ?? 0;
+      const reached = outside.filter(({ newest }) => allPeriods.indexOf(newest) < reaches);
+      const elsewhere = readElsewhere(
+        outside.length,
+        reached.map(({ company }) => company),
+        widen?.action,
+        dataset?.name,
+      );
       caveatSet.add(
-        `${concept}: no value inside the inline periods (${inlinePeriods.join(', ')}) for ${named}. ${subject} reports ${concept} for earlier periods only; ${reach}.`,
+        `${concept}: no value inside the inline periods (${inlinePeriods.join(', ')}) for ${named}. ${subject} reports ${concept} for earlier periods only; ${elsewhere}.`,
       );
     }
 
@@ -1274,17 +1343,21 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
     const deferral = deferralNotice(input.companies.length, deferred);
     const lead = deferral ? `${deferral} ` : '';
     if (allPeriods.length > inlinePeriods.length) {
+      let widening: string;
+      if (periods < reach) {
+        widening = `Raise periods (up to ${MAX_PERIODS}) to fit more periods inline.`;
+      } else if (reach < periods) {
+        widening = 'Narrow companies or concepts to fit more periods inline.';
+      } else if (periods < MAX_PERIODS) {
+        widening = `Narrow companies or concepts and raise periods (up to ${MAX_PERIODS}) to fit more periods inline; neither alone adds one.`;
+      } else {
+        widening = `${MAX_PERIODS} is the most periods the inline matrix shows; secedgar_get_financials returns one company’s full history of a concept.`;
+      }
       ctx.enrich.truncated({
         shown: inlinePeriods.length,
         cap: periods,
         guidance: `${lead}Showing the ${inlinePeriods.length} most-recent of ${allPeriods.length} aligned periods. ${
-          dataset
-            ? dataframeGuidance(dataset)
-            : widen === 'raise periods'
-              ? `Raise periods (up to ${MAX_PERIODS}) to fit more periods inline.`
-              : widen
-                ? 'Narrow companies or concepts to fit more periods inline.'
-                : `${MAX_PERIODS} is the most periods the inline matrix shows; secedgar_get_financials returns one company’s full history of a concept.`
+          dataset ? dataframeGuidance(dataset) : widening
         }`,
       });
     } else if (dataset) {

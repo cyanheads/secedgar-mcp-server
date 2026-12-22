@@ -1187,6 +1187,43 @@ describe('off-calendar fiscal-period caveat (#95)', () => {
     expect(blockText(blocks)).toContain('Caveat: Calendar Q2');
   });
 
+  // The additivity rule is tabled in tests/services/edgar/fiscal-periods.test.ts (#332).
+  it.each([
+    [
+      'dividends_per_share',
+      'USD/shares',
+      "Use period_type='annual' for the full-year figure, or derive the missing quarter as the annual total minus the three reported quarters.",
+    ],
+    [
+      'eps_diluted',
+      'USD/shares',
+      "Use period_type='annual' for the full-year figure. The missing quarter of eps_diluted cannot be derived by subtraction, because its quarterly values do not sum to the annual one. Read it in the earnings release (8-K item 2.02, or a 6-K for a foreign private issuer).",
+    ],
+    [
+      'IncrementalCommonSharesAttributableToShareBasedPaymentArrangements',
+      'shares',
+      "Use period_type='annual' for the full-year figure. IncrementalCommonSharesAttributableToShareBasedPaymentArrangements is not known to add up across quarters, so read its missing quarter in the earnings release (8-K item 2.02, or a 6-K for a foreign private issuer) instead of deriving it by subtraction.",
+    ],
+  ])('gives %s the advice its quarters support (#332)', async (concept, unit, advice) => {
+    mockApi.tryGetCompanyConcept.mockImplementation(async (_cik, _taxonomy, tag) => ({
+      ...juneFiscalYearEnd,
+      tag,
+      units: { [unit]: juneFiscalYearEnd.units.USD },
+    }));
+
+    const result = await runToolContract(getFinancialsTool, {
+      company: 'MSFT',
+      concept,
+      period_type: 'quarterly',
+    });
+
+    const { caveats } = getFinancialsTool.output.parse(result.structuredContent);
+    expect(caveats).toEqual([
+      `Calendar Q2 carries no frame-tagged value in any of this filer's recent qualifying years. SEC XBRL reports fiscal Q4 as the 10-K residual rather than a discrete quarterly fact, so the calendar quarter that fiscal Q4 spans drops out of the quarterly series — the period was reported, the frame tagging does not expose it. ${advice}`,
+    ]);
+    expect(readCommonMark(blockText(result.content))).toContain(`Caveat: ${caveats?.[0]}`);
+  });
+
   it('omits caveats on an annual series', async () => {
     const annual: CompanyConceptResponse = {
       ...juneFiscalYearEnd,
@@ -2062,7 +2099,10 @@ describe('successor tags and per-value attribution (#125)', () => {
       description: 'Cash outflow for capex, software, and intangibles.',
       unit: 'USD',
     });
-    expect(result.caveats).toBeUndefined();
+    // The fixture skips fiscal 2022 to 2025, a hole of its own (#342).
+    expect(result.caveats).toEqual([
+      'No annual row covers 2021-02-01 to 2025-01-26, between CY2020 and CY2025. No tag of this concept, or related tag, reports that period in an annual report.',
+    ]);
   });
 
   it('renders the source tag on rows that came from a different tag than the line', async () => {
@@ -2214,7 +2254,10 @@ describe('banks’ operating interest caption (#147)', () => {
       label: 'Interest Expense',
       unit: 'USD',
     });
-    expect(output.caveats).toBeUndefined();
+    // The fixture skips 2024, a hole of its own (#342).
+    expect(output.caveats).toEqual([
+      'No annual row covers 2024-01-01 to 2024-12-31, between CY2023 and CY2025. No tag of this concept, or related tag, reports that period in an annual report.',
+    ]);
     expect(at(output.data, 0)).toMatchObject({
       period: 'CY2026Q2',
       value: 25_113_000_000,
@@ -2223,7 +2266,7 @@ describe('banks’ operating interest caption (#147)', () => {
     const text = blockText(result.content);
     expect(text).toContain('**Interest Expense** — JPMORGAN CHASE & CO');
     expect(text).not.toContain('**InterestExpenseOperating**');
-    expect(text).not.toContain('Caveat:');
+    expect(text.match(/Caveat:/g)).toHaveLength(1);
   });
 
   it('moves no frame the older tags resolve', async () => {
@@ -2310,6 +2353,8 @@ describe('a tag reported under several unit keys (#146)', () => {
       ['CY2017', 19_494_000_000],
     ]);
     expect(output.caveats).toEqual([
+      // The fixture skips fiscal 2019 to 2024, a hole of its own (#342).
+      'No annual row covers 2018-07-01 to 2024-06-30, between CY2018 and CY2025. No tag of this concept, or related tag, reports that period in an annual report.',
       'Also reported in USD (3 periods, CY2016–CY2018). This series holds ZAR values only — values in different units never share a series; pass unit: "USD" to read another.',
     ]);
     const text = blockText(result.content);
@@ -4770,6 +4815,9 @@ describe('year-to-date facts (#284)', () => {
         'concept',
         'entity_name',
         'filed',
+        'first_reported_accession',
+        'first_reported_filed',
+        'first_reported_value',
         'form',
         'period',
         'period_end',
@@ -6151,6 +6199,45 @@ describe('getFinancialsTool — #293, #289, #302', () => {
     expect(blockText(result.content)).toContain('Q1 = H1 − Q2');
   });
 
+  it('keeps the ytd pointer and drops the half-year recipe for NVS eps_diluted (#332)', async () => {
+    mockApi.resolveCik.mockResolvedValue({ cik: '0001114448', name: 'NOVARTIS AG', ticker: 'NVS' });
+    mockApi.tryGetCompanyConcept.mockResolvedValue(
+      conceptPayload(
+        'DilutedEarningsLossPerShare',
+        'Diluted earnings (loss) per share',
+        {
+          'USD/shares': [2025, 2024].flatMap((year) => {
+            const filing = {
+              end: `${year}-06-30`,
+              fy: null,
+              fp: null,
+              form: '6-K',
+              filed: `${year}-07-17`,
+              accn: `nvs-${year}-q2`,
+            };
+            return [
+              { ...filing, start: `${year}-04-01`, val: 2.06, frame: `CY${year}Q2` },
+              { ...filing, start: `${year}-01-01`, val: 3.88 },
+            ];
+          }),
+        },
+        'ifrs-full',
+      ),
+    );
+
+    const result = await runToolContract(getFinancialsTool, {
+      company: 'NVS',
+      concept: 'eps_diluted',
+      taxonomy: 'ifrs-full',
+      period_type: 'quarterly',
+    });
+
+    const caveat =
+      'Only one quarter a year carries a frame-tagged value in this filer’s recent years: its interim reports pair that discrete quarter with a cumulative half-year (H1) duration SEC does not frame. Pass period_type: "ytd" for them. The other quarters of eps_diluted cannot be derived by subtraction, because its quarterly values do not sum to the annual one. Read them in the earnings releases (8-K item 2.02, or a 6-K for a foreign private issuer).';
+    expect(getFinancialsTool.output.parse(result.structuredContent).caveats).toEqual([caveat]);
+    expect(readCommonMark(blockText(result.content))).toContain(`Caveat: ${caveat}`);
+  });
+
   // ---- #302 A1 + Fold-in: YTD hints on no_period_data and no_frame_data ----
 
   it('names period_type "ytd" in no_period_data when quarterly has no frames but YTD facts exist (BHP shape) (#302)', async () => {
@@ -6469,5 +6556,116 @@ describe('getFinancialsTool — #293, #289, #302', () => {
     );
     expect(hint).not.toContain('HeldToMaturityZeroFacts');
     expect(blockText(result.content)).toContain('MarketableSecuritiesLabelMatch');
+  });
+});
+
+/**
+ * The precedence is tabled in tests/services/edgar/filer-name.test.ts. These prove which payload
+ * of this tool's own reads names the filer, on every surface, with no read added for it.
+ */
+describe('the filer’s SEC name (#340)', () => {
+  const equity = (
+    entityName: string,
+    units: CompanyConceptResponse['units'] = {
+      USD: [
+        {
+          accn: '0000719739-23-000021',
+          end: '2022-12-31',
+          filed: '2023-02-24',
+          form: '10-K',
+          fp: 'FY',
+          frame: 'CY2022Q4I',
+          fy: 2022,
+          val: 16_004_000_000,
+        },
+      ],
+    },
+  ): CompanyConceptResponse => ({
+    cik: 719739,
+    entityName,
+    label: 'Stockholders’ Equity',
+    tag: 'StockholdersEquity',
+    taxonomy: 'us-gaap',
+    units,
+  });
+
+  async function financialsFor(company: string, concept = 'StockholdersEquity') {
+    const registerDataframe = vi.fn().mockResolvedValue({ name: 'df_NAMES_NAMES' });
+    vi.mocked(getCanvasBridge).mockReturnValueOnce({ registerDataframe } as never);
+    vi.mocked(toDatasetField).mockReturnValueOnce({
+      name: 'df_NAMES_NAMES',
+      row_count: 1,
+      expires_at: '2026-01-01T00:00:00.000Z',
+    });
+    const result = await runToolContract(getFinancialsTool, { company, concept });
+    const rows: Array<Record<string, unknown>> = at(registerDataframe.mock.calls, 0)[1].rows;
+    return {
+      company: getFinancialsTool.output.parse(result.structuredContent).company,
+      entityNames: rows.map((row) => row.entity_name),
+      text: blockText(result.content),
+    };
+  }
+
+  it.each([
+    ['a bare CIK', '719739', { cik: '0000719739' }, 'SVB Financial Group', 'SVB Financial Group'],
+    [
+      'a former name',
+      'Tesla Motors Inc',
+      { cik: '0001318605', name: 'tesla motors inc' },
+      'Tesla, Inc.',
+      'Tesla, Inc.',
+    ],
+    [
+      'a listed company',
+      'INTC',
+      { cik: '0000050863', name: 'INTEL CORP', ticker: 'INTC' },
+      'Intel Corporation',
+      'INTEL CORP',
+    ],
+  ])('names %s from the reads it already makes', async (_case, company, match, served, name) => {
+    mockApi.resolveCik.mockResolvedValue(match);
+    mockApi.tryGetCompanyConcept.mockResolvedValue(equity(served));
+
+    const result = await financialsFor(company);
+
+    expect(result.company).toBe(name);
+    expect(result.entityNames).toEqual([name]);
+    expect(result.text).toContain(name);
+    expect(mockApi.tryGetCompanyConcept).toHaveBeenCalledTimes(1);
+    expect(mockApi.tryGetCompanyFacts).not.toHaveBeenCalled();
+  });
+
+  it('takes the name from companyfacts when that read answered the tag', async () => {
+    mockApi.resolveCik.mockResolvedValue({ cik: '0000719739' });
+    mockApi.tryGetCompanyConcept.mockResolvedValue(equity('', {}));
+    mockApi.tryGetCompanyFacts.mockResolvedValue({
+      entityName: 'SVB Financial Group',
+      facts: { 'us-gaap': { StockholdersEquity: equity('') } },
+    });
+
+    const result = await financialsFor('719739');
+
+    expect(result.company).toBe('SVB Financial Group');
+    expect(result.entityNames).toEqual(['SVB Financial Group']);
+    expect(mockApi.tryGetCompanyFacts).toHaveBeenCalledTimes(1);
+  });
+
+  it('takes the name from the friendly concept’s reads after a raw-tag fallback', async () => {
+    mockApi.resolveCik.mockResolvedValue({ cik: '0000719739' });
+    mockApi.tryGetCompanyConcept.mockImplementation(async (_cik, _taxonomy, tag) =>
+      tag === 'StockholdersEquity' ? equity('SVB Financial Group') : null,
+    );
+
+    expect((await financialsFor('719739', 'Equity')).company).toBe('SVB Financial Group');
+  });
+
+  it('shows the input, and stages a null name, when SEC’s payload names nobody', async () => {
+    mockApi.resolveCik.mockResolvedValue({ cik: '0000719739' });
+    mockApi.tryGetCompanyConcept.mockResolvedValue(equity(''));
+
+    const result = await financialsFor('719739');
+
+    expect(result.company).toBe('719739');
+    expect(result.entityNames).toEqual([null]);
   });
 });

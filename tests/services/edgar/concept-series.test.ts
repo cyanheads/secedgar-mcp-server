@@ -8,15 +8,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   annualReportGapCaveat,
+  companyFactsUnits,
   conceptLineCaveats,
   type FramedUnit,
-  filerFiscalYearEnds,
-  filerFiscalYearEndsWithComparatives,
-  fiscalYearEnds,
   hasFramedValue,
-  isProxyForm,
-  isQuarterlyForm,
-  isYearToDate,
   matchesPeriodType,
   newerTaxonomy,
   newestReportedPeriod,
@@ -38,6 +33,14 @@ import {
   totalPartsFor,
   type YtdUnit,
 } from '@/services/edgar/concept-series.js';
+import {
+  filerFiscalYearEnds,
+  filerFiscalYearEndsWithComparatives,
+  fiscalYearEnds,
+  isProxyForm,
+  isQuarterlyForm,
+  isYearToDate,
+} from '@/services/edgar/fact-periods.js';
 import type {
   CompanyConceptUnit,
   CompanyFactsResponse,
@@ -1365,6 +1368,27 @@ describe('seriesFromCompanyFacts', () => {
     expect(seriesFromCompanyFacts(facts, 'ifrs-full', ['Revenue'])).toBeUndefined();
   });
 
+  it('lists every value under the tags as filed, each naming its tag, position, and unit', () => {
+    const payload: CompanyFactsResponse = {
+      facts: {
+        'us-gaap': {
+          Leader: {
+            label: 'Leader',
+            units: { USD: [fact({ val: 1 })], EUR: [fact({ frame: 'CY2024', val: 2 })] },
+          },
+          Fallback: { label: 'Fallback', units: { USD: [fact({ val: 3 })] } },
+        },
+      },
+    };
+    const listed = companyFactsUnits(payload, 'us-gaap', ['Leader', 'NotReported', 'Fallback']);
+    expect(listed.map(({ tag, tagIndex, unit: key, val }) => [tag, tagIndex, key, val])).toEqual([
+      ['Leader', 0, 'USD', 1],
+      ['Leader', 0, 'EUR', 2],
+      ['Fallback', 2, 'USD', 3],
+    ]);
+    expect(companyFactsUnits(payload, 'ifrs-full', ['Leader'])).toEqual([]);
+  });
+
   it('lets a lower tag fill the frames the leader does not report (priority ladder)', () => {
     const ladder: CompanyFactsResponse = {
       facts: {
@@ -1887,6 +1911,40 @@ describe('relatedTagReadings (#258)', () => {
     ]);
   });
 
+  it('carries the tag’s whole series in every unit, newest first, beside its facts as filed (#342)', () => {
+    const twoUnits: CompanyFactsResponse = {
+      facts: {
+        'us-gaap': {
+          ProfitLoss: {
+            label: 'Profit Loss',
+            units: {
+              USD: [
+                fact({ start: '2021-01-01', end: '2021-12-31', frame: 'CY2021', val: 21 }),
+                fact({ start: '2023-01-01', end: '2023-12-31', frame: 'CY2023', val: 23 }),
+                fact({ start: '2022-01-01', end: '2022-12-31', val: 22 }),
+              ],
+              ZAR: [fact({ start: '2022-01-01', end: '2022-12-31', frame: 'CY2022', val: 400 })],
+            },
+          },
+        },
+      },
+    };
+    const [reading] = relatedTagReadings(twoUnits, [{ tag: 'ProfitLoss', note: 'n' }]);
+    expect(reading?.newest).toMatchObject({ frame: 'CY2023', unit: 'USD', val: 23 });
+    expect(reading?.series.map(({ frame, unit: key, val }) => [frame, key, val])).toEqual([
+      ['CY2023', 'USD', 23],
+      ['CY2022', 'ZAR', 400],
+      ['CY2021', 'USD', 21],
+    ]);
+    // The unframed 2022 value is among the facts only.
+    expect(reading?.facts.map(({ tag, unit: key, val }) => [tag, key, val])).toEqual([
+      ['ProfitLoss', 'USD', 21],
+      ['ProfitLoss', 'USD', 23],
+      ['ProfitLoss', 'USD', 22],
+      ['ProfitLoss', 'ZAR', 400],
+    ]);
+  });
+
   it('leaves out a tag the filer does not report and one with no framed value', () => {
     expect(
       relatedTagReadings(payload, [
@@ -1901,7 +1959,9 @@ describe('conceptLineCaveats (#258)', () => {
   const reading = (tag: string, frame: string, end: string): RelatedTagReading => ({
     tag,
     note: PROFIT_LOSS_NOTE,
+    facts: [],
     newest: framed(frame, end),
+    series: [framed(frame, end)],
   });
   const PROFIT_LOSS = reading('ProfitLoss', 'CY2026Q2', '2026-06-30');
   /** The pointer's close; a quarter the annual default does not return names the period type (#258). */
@@ -2009,7 +2069,9 @@ describe('conceptLineCaveats — the parts of a total (#319)', () => {
   ): RelatedTagReading[] =>
     relatedTagsFor(concept, 'us-gaap').flatMap((related) => {
       const at = newest[related.tag];
-      return at ? [{ ...related, newest: instant(related.tag, ...at) }] : [];
+      if (!at) return [];
+      const last = instant(related.tag, ...at);
+      return [{ ...related, facts: [], newest: last, series: [last] }];
     });
   const pointer = (
     concept: string,
@@ -2092,7 +2154,9 @@ describe('relatedTagsAhead (#258, #319)', () => {
   const reading = (tag: string, frame: string, end: string): RelatedTagReading => ({
     tag,
     note: 'n',
+    facts: [],
     newest: framed(frame, end),
+    series: [framed(frame, end)],
   });
   const earlier = reading('EarlierTag', 'CY2025', '2025-12-31');
   const later = reading('LaterTag', 'CY2026Q1I', '2026-03-31');

@@ -38,9 +38,6 @@ import {
   conceptLineCaveats,
   describingTag,
   type FramedUnit,
-  filerFiscalYearEnds,
-  filerFiscalYearEndsWithComparatives,
-  isQuarterlyForm,
   matchesPeriodType,
   newestReportedPeriod,
   type RelatedTagReading,
@@ -60,8 +57,25 @@ import {
   type YtdUnit,
 } from '@/services/edgar/concept-series.js';
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
-import { missingQuarterCaveats, singleQuarterCaveats } from '@/services/edgar/fiscal-periods.js';
+import {
+  filerFiscalYearEnds,
+  filerFiscalYearEndsWithComparatives,
+  isQuarterlyForm,
+} from '@/services/edgar/fact-periods.js';
+import { filerName } from '@/services/edgar/filer-name.js';
+import {
+  type ConceptLine,
+  missingQuarterCaveats,
+  singleQuarterCaveats,
+} from '@/services/edgar/fiscal-periods.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
+import { annualHoleCaveat } from '@/services/edgar/series-holes.js';
+import {
+  basisBreakCaveat,
+  firstReported,
+  indexPeriodFacts,
+  type SeriesRow,
+} from '@/services/edgar/series-revisions.js';
 import type {
   CompanyConceptUnit,
   CompanyFactsConcept,
@@ -355,6 +369,16 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
               .describe(
                 'XBRL tag this value was reported under; differs from concept when an older or successor tag answers this period.',
               ),
+            first_reported: z
+              .object({
+                value: z.number().describe('The value before any restatement.'),
+                accession_number: z.string().describe('Accession number of its filing.'),
+                filed: z.string().describe('Its filing date (YYYY-MM-DD).'),
+              })
+              .optional()
+              .describe(
+                "Earliest value SEC's XBRL data holds for this period under this tag. Present only when a later filing changed it by more than rounding.",
+              ),
           })
           .describe('One reported value with its period, source filing, and tag.'),
       )
@@ -368,13 +392,13 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
     dataset: datasetSchema
       .optional()
       .describe(
-        'Dataframe of the series: company is entity_name, start/end are period_start/period_end, fiscal keys are source_filing_fy/source_filing_fp; order by period_end. Absent without canvas.',
+        'Dataframe of the series: company is entity_name, start/end are period_start/period_end, fiscal keys are source_filing_fy/source_filing_fp, first_reported is first_reported_value/_accession/_filed; order by period_end. Absent without canvas.',
       ),
     caveats: z
       .array(z.string())
       .optional()
       .describe(
-        'Warnings, absent when none: an annual report missing XBRL statements; other units (pass unit to read one); quarters missing every recent year (fiscal Q4 is 10-K only); a series 2+ years stale or a related tag; ASC 606 revenue below Revenues.',
+        'Warnings, absent when none: an annual report missing XBRL statements; quarters missing every recent year; years with no annual row; rows on mixed reporting bases; a stale series or related tag; ASC 606 revenue below Revenues; other units.',
       ),
   }),
 
@@ -467,6 +491,8 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
      * below. `undefined` until read.
      */
     let facts: CompanyFactsResponse | null | undefined;
+    /** The filer's name in the companyconcept payloads, which can carry an empty one (#340). */
+    let conceptEntityName = '';
     /** Set when the fiscal-year-end read below fails, leaving those frames untested (#148). */
     let yearEndsUnread = false;
 
@@ -493,6 +519,7 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
         if (!tagsTried.includes(tag)) tagsTried.push(tag);
         const resp = reads[tagIndex];
         if (!resp) continue;
+        conceptEntityName ||= resp.entityName;
         if (Object.keys(resp.units).length === 0) {
           servedEmpty.push({ tag, tagIndex });
           continue;
@@ -768,7 +795,7 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
     );
 
     /** The rows shown, newest first, each named by its period: a frame, or a year-to-date interval. */
-    let shown: Array<SourcedUnit & { period: string }>;
+    let shown: SeriesRow[];
     /** The unit of every shown value. */
     let shownUnit: string;
     // resolvedPeriodType tracks the actual period type after the instant fallback (#48).
@@ -980,6 +1007,40 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
      * caveat points at `ytd` (#284, #289). Detection reads the resolved frames,
      * so it runs over the full deduped set rather than the period-filtered slice.
      */
+    const quarterLine: ConceptLine = {
+      concept: effectiveConcept.trim(),
+      tag: conceptTag,
+      unit: shownUnit,
+    };
+
+    /**
+     * The interior holes of the annual rows (#342), read over the full series rather than
+     * the `limit` slice, since the dataframe holds all of it. Under `all` only a duration's
+     * annual rows are checked: an instant's full series has no annual cadence to break. A
+     * related tag the pointer below already defines is named here without its note.
+     */
+    const readings = relatedReadings();
+    const annualRows = shown.flatMap((row): FramedUnit[] =>
+      row.frame &&
+      (resolvedPeriodType === 'annual' || (row.start && matchesPeriodType(row.frame, 'annual')))
+        ? [{ ...row, frame: row.frame }]
+        : [],
+    );
+    const holes = annualHoleCaveat(annualRows, {
+      defined: relatedTagsAhead(seriesNewest, readings).map(({ tag }) => tag),
+      facts: allUnits,
+      related: readings,
+      unread: facts ? [] : (relatedReads?.unread ?? []),
+      yearEnds: facts ? filerFiscalYearEndsWithComparatives(facts) : [],
+    });
+    /**
+     * Restated rows are marked over the full series; a basis break is named only between
+     * rows the caller sees (#337). Older breaks stay visible in `first_reported`, and
+     * naming them all puts a caveat on a third of ordinary filers' annual series.
+     */
+    const limit = financialsLimit.apply(input.limit, ctx);
+    const periodFacts = indexPeriodFacts(allUnits);
+    const basisBreaks = basisBreakCaveat(shown.slice(0, limit), periodFacts, resolvedPeriodType);
     const caveats = [
       ...(usedFallback
         ? [
@@ -989,13 +1050,18 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       ...(reportGap ? [reportGap] : []),
       ...(resolvedPeriodType === 'quarterly' || resolvedPeriodType === 'all'
         ? [
-            ...missingQuarterCaveats(byFrameClean.keys()),
+            ...missingQuarterCaveats([{ ...quarterLine, frames: byFrameClean.keys() }]).map(
+              ({ caveat }) => caveat,
+            ),
             ...singleQuarterCaveats(
+              quarterLine,
               byFrameClean.values(),
               ytdByUnit.get(shownUnit)?.values() ?? [],
             ),
           ]
         : []),
+      ...(holes ? [holes] : []),
+      ...(basisBreaks ? [basisBreaks] : []),
       /**
        * The tag that won the walk can be one SEC retired years ago, which
        * happens exactly when no current tag reports for this filer; the values
@@ -1030,7 +1096,8 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
         : []),
     ];
 
-    const data = shown.map((u) => ({
+    const rows = shown.map((row) => ({ ...row, first: firstReported(row, periodFacts) }));
+    const data = rows.map(({ first, ...u }) => ({
       period: u.period,
       value: u.val,
       start: u.start || undefined,
@@ -1041,14 +1108,19 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       filed: u.filed,
       accession_number: u.accn,
       tag: u.tag,
+      ...(first && {
+        first_reported: { value: first.val, accession_number: first.accn, filed: first.filed },
+      }),
     }));
+
+    const secName = filerName(match, conceptEntityName || facts?.entityName);
 
     let dataset: { name: string; row_count: number; expires_at: string } | undefined;
     const bridge = getCanvasBridge();
     if (bridge && data.length > 0) {
-      const rows = shown.map((u) => ({
+      const staged = rows.map(({ first, ...u }) => ({
         cik: match.cik,
-        entity_name: match.name ?? null,
+        entity_name: secName ?? null,
         concept: conceptTag,
         tag: u.tag,
         taxonomy,
@@ -1065,9 +1137,13 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
         form: u.form,
         filed: u.filed,
         accession_number: u.accn,
+        first_reported_value: first?.val ?? null,
+        first_reported_accession: first?.accn ?? null,
+        first_reported_filed: first?.filed ?? null,
       }));
       const registered = await bridge.registerDataframe(ctx, {
-        rows,
+        rows: staged,
+        typeWhenAllNull: { first_reported_value: 'BIGINT' },
         sourceTool: 'secedgar_get_financials',
         queryParams: {
           company: input.company,
@@ -1083,7 +1159,6 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
 
     // Slice inline view when a limit was requested; the dataframe holds the
     // full series, so older periods stay queryable via the dataframe handle (#32).
-    const limit = financialsLimit.apply(input.limit, ctx);
     const inlineData = limit ? data.slice(0, limit) : data;
     if (limit && data.length > limit) {
       ctx.enrich.truncated({
@@ -1105,7 +1180,7 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
     });
 
     return {
-      company: match.name || input.company,
+      company: secName ?? input.company,
       cik: match.cik,
       concept: conceptTag,
       label: conceptResponse.label || label,
@@ -1134,13 +1209,13 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       lines.push(`Tags tried: ${result.tags_tried.join(', ')}`);
     }
     lines.push('');
+    const amount = (value: number) =>
+      result.unit === 'USD'
+        ? formatUsd(value)
+        : result.unit === 'USD/shares'
+          ? formatUsd(value, 'per-share')
+          : groupedDigits(value);
     for (const d of result.data) {
-      const formatted =
-        result.unit === 'USD'
-          ? formatUsd(d.value)
-          : result.unit === 'USD/shares'
-            ? formatUsd(d.value, 'per-share')
-            : groupedDigits(d.value);
       const fy = d.fiscal_year != null ? `FY${d.fiscal_year}` : null;
       const fp = d.fiscal_period ?? null;
       const fiscalCtx = [fy, fp].filter(Boolean).join(' ');
@@ -1152,7 +1227,13 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
         : `${d.form} filed ${d.filed} [${d.accession_number}]`;
       // Rows from the concept tag carry it in the header line above.
       const tagCtx = d.tag === result.concept ? '' : ` | tag ${d.tag}`;
-      lines.push(`${d.period}: ${formatted} (raw ${d.value})${range} | ${filingCtx}${tagCtx}`);
+      const first = d.first_reported;
+      const firstCtx = first
+        ? ` | first reported ${amount(first.value)} (raw ${first.value}) filed ${first.filed} [${first.accession_number}]`
+        : '';
+      lines.push(
+        `${d.period}: ${amount(d.value)} (raw ${d.value})${range} | ${filingCtx}${tagCtx}${firstCtx}`,
+      );
     }
     if (result.dataset) {
       const sliceNote =

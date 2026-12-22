@@ -514,6 +514,19 @@ describe('searchConceptsTool — company-scoped XBRL tag search (#307)', () => {
     expect(text).toContain('us-gaap:DebtSecuritiesHeldToMaturityAllowanceForCreditLoss');
   });
 
+  it.each([
+    ['a former name', { name: 'tesla motors inc' }, 'Tesla, Inc.', 'Tesla, Inc.'],
+    ['a listed company', { name: 'INTEL CORP', ticker: 'INTC' }, 'Intel Corporation', 'INTEL CORP'],
+  ])('names the filer behind %s as SEC does (#340)', async (_case, match, entityName, name) => {
+    mockApi.resolveCik.mockResolvedValue({ cik: '0000719739', ...match });
+    mockApi.tryGetCompanyFacts.mockResolvedValue({ ...SVB_COMPANY_FACTS, entityName });
+
+    const result = await runToolContract(searchConceptsTool, { company: 'as typed' });
+
+    expect(searchConceptsTool.output.parse(result.structuredContent).company).toBe(name);
+    expect(blockText(result.content)).toContain(`${name} (CIK 0000719739)`);
+  });
+
   it('omits label on unlabeled tags and excludes non-callable namespaces when taxonomy is omitted', async () => {
     mockApi.resolveCik.mockResolvedValue({ cik: '0000719739', name: 'SVB Financial Group' });
     mockApi.tryGetCompanyFacts.mockResolvedValue(SVB_COMPANY_FACTS);
@@ -947,7 +960,8 @@ describe('searchConceptsTool — the whole tag list behind a cut page (#321)', (
       'Dataset: df_TEST0_TEST1 (3 rows, expires 2026-12-31T00:00:00.000Z) — query with secedgar_dataframe_query.',
     );
 
-    const filer = { cik: '0000719739', company_name: 'SVB FINANCIAL GROUP' };
+    // The match carries no ticker, so SEC's payload names the filer (#340).
+    const filer = { cik: '0000719739', company_name: 'SVB Financial Group' };
     expect(bridge.registerDataframe).toHaveBeenCalledTimes(1);
     expect(bridge.registerDataframe.mock.calls[0]?.[1]).toEqual({
       rows: [

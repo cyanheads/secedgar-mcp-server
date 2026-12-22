@@ -17,7 +17,8 @@ import {
   type SyncResult,
   sqliteMirrorStore,
 } from '@cyanheads/mcp-ts-core/mirror';
-import { fiscalYearEnds, frameHolderFact } from '../concept-series.js';
+import { frameHolderFact } from '../concept-series.js';
+import { fiscalYearEnds } from '../fact-periods.js';
 import type {
   CompanyConceptResponse,
   CompanyConceptUnit,

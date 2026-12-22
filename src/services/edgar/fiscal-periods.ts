@@ -8,9 +8,13 @@
  * side (which calendar quarter is missing from one filer's series). Both read
  * from this module so the explanation stays identical. A filer whose interim
  * reports give the later quarters only year to date keeps one framed quarter a
- * year, and its caveat points `get_financials` at `period_type: "ytd"` (#284).
+ * year, and its caveat points `get_financials` at `period_type: "ytd"` (#284). A
+ * caveat says how to derive the absent quarters only for a concept whose quarters
+ * sum to its year (#332).
  * @module services/edgar/fiscal-periods
  */
+
+import { daysBetween } from './fact-periods.js';
 
 /**
  * Filers absent from each calendar quarter, keyed by quarter number. Membership
@@ -73,27 +77,138 @@ export function fiscalQ4Caveats(period: string): string[] {
   ];
 }
 
+/** One concept's line, as a quarter caveat names it and judges whether its quarters add up. */
+export interface ConceptLine {
+  /** The concept as the caller knows it: a friendly name or a raw tag. */
+  concept: string;
+  /** The XBRL tag behind the line. */
+  tag: string;
+  unit: string;
+}
+
 /**
- * Caveat for one filer's frame-tagged quarterly series: name every calendar
- * quarter that never appears, so a caller can tell "the company did not report"
- * apart from "the frame tagging does not expose it".
+ * Whether a concept's four quarters sum to its year: `always` (a flow), `never` (a per-share
+ * value, an average, an extreme), or `unknown`. Only `always` earns a subtraction recipe.
+ */
+export type QuarterSum = 'always' | 'never' | 'unknown';
+
+/**
+ * Whether the quarters of `tag` in `unit` sum to the year (#332). The first matching row
+ * decides, the tag before the unit, because filers have tagged dividends and EPS under `pure`.
+ * A per-share name in unit `shares` counts securities left out of the per-share computation
+ * (`AntidilutiveSecuritiesExcludedFromComputationOfEarningsPerShareAmount`), not a per-share
+ * value.
+ */
+export function quarterSum(tag: string, unit: string): QuarterSum {
+  if (/Dividends\w*PerShare/.test(tag)) return 'always';
+  if (/Average|Maximum|Minimum/.test(tag)) return 'never';
+  if (unit !== 'shares' && /Per(?:Basic|Diluted|BasicAndDiluted)?Share/.test(tag)) return 'never';
+  if (/^[A-Z]{3}$/.test(unit)) return 'always';
+  if (unit === 'shares' && /DuringPeriod|InPeriod|SharesAcquired|SharesPaid/.test(tag)) {
+    return 'always';
+  }
+  return 'unknown';
+}
+
+/** `a, b, and c` — the list a caveat writes into a sentence. */
+export const AND = new Intl.ListFormat('en', { type: 'conjunction' });
+
+/** What a caveat says in place of a recipe for concepts whose quarters are not known to sum. */
+function noRecipe(
+  concepts: readonly string[],
+  sum: Exclude<QuarterSum, 'always'>,
+  quarters: 'missing quarter' | 'missing quarters' | 'other quarters',
+): string {
+  const names = AND.format(concepts);
+  const [verb, their] = concepts.length === 1 ? ['is', 'its'] : ['are', 'their'];
+  const [them, release] =
+    quarters === 'missing quarter' ? ['it', 'earnings release'] : ['them', 'earnings releases'];
+  const source = `in the ${release} (8-K item 2.02, or a 6-K for a foreign private issuer)`;
+  return sum === 'never'
+    ? `The ${quarters} of ${names} cannot be derived by subtraction, because ${their} quarterly values do not sum to the annual one. Read ${them} ${source}.`
+    : `${names} ${verb} not known to add up across quarters, so read ${their} ${quarters} ${source} instead of deriving ${them} by subtraction.`;
+}
+
+/** A {@link ConceptLine} with the frames its values carry. */
+export interface QuarterlyLine extends ConceptLine {
+  frames: Iterable<string>;
+}
+
+/** One missing-quarter caveat and the concepts it holds for, in input order. */
+export interface MissingQuarterCaveat {
+  caveat: string;
+  concepts: string[];
+}
+
+/**
+ * Caveats for one filer's frame-tagged quarterly lines, each read on its own: one
+ * line's quarters never mask or extend another's gap (#332). Lines with the same
+ * absent quarters and the same answer to {@link quarterSum} share a caveat. Its text
+ * names the concepts only where it withholds the recipe, so the caller says which
+ * lines it covers.
+ */
+export function missingQuarterCaveats(lines: Iterable<QuarterlyLine>): MissingQuarterCaveat[] {
+  const groups = new Map<string, { concepts: string[]; missing: string[]; sum: QuarterSum }>();
+  for (const { concept, frames, tag, unit } of lines) {
+    const missing = absentQuarters(frames);
+    if (missing.length === 0) continue;
+    const sum = quarterSum(tag, unit);
+    const key = `${missing.join()} ${sum}`;
+    const group = groups.get(key);
+    if (group) group.concepts.push(concept);
+    else groups.set(key, { concepts: [concept], missing, sum });
+  }
+  return [...groups.values()].map(({ concepts, missing, sum }) => ({
+    caveat: missingQuarterCaveat(missing, concepts, sum),
+    concepts,
+  }));
+}
+
+/** The caveat for the one or two calendar quarters in `missing`. */
+function missingQuarterCaveat(
+  missing: readonly string[],
+  concepts: readonly string[],
+  sum: QuarterSum,
+): string {
+  const one = missing.length === 1;
+  const subject = one
+    ? `Calendar Q${missing[0]} carries`
+    : `Calendar ${missing.map((q) => `Q${q}`).join(' and ')} carry`;
+  const cause = one
+    ? 'SEC XBRL reports fiscal Q4 as the 10-K residual rather than a discrete quarterly fact, so the calendar quarter that fiscal Q4 spans drops out of the quarterly series — the period was reported, the frame tagging does not expose it.'
+    : "SEC XBRL reports fiscal Q4 as the 10-K residual rather than a discrete quarterly fact, and this filer's remaining fiscal quarters span durations that no standard calendar quarter matches, so both drop out of the quarterly series — the periods were reported, the frame tagging does not expose them.";
+  const annual = "Use period_type='annual' for the full-year figure";
+  let recovery: string;
+  if (sum !== 'always') {
+    recovery = `${annual}. ${noRecipe(concepts, sum, one ? 'missing quarter' : 'missing quarters')}`;
+  } else if (one) {
+    recovery = `${annual}, or derive the missing quarter as the annual total minus the three reported quarters.`;
+  } else {
+    recovery = `${annual}; the absent quarters can only be derived together, as the annual total minus the reported quarters, never one at a time.`;
+  }
+  return `${subject} no frame-tagged value in any of this filer's recent qualifying years. ${cause} ${recovery}`;
+}
+
+/**
+ * The calendar quarters one line never carries, ascending, so a caller can tell
+ * "the company did not report" apart from "the frame tagging does not expose it".
  *
  * Detection reads only the frames themselves — no maintained filer list. The
  * newest {@link RECENT_YEARS} years carrying any quarterly frame are the window;
  * inside it a year counts only when it reports at least
  * {@link MIN_QUARTERS_PER_YEAR} of the four calendar quarters (partial first/last
- * years carry no signal), and a caveat is emitted only when at least
+ * years carry no signal), and a gap is named only when at least
  * {@link MIN_YEARS} of the counting years agree on a non-empty set of absent
  * quarters. A year inside the window that reports all four quarters, years that
  * disagree so no quarter is absent from all of them, or a window too sparse to
- * reach the quorum all suppress the caveat.
+ * reach the quorum all leave it empty.
  *
  * One or two quarters can be absent — the per-year quorum bounds it there. A
  * single absent quarter is the fiscal-Q4 residual; a second one means the
  * filer's fiscal quarters do not line up with calendar quarters at all, so
  * further durations match no `CY####Q#` frame.
  */
-export function missingQuarterCaveats(frames: Iterable<string>): string[] {
+function absentQuarters(frames: Iterable<string>): string[] {
   const reportedYears = recentQuarterYears(frames).filter(
     (quarters) => quarters.size >= MIN_QUARTERS_PER_YEAR,
   );
@@ -103,25 +218,7 @@ export function missingQuarterCaveats(frames: Iterable<string>): string[] {
   for (const quarters of reportedYears) {
     for (const quarter of quarters) absent.delete(quarter);
   }
-  if (absent.size === 0) return [];
-
-  const missing = [...absent].sort();
-  const subject =
-    missing.length === 1
-      ? `Calendar Q${missing[0]} carries`
-      : `Calendar ${missing.map((q) => `Q${q}`).join(' and ')} carry`;
-  const cause =
-    missing.length === 1
-      ? 'SEC XBRL reports fiscal Q4 as the 10-K residual rather than a discrete quarterly fact, so the calendar quarter that fiscal Q4 spans drops out of the quarterly series — the period was reported, the frame tagging does not expose it.'
-      : "SEC XBRL reports fiscal Q4 as the 10-K residual rather than a discrete quarterly fact, and this filer's remaining fiscal quarters span durations that no standard calendar quarter matches, so both drop out of the quarterly series — the periods were reported, the frame tagging does not expose them.";
-  const recovery =
-    missing.length === 1
-      ? "Use period_type='annual' for the full-year figure, or derive the missing quarter as the annual total minus the three reported quarters."
-      : "Use period_type='annual' for the full-year figure; the absent quarters can only be derived together, as the annual total minus the reported quarters, never one at a time.";
-
-  return [
-    `${subject} no frame-tagged value in any of this filer's recent qualifying years. ${cause} ${recovery}`,
-  ];
+  return [...absent];
 }
 
 /**
@@ -173,7 +270,6 @@ export interface SingleQuarterCaveatOptions {
 /** Quarter-length tolerance (in days) for the gap between H1 start and Q2 start. */
 const MIN_PRIOR_QUARTER_DAYS = 60;
 const MAX_PRIOR_QUARTER_DAYS = 121;
-const DAY_MS = 86_400_000;
 
 /**
  * Classify how a filer's recent single-quarter frames align with its YTD
@@ -212,7 +308,7 @@ function classifySingleQuarterAlignment(
       sawAnyEndMatch = true;
       const [only] = endMatches;
       if (only && endMatches.length === 1) {
-        const priorDays = (Date.parse(qStart) - Date.parse(only.start)) / DAY_MS;
+        const priorDays = daysBetween(only.start, qStart);
         const sameFyCount = ytds.filter((y) => y.start === only.start).length;
         if (
           priorDays >= MIN_PRIOR_QUARTER_DAYS &&
@@ -234,6 +330,28 @@ function classifySingleQuarterAlignment(
   return 'unmatched';
 }
 
+/** What each alignment's interim reports hold, and the subtraction that recovers the rest. */
+const SINGLE_QUARTER_WORDING: Record<
+  ReturnType<typeof classifySingleQuarterAlignment>,
+  { interim: string; recipe: string }
+> = {
+  'q1-two-ytd': {
+    interim:
+      'give the later quarters only cumulatively, as year-to-date durations SEC does not frame',
+    recipe:
+      ', then derive each fiscal quarter by subtraction — Q2 as the first year-to-date value minus Q1, Q3 as the second minus the first, Q4 as the annual value minus the second',
+  },
+  'half-year-q2': {
+    interim:
+      'pair that discrete quarter with a cumulative half-year (H1) duration SEC does not frame',
+    recipe: ', then derive the rest by subtraction — Q1 = H1 − Q2, H2 = FY − H1',
+  },
+  unmatched: {
+    interim: 'also include cumulative year-to-date durations SEC does not frame',
+    recipe: '',
+  },
+};
+
 /**
  * Caveat for a quarterly series that frame-tags one quarter a year while the
  * concept has year-to-date values (#284, #289, #302): fires when every year in
@@ -241,9 +359,10 @@ function classifySingleQuarterAlignment(
  * a single duration quarter, and `ytdIntervals` is non-empty. A year with two or
  * more quarters is {@link missingQuarterCaveats}' shape, so the two never fire
  * together. Subtraction recipes are selected strictly from framed-quarter vs YTD
- * date alignment.
+ * date alignment, and only for a line whose quarters sum ({@link quarterSum}).
  */
 export function singleQuarterCaveats(
+  line: ConceptLine,
   framedPeriods: Iterable<FramedPeriod>,
   ytdIntervals: Iterable<YtdInterval>,
   options?: SingleQuarterCaveatOptions,
@@ -275,18 +394,13 @@ export function singleQuarterCaveats(
     options?.target === 'get_financials'
       ? 'Use secedgar_get_financials with period_type: "ytd" for them'
       : 'Pass period_type: "ytd" for them';
-
-  if (alignment === 'q1-two-ytd') {
-    return [
-      `Only one quarter a year carries a frame-tagged value in this filer’s recent years: its interim reports give the later quarters only cumulatively, as year-to-date durations SEC does not frame. ${targetClause}, then derive each fiscal quarter by subtraction — Q2 as the first year-to-date value minus Q1, Q3 as the second minus the first, Q4 as the annual value minus the second.`,
-    ];
-  }
-  if (alignment === 'half-year-q2') {
-    return [
-      `Only one quarter a year carries a frame-tagged value in this filer’s recent years: its interim reports pair that discrete quarter with a cumulative half-year (H1) duration SEC does not frame. ${targetClause}, then derive the rest by subtraction — Q1 = H1 − Q2, H2 = FY − H1.`,
-    ];
-  }
+  const { interim, recipe } = SINGLE_QUARTER_WORDING[alignment];
+  const sum = quarterSum(line.tag, line.unit);
+  const advice =
+    sum === 'always'
+      ? `${targetClause}${recipe}.`
+      : `${targetClause}. ${noRecipe([line.concept], sum, 'other quarters')}`;
   return [
-    `Only one quarter a year carries a frame-tagged value in this filer’s recent years: its interim reports also include cumulative year-to-date durations SEC does not frame. ${targetClause}.`,
+    `Only one quarter a year carries a frame-tagged value in this filer’s recent years: its interim reports ${interim}. ${advice}`,
   ];
 }
