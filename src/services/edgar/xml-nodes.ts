@@ -70,13 +70,33 @@ export function childTexts(parent: Element | undefined, tagName: string): string
   return out;
 }
 
-/** Value of `attr` on the first descendant with this tag name, or undefined. */
-export function childAttr(
+/**
+ * First direct child with this tag name, or undefined. The lookups above search every
+ * descendant, so on an element that nests another of its own kind they can answer with the
+ * nested one's field; this one and the two below never leave the parent's own children.
+ */
+export function directTag(parent: Element | undefined, tagName: string): Element | undefined {
+  return findTag(parent?.children, tagName, false);
+}
+
+/** Trimmed text of the first direct child with this tag name, or undefined when absent or blank. */
+export function directText(parent: Element | undefined, tagName: string): string | undefined {
+  const child = directTag(parent, tagName);
+  return child && (textContent(child).trim() || undefined);
+}
+
+/** Value of `attr` on the first direct child with this tag name, or undefined when absent or blank. */
+export function directAttr(
   parent: Element | undefined,
   tagName: string,
   attr: string,
 ): string | undefined {
-  return findTag(parent?.children, tagName)?.attribs[attr]?.trim() || undefined;
+  return directTag(parent, tagName)?.attribs[attr]?.trim() || undefined;
+}
+
+/** First child that is an element, whatever its name: the one an `xs:choice` was filled with. */
+export function firstElement(parent: Element | undefined): Element | undefined {
+  return parent?.children.find((node): node is Element => node.type === 'tag');
 }
 
 /** Parse a numeric string, tolerating thousands separators. Undefined when not finite. */
@@ -84,6 +104,14 @@ export function parseNumber(value: string | undefined): number | undefined {
   if (!value) return;
   const n = Number(value.replace(/,/g, ''));
   return Number.isFinite(n) ? n : undefined;
+}
+
+/**
+ * The day of an xs:date as YYYY-MM-DD, which is its first ten characters: a timezone suffix may
+ * follow (`2026-05-29-05:00`). Undefined for text that is no such date.
+ */
+export function xsDate(text: string | undefined): string | undefined {
+  return text?.match(/^\d{4}-\d{2}-\d{2}/)?.[0];
 }
 
 /** SEC cover pages date fields as MM/DD/YYYY; normalize to YYYY-MM-DD, else undefined. */

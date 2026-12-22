@@ -37,7 +37,12 @@ import {
 } from '@/services/edgar/edgar-api-service.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
 import {
+  DERIVATIVE_KINDS,
+  type DebtTerms,
+  type DerivativeKind,
+  type DerivativeTerms,
   type NportHeader,
+  type NportHolding,
   parseNportHeader,
   parseNportXml,
 } from '@/services/edgar/nport-parser.js';
@@ -428,6 +433,134 @@ function descendingMissingLast(a: number | undefined, b: number | undefined): nu
   return b - a;
 }
 
+/**
+ * A position's debt and derivative terms as flat dataframe columns (#338). Every row carries
+ * every column, null where it states no such term.
+ */
+function termColumns({ debt, derivative }: NportHolding): Record<string, unknown> {
+  return {
+    debt_maturity_date: debt?.maturity_date ?? null,
+    debt_coupon_kind: debt?.coupon_kind ?? null,
+    debt_annualized_rate: debt?.annualized_rate ?? null,
+    debt_in_default: debt?.in_default ?? null,
+    debt_in_arrears: debt?.in_arrears ?? null,
+    debt_paid_in_kind: debt?.paid_in_kind ?? null,
+    derivative_kind: derivative?.kind ?? null,
+    derivative_kind_description: derivative?.kind_description ?? null,
+    derivative_counterparties: derivative?.counterparties?.join('; ') ?? null,
+    derivative_reference: derivative?.reference ?? null,
+    derivative_payoff_profile: derivative?.payoff_profile ?? null,
+    derivative_notional: derivative?.notional ?? null,
+    derivative_currency: derivative?.currency ?? null,
+    derivative_expires: derivative?.expires ?? null,
+    derivative_unrealized_appreciation: derivative?.unrealized_appreciation ?? null,
+    derivative_currency_sold: derivative?.currency_sold ?? null,
+    derivative_amount_sold: derivative?.amount_sold ?? null,
+    derivative_currency_bought: derivative?.currency_bought ?? null,
+    derivative_amount_bought: derivative?.amount_bought ?? null,
+    derivative_put_call: derivative?.put_call ?? null,
+    derivative_written_or_purchased: derivative?.written_or_purchased ?? null,
+    derivative_strike: derivative?.strike ?? null,
+    derivative_strike_currency: derivative?.strike_currency ?? null,
+    derivative_underlying_shares: derivative?.underlying_shares ?? null,
+    derivative_underlying_principal: derivative?.underlying_principal ?? null,
+  };
+}
+
+/**
+ * Counts a report's derivatives by kind, most first, and says what their value is not (#338);
+ * undefined for a report that holds none. A leveraged fund's exposure sits in rows whose
+ * `value_usd` is only their unrealized gain, so every page says so, whatever it lists.
+ */
+function derivativeNotice(positions: NportHolding[]): string | undefined {
+  const counts = new Map<DerivativeKind, number>(DERIVATIVE_KINDS.map((kind) => [kind, 0]));
+  for (const { derivative } of positions) {
+    if (derivative) counts.set(derivative.kind, (counts.get(derivative.kind) ?? 0) + 1);
+  }
+  const held = [...counts].filter(([, count]) => count > 0).sort(([, a], [, b]) => b - a);
+  if (held.length === 0) return;
+  const total = held.reduce((sum, [, count]) => sum + count, 0);
+  const kinds = held
+    .map(([kind, count]) => `${count} ${kind}${count === 1 || kind === 'other' ? '' : 's'}`)
+    .join(', ');
+  return `Derivatives in this report: ${kinds} (${total} of ${positions.length} positions). Their value_usd is the mark, not the exposure; see derivative.notional or the currency legs.`;
+}
+
+/** A position's debt and derivative terms as `format()` receives them, unstated keys left out. */
+type RenderedDebt = Partial<DebtTerms>;
+type RenderedDerivative = Partial<DerivativeTerms> & Pick<DerivativeTerms, 'kind'>;
+
+const yesOrNo = (flag: boolean) => (flag ? 'yes' : 'no');
+
+/** `label`, then the amount to its last digit and its currency, whichever are stated. */
+function amountPart(
+  label: string,
+  amount: number | undefined,
+  currency?: string | undefined,
+): string | undefined {
+  if (amount === undefined && currency === undefined) return;
+  return [
+    label,
+    amount !== undefined && groupedDigits(amount),
+    currency && escapeMarkdownInline(currency),
+  ]
+    .filter(Boolean)
+    .join(' ');
+}
+
+/** `label` and a filer's text, or undefined when it states none. */
+function textPart(label: string, text: string | undefined): string | undefined {
+  return text === undefined ? undefined : `${label}${escapeMarkdownInline(text)}`;
+}
+
+/** The debt line of a rendered position. */
+function renderDebt(debt: RenderedDebt): string {
+  const terms = [
+    textPart('matures ', debt.maturity_date),
+    textPart('coupon ', debt.coupon_kind),
+    debt.annualized_rate !== undefined && `annualized rate ${groupedDigits(debt.annualized_rate)}%`,
+    debt.in_default !== undefined && `in default: ${yesOrNo(debt.in_default)}`,
+    debt.in_arrears !== undefined && `in arrears: ${yesOrNo(debt.in_arrears)}`,
+    debt.paid_in_kind !== undefined && `paid in kind: ${yesOrNo(debt.paid_in_kind)}`,
+  ].filter(Boolean);
+  return `Debt: ${terms.length > 0 ? terms.join(' | ') : 'no terms stated'}`;
+}
+
+/** What a derivative is written on and with whom, which stands in for a name of "N/A". */
+function derivativeParties({ counterparties, reference }: RenderedDerivative): string[] {
+  return [
+    textPart('reference ', reference),
+    textPart('counterparty ', counterparties?.join('; ')),
+  ].filter((part) => part !== undefined);
+}
+
+/** The derivative line of a rendered position; `parties` are left to its heading when that has them. */
+function renderDerivative(derivative: RenderedDerivative, parties: string[]): string {
+  const { currency, notional, underlying_principal: principal } = derivative;
+  const kind = derivative.kind_description
+    ? `${derivative.kind} (${escapeMarkdownInline(derivative.kind_description)})`
+    : derivative.kind;
+  return [
+    `Derivative: ${kind}`,
+    ...parties,
+    textPart('payoff ', derivative.payoff_profile),
+    textPart('', derivative.written_or_purchased),
+    textPart('', derivative.put_call),
+    principal === undefined
+      ? amountPart('notional', notional, currency)
+      : amountPart('notional', notional),
+    amountPart('sold', derivative.amount_sold, derivative.currency_sold),
+    amountPart('bought', derivative.amount_bought, derivative.currency_bought),
+    amountPart('strike', derivative.strike, derivative.strike_currency),
+    amountPart('underlying shares', derivative.underlying_shares),
+    principal !== undefined && amountPart('underlying principal', principal, currency),
+    textPart('expires ', derivative.expires),
+    amountPart('unrealized appreciation', derivative.unrealized_appreciation),
+  ]
+    .filter(Boolean)
+    .join(' | ');
+}
+
 /** `limit`: a page holds at most 100 positions (#197). */
 const positionsLimit = limitClamp({
   tool: 'secedgar_get_fund_holdings',
@@ -443,7 +576,7 @@ const positionsLimit = limitClamp({
 export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
   title: 'Get Fund Holdings',
   description:
-    "List what an ETF or mutual fund holds, parsed from the NPORT-P portfolio report it files with the SEC every quarter. The input is the fund — a ticker like VOO, a fund series ID, or the registrant trust — which is the opposite direction from the ownership tools: secedgar_get_institutional_holdings and secedgar_find_holders answer who owns a company, this answers what a fund owns. Each position carries the security name, CUSIP/ISIN/LEI where the filer reports them, share balance, market value in USD, and percent of the fund's net assets, alongside fund-level net assets and total assets. Positions are returned largest-first by percent of net assets, one page of limit rows starting at offset; the full report registers as df_<id> when a canvas is available — inspect it with secedgar_dataframe_describe, then analyze it with secedgar_dataframe_query, which is how a fund running to thousands of positions is aggregated or joined against the 13F and insider dataframes. An NPORT-P covers exactly one fund series and a registrant trust files one report per series, so a trust with several funds needs the specific fund named — pass its ticker or series_id. Reports publish roughly two months after the period they cover, so every result is dated: the holdings are the portfolio as of report_period_date, not as of today.",
+    "List what an ETF or mutual fund holds, parsed from the NPORT-P portfolio report it files with the SEC every quarter. The input is the fund — a ticker like VOO, a fund series ID, or the registrant trust — which is the opposite direction from the ownership tools: secedgar_get_institutional_holdings and secedgar_find_holders answer who owns a company, this answers what a fund owns. Each position carries the security name, CUSIP/ISIN/LEI where the filer reports them, share balance, market value in USD, percent of the fund's net assets, and any debt or derivative terms, alongside fund-level net assets and total assets. Positions are returned largest-first by percent of net assets, one page of limit rows starting at offset; the full report registers as df_<id> when a canvas is available — inspect it with secedgar_dataframe_describe, then analyze it with secedgar_dataframe_query, which is how a fund running to thousands of positions is aggregated or joined against the 13F and insider dataframes. An NPORT-P covers exactly one fund series and a registrant trust files one report per series, so a trust with several funds needs the specific fund named — pass its ticker or series_id. Reports publish roughly two months after the period they cover, so every result is dated: the holdings are the portfolio as of report_period_date, not as of today.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   errors: [
@@ -619,7 +752,9 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
             value_usd: z
               .number()
               .optional()
-              .describe('Market value of the position in USD at the report date.'),
+              .describe(
+                "Market value in USD at the report date. A derivative's is its mark, not its exposure.",
+              ),
             percent_of_net_assets: z
               .number()
               .optional()
@@ -643,6 +778,83 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
                 'SEC issuer-type code (CORP corporate, MUN municipal, USGSE US government-sponsored, RF registered fund), or the filer\'s own label for Other ("Future").',
               ),
             country: z.string().optional().describe('ISO 3166 country of investment.'),
+            fair_value_level: z
+              .union([z.literal(1), z.literal(2), z.literal(3)])
+              .optional()
+              .describe('Fair value hierarchy level.'),
+            restricted: z.boolean().optional().describe('Whether it is a restricted security.'),
+            debt: z
+              .object({
+                maturity_date: z
+                  .string()
+                  .optional()
+                  .describe('YYYY-MM-DD; 9999-12-31 for a perpetual.'),
+                coupon_kind: z
+                  .string()
+                  .optional()
+                  .describe('"Fixed", "Floating", "Variable", or "None".'),
+                annualized_rate: z.number().optional().describe('Percent a year.'),
+                in_default: z.boolean().optional().describe('In default.'),
+                in_arrears: z.boolean().optional().describe('Interest payments in arrears.'),
+                paid_in_kind: z.boolean().optional().describe('Interest paid in kind.'),
+              })
+              .optional()
+              .describe('Terms of a debt security; empty when the filer states none.'),
+            derivative: z
+              .object({
+                kind: z.enum(DERIVATIVE_KINDS).describe('Instrument kind.'),
+                kind_description: z
+                  .string()
+                  .optional()
+                  .describe(
+                    'With kind "other": the filer\'s label, or the XML element of a kind SEC does not define.',
+                  ),
+                counterparties: z.array(z.string()).optional().describe('Counterparty names.'),
+                reference: z
+                  .string()
+                  .optional()
+                  .describe('The index, security, or nested instrument it is written on.'),
+                payoff_profile: z
+                  .string()
+                  .optional()
+                  .describe('"Long" or "Short", on a future or non-currency forward.'),
+                notional: z
+                  .number()
+                  .optional()
+                  .describe('Notional amount, signed as filed; a short swap can be negative.'),
+                currency: z
+                  .string()
+                  .optional()
+                  .describe('Currency of notional or underlying_principal.'),
+                expires: z
+                  .string()
+                  .optional()
+                  .describe('Expiration, termination, or settlement date (YYYY-MM-DD).'),
+                unrealized_appreciation: z
+                  .number()
+                  .optional()
+                  .describe('Unrealized gain; negative for a loss.'),
+                currency_sold: z.string().optional().describe('Currency of amount_sold.'),
+                amount_sold: z.number().optional().describe('Currency leg sold.'),
+                currency_bought: z.string().optional().describe('Currency of amount_bought.'),
+                amount_bought: z.number().optional().describe('Currency leg bought.'),
+                put_call: z.string().optional().describe('"Put" or "Call".'),
+                written_or_purchased: z.string().optional().describe('"Written" or "Purchased".'),
+                strike: z.number().optional().describe('Exercise price.'),
+                strike_currency: z.string().optional().describe('Currency of strike.'),
+                underlying_shares: z
+                  .number()
+                  .optional()
+                  .describe('Shares as filed, not the position size.'),
+                underlying_principal: z
+                  .number()
+                  .optional()
+                  .describe('Principal the option is written on.'),
+              })
+              .optional()
+              .describe(
+                'Terms of a derivative, which vary by kind: currency forwards and swaps state two legs, options a strike, most others a notional.',
+              ),
           })
           .describe('One position from the fund portfolio.'),
       )
@@ -665,7 +877,9 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
     notice: z
       .string()
       .optional()
-      .describe('Guidance when the report carried no positions or the page fell past the end.'),
+      .describe(
+        'Derivatives in the report by kind; guidance when it carried no positions or the page fell past the end.',
+      ),
     truncated: z
       .boolean()
       .optional()
@@ -972,7 +1186,28 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
           asset_category: p.asset_category ?? null,
           issuer_category: p.issuer_category ?? null,
           country: p.country ?? null,
+          fair_value_level: p.fair_value_level ?? null,
+          restricted: p.restricted ?? null,
+          ...termColumns(p),
         })),
+        typeWhenAllNull: {
+          balance: 'BIGINT',
+          value_usd: 'BIGINT',
+          percent_of_net_assets: 'BIGINT',
+          fair_value_level: 'BIGINT',
+          restricted: 'BOOLEAN',
+          debt_annualized_rate: 'BIGINT',
+          debt_in_default: 'BOOLEAN',
+          debt_in_arrears: 'BOOLEAN',
+          debt_paid_in_kind: 'BOOLEAN',
+          derivative_notional: 'BIGINT',
+          derivative_unrealized_appreciation: 'BIGINT',
+          derivative_amount_sold: 'BIGINT',
+          derivative_amount_bought: 'BIGINT',
+          derivative_strike: 'BIGINT',
+          derivative_underlying_shares: 'BIGINT',
+          derivative_underlying_principal: 'BIGINT',
+        },
         sourceTool: 'secedgar_get_fund_holdings',
         queryParams: {
           fund: input.fund,
@@ -999,12 +1234,19 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
     });
 
     // One chain, because `notice` is last-wins across notice/truncated: each arm
-    // composes the staged-dataframe pointer into its own string rather than
-    // emitting a second notice that would clobber the first (#104).
+    // composes the derivative count (#338) and the staged-dataframe pointer into its
+    // own string rather than emitting a second notice that would clobber the first (#104).
+    const derivatives = derivativeNotice(positions);
+    const staged = dataset && dataframeGuidance(dataset);
     if (holdings.length === 0 && input.offset > 0) {
       ctx.enrich.notice(
-        `Offset (${input.offset}) is at or past the ${positions.length} positions in this report. Lower the offset to page back into the portfolio.` +
-          (dataset ? ` ${dataframeGuidance(dataset)}` : ''),
+        [
+          `Offset (${input.offset}) is at or past the ${positions.length} positions in this report. Lower the offset to page back into the portfolio.`,
+          derivatives,
+          staged,
+        ]
+          .filter(Boolean)
+          .join(' '),
       );
     } else if (holdings.length === 0) {
       ctx.enrich.notice(
@@ -1014,10 +1256,12 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
       ctx.enrich.truncated({
         shown: holdings.length,
         cap: limit,
-        guidance: dataset ? dataframeGuidance(dataset) : `Continue with offset=${nextOffset}.`,
+        guidance: [derivatives, staged ?? `Continue with offset=${nextOffset}.`]
+          .filter(Boolean)
+          .join(' '),
       });
-    } else if (dataset) {
-      ctx.enrich.notice(dataframeGuidance(dataset));
+    } else if (derivatives || staged) {
+      ctx.enrich.notice([derivatives, staged].filter(Boolean).join(' '));
     }
 
     ctx.log.info('Fund holdings retrieved', {
@@ -1106,8 +1350,13 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
       ]
         .filter(Boolean)
         .join(' ');
+      // A derivative named "N/A" is told apart by what it is on and with whom, so its
+      // heading carries both and its terms line leaves them out (#338).
+      const parties = h.derivative ? derivativeParties(h.derivative) : [];
+      const unnamed = h.name === '' || h.name.toUpperCase() === 'N/A';
+      const headed = unnamed ? parties : [];
       lines.push(
-        `**${escapeMarkdownInline(h.name)}**${h.title && h.title !== h.name ? ` (${escapeMarkdownInline(h.title)})` : ''}${ids ? ` — ${ids}` : ''}`,
+        `**${escapeMarkdownInline(h.name)}**${h.title && h.title !== h.name ? ` (${escapeMarkdownInline(h.title)})` : ''}${headed.length > 0 ? ` — ${headed.join(', ')}` : ''}${ids ? ` — ${ids}` : ''}`,
       );
       const value =
         h.value_usd !== undefined
@@ -1124,10 +1373,17 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
       lines.push(
         `${balance}${h.currency ? ` | denomination: ${h.currency}` : ''} | ${value} | ${pct}`,
       );
-      const tags = [h.asset_category, h.issuer_category, h.country, h.payoff_profile].filter(
-        Boolean,
-      );
+      const tags = [
+        h.asset_category,
+        h.issuer_category,
+        h.country,
+        h.payoff_profile,
+        h.fair_value_level !== undefined && `fair value level ${h.fair_value_level}`,
+        h.restricted !== undefined && `restricted: ${yesOrNo(h.restricted)}`,
+      ].filter(Boolean);
       if (tags.length > 0) lines.push(tags.join(' | '));
+      if (h.debt) lines.push(renderDebt(h.debt));
+      if (h.derivative) lines.push(renderDerivative(h.derivative, unnamed ? [] : parties));
     }
 
     if (result.dataset) {

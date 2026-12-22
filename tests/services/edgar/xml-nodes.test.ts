@@ -8,15 +8,19 @@ import type { Element } from 'domhandler';
 import { parseDocument } from 'htmlparser2';
 import { describe, expect, it } from 'vitest';
 import {
-  childAttr,
   childText,
   childTexts,
+  directAttr,
+  directTag,
+  directText,
   findTag,
   findTags,
+  firstElement,
   isTag,
   localName,
   parseNumber,
   toIsoDate,
+  xsDate,
 } from '@/services/edgar/xml-nodes.js';
 
 function doc(xml: string) {
@@ -98,22 +102,6 @@ describe('childText / childTexts', () => {
   });
 });
 
-describe('childAttr', () => {
-  it('reads an attribute off the first matching descendant', () => {
-    expect(
-      childAttr(
-        root('<root><identifiers><isin value="US0378331005"/></identifiers></root>'),
-        'isin',
-        'value',
-      ),
-    ).toBe('US0378331005');
-  });
-
-  it('returns undefined when the attribute is empty', () => {
-    expect(childAttr(root('<root><isin value=""/></root>'), 'isin', 'value')).toBeUndefined();
-  });
-});
-
 describe('parseNumber', () => {
   it('tolerates thousands separators', () => {
     expect(parseNumber('1,234,567.89')).toBe(1234567.89);
@@ -146,5 +134,49 @@ describe('toIsoDate', () => {
     expect(toIsoDate('13/03/26')).toBeUndefined();
     expect(toIsoDate('March 13, 2026')).toBeUndefined();
     expect(toIsoDate(undefined)).toBeUndefined();
+  });
+});
+
+describe('directTag / directText / directAttr / firstElement', () => {
+  /** An option whose nested future carries a currency and an identifier ahead of the option's own. */
+  const option = root(
+    '<root> <!-- option --><nested><curCd>N/A</curCd><isin value="NESTED"/></nested><n1:curCd> EUR </n1:curCd><blank> </blank><isin value=" OWN "/></root>',
+  );
+
+  it('answer with the element’s own child where a descendant search finds the nested one', () => {
+    expect(childText(option, 'curCd')).toBe('N/A');
+    expect(directTag(option, 'curCd')?.name).toBe('n1:curCd');
+    expect(directText(option, 'curCd')).toBe('EUR');
+    expect(directAttr(option, 'isin', 'value')).toBe('OWN');
+  });
+
+  it('answer undefined for a tag only a nested element holds, a blank one, and no parent', () => {
+    const outer = root('<root><nested><v>1</v></nested><blank> </blank></root>');
+    expect(directTag(outer, 'v')).toBeUndefined();
+    expect(directText(outer, 'v')).toBeUndefined();
+    expect(directText(outer, 'blank')).toBeUndefined();
+    expect(directAttr(outer, 'blank', 'value')).toBeUndefined();
+    expect(directAttr(root('<root><isin value=" "/></root>'), 'isin', 'value')).toBeUndefined();
+    expect(directText(undefined, 'v')).toBeUndefined();
+  });
+
+  it('finds the first child that is an element, past text and comments', () => {
+    expect(firstElement(option)?.name).toBe('nested');
+    expect(firstElement(root('<root> text <!-- only --></root>'))).toBeUndefined();
+    expect(firstElement(undefined)).toBeUndefined();
+  });
+});
+
+describe('xsDate', () => {
+  it.each([
+    ['2026-05-29', '2026-05-29'],
+    ['2026-05-29-05:00', '2026-05-29'],
+    ['2026-05-29Z', '2026-05-29'],
+    ['N/A', undefined],
+    ['05/29/2026', undefined],
+    ['', undefined],
+    [undefined, undefined],
+  ])('reads %j as %j', (text, day) => {
+    expect(xsDate(text)).toBe(day);
   });
 });

@@ -44,7 +44,13 @@ vi.mock('@/services/canvas-bridge/canvas-bridge.js', async (importOriginal) => (
 }));
 
 import { getCanvasBridge } from '@/services/canvas-bridge/canvas-bridge.js';
-import { allText, bag, blockText, wireError } from '../../../support/assertions.js';
+import {
+  allText,
+  bag,
+  blockText,
+  untypedWhenAllNull,
+  wireError,
+} from '../../../support/assertions.js';
 import { readCommonMark } from '../../../support/commonmark.js';
 
 interface FilingRow {
@@ -2581,5 +2587,232 @@ describe('getFundHoldingsTool — bare-CIK 404 mapping (#296)', () => {
     expect(error.code).toBe(JsonRpcErrorCode.NotFound);
     expect(error.data.reason).toBeUndefined();
     expect(error.message).toContain('data.sec.gov');
+  });
+});
+
+/**
+ * Debt and derivative terms on every surface (#338). What the parser reads from each shape is
+ * tabled in tests/services/edgar/nport-parser.test.ts; these cases prove that the fields, the
+ * notice, the dataframe columns, and the rendering carry it.
+ */
+describe('getFundHoldingsTool — debt and derivative terms (#338)', () => {
+  const holding = (name: string, title: string, pct: number, tail: string) =>
+    `<invstOrSec><name>${name}</name><title>${title}</title><balance>1</balance><units>NC</units><curCd>USD</curCd>
+    <valUSD>${pct * 100}</valUSD><pctVal>${pct}</pctVal><payoffProfile>N/A</payoffProfile><assetCat>DE</assetCat>${tail}</invstOrSec>`;
+  const party = (name: string) =>
+    `<counterparties><counterpartyName>${name}</counterpartyName></counterparties>`;
+  const onIndex = (name: string) =>
+    `<descRefInstrmnt><indexBasketInfo><indexName>${name}</indexName></indexBasketInfo></descRefInstrmnt>`;
+
+  const SWAP = holding(
+    'N/A',
+    'Total Return Swap',
+    9,
+    `<isRestrictedSec>N</isRestrictedSec><fairValLevel>2</fairValLevel><derivativeInfo><swapDeriv derivCat="SWP">${party('Bank *of* America')}${party('Second &amp; Co')}${onIndex('NASDAQ_100_ Index')}<terminationDt>2027-11-04</terminationDt><notionalAmt>10572460016.63999557</notionalAmt><curCd>USD</curCd><unrealizedAppr>827542074.16000068</unrealizedAppr></swapDeriv></derivativeInfo>`,
+  );
+  const FORWARD = holding(
+    'BNP Paribas SA',
+    'Purchased USD / Sold KWD',
+    8,
+    `<derivativeInfo><fwdDeriv derivCat="FWD">${party('BNP Paribas SA')}<amtCurSold>4498459.20001</amtCurSold><curSold>KWD</curSold><amtCurPur>15465000</amtCurPur><curPur>USD</curPur><settlementDt>2029-05-03</settlementDt><unrealizedAppr>-793878.74</unrealizedAppr></fwdDeriv></derivativeInfo>`,
+  );
+  const OPTION = holding(
+    'Chicago Board of Trade',
+    'US 10YR FUT OPTN',
+    7,
+    `<derivativeInfo><optionSwaptionWarrantDeriv derivCat="OPT">${party('Chicago Board of Trade')}<putOrCall>Call</putOrCall><writtenOrPur>Written</writtenOrPur><shareNo>1000</shareNo><exercisePrice>89.640625</exercisePrice><exercisePriceCurCd>USD</exercisePriceCurCd><expDt>2026-06-26</expDt><delta>XXXX</delta><unrealizedAppr>0</unrealizedAppr></optionSwaptionWarrantDeriv></derivativeInfo>`,
+  );
+  const OTHER = holding(
+    'N/A',
+    'Odd one',
+    6,
+    '<derivativeInfo><othDeriv derivCat="OTH" othDesc="Contract for difference"/></derivativeInfo>',
+  );
+  const BOND = holding(
+    'OneMain Finance Corp',
+    'OneMain Finance Corp',
+    5,
+    '<isRestrictedSec>Y</isRestrictedSec><debtSec><maturityDt>2029-03-15</maturityDt><couponKind>Fixed</couponKind><annualizedRt>6.62512345</annualizedRt><isDefault>Y</isDefault><areIntrstPmntsInArrs>N</areIntrstPmntsInArrs><isPaidKind>N</isPaidKind></debtSec>',
+  );
+  const UNSTATED = holding(
+    'Private Loan',
+    'Private Loan',
+    4,
+    '<debtSec><maturityDt>N/A</maturityDt><couponKind>N/A</couponKind><annualizedRt>N/A</annualizedRt></debtSec>',
+  );
+  const SECOND_SWAP = SWAP.replace('<pctVal>9<', '<pctVal>3<');
+
+  const serve = (...rows: string[]) =>
+    mockApi.tryGetFilingDocument.mockResolvedValue(
+      report({
+        seriesId: 'S000002839',
+        reportDate: '2026-03-31',
+        holdings: [{ name: 'Apple Inc', pct: 1, value: 100 }],
+      }).replace('</invstOrSecs>', `${rows.join('')}</invstOrSecs>`),
+    );
+  const call = async (args: Record<string, unknown> = {}) => {
+    const result = await runToolContract(getFundHoldingsTool, { fund: 'VOO', ...args });
+    expect(result.isError).toBeFalsy();
+    return {
+      // As JSON carries it: a key holding undefined is not on the wire.
+      output: getFundHoldingsTool.output.parse(
+        JSON.parse(JSON.stringify(result.structuredContent)),
+      ),
+      notice: bag(result.structuredContent).notice,
+      text: readCommonMark(blockText(result.content)),
+      all: readCommonMark(allText(result)),
+    };
+  };
+  const ALL = [SWAP, FORWARD, OPTION, OTHER, BOND, UNSTATED, SECOND_SWAP];
+  const COUNT =
+    'Derivatives in this report: 2 swaps, 1 forward, 1 option, 1 other (5 of 8 positions). Their value_usd is the mark, not the exposure; see derivative.notional or the currency legs.';
+
+  it('returns the terms beside the row’s own fields, which stay as filed', async () => {
+    serve(...ALL);
+    const { output } = await call();
+
+    expect(output.holdings[0]).toMatchObject({
+      name: 'N/A',
+      payoff_profile: 'N/A',
+      value_usd: 900,
+      fair_value_level: 2,
+      restricted: false,
+      derivative: {
+        kind: 'swap',
+        counterparties: ['Bank *of* America', 'Second & Co'],
+        reference: 'NASDAQ_100_ Index',
+        notional: 10572460016.639996,
+        currency: 'USD',
+        expires: '2027-11-04',
+        unrealized_appreciation: 827542074.1600007,
+      },
+    });
+    expect(output.holdings[1]?.derivative).not.toHaveProperty('notional');
+    expect(output.holdings[4]?.debt).toEqual({
+      maturity_date: '2029-03-15',
+      coupon_kind: 'Fixed',
+      annualized_rate: 6.62512345,
+      in_default: true,
+      in_arrears: false,
+      paid_in_kind: false,
+    });
+    expect(output.holdings[5]?.debt).toEqual({});
+    const apple = output.holdings[7];
+    expect(apple?.name).toBe('Apple Inc');
+    for (const field of ['debt', 'derivative', 'fair_value_level', 'restricted']) {
+      expect(apple).not.toHaveProperty(field);
+    }
+  });
+
+  it('renders every term, each number to its last digit, and names an unnamed row by its terms', async () => {
+    serve(...ALL);
+    const lines = (await call()).text.split('\n');
+
+    // The unnamed swap's heading says what it is on and with whom, so its terms line does not.
+    expect(lines).toContain(
+      '⟨strong⟩N/A⟨/strong⟩ (Total Return Swap) — reference NASDAQ_100_ Index, counterparty Bank *of* America; Second & Co',
+    );
+    expect(lines).toContain(
+      'Derivative: swap | notional 10,572,460,016.639996 USD | expires 2027-11-04 | unrealized appreciation 827,542,074.1600007',
+    );
+    expect(lines).toContain(
+      'Derivative: forward | counterparty BNP Paribas SA | sold 4,498,459.20001 KWD | bought 15,465,000 USD | expires 2029-05-03 | unrealized appreciation -793,878.74',
+    );
+    expect(lines).toContain(
+      'Derivative: option | counterparty Chicago Board of Trade | Written | Call | strike 89.640625 USD | underlying shares 1,000 | expires 2026-06-26 | unrealized appreciation 0',
+    );
+    expect(lines).toContain('Derivative: other (Contract for difference)');
+    expect(lines).toContain(
+      'Debt: matures 2029-03-15 | coupon Fixed | annualized rate 6.62512345% | in default: yes | in arrears: no | paid in kind: no',
+    );
+    expect(lines).toContain('Debt: no terms stated');
+    expect(lines).toContain('DE | N/A | fair value level 2 | restricted: no');
+    expect(lines).toContain('DE | N/A | restricted: yes');
+  });
+
+  it.each([
+    ['a whole report on one page', {}],
+    ['a cut page holding no derivative', { limit: 1, offset: 4 }],
+    ['the last page', { limit: 1, offset: 7 }],
+    ['an offset past the end', { offset: 50 }],
+  ])(
+    'counts the report’s derivatives by kind on %s, with a dataframe and without',
+    async (_label, args) => {
+      serve(...ALL);
+      const bare = await call(args);
+      vi.mocked(getCanvasBridge).mockReturnValue(stubBridge() as never);
+      const staged = await call(args);
+
+      for (const { notice, all } of [bare, staged]) {
+        expect(notice).toContain(COUNT);
+        expect(all).toContain(COUNT);
+      }
+      expect(staged.notice).toContain('secedgar_dataframe_describe');
+      expect('offset' in args && args.offset === 50 ? bare.notice : 'at or past').toContain(
+        'at or past',
+      );
+    },
+  );
+
+  it('says nothing of derivatives for a report that holds none', async () => {
+    serve(BOND);
+    expect((await call()).notice).toBeUndefined();
+    expect((await call({ limit: 1 })).notice).toBe('Continue with offset=1.');
+  });
+
+  it('stages every term in flat columns, null where a row states none', async () => {
+    const bridge = stubBridge();
+    vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+    serve(...ALL);
+    await call({ limit: 1 });
+
+    const rows = bridge.registerDataframe.mock.calls[0]?.[1].rows ?? [];
+    expect(rows).toHaveLength(8);
+    expect(rows[0]).toMatchObject({
+      derivative_kind: 'swap',
+      derivative_kind_description: null,
+      derivative_counterparties: 'Bank *of* America; Second & Co',
+      derivative_reference: 'NASDAQ_100_ Index',
+      derivative_notional: 10572460016.639996,
+      derivative_currency: 'USD',
+      derivative_expires: '2027-11-04',
+      derivative_unrealized_appreciation: 827542074.1600007,
+      derivative_strike: null,
+      debt_maturity_date: null,
+      fair_value_level: 2,
+      restricted: false,
+    });
+    expect(rows[1]).toMatchObject({
+      derivative_currency_sold: 'KWD',
+      derivative_amount_sold: 4498459.20001,
+      derivative_currency_bought: 'USD',
+      derivative_amount_bought: 15465000,
+      derivative_notional: null,
+    });
+    expect(rows[2]).toMatchObject({
+      derivative_put_call: 'Call',
+      derivative_written_or_purchased: 'Written',
+      derivative_strike: 89.640625,
+      derivative_strike_currency: 'USD',
+      derivative_underlying_shares: 1000,
+      derivative_underlying_principal: null,
+      derivative_unrealized_appreciation: 0,
+    });
+    expect(rows[3]).toMatchObject({ derivative_kind_description: 'Contract for difference' });
+    expect(rows[4]).toMatchObject({
+      debt_maturity_date: '2029-03-15',
+      debt_coupon_kind: 'Fixed',
+      debt_annualized_rate: 6.62512345,
+      debt_in_default: true,
+      debt_in_arrears: false,
+      debt_paid_in_kind: false,
+      derivative_kind: null,
+      restricted: true,
+    });
+    // Every row carries every column, so a term only a late row states still has a typed column.
+    const columns = Object.keys(rows[0] ?? {});
+    for (const staged of rows) expect(Object.keys(staged)).toEqual(columns);
+    expect(columns.filter((name) => /^(?:debt|derivative)_/.test(name))).toHaveLength(25);
+    expect(untypedWhenAllNull(bridge.registerDataframe.mock.calls[0]?.[1])).toEqual([]);
   });
 });
