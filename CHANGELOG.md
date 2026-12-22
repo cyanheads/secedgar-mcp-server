@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.23.3](changelog/0.23.x/0.23.3.md) — 2026-12-21
+
+secedgar_find_holders searches the issuer's CUSIP, search_filings refuses full-text syntax it cannot evaluate, financial series flag restatements and missing years, and fund, insider, and 13F results return more of what each filing states.
+
 ## [0.23.2](changelog/0.23.x/0.23.2.md) — 2026-12-20
 
 Fund-series NPORT-P filings now date in one EFTS search, company name lookup folds word-internal hyphens and leading The, and secedgar_search_concepts accepts query as an alias for search.

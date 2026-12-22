@@ -1,6 +1,6 @@
 # secedgar-mcp-server - Directory Structure
 
-Generated on: 2026-12-13 18:01:27
+Generated on: 2026-12-21 22:47:02
 
 ```text
 secedgar-mcp-server/
@@ -204,7 +204,9 @@ secedgar-mcp-server/
 │   │       ├── blockquote.ts
 │   │       ├── calendar-quarter.ts
 │   │       ├── dataset-schema.ts
+│   │       ├── entity-token.ts
 │   │       ├── filing-dates.ts
+│   │       ├── filing-query.ts
 │   │       ├── fixed-point.ts
 │   │       ├── form-filter.ts
 │   │       ├── format-usd.ts
@@ -232,15 +234,21 @@ secedgar-mcp-server/
 │   │       ├── concept-series.ts
 │   │       ├── edgar-api-service.ts
 │   │       ├── eight-k-items.ts
+│   │       ├── fact-periods.ts
+│   │       ├── fails-to-deliver.ts
+│   │       ├── filer-name.ts
 │   │       ├── filing-headers.ts
 │   │       ├── filing-to-text.ts
 │   │       ├── fiscal-periods.ts
 │   │       ├── form4-amendments.ts
 │   │       ├── former-tickers.ts
+│   │       ├── issuer-cusip.ts
 │   │       ├── listing-codes.ts
 │   │       ├── nport-parser.ts
 │   │       ├── ownership-parser.ts
 │   │       ├── same-cik.ts
+│   │       ├── series-holes.ts
+│   │       ├── series-revisions.ts
 │   │       ├── submissions-archive.ts
 │   │       ├── trigram-similarity.ts
 │   │       ├── types.ts
@@ -254,21 +262,37 @@ secedgar-mcp-server/
 │   │   │   ├── berkshire-2025q1-new-holdings-infotable.xml
 │   │   │   ├── berkshire-2025q1-new-holdings-primary_doc.xml
 │   │   │   ├── berkshire-2025q1-original-infotable.xml
-│   │   │   └── berkshire-2025q1-original-primary_doc.xml
+│   │   │   ├── berkshire-2025q1-original-primary_doc.xml
+│   │   │   └── royce-2026q3-primary_doc.xml
 │   │   ├── company-search/
 │   │   │   ├── fts10k-clinisys.json
 │   │   │   ├── fts10k-strata-decision-technology.json
 │   │   │   └── fts10k-vertafore.json
 │   │   ├── companyfacts/
+│   │   │   ├── series/
+│   │   │   │   ├── CAT.json
+│   │   │   │   ├── GE.json
+│   │   │   │   ├── HD.json
+│   │   │   │   ├── INTC.json
+│   │   │   │   ├── MOS.json
+│   │   │   │   ├── SPCE.json
+│   │   │   │   ├── TSLA.json
+│   │   │   │   ├── WDC.json
+│   │   │   │   └── WMT.json
 │   │   │   ├── CIK0000320193.json
 │   │   │   └── CIK0001827635.json
+│   │   ├── fails-to-deliver/
+│   │   │   ├── cnsfails202609a.txt
+│   │   │   ├── cnsfails202609b.txt
+│   │   │   └── company_tickers.json
 │   │   ├── get-filing/
 │   │   │   ├── maplebear-13da-primary_doc.xml
 │   │   │   └── maplebear-13da-rendering.html
 │   │   ├── input-schemas/
 │   │   │   └── tools-list.json
-│   │   └── raw-fetch/
-│   │       └── form144-0002152878-26-000010-rendering.html
+│   │   ├── raw-fetch/
+│   │   │   └── form144-0002152878-26-000010-rendering.html
+│   │   └── edgar-form-names.txt
 │   ├── mcp-server/
 │   │   ├── prompts/
 │   │   │   └── definitions/
@@ -280,18 +304,22 @@ secedgar-mcp-server/
 │   │   └── tools/
 │   │       ├── definitions/
 │   │       │   ├── company-search.tool.test.ts
+│   │       │   ├── compare-companies.basis-breaks.test.ts
 │   │       │   ├── compare-companies.fact-reads.test.ts
 │   │       │   ├── compare-companies.tool.test.ts
 │   │       │   ├── dataframe-describe.tool.test.ts
 │   │       │   ├── dataframe-drop.tool.test.ts
 │   │       │   ├── dataframe-query.tool.test.ts
 │   │       │   ├── fetch-frames.tool.test.ts
+│   │       │   ├── find-holders.cusip.test.ts
 │   │       │   ├── find-holders.tool.test.ts
 │   │       │   ├── get-beneficial-owners.tool.test.ts
 │   │       │   ├── get-filing.find.test.ts
 │   │       │   ├── get-filing.links.test.ts
+│   │       │   ├── get-filing.text-extract.test.ts
 │   │       │   ├── get-filing.tool.test.ts
 │   │       │   ├── get-financials.concept-reads.test.ts
+│   │       │   ├── get-financials.series-history.test.ts
 │   │       │   ├── get-financials.tool.test.ts
 │   │       │   ├── get-financials.ytd-mirror.test.ts
 │   │       │   ├── get-fund-holdings.tool.test.ts
@@ -301,6 +329,7 @@ secedgar-mcp-server/
 │   │       │   ├── get-snapshot.tool.test.ts
 │   │       │   ├── output-descriptions.test.ts
 │   │       │   ├── search-concepts.tool.test.ts
+│   │       │   ├── search-filings.query-syntax.test.ts
 │   │       │   ├── search-filings.relevance-pages.test.ts
 │   │       │   ├── search-filings.tool.test.ts
 │   │       │   ├── security.test.ts
@@ -311,9 +340,12 @@ secedgar-mcp-server/
 │   │       ├── annual-report-reads.test.ts
 │   │       ├── calendar-quarter.test.ts
 │   │       ├── dataframe-pointers.test.ts
+│   │       ├── entity-index-names.test.ts
 │   │       ├── filing-dates.test.ts
+│   │       ├── filing-query.test.ts
 │   │       ├── fixed-point.test.ts
 │   │       ├── form-filter.test.ts
+│   │       ├── form-notices.test.ts
 │   │       ├── format-usd.test.ts
 │   │       ├── former-ticker-resolution.test.ts
 │   │       ├── fund-ticker-resolution.test.ts
@@ -341,6 +373,7 @@ secedgar-mcp-server/
 │   │       ├── edgar-api-service.archive-urls.test.ts
 │   │       ├── edgar-api-service.caches.test.ts
 │   │       ├── edgar-api-service.efts.test.ts
+│   │       ├── edgar-api-service.fails-to-deliver.test.ts
 │   │       ├── edgar-api-service.filing-headers.test.ts
 │   │       ├── edgar-api-service.full-index.test.ts
 │   │       ├── edgar-api-service.fund-tickers.test.ts
@@ -351,6 +384,8 @@ secedgar-mcp-server/
 │   │       ├── edgar-api-service.test.ts
 │   │       ├── edgar-api-service.xbrl-units.test.ts
 │   │       ├── eight-k-items.test.ts
+│   │       ├── fails-to-deliver.test.ts
+│   │       ├── filer-name.test.ts
 │   │       ├── filing-headers.test.ts
 │   │       ├── filing-to-text.find.test.ts
 │   │       ├── filing-to-text.links.test.ts
@@ -358,10 +393,13 @@ secedgar-mcp-server/
 │   │       ├── fiscal-periods.test.ts
 │   │       ├── form4-amendments.test.ts
 │   │       ├── former-tickers.test.ts
+│   │       ├── issuer-cusip.test.ts
 │   │       ├── listing-codes.test.ts
 │   │       ├── nport-parser.test.ts
 │   │       ├── ownership-parser.test.ts
 │   │       ├── same-cik.test.ts
+│   │       ├── series-holes.test.ts
+│   │       ├── series-revisions.test.ts
 │   │       ├── submissions-archive.test.ts
 │   │       ├── trigram-similarity.test.ts
 │   │       └── xml-nodes.test.ts
@@ -370,6 +408,7 @@ secedgar-mcp-server/
 │   │   ├── commonmark.ts
 │   │   ├── linear-time.ts
 │   │   ├── nvda-form4.ts
+│   │   ├── recorded-series.ts
 │   │   ├── submissions-feed.ts
 │   │   ├── ticker-files.ts
 │   │   └── tsla-ocf-facts.ts
