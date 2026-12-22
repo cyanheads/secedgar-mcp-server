@@ -3,12 +3,12 @@
  * quarter, its quarter-end date (a 13F-HR's period of report), and the end of the quarter
  * after it, which closes that report's filing window. `get_institutional_holdings` parses
  * a caller's quarter here; `find_holders`, whose schema already holds its quarter to
- * `YYYY-QN`, reads the dates.
+ * `YYYY-QN`, reads the dates. Both ask which quarter's reports are due by now (#330).
  * @module mcp-server/tools/calendar-quarter
  */
 
 /** Calendar quarter ends (MM-DD), Q1 through Q4. */
-export const QUARTER_ENDS: readonly string[] = ['03-31', '06-30', '09-30', '12-31'];
+const QUARTER_ENDS: readonly string[] = ['03-31', '06-30', '09-30', '12-31'];
 
 /** `YYYY-QN` with N 1–4, the letter in either case. */
 const QUARTER_PATTERN = /^(\d{4})-Q([1-4])$/i;
@@ -42,4 +42,23 @@ export function quarterOf(periodEnd: string): string | undefined {
   return /^\d{4}-\d{2}-\d{2}$/.test(periodEnd) && index >= 0
     ? `${periodEnd.slice(0, 4)}-Q${index + 1}`
     : undefined;
+}
+
+/** `date` (YYYY-MM-DD) moved by whole days, in UTC. */
+export function addDays(date: string, days: number): string {
+  const moved = new Date(`${date}T00:00:00Z`);
+  moved.setUTCDate(moved.getUTCDate() + days);
+  return moved.toISOString().slice(0, 10);
+}
+
+/**
+ * The newest quarter that ended at least `days` days before `today` (YYYY-MM-DD), as
+ * `YYYY-QN`: with a 13F filing deadline for `days`, the newest quarter whose reports are due.
+ */
+export function latestClosedQuarter(today: string, days: number): string {
+  const cutoff = addDays(today, -days);
+  const year = Number(cutoff.slice(0, 4));
+  // Suffixes ascend, so the last one at or before the cutoff is the newest closed quarter.
+  const quarter = QUARTER_ENDS.findLastIndex((suffix) => `${year}-${suffix}` <= cutoff) + 1;
+  return quarter > 0 ? `${year}-Q${quarter}` : `${year - 1}-Q4`;
 }

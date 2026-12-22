@@ -98,7 +98,22 @@ function eftsPage(hits: EftsHit[], total: number): EftsResponse {
   };
 }
 
+/**
+ * No CUSIP for the issuer, so a call without one searches its name, as every name-mode case
+ * here does. The lookup itself runs in `find-holders.cusip.test.ts` (#329).
+ */
+const NOT_LISTED = {
+  kind: 'unmapped',
+  miss: { reason: 'not_listed', filesRead: 2, ticker: 'AAPL' },
+  others: [],
+};
+
+/** The notice every name search carries, for a default-quarter call (#329). */
+const NAME_MATCH =
+  "The two fails-to-deliver files SEC serves for 2026-03 do not list AAPL. Holders were matched by name instead, which misses managers that write the name differently, so this count is not the holder count; pass cusip for an exact match (secedgar_get_beneficial_owners can return the issuer's in cusips).";
+
 const mockApi = {
+  findCusip: vi.fn(),
   getAllEntries: vi.fn(),
   resolveCik: vi.fn(),
   searchFilings: vi.fn(),
@@ -110,6 +125,7 @@ beforeEach(() => {
   vi.setSystemTime(new Date(NOW));
   vi.mocked(getCanvasBridge).mockReturnValue(undefined as never);
   vi.mocked(getEdgarApiService).mockReturnValue(mockApi as never);
+  mockApi.findCusip.mockResolvedValue(NOT_LISTED);
   mockApi.getAllEntries.mockResolvedValue([]);
   mockApi.resolveCik.mockResolvedValue({ cik: '0000320193', name: 'Apple Inc.', ticker: 'AAPL' });
   mockApi.searchFilings.mockResolvedValue(
@@ -1062,7 +1078,7 @@ describe('findHoldersTool — another registrant named by the searched phrase (#
         total_filings: 1,
         holders_in_quarter: 1,
         holders: [{ accession_number: '0001193125-26-226661' }],
-        notice: expected,
+        notice: `${expected} ${NAME_MATCH}`,
       });
       expect(readCommonMark(allText(result))).toContain(expected);
       expect(mockApi.searchFilings).toHaveBeenCalledTimes(1);
@@ -1081,7 +1097,7 @@ describe('findHoldersTool — another registrant named by the searched phrase (#
     const result = await holdersOf(ticker);
 
     expect(result.isError).toBeFalsy();
-    expect(result.structuredContent).not.toHaveProperty('notice');
+    expect(bag(result.structuredContent).notice).toBe(NAME_MATCH);
     expect(allText(result)).not.toContain('is also the name of');
   });
 
@@ -1096,7 +1112,7 @@ describe('findHoldersTool — another registrant named by the searched phrase (#
       'FIRST BANCORP /NC/ (CIK 0000811589, FBNC) and First Bancorp /VA/ (CIK 0000000003, FBVA)',
       "those companies'",
     );
-    expect(bag(result.structuredContent).notice).toBe(expected);
+    expect(bag(result.structuredContent).notice).toBe(`${expected} ${NAME_MATCH}`);
     expect(readCommonMark(allText(result))).toContain(expected);
   });
 
@@ -1157,14 +1173,14 @@ describe('findHoldersTool — another registrant named by the searched phrase (#
     );
   });
 
-  it('leaves a zero-hit result with only the zero-hit notice', async () => {
+  it('leaves a zero-hit result with only the zero-hit and name-match notices', async () => {
     mockApi.searchFilings.mockResolvedValue(eftsPage([], 0));
 
     const result = await holdersOf('FBP');
 
-    const notice = String(bag(result.structuredContent).notice);
-    expect(notice).toMatch(/^No 13F-HR filings matched the phrase "FIRST BANCORP" filed /);
-    expect(notice).not.toContain('is also the name of');
+    expect(bag(result.structuredContent).notice).toBe(
+      `No 13F-HR filings matched the phrase "FIRST BANCORP" filed 2026-04-01 to 2026-06-30. ${NAME_MATCH}`,
+    );
   });
 
   it('never adds it in cusip mode, and reads no registry', async () => {

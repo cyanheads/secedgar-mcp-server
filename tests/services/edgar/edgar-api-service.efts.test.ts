@@ -860,6 +860,232 @@ describe('EdgarApiService.resolveEntityByName — SEC’s ticker list split from
   });
 });
 
+// --- A name the entity index finds nothing for as typed, sent again once folded (#327) ---
+
+/** An entity-index answer: SEC's count, and `hits` as `[CIK, entity name]`. */
+const entityAnswer = (value: number, hits: Array<readonly [string, string]> = []) => ({
+  hits: {
+    total: { value, relation: 'eq' },
+    hits: hits.map(([_id, entity]) => ({ _id, _source: { entity } })),
+  },
+});
+
+/** SEC's entity-index answers by `keysTyped`, captured live 2026-12-21; a name not here got 0 hits. */
+const ENTITY_ANSWERS: Record<string, unknown> = {
+  'vanguard group': entityAnswer(4, [
+    ['735286', 'VANGUARD GROUP INC'],
+    ['102909', 'VANGUARD GROUP INC'],
+    ['1321511', 'VANGUARD ENERGY GROUP, INC.'],
+    ['1370828', 'VANGUARD CAR RENTAL GROUP INC.'],
+  ]),
+  nestle: entityAnswer(11, [
+    ['792990', 'NESTLE SA'],
+    ['800921', 'NESTLE SA                                               /FI'],
+    ['71088', 'NESTLERODE & LOY, INC.'],
+  ]),
+  'dodge & cox': entityAnswer(3, [
+    ['200217', 'DODGE & COX'],
+    ['1424610', 'Dodge & Cox Inc'],
+    ['29440', 'DODGE & COX FUNDS'],
+  ]),
+  'baupost group llc': entityAnswer(2, [
+    ['1061768', 'BAUPOST GROUP LLC/MA'],
+    ['1054420', 'BAUPOST GROUP LLC /ADV'],
+  ]),
+  'the key group': entityAnswer(2, [
+    ['1028565', 'THE KEY GROUP INC.'],
+    ['1241409', 'THE KEYSTONE EQUITIES GROUP, L.P.'],
+  ]),
+  'rolls–royce': entityAnswer(4, [
+    ['863345', 'ROLLS ROYCE PLC                                         /FI'],
+    ['862346', 'ROLLS ROYCE PLC /ADR/'],
+    ['1235194', 'ROLLS ROYCE GROUP PLC'],
+    ['1649568', 'Rolls-Royce Holdings plc/ADR'],
+  ]),
+};
+
+describe('EdgarApiService.resolveEntityByName — a zero-hit name sent once more, folded (#327)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.useFakeTimers();
+    initEdgarApiService();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  /**
+   * Stand in for the entity index, matching `keysTyped` in any case as SEC does: `answers`
+   * first (a body, or an HTTP status), then `ENTITY_ANSWERS`, then 0 hits. Records each
+   * `keysTyped` sent; a request anywhere else rejects.
+   */
+  function stubEntityIndex(answers: Record<string, unknown> = {}) {
+    const typed: string[] = [];
+    vi.stubGlobal('fetch', async (input: string) => {
+      const url = new URL(input);
+      const name = url.searchParams.get('keysTyped');
+      if (url.hostname !== 'efts.sec.gov' || name === null) {
+        throw new Error(`unexpected fetch: ${input}`);
+      }
+      typed.push(name);
+      const key = name.toLowerCase();
+      const answer = answers[key] ?? ENTITY_ANSWERS[key] ?? entityAnswer(0);
+      return typeof answer === 'number'
+        ? new Response(`status ${answer}`, { status: answer })
+        : jsonResponse(answer);
+    });
+    return typed;
+  }
+
+  /** Resolve `name` with the clock run past the pacer's spacing. */
+  async function resolve(name: string) {
+    const resolution = getEdgarApiService().resolveEntityByName(name, scope());
+    await vi.advanceTimersByTimeAsync(1_000);
+    return resolution;
+  }
+
+  it.each([
+    [
+      'The Vanguard Group',
+      'vanguard group',
+      4,
+      ['0000735286', '0000102909', '0001321511', '0001370828'],
+    ],
+    ['Nestlé', 'nestle', 11, ['0000792990', '0000800921', '0000071088']],
+    ['Dodge and Cox', 'dodge & cox', 3, ['0000200217', '0001424610', '0000029440']],
+    ['Baupost Group, L.L.C.', 'baupost group llc', 2, ['0001061768', '0001054420']],
+  ])(
+    'sends %s, which gets 0 hits, again as %s and returns that answer’s hits and count',
+    async (name, folded, total, ciks) => {
+      const typed = stubEntityIndex();
+
+      const resolution = await resolve(name);
+
+      expect(typed).toEqual([name, folded]);
+      expect(resolution.matches.map((match) => match.cik)).toEqual(ciks);
+      expect(resolution.total).toEqual({ value: total, relation: 'eq' });
+    },
+  );
+
+  it.each([
+    ['The Key Group', ['0001028565', '0001241409']],
+    ['Vanguard Group', ['0000735286', '0000102909', '0001321511', '0001370828']],
+    ['Rolls–Royce', ['0000863345', '0000862346', '0001235194', '0001649568']],
+  ])('sends %s, which gets hits as typed, once', async (name, ciks) => {
+    const typed = stubEntityIndex();
+
+    const { matches } = await resolve(name);
+
+    expect(typed).toEqual([name]);
+    expect(matches.map((match) => match.cik)).toEqual(ciks);
+  });
+
+  it.each([
+    ['Nonexistent Widget Makers of Ohio'],
+    ['NONEXISTENT Widget Makers'],
+    [' Nonexistent Widget Makers '],
+  ])('sends %j, a zero-hit name folding changes only the case or ends of, once', async (name) => {
+    const typed = stubEntityIndex();
+
+    expect(await resolve(name)).toEqual({ matches: [], total: { value: 0, relation: 'eq' } });
+    expect(typed).toEqual([name]);
+  });
+
+  it('sends a name the index finds under neither form twice, and never a third time', async () => {
+    const typed = stubEntityIndex();
+
+    expect(await resolve('The Nonexistent Widget-Makers, Inc.')).toEqual({
+      matches: [],
+      total: { value: 0, relation: 'eq' },
+    });
+    expect(typed).toEqual(['The Nonexistent Widget-Makers, Inc.', 'nonexistent widget makers inc']);
+  });
+
+  it('sends a name with no letter or digit left once folded only as typed', async () => {
+    const typed = stubEntityIndex();
+
+    expect((await resolve('ʼ')).matches).toEqual([]);
+    expect(typed).toEqual(['ʼ']);
+  });
+
+  it('does not send a name again when SEC counts hits for it, though none names an entity', async () => {
+    const typed = stubEntityIndex({
+      'the unnamed group': {
+        hits: { total: { value: 1, relation: 'eq' }, hits: [{ _id: '1', _source: {} }] },
+      },
+    });
+
+    expect(await resolve('The Unnamed Group')).toEqual({
+      matches: [],
+      total: { value: 1, relation: 'eq' },
+    });
+    expect(typed).toEqual(['The Unnamed Group']);
+  });
+
+  it('escapes the folded form as it escapes the typed one (#205)', async () => {
+    const typed = stubEntityIndex();
+
+    await resolve('The Acme \\DE\\');
+
+    expect(typed).toEqual(['The Acme \\\\DE\\\\', 'acme \\\\de\\\\']);
+  });
+
+  it.each([
+    [
+      'a search-backend error',
+      backendErrorBody('ResponseError', RESULT_WINDOW_MESSAGE),
+      { code: JsonRpcErrorCode.ServiceUnavailable, reason: 'efts_degraded_response' },
+      1,
+    ],
+    [
+      'a 503 on every attempt',
+      503,
+      { code: JsonRpcErrorCode.ServiceUnavailable, reason: 'sec_unavailable' },
+      3,
+    ],
+    ['a 429', 429, { code: JsonRpcErrorCode.RateLimited, reason: 'rate_limited' }, 1],
+  ])(
+    'fails with SEC’s own reason when the folded request gets %s, never as no match',
+    async (_case, answer, { code, reason }, attempts) => {
+      const typed = stubEntityIndex({ 'vanguard group': answer });
+
+      const resolution = getEdgarApiService().resolveEntityByName('The Vanguard Group', scope());
+      const assertions = [
+        expect(resolution).rejects.toBeInstanceOf(McpError),
+        expect(resolution).rejects.toHaveProperty('code', code),
+        expect(resolution).rejects.toHaveProperty('data.reason', reason),
+      ];
+      await vi.advanceTimersByTimeAsync(10_000);
+      await settleAll(assertions);
+
+      expect(typed).toEqual([
+        'The Vanguard Group',
+        ...Array.from({ length: attempts }, () => 'vanguard group'),
+      ]);
+    },
+  );
+
+  it('ends with the caller’s reason, not no match, when cancelled before the folded request', async () => {
+    const typed = stubEntityIndex();
+    const caller = new AbortController();
+
+    const resolution = getEdgarApiService().resolveEntityByName(
+      'The Vanguard Group',
+      new CallScope(caller.signal),
+    );
+    const rejected = expect(resolution).rejects.toBe(CANCELLED);
+    // The typed request is answered at once; the folded one waits out the pacer's spacing.
+    await vi.advanceTimersByTimeAsync(10);
+    caller.abort(CANCELLED);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await rejected;
+
+    expect(typed).toEqual(['The Vanguard Group']);
+  });
+});
+
 /** The full-text page for a quoted name over 10-Ks, trimmed from a live capture (2026-11-13). */
 const fullTextFixture = (name: string): unknown =>
   JSON.parse(

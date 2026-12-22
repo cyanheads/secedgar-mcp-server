@@ -119,6 +119,16 @@ describe('readFormerTicker', () => {
     });
   });
 
+  it.each(['AAIC/PB', 'aaic/pb'])(
+    'reads %s, a slashed spelling of a hyphenated former symbol, the same way',
+    (input) => {
+      expect(readFormerTicker(input, LOOKUP)).toMatchObject({
+        cik: '0001209028',
+        reading: `${input} read as a former ticker of Arlington Asset Investment Corp. (CIK 0001209028) as late as 2023-12 in SEC's ticker file`,
+      });
+    },
+  );
+
   it('matches any case and names the input as typed', () => {
     expect(readFormerTicker('amrk', LOOKUP)?.reading).toMatch(
       /^amrk read as a former ticker of Gold\.com, Inc\. \(GOLD, CIK 0001591588\)/,

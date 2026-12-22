@@ -216,6 +216,19 @@ const REGISTRY: Array<{ cik_str: number; ticker: string; title: string }> = [
     title: 'STRATS SM TRUST FOR WAL-MART STORES, INC. SECURITIES, SERIES 2005-4',
   },
   { cik_str: 1296774, ticker: 'NCTY', title: 'The9 LTD' },
+  // Names SEC writes in ASCII, with `&` for "and" and a slash or a space where callers write
+  // another mark (#334), copied verbatim from `company_tickers.json`.
+  { cik_str: 1001250, ticker: 'EL', title: 'ESTEE LAUDER COMPANIES INC' },
+  { cik_str: 814052, ticker: 'TELFY', title: 'TELEFONICA S A' },
+  { cik_str: 1132597, ticker: 'ITUB', title: 'Itau Unibanco Holding S.A.' },
+  { cik_str: 353278, ticker: 'NVO', title: 'NOVO NORDISK A S' },
+  { cik_str: 1071321, ticker: 'TKC', title: 'TURKCELL ILETISIM HIZMETLERI A S' },
+  { cik_str: 1532173, ticker: 'KOZAY', title: 'Turk Altin Isletmeleri A.S./ADR' },
+  { cik_str: 200406, ticker: 'JNJ', title: 'JOHNSON & JOHNSON' },
+  { cik_str: 732717, ticker: 'T', title: 'AT&T INC.' },
+  { cik_str: 799292, ticker: 'MHO', title: 'M/I HOMES, INC.' },
+  { cik_str: 39263, ticker: 'CFR', title: 'CULLEN/FROST BANKERS, INC.' },
+  { cik_str: 740806, ticker: 'FMBM', title: 'F&M BANK CORP' },
 ];
 
 const jsonResponse = (body: unknown) =>
@@ -1014,5 +1027,109 @@ describe('EdgarApiService.resolveCik', () => {
     const urls = vi.mocked(globalThis.fetch).mock.calls.map(([url]) => String(url));
     expect(urls.length).toBe(2);
     expect(urls.every((url) => url.includes('company_tickers'))).toBe(true);
+  });
+
+  // --- Accents, "and" for "&", typographic dashes, and slashes (#334) ---
+
+  it.each([
+    ['Estée Lauder', '0001001250'],
+    ['Telefónica', '0000814052'],
+    ['Itaú Unibanco', '0001132597'],
+    ['Turkcell İletişim Hizmetleri', '0001071321'],
+    ['Turk Altın İşletmeleri', '0001532173'],
+    ['Novo Nordisk A/S', '0000353278'],
+    ['Johnson and Johnson', '0000200406'],
+    ['AT and T', '0000732717'],
+    ['AT & T', '0000732717'],
+    ['H and R Block', '0000012659'],
+    ['H & R Block', '0000012659'],
+    ['PG and E', '0001004980'],
+    ['Coca–Cola', '0000021344'],
+    ['Macyʼs', '0000794367'],
+    // The word-order tier compares the same forms.
+    ['Electric and Pacific Gas', '0000075488'],
+  ])('resolves %s to the title SEC writes in ASCII (#334)', async (query, cik) => {
+    expect(await resolveCiks(query)).toEqual([cik]);
+  });
+
+  it.each([
+    ['M/I Homes', '0000799292'],
+    ['Cullen Frost', '0000039263'],
+    ['Cullen/Frost Bankers, Inc.', '0000039263'],
+    ['AT&T', '0000732717'],
+    ['Johnson & Johnson', '0000200406'],
+  ])('keeps the answer for %s, typed as SEC writes it (#334)', async (query, cik) => {
+    expect(await resolveCiks(query)).toEqual([cik]);
+  });
+
+  it('lists M/I Homes ahead of a former name that starts the same once folded, for a bare M/I (#334)', async () => {
+    // Both M/I HOMES, INC. and the former name `m i acquisitions, inc.` read as starting with `mi`.
+    expect(await resolveCiks('M/I')).toEqual(['0000799292', '0001653558']);
+  });
+
+  it('reads a slash in a class ticker as it reads a period, in any case (#110, #334)', async () => {
+    expect(await resolveOne('BRK/B')).toMatchObject({ cik: '0001067983', ticker: 'BRK-B' });
+    expect(await resolveOne('brk/b')).toMatchObject({ cik: '0001067983', ticker: 'BRK-B' });
+    expect(await resolveOne('BRK/B')).not.toHaveProperty('reading');
+    expect(await resolveOne('BRK/B.N')).toMatchObject({
+      ticker: 'BRK-B',
+      reading: 'BRK/B.N read as BRK-B (BERKSHIRE HATHAWAY INC)',
+    });
+    expect(await getEdgarApiService().resolveCik('BRK/Z', scope())).toEqual([]);
+  });
+
+  it('never drops the state SEC tags a name with, though NV and CO read as suffixes (#155, #334)', async () => {
+    stubRegistryFetch([
+      { cik_str: 9000001, ticker: 'HBDE', title: 'ZYX HARBOR CORP/DE' },
+      { cik_str: 9000002, ticker: 'HBNV', title: 'ZYX HARBOR CORP/NV' },
+      { cik_str: 9000003, ticker: 'HBCO', title: 'ZYX HARBOR CORP/CO' },
+    ]);
+    initEdgarApiService();
+    // Dropping `nv` or `co` would make those two exact and hide the Delaware registrant.
+    const all = ['0009000001', '0009000002', '0009000003'];
+    expect(await resolveCiks('Zyx Harbor Corp')).toEqual(all);
+    expect(await resolveCiks('Zyx Harbor')).toEqual(all);
+    expect(await getEdgarApiService().resolveCik('Harbor Zyx Corp', scope())).toEqual([]);
+    // Typed with the tag, each names its own registrant, with a slash or a space.
+    expect(await resolveCiks('Zyx Harbor Corp/NV')).toEqual(['0009000002']);
+    expect(await resolveCiks('Zyx Harbor Corp NV')).toEqual(['0009000002']);
+    expect(await resolveCiks('Zyx Harbor Corp CO')).toEqual(['0009000003']);
+  });
+
+  it('keeps initials around an "&" in order in the word-order tier (#236, #334)', async () => {
+    // `M&F` and `F&M` are different banks: transposed initials name no company here, however the
+    // `&` is written, while the words around them still reorder.
+    for (const query of ['M&F Bank Corp', 'M & F Bank', 'M and F Bank', 'R&H Block']) {
+      expect(await getEdgarApiService().resolveCik(query, scope()), query).toEqual([]);
+    }
+    for (const query of ['Bank F&M', 'Bank F and M', 'Bank F & M Corp']) {
+      expect(await resolveCiks(query), query).toEqual(['0000740806']);
+    }
+  });
+
+  it('keeps "and" typed alone a substring search, and "The &" and `ü` for `ue` misses (#334)', async () => {
+    // Former names holding a word that starts with `and` (`andersons inc`); no `&` name joins them.
+    const anders = [
+      '0000821026',
+      '0001534675',
+      '0001843714',
+      '0001692787',
+      '0001747172',
+      '0001293613',
+      '0001516912',
+      '0000930245',
+    ];
+    expect(await resolveCiks('and')).toEqual(anders);
+    expect(await resolveCiks('And')).toEqual(anders);
+    expect(await resolveCiks('The &')).toEqual([]);
+    expect(await resolveCiks('Lindt & Sprüngli')).toEqual([]);
+  });
+
+  it.each([
+    ['ʼ', 'a modifier letter read as an apostrophe'],
+    ['ʻ ʼ', 'two of them'],
+    ['ͺ', 'a letter that is only an accent once decomposed'],
+  ])('fails %s, %s, as no match rather than every name (#219, #334)', async (query) => {
+    expect(await getEdgarApiService().resolveCik(query, scope())).toEqual([]);
   });
 });

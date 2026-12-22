@@ -32,6 +32,13 @@ import { CALL_FAILURE_BUDGET_MS, CallScope } from './call-scope.js';
 import formerNamesData from './data/former-names.json' with { type: 'json' };
 import formerTickersData from './data/former-tickers.json' with { type: 'json' };
 import {
+  type FailsFileState,
+  type FailsMonth,
+  type FailsSecurities,
+  mergeFailsFiles,
+  parseFailsFile,
+} from './fails-to-deliver.js';
+import {
   type FilingHeaders,
   parseFilingHeaders,
   parseSubmissionHeader,
@@ -43,6 +50,7 @@ import {
   readFormerTicker,
   withEarlierHolders,
 } from './former-tickers.js';
+import { type CusipLookup, cusipQuery, lookUpCusip } from './issuer-cusip.js';
 import { listedSymbol, readTickerSpelling } from './listing-codes.js';
 import { MF_TICKERS_URL, parseTickerFile, TICKERS_URL } from './mirror/types.js';
 import { trigramScorer } from './trigram-similarity.js';
@@ -194,6 +202,10 @@ interface BackendFailedAttempt {
 /** An attempt the ladder may retry, or the last one, whose failure decides the error. */
 type FailedAttempt = Attempt | BodyFailedAttempt | BackendFailedAttempt;
 
+/** A 2xx body as a request's reader returns it: what it read, or the failure that fails the attempt. */
+type BodyOutcome<T> =
+  { readonly kind: 'read'; readonly value: T } | BodyFailedAttempt | BackendFailedAttempt;
+
 /** How one request reads its answer. */
 interface ReadOptions {
   /**
@@ -310,22 +322,61 @@ const FILER_RETRY_MS = 60_000;
 /** Most filers the failure marks hold; past it the mark used longest ago is dropped. */
 const FILER_FAILURE_LIMIT = 4_096;
 
+/**
+ * How long one call waits for a month's fails-to-deliver files before it goes on with what has
+ * come (#329). The wait is outside the call's failure budget, and the two together stay under the
+ * MCP SDK client's 60 s default request timeout.
+ */
+const FAILS_WAIT_MS = 10_000;
+
+/**
+ * The longest one load of a month's fails-to-deliver files may run, for the calls that ask after
+ * the one that started it. The idle limit alone never ends a body that keeps trickling in.
+ */
+const FAILS_LOAD_LIMIT_MS = 60_000;
+
+/** How long a month stands with a file unread before a call loads both again (#329). */
+const FAILS_RETRY_MS = 60_000;
+
+/** A half-month fails-to-deliver file, as far as it has come. */
+interface FailsFile {
+  readonly securities: FailsSecurities;
+  readonly state: FailsFileState;
+}
+
+const UNREAD_FAILS_FILE: FailsFile = { securities: new Map(), state: 'unread' };
+
+/** A month's two files as one. */
+const failsMonthOf = (files: readonly FailsFile[]): FailsMonth => ({
+  files: files.map((file) => file.state),
+  securities: mergeFailsFiles(files.map((file) => file.securities)),
+});
+
+/** A fails-to-deliver month being loaded. */
+interface FailsLoad {
+  readonly month: Promise<FailsMonth>;
+  /** The month as it stands, a file still on its way counting as `unread`. */
+  readonly soFar: () => FailsMonth;
+}
+
 const MIB = 1_048_576;
 
 /**
  * Most bytes each per-key cache of parsed SEC documents holds, by the estimates below —
- * 448 MiB across the three; past its limit a cache drops the entries used longest ago.
+ * 480 MiB across the four; past its limit a cache drops the entries used longest ago.
  * Every company-scoped read and every mirror point read (#234) goes through the submissions
  * cache. The full-index share holds the heaviest run of quarters one pre-2001 browse reads
  * (`FULL_INDEX_QUARTER_SCAN_CAP` in `search-filings.tool.ts`, 8: 1999Q1–2000Q4, about
  * 221 MiB by `FULL_INDEX_ROW_BYTES`), so the next page of a browse reads no quarter again:
- * a share smaller than one scan drops each quarter before the repeat reaches it.
+ * a share smaller than one scan drops each quarter before the repeat reaches it. A month of
+ * fails-to-deliver files is about 15,000 symbols, so its share holds seven (#329).
  * Exported for the cache tests.
  */
 export const CACHE_BYTE_LIMITS = {
   submissions: 160 * MIB,
   archivePages: 32 * MIB,
   fullIndex: 256 * MIB,
+  failsToDeliver: 32 * MIB,
 } as const;
 
 /**
@@ -346,6 +397,12 @@ export const SUBMISSIONS_DOC_BYTES = 4_096;
  * Node. Exported for the cache tests.
  */
 export const FULL_INDEX_ROW_BYTES = 352;
+
+/**
+ * Estimated heap one symbol of a parsed fails-to-deliver month retains, at least the most
+ * measured under Bun or Node. Exported for the cache tests.
+ */
+export const FAILS_SECURITY_BYTES = 320;
 
 /** A cached SEC document and when it was read. */
 interface Cached<T> {
@@ -649,28 +706,73 @@ function stripCompanySuffix(name: string): string | undefined {
 }
 
 /**
+ * The end of a lowercased name SEC tags with a state whose code reads as a suffix once its slash
+ * folds to a space: Nevada and Colorado. Such a tag is never dropped as one, so `Acme Corp`
+ * names ACME CORP/NV no more exactly than ACME CORP/DE (#334).
+ */
+const SUFFIX_LIKE_STATE_TAG = /\/(?:nv|co)$/;
+
+/**
  * A letter or digit: the characters a name's word boundary falls between (#218), and the
  * word-char guard for leading-`the` stripping (#326). A query with none names no company.
  */
 export const NAME_WORD_CHAR = /[\p{L}\p{N}]/u;
 
+/** Lowercase letters no accent comes off, each with the ASCII spelling SEC writes it in (#334). */
+const UNDECOMPOSED_LETTERS: ReadonlyMap<string, string> = new Map([
+  ['ø', 'o'],
+  ['ł', 'l'],
+  ['đ', 'd'],
+  ['ð', 'd'],
+  ['ı', 'i'],
+  ['ħ', 'h'],
+  ['ŧ', 't'],
+  ['æ', 'ae'],
+  ['œ', 'oe'],
+  ['ß', 'ss'],
+  ['þ', 'th'],
+]);
+
 /**
- * Normalize a company name for the name passes' folded comparison tiers: delete every comma,
- * period, and apostrophe (`'` and `’`) (#210), replace each word-internal hyphen (a letter
- * or digit on both sides) with a space (#326), collapse each whitespace run to one space and
- * trim the ends (#219), and drop a leading `the ` (case-insensitive) when the remainder
- * contains a letter or digit (#326). That lets `QXO Inc` meet `QXO, Inc.`, `U.S. Bancorp`
- * meet `US BANCORP`, `Macys` meet `Macy's, Inc.`, `Forgent Networks Inc` meet `forgent
- * networks  inc`, `Coca-Cola` meet `COCA COLA CO`, and `The Home Depot` meet `HOME DEPOT,
+ * Spell a lowercased name the way SEC's ASCII ticker file does (#334): accents drop,
+ * full-width forms narrow, {@link UNDECOMPOSED_LETTERS} are written out, and every dash and the
+ * minus sign become `-`. A character with no ASCII form stays.
+ */
+function spellInAscii(name: string): string {
+  return (
+    name
+      // Marks go before NFKD as well as after it: it reorders each run of them, which would cost
+      // more than linear time. `´` goes too, since NFKD leaves a space in its place.
+      .replace(/[\p{M}´]/gu, '')
+      .normalize('NFKD')
+      .replace(/\p{M}/gu, '')
+      .replace(/[\p{Pd}\u2212]/gu, '-')
+      .replace(/\P{ASCII}/gu, (letter) => UNDECOMPOSED_LETTERS.get(letter) ?? letter)
+  );
+}
+
+/**
+ * Normalize a lowercased company name for the name passes' folded comparison tiers and the
+ * entity index's second request (#327): spell it in ASCII (`spellInAscii`, #334); delete every
+ * comma, period, and apostrophe, typographic ones and the backtick included (#210, #334);
+ * replace each word-internal hyphen or slash (a letter or digit on both sides) with a space
+ * (#326, #334); write `and` between two spaces as `&`, and every `&` with a space on each side
+ * (#334); collapse each whitespace run to one space and trim the ends (#219); and drop a
+ * leading `the ` when the remainder contains a letter or digit (#326). That lets `QXO Inc` meet
+ * `QXO, Inc.`, `U.S. Bancorp` meet `US BANCORP`, `Macys` meet `Macy's, Inc.`, `Estée Lauder`
+ * meet `ESTEE LAUDER COMPANIES INC`, `Coca-Cola` meet `COCA COLA CO`, `Novo Nordisk A/S` meet
+ * `NOVO NORDISK A S`, `AT and T` meet `AT&T INC.`, and `The Home Depot` meet `HOME DEPOT,
  * INC.`. A period is deleted, never turned into a space, so a dotted initialism meets its
- * undotted spelling. Everything else stays — `&`, `/`, `\`, leading/trailing/double hyphens,
- * and spaced initials (`joinSpacedInitials` is a separate step) — and the result is for
- * comparison only: a returned name is never folded.
+ * undotted spelling. SEC's file holds no word `and`, so writing it as `&` merges no two names.
+ * Everything else stays — `\`, a hyphen or slash at a word's edge or doubled, and spaced
+ * initials (`joinSpacedInitials` is a separate step) — and a returned name is never folded.
  */
 export function foldNamePunctuation(name: string): string {
-  const folded = name
-    .replace(/[,.'’]/g, '')
-    .replace(/(?<=[\p{L}\p{N}])-(?=[\p{L}\p{N}])/gu, ' ')
+  // Every name SEC's file holds is ASCII, so the Unicode steps run on a caller's text only.
+  const folded = (/\P{ASCII}/u.test(name) ? spellInAscii(name) : name)
+    .replace(/[,.'`‘’‛ʼʻ′]/g, '')
+    .replace(/(?<=[\p{L}\p{N}])[-/](?=[\p{L}\p{N}])/gu, ' ')
+    .replace(/&|(?<=\s)and(?=\s)/gi, ' & ')
     .replace(/\s{2,}|[^\S ]/g, ' ')
     .trim();
   if (folded.length > 4 && folded.slice(0, 4).toLowerCase() === 'the ') {
@@ -719,7 +821,9 @@ export function containsFromWordStart(name: string, query: string): boolean {
  * `stripCompanySuffix` included), exact once folded (`foldNamePunctuation` on both sides,
  * then the same two), exact once spaced initials join (`joinSpacedInitials` on the folded
  * forms, then the same two), prefix of the joined form ending at a word boundary of the
- * name, substring as written starting at a word boundary of the name (#210, #218, #219, #326).
+ * name, substring as written starting at a word boundary of the name (#210, #218, #219, #326,
+ * #334). The as-written tiers compare the original strings, so an accented query reaches a name
+ * only through the folded ones.
  */
 export type NameTier = 0 | 1 | 2 | 3 | 4;
 const NAME_TIERS: readonly NameTier[] = [0, 1, 2, 3, 4];
@@ -754,16 +858,19 @@ export function nameQuery(query: string): NameQuery {
 /**
  * The {@link NameTier} at which `name` (any case) matches `query`, or `undefined` when no
  * tier reaches it. The three exact tiers also accept a suffix-normalized equality (#107)
- * and the name minus its terminal suffix, so `Apple` names `Apple Inc.` exactly (#155);
- * the query's own suffix is never dropped, so `Toro Co` never meets `TORO CORP.`.
+ * and the name minus its terminal suffix, so `Apple` names `Apple Inc.` exactly (#155), a
+ * state tag aside ({@link SUFFIX_LIKE_STATE_TAG}); the query's own suffix is never dropped, so
+ * `Toro Co` never meets `TORO CORP.`.
  */
 export function nameTier(name: string, query: NameQuery): NameTier | undefined {
+  const lowerName = name.toLowerCase();
   // A suffix-dropped name is a prefix of the full one, so the strip runs on prefix hits only.
   const isExact = (candidate: string, form: string, formNormalized: string): boolean =>
     candidate === form ||
     normalizeCompanySuffix(candidate) === formNormalized ||
-    (candidate.startsWith(form) && stripCompanySuffix(candidate) === form);
-  const lowerName = name.toLowerCase();
+    (candidate.startsWith(form) &&
+      stripCompanySuffix(candidate) === form &&
+      !SUFFIX_LIKE_STATE_TAG.test(lowerName));
   if (isExact(lowerName, query.lower, query.lowerNormalized)) return 0;
   const foldedName = foldNamePunctuation(lowerName);
   if (isExact(foldedName, query.folded, query.foldedNormalized)) return 1;
@@ -775,15 +882,29 @@ export function nameTier(name: string, query: NameQuery): NameTier | undefined {
   ) {
     return 2;
   }
-  if (joinedName.startsWith(query.joined) && isWordBoundary(joinedName, query.joined.length)) {
+  // A query of apostrophes alone (`ʼ` is a letter to Unicode) folds to nothing, which would
+  // start every name.
+  if (
+    query.joined !== '' &&
+    joinedName.startsWith(query.joined) &&
+    isWordBoundary(joinedName, query.joined.length)
+  ) {
     return 3;
   }
   return containsFromWordStart(lowerName, query.lower) ? 4 : undefined;
 }
 
-/** A joined form's words, sorted: the word-order tier's comparison key (#236). */
+/**
+ * A joined form's words, sorted: the word-order tier's comparison key (#236). One-letter words
+ * around an `&` count as one word, in order, as joined initials do: `M&F Bank` is not F&M BANK
+ * CORP (#334).
+ */
 function sortedWords(joined: string): string {
-  return joined.split(' ').sort().join(' ');
+  return joined
+    .replace(/(?<=(?:^| )\p{L}) & (?=\p{L}(?: |$))/gu, '&')
+    .split(' ')
+    .sort()
+    .join(' ');
 }
 
 /**
@@ -798,13 +919,15 @@ function wordOrderQueryKey(query: NameQuery): string | undefined {
 /**
  * The keys a registry or former name meets the word-order tier under (#236): its words once
  * folded and its initials joined, sorted, with the terminal suffix normalized
- * (`normalizeCompanySuffix`) and, when it has one, dropped (`stripCompanySuffix`) — the exact
- * tiers' rules — so `SCHWAB CHARLES CORP` meets `Charles Schwab Corp` and `Charles Schwab`. A
- * key of one word is left out, since a query of one word never reaches the tier.
+ * (`normalizeCompanySuffix`) and, when it has one that is no state tag, dropped
+ * (`stripCompanySuffix`) — the exact tiers' rules — so `SCHWAB CHARLES CORP` meets `Charles
+ * Schwab Corp` and `Charles Schwab`. A key of one word is left out, since a query of one word
+ * never reaches the tier.
  */
 function wordOrderKeys(name: string): string[] {
-  const joined = joinSpacedInitials(foldNamePunctuation(name.toLowerCase()));
-  const stripped = stripCompanySuffix(joined);
+  const lowerName = name.toLowerCase();
+  const joined = joinSpacedInitials(foldNamePunctuation(lowerName));
+  const stripped = SUFFIX_LIKE_STATE_TAG.test(lowerName) ? undefined : stripCompanySuffix(joined);
   return [normalizeCompanySuffix(joined), ...(stripped === undefined ? [] : [stripped])]
     .filter((form) => form.includes(' '))
     .map(sortedWords);
@@ -1060,6 +1183,16 @@ class EdgarApiService {
   private readonly fullIndexCache = new LruMap<Cached<FullIndexEntry[]>>(
     CACHE_BYTE_LIMITS.fullIndex,
   );
+  /**
+   * Fails-to-deliver months, keyed by `YYYY-MM`, each standing until `until`: the ticker-cache
+   * TTL, or {@link FAILS_RETRY_MS} with a file unread. Holds at most
+   * `CACHE_BYTE_LIMITS.failsToDeliver` (#329).
+   */
+  private readonly failsCache = new LruMap<{ data: FailsMonth; until: number }>(
+    CACHE_BYTE_LIMITS.failsToDeliver,
+  );
+  /** Each fails-to-deliver month being loaded, which the calls asking meanwhile share. */
+  private readonly failsLoads = new Map<string, FailsLoad>();
 
   constructor() {
     const config = getServerConfig();
@@ -1130,17 +1263,18 @@ class EdgarApiService {
    * Resolve a query (ticker, name, or CIK) to company match(es).
    * - Numeric input → direct CIK lookup
    * - 1-5 letters in any case, or anything typed in uppercase → the ticker lookup (O(1)):
-   *   the symbol as listed, else a dotted share class in its hyphenated form (#110), with a
-   *   `reading` naming any earlier, different holder of the symbol (#237)
+   *   the symbol as listed, else a share class written with a period or a slash in its
+   *   hyphenated form (#110, #334), with a `reading` naming any earlier, different holder of
+   *   the symbol (#237)
    * - Typed in uppercase, unlisted → the ticker-spelling readings (`readTickerSpelling`,
    *   #235): a US venue code dropped (`UEC.N`), a preferred class run together (`CFGPH`), a
    *   root listed only as classes (`GLOP`), each match carrying `reading`; a non-US listing
    *   (`7203.T`) is no match
    * - No letter or digit (`.`, `'`) → no match
-   * - Otherwise → name search (exact as written; exact once commas, periods, and
-   *   apostrophes are folded out and whitespace runs collapse; exact once spaced initials
-   *   join; prefix of the joined form ending at a word boundary; substring as written
-   *   starting at one — resolved within the best tier a current name reaches). Typed in
+   * - Otherwise → name search (exact as written; exact once both sides are folded
+   *   (`foldNamePunctuation`); exact once spaced initials join; prefix of the joined form
+   *   ending at a word boundary; substring as written starting at one — resolved within the
+   *   best tier a current name reaches). Typed in
    *   uppercase, a former ticker (#237) answers ahead of it unless a current name is the
    *   input exactly, or the former holder is listed no more and the names find one company
    * - No name tier matching and two or more words → the word-order tier (#236)
@@ -1169,7 +1303,8 @@ class EdgarApiService {
     // A listed symbol (ETF/MF tickers from company_tickers_mf.json included) answers first for
     // short alphabetic input in any case, and for any input typed in uppercase, so a reading
     // or the period fold never takes a symbol the file lists; brokers and market-data sites
-    // write BRK.B where the file lists BRK-B, and no registrant has both forms on file (#110).
+    // write BRK.B or BRK/B where the file lists BRK-B, and no registrant has two of the forms on
+    // file (#110, #334).
     const upper = trimmed.toUpperCase();
     const typedUpper = trimmed === upper;
     // The listing always answers; a symbol an earlier, different company held carries a reading
@@ -1196,10 +1331,12 @@ class EdgarApiService {
     // prefix → substring. The three exact tiers also accept a suffix-normalized equality
     // (#107) and the registry name minus its terminal suffix, so `Apple` names `Apple Inc.`
     // exactly (#155); the query's own suffix is never dropped, so `Toro Co` never meets
-    // `TORO CORP.`. The folded tier compares with commas, periods, and apostrophes deleted,
-    // word-internal hyphens spaced, whitespace runs collapsed, and a leading "the " dropped
-    // on both sides (#210, #219, #326); the joined tier and the prefix tier read that form
-    // with each run of one-letter words joined (`j m smucker co` → `jm smucker co`, #219). Each tier ranks above the looser one after it, so
+    // `TORO CORP.`. The folded tier compares both sides folded (`foldNamePunctuation`): spelled
+    // in ASCII, commas, periods, and apostrophes deleted, word-internal hyphens and slashes
+    // spaced, `and` written `&`, whitespace runs collapsed, and a leading "the " dropped (#210,
+    // #219, #326, #334); the joined tier and the prefix tier read that form with each run of
+    // one-letter words joined (`j m smucker co` → `jm smucker co`, #219). Each tier ranks above
+    // the looser one after it, so
     // `McGraw Hill, Inc.` never ties a former name equal to it only once folded, and
     // `US Gold` (U.S. GOLD CORP.) never ties McEwen's former `u s gold corp`, equal only once
     // joined. No hit starts or ends inside a word of the name (#218): a prefix ends at a
@@ -1294,8 +1431,24 @@ class EdgarApiService {
    * never reads as no match (#206). The name is escaped like a search's `q` (#205). A
    * listed entity's name comes back without the ticker list SEC appends to it, its first
    * ticker beside it (#236).
+   *
+   * The index requires every typed word and holds names in ASCII, with `&` and mostly without a
+   * leading "The". So a name with 0 hits as typed is sent once more folded
+   * (`foldNamePunctuation`), when folding changes more than its case, and that answer is
+   * returned, or its failure thrown (#327). The typed form goes first because the index does
+   * hold names starting "The": `The Key Group` gets 2 hits, `Key Group` 19, past the 10 SEC
+   * returns.
    */
   async resolveEntityByName(name: string, scope: CallScope): Promise<EntityNameResolution> {
+    const typed = await this.searchEntityIndex(name, scope);
+    if (typed.matches.length > 0 || (typed.total?.value ?? 0) > 0) return typed;
+    const { folded, lower } = nameQuery(name);
+    if (folded === lower || !NAME_WORD_CHAR.test(folded)) return typed;
+    return this.searchEntityIndex(folded, scope);
+  }
+
+  /** One `keysTyped=` request to EDGAR's entity index, for {@link resolveEntityByName}. */
+  private async searchEntityIndex(name: string, scope: CallScope): Promise<EntityNameResolution> {
     const url = new URL('https://efts.sec.gov/LATEST/search-index');
     url.searchParams.set('keysTyped', escapeEftsText(name));
     const response = await this.fetchJson<EftsEntityAutocompleteResponse>(url.toString(), scope, {
@@ -1502,6 +1655,111 @@ class EdgarApiService {
     const data = parseMasterIndex(text);
     this.fullIndexCache.set(key, { at: Date.now(), data }, data.length * FULL_INDEX_ROW_BYTES);
     return data;
+  }
+
+  /**
+   * The CUSIP SEC's fails-to-deliver files list an issuer under in `month` (YYYY-MM), or why
+   * they give none (#329). `match` is what {@link resolveCik} returned for `input`; `cusipQuery`
+   * says which of its tickers is looked up. A file SEC does not deliver is an outcome here,
+   * never a failure: only the ticker index's own load and the caller's cancel reject.
+   */
+  async findCusip(
+    input: string,
+    match: CikMatch,
+    month: string,
+    scope: CallScope,
+  ): Promise<CusipLookup> {
+    const query = cusipQuery(input, match, month, await this.getTickerCache(scope));
+    const asksNothing = 'reason' in query.primary && query.others.length === 0;
+    return lookUpCusip(
+      query,
+      asksNothing ? failsMonthOf([]) : await this.getFailsMonth(month, scope),
+    );
+  }
+
+  /**
+   * A month's fails-to-deliver files, from the cache or a load every call asking meanwhile
+   * shares. The load belongs to no caller, so a call that is cancelled, or waits out
+   * {@link FAILS_WAIT_MS} and reads what has come, ends only its own wait. The load's failures
+   * are not charged to the callers.
+   */
+  private async getFailsMonth(month: string, waiter: CallScope): Promise<FailsMonth> {
+    waiter.signal.throwIfAborted();
+    const cached = this.failsCache.get(month);
+    if (cached !== undefined && Date.now() < cached.until) return cached.data;
+
+    let load = this.failsLoads.get(month);
+    if (load === undefined) {
+      const files = [UNREAD_FAILS_FILE, UNREAD_FAILS_FILE];
+      load = {
+        month: this.loadFailsMonth(month, files).finally(() => this.failsLoads.delete(month)),
+        soFar: () => failsMonthOf(files),
+      };
+      this.failsLoads.set(month, load);
+    }
+    const { month: loaded, soFar } = load;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const waitedOut = new Promise<FailsMonth>((resolve) => {
+      timer = setTimeout(() => resolve(soFar()), FAILS_WAIT_MS);
+    });
+    try {
+      return await untilAborted(Promise.race([loaded, waitedOut]), waiter.signal);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Read both halves of a month into `files` as they come, one attempt each, and cache the
+   * month. Never rejects.
+   */
+  private async loadFailsMonth(month: string, files: FailsFile[]): Promise<FailsMonth> {
+    const limit = new AbortController();
+    const timer = setTimeout(
+      () => limit.abort(new DOMException('The load ran out of time.', 'TimeoutError')),
+      FAILS_LOAD_LIMIT_MS,
+    );
+    const scope = new CallScope(limit.signal, { singleAttempt: true });
+    await Promise.all(
+      ['a', 'b'].map(async (half, i) => {
+        files[i] = await this.readFailsFile(`${month.replace('-', '')}${half}`, scope);
+      }),
+    );
+    clearTimeout(timer);
+
+    const data = failsMonthOf(files);
+    const standsMs = data.files.includes('unread')
+      ? FAILS_RETRY_MS
+      : getServerConfig().tickerCacheTtl * 1000;
+    this.failsCache.set(
+      month,
+      { data, until: Date.now() + standsMs },
+      data.securities.size * FAILS_SECURITY_BYTES,
+    );
+    return data;
+  }
+
+  /** One half-month file (`202609a`). A failure of any kind is the file's `unread` state, logged. */
+  private async readFailsFile(half: string, scope: CallScope): Promise<FailsFile> {
+    const url = `https://www.sec.gov/files/data/fails-deliver-data/cnsfails${half}.zip`;
+    try {
+      const zip = await this.tryFetchBytes(url, scope);
+      return zip === null
+        ? { securities: new Map(), state: 'absent' }
+        : { securities: parseFailsFile(zip), state: 'read' };
+    } catch (error) {
+      // The load is shared and has no request of its own to attach to, so the global logger
+      // carries it (#43).
+      logger.warning(
+        'A fails-to-deliver file failed to load; tickers only it lists have no CUSIP until it is retried.',
+        withExtra(requestContextService.createRequestContext({ operation: 'readFailsFile' }), {
+          endpoint: `cnsfails${half}`,
+          retryInSeconds: FAILS_RETRY_MS / 1000,
+          ...failureFields(error),
+        }),
+      );
+      return UNREAD_FAILS_FILE;
+    }
   }
 
   /** The document cached under `key` while within the ticker-cache TTL; an expired entry is dropped. */
@@ -1978,16 +2236,40 @@ class EdgarApiService {
 
   // --- Internals ---
 
+  /** {@link fetchBody} for a body read as text, only its head when `cutoff` is given. */
+  private rawFetch(
+    url: string,
+    acceptJson: boolean,
+    scope: CallScope,
+    options: ReadOptions = {},
+  ): Promise<string | null> {
+    return this.fetchBody(url, acceptJson, scope, async (response) => {
+      const readFrom = Date.now();
+      const charset = acceptJson ? 'utf-8' : 'declared';
+      const body = await readBody(response, scope, charset, options.cutoff);
+      if (body.kind === 'body_failed') return body;
+      const error = options.backendFailure?.(body.text, url);
+      return error === undefined
+        ? { kind: 'read', value: body.text }
+        : { kind: 'backend_failed', error, waitedMs: Date.now() - readFrom };
+    });
+  }
+
+  /** {@link fetchBody} for a body kept as the bytes SEC sent: `null` on 404. */
+  private tryFetchBytes(url: string, scope: CallScope): Promise<Uint8Array | null> {
+    return this.fetchBody(url, false, scope, (response) => readBytes(response, scope));
+  }
+
   /**
-   * Paced fetch with retry/backoff. Returns the body's text on 2xx — only its head
-   * when `cutoff` is given — and `null` on 404. A body the ladder has no use for — a
+   * Paced fetch with retry/backoff. Returns what `read` makes of the body on 2xx and
+   * `null` on 404. A body the ladder has no use for — a
    * 404's, a retried 5xx's, a 429's, one that lands as the caller cancels — is
    * cancelled unread (#188); an error the last attempt earns carries a bounded head
    * of its body on its `cause`, for the log only, read like any other (#202, #244).
    * The body is read inside the ladder (#181): a 5xx, an attempt that got no HTTP
-   * response, a 2xx whose body failed to read, and — for a request that opts in
-   * with `backendFailure` — a 2xx whose whole body relays a transient failure of
-   * the search backend (#206) all retry up to `MAX_RETRIES` attempts (one under a
+   * response, a 2xx whose body failed to read, and a 2xx whose whole body `read` says
+   * relays a transient failure of the search backend (#206) all retry up to
+   * `MAX_RETRIES` attempts (one under a
    * single-attempt scope, #258), and then
    * the last attempt decides — a 5xx throws `sec_unavailable` (#233), a backend
    * failure `efts_degraded_response`, the other two `sec_unreachable`. Other
@@ -2002,12 +2284,12 @@ class EdgarApiService {
    * untouched — a queued request leaves the pacer unsent, and an attempt in flight,
    * a body read, or a backoff sleep ends at once — never retried or classified.
    */
-  private async rawFetch(
+  private async fetchBody<T>(
     url: string,
     acceptJson: boolean,
     scope: CallScope,
-    options: ReadOptions = {},
-  ): Promise<string | null> {
+    read: (response: Response) => Promise<BodyOutcome<T>>,
+  ): Promise<T | null> {
     scope.signal.throwIfAborted();
     const headers: Record<string, string> = { 'User-Agent': getServerConfig().userAgent };
     if (acceptJson) headers.Accept = 'application/json';
@@ -2043,16 +2325,9 @@ class EdgarApiService {
           return null;
         }
         if (response.ok) {
-          const readFrom = Date.now();
-          const charset = acceptJson ? 'utf-8' : 'declared';
-          const body = await readBody(response, scope, charset, options.cutoff);
-          if (body.kind === 'read') {
-            const error = options.backendFailure?.(body.text, url);
-            if (error === undefined) return body.text;
-            last = { kind: 'backend_failed', error, waitedMs: Date.now() - readFrom };
-          } else {
-            last = body;
-          }
+          const body = await read(response);
+          if (body.kind === 'read') return body.value;
+          last = body;
         }
       }
 
@@ -2950,18 +3225,12 @@ async function fetchUntilHeaders(
 }
 
 /**
- * Read one attempt's body as text — whole, or up to `cutoff` — failing the read once
- * no bytes arrive for the lesser of {@link BODY_IDLE_TIMEOUT_MS} and the call's
- * failure budget left (#179). The one place an attempt's body is read (#181). The
- * body is cancelled once the read stops, so an early stop at the cutoff, a stall,
- * and the caller's cancel all release the connection without reading the rest; a
- * cancel that fails is not a body failure, since the body is being discarded either
- * way. Both cutoff checks run between reads, so neither can cut below one read
- * chunk. Once the caller's signal has fired, the read's rejection is rethrown as
- * it came, never a body failure. A failed read carries the text that arrived
- * before it failed. `charset` picks the decoding ({@link BodyTextDecoder}): UTF-8, or
- * the charset the response declares in its `Content-Type` or a `<meta>` (#273); a head
- * read settles the declared charset on its first chunk, so it stops where it always did.
+ * Read one attempt's body as text, whole or up to `cutoff`, through {@link readChunks}.
+ * Both cutoff checks run between reads, so neither can cut below one read chunk. A
+ * failed read carries the text that arrived before it failed. `charset` picks the
+ * decoding ({@link BodyTextDecoder}): UTF-8, or the charset the response declares in its
+ * `Content-Type` or a `<meta>` (#273); a head read settles the declared charset on its
+ * first chunk, so it stops where it always did.
  */
 async function readBody(
   response: Response,
@@ -2969,9 +3238,6 @@ async function readBody(
   charset: BodyCharset,
   cutoff?: HeadCutoff,
 ): Promise<BodyRead> {
-  if (!response.body) return { kind: 'read', text: '' };
-  const stalled = new DOMException("No body bytes within the read's idle limit.", 'TimeoutError');
-  const reader = response.body.getReader();
   const decoder = new BodyTextDecoder(
     charset,
     response.headers.get('content-type'),
@@ -2979,22 +3245,65 @@ async function readBody(
   );
   let text = '';
   let bytes = 0;
+  const end = await readChunks(response, scope, (chunk) => {
+    bytes += chunk.byteLength;
+    text += decoder.push(chunk);
+    if (cutoff === undefined) return false;
+    return (
+      bytes >= cutoff.maxBytes || (cutoff.stopAt !== undefined && text.includes(cutoff.stopAt))
+    );
+  });
+  if (end.kind === 'body_failed') return { ...end, text: text + decoder.settle() };
+  return { kind: 'read', text: end.whole ? text + decoder.end() : text };
+}
+
+/** Read one attempt's whole body as the bytes SEC sent (#329), through {@link readChunks}. */
+async function readBytes(response: Response, scope: CallScope): Promise<BodyOutcome<Uint8Array>> {
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  const end = await readChunks(response, scope, (chunk) => {
+    chunks.push(chunk);
+    length += chunk.byteLength;
+    return false;
+  });
+  if (end.kind === 'body_failed') return end;
+  const value = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    value.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { kind: 'read', value };
+}
+
+/**
+ * Hand one attempt's body to `take` chunk by chunk, until it ends (`whole`) or `take`
+ * returns true, failing the read once no bytes arrive for the lesser of
+ * {@link BODY_IDLE_TIMEOUT_MS} and the call's failure budget left (#179). The one place
+ * an attempt's body is read (#181). The body is cancelled once the read stops, so an
+ * early stop, a stall, and the caller's cancel all release the connection without
+ * reading the rest; a cancel that fails is not a body failure, since the body is being
+ * discarded either way. Once the caller's signal has fired, the read's rejection is
+ * rethrown as it came, never a body failure.
+ */
+async function readChunks(
+  response: Response,
+  scope: CallScope,
+  take: (chunk: Uint8Array) => boolean,
+): Promise<{ readonly kind: 'read'; readonly whole: boolean } | BodyFailedAttempt> {
+  if (!response.body) return { kind: 'read', whole: true };
+  const stalled = new DOMException("No body bytes within the read's idle limit.", 'TimeoutError');
+  const reader = response.body.getReader();
   let capMs = 0;
   let readFrom = 0;
   try {
-    while (cutoff === undefined || bytes < cutoff.maxBytes) {
+    for (;;) {
       capMs = Math.min(BODY_IDLE_TIMEOUT_MS, scope.remainingMs);
       readFrom = Date.now();
       const { done, value } = await nextChunk(reader, stalled, capMs, scope.signal);
-      if (done) {
-        text += decoder.end();
-        break;
-      }
-      bytes += value.byteLength;
-      text += decoder.push(value);
-      if (cutoff?.stopAt !== undefined && text.includes(cutoff.stopAt)) break;
+      if (done) return { kind: 'read', whole: true };
+      if (take(value)) return { kind: 'read', whole: false };
     }
-    return { kind: 'read', text };
   } catch (rejection) {
     if (scope.signal.aborted) throw rejection;
     // A stall is this read's own idle marker, recognized by identity.
@@ -3003,7 +3312,6 @@ async function readBody(
       capMs,
       rejection,
       stalled: rejection === stalled,
-      text: text + decoder.settle(),
       waitedMs: Date.now() - readFrom,
     };
   } finally {

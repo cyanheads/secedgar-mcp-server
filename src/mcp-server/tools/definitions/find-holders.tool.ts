@@ -2,7 +2,9 @@
  * @fileoverview Reverse 13F lookup — which institutions reported holding an issuer.
  * Searches the EDGAR full-text index scoped to 13F-HR within one quarter's filing
  * window and returns the filer list, each row chaining into
- * secedgar_get_institutional_holdings for the actual position.
+ * secedgar_get_institutional_holdings for the actual position. The search key is a CUSIP: the
+ * caller's, or the one the issuer's ticker carried at the quarter's end (#329). The issuer's
+ * name is searched only when neither exists.
  * @module mcp-server/tools/definitions/find-holders
  */
 
@@ -10,7 +12,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { internalError, JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdown } from '@cyanheads/mcp-ts-core/utils';
 import { ambiguousMatches } from '@/mcp-server/tools/ambiguous-matches.js';
-import { parseQuarter, QUARTER_ENDS } from '@/mcp-server/tools/calendar-quarter.js';
+import { addDays, latestClosedQuarter, parseQuarter } from '@/mcp-server/tools/calendar-quarter.js';
 import { datasetSchema } from '@/mcp-server/tools/dataset-schema.js';
 import { MAX_RELEVANCE_OFFSET } from '@/mcp-server/tools/definitions/search-filings.tool.js';
 import {
@@ -34,6 +36,7 @@ import {
   getEdgarApiService,
   pickPreferredTicker,
 } from '@/services/edgar/edgar-api-service.js';
+import type { CusipLookup, CusipMiss, OtherSecurity } from '@/services/edgar/issuer-cusip.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
 import type { CikMatch, EftsHit } from '@/services/edgar/types.js';
 
@@ -98,6 +101,50 @@ function registrantsSharingPhrase(phrase: string, cik: string, entries: CikMatch
   return [...byCik.values()];
 }
 
+/**
+ * The current listing of a company matched by a former name, which comes back in lowercase and
+ * without a ticker. `undefined` for a match that already is one, or a company listed no more.
+ */
+async function currentListing(match: CikMatch, scope: CallScope): Promise<Registrant | undefined> {
+  if (match.ticker || !match.name) return;
+  const listing = await getEdgarApiService().resolveCik(match.cik, scope);
+  return !Array.isArray(listing) && isRegistrant(listing) ? listing : undefined;
+}
+
+/** Why an issuer has no CUSIP for the quarter's last `month` (YYYY-MM), as a clause (#329). */
+function cusipMissText(miss: CusipMiss, month: string): string {
+  switch (miss.reason) {
+    case 'no_ticker':
+      return "SEC's ticker file lists no ticker for this issuer";
+    case 'unknown_spelling':
+      return `How SEC's fails-to-deliver files spell ${miss.ticker} is not known here`;
+    case 'other_holder':
+      return `SEC's ticker file listed ${miss.ticker} for ${escapeMarkdownInline(miss.holder.title)} (CIK ${miss.holder.cik}) as late as ${miss.holder.month}, so its CUSIP in ${month} may be that company's`;
+    case 'not_listed':
+      return `${miss.filesRead === 1 ? 'The one fails-to-deliver file' : 'The two fails-to-deliver files'} SEC serves for ${month} ${miss.filesRead === 1 ? 'does' : 'do'} not list ${miss.ticker}`;
+    case 'no_files':
+      return `SEC serves no fails-to-deliver file for ${month} at the address this server reads`;
+    case 'unread':
+      return `SEC's fails-to-deliver files for ${month} could not all be read, so a retry in a minute may find the CUSIP`;
+    default: {
+      const unhandled: never = miss;
+      return unhandled;
+    }
+  }
+}
+
+/** Securities a notice names before it counts the rest: one bank lists 44 notes and funds. */
+const OTHER_SECURITIES_SHOWN = 10;
+
+/** The notice naming the issuer's other securities, for an input that named the company alone. */
+function otherSecuritiesText(others: readonly OtherSecurity[]): string {
+  const shown = others
+    .slice(0, OTHER_SECURITIES_SHOWN)
+    .map(({ cusip, ticker }) => `${ticker} (${cusip})`);
+  const rest = others.length - shown.length;
+  return `The issuer's other securities in SEC's data, by CUSIP: ${shown.join(', ')}${rest > 0 ? `, and ${rest} more` : ''}. Pass one as issuer or cusip to search it.`;
+}
+
 /** One filer row as returned inline and materialized on the canvas. */
 interface HolderRow {
   accession_number: string;
@@ -106,26 +153,6 @@ interface HolderRow {
   filing_date: string;
   form: string | undefined;
   period_ending: string | undefined;
-}
-
-/** Shift a YYYY-MM-DD date by whole days, staying in UTC. */
-function addDays(date: string, days: number): string {
-  const d = new Date(`${date}T00:00:00Z`);
-  d.setUTCDate(d.getUTCDate() + days);
-  return d.toISOString().slice(0, 10);
-}
-
-/**
- * Newest reporting quarter whose 13F-HR deadline has already passed as of
- * `today` — the default target, so an unqualified call returns a quarter that
- * institutions have actually filed for rather than an empty in-flight one.
- */
-function latestClosedQuarter(today: string): string {
-  const cutoff = addDays(today, -FILING_DEADLINE_DAYS);
-  const year = Number(cutoff.slice(0, 4));
-  // Suffixes ascend, so the last one at or before the cutoff is the newest closed quarter.
-  const quarter = QUARTER_ENDS.findLastIndex((suffix) => `${year}-${suffix}` <= cutoff) + 1;
-  return quarter > 0 ? `${year}-Q${quarter}` : `${year - 1}-Q4`;
 }
 
 /**
@@ -165,14 +192,14 @@ const holdersLimit = limitClamp({
 export const findHoldersTool = tool('secedgar_find_holders', {
   title: 'Find Holders',
   description:
-    'Find which institutional managers reported holding an issuer, by searching 13F-HR information tables for one reporting quarter. This is the reverse direction of secedgar_get_institutional_holdings: that tool takes a manager and returns its portfolio, this one takes an issuer and returns its managers — pass a returned filer_cik plus the same quarter to read the actual position. Searching by cusip is the precise path, matching the identifier the information table itself carries; without it the issuer name is matched as a phrase against the filing text, which both over-matches (unrelated issuers sharing a word) and under-matches (managers writing the name differently), so prefer cusip whenever one is known. A CUSIP cannot be derived from a ticker here — read one off any 13F information table returned by secedgar_get_institutional_holdings. The returned list is unranked: the search index scores by text relevance, which carries no signal about position size, and no ordering by shares or market value is available without opening each filing. Managers holding under $100M in 13(f) securities are exempt from filing at all. When more managers match than fit inline, the full fetched set is staged as df_<id> — inspect it with secedgar_dataframe_describe, then analyze it with secedgar_dataframe_query.',
+    'Find which institutional managers reported holding an issuer, by searching 13F-HR information tables for one reporting quarter. This is the reverse direction of secedgar_get_institutional_holdings: that tool takes a manager and returns its portfolio, this one takes an issuer and returns its managers — pass a returned filer_cik plus the same quarter to read the actual position. Information tables identify a security by CUSIP: without cusip, the issuer ticker is looked up in the SEC fails-to-deliver files for the last month of the quarter. When they do not list it, the issuer name is matched as a phrase against the filing text, which both over-matches (unrelated issuers sharing a word) and under-matches (managers writing the name differently). The returned list is unranked: the search index scores by text relevance, which carries no signal about position size, and no ordering by shares or market value is available without opening each filing. Managers holding under $100M in 13(f) securities are exempt from filing at all. When more managers match than fit inline, the full fetched set is staged as df_<id> — inspect it with secedgar_dataframe_describe, then analyze it with secedgar_dataframe_query.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   errors: [
     {
       reason: 'issuer_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'No cusip was given and the issuer does not resolve to a known EDGAR company',
+      when: "No cusip was given, and the issuer does not resolve to a known EDGAR company or is a fund ticker SEC's fails-to-deliver files gave no CUSIP for",
       recovery:
         'Confirm the issuer with secedgar_company_search, or pass the cusip parameter to search the information tables directly.',
     },
@@ -193,7 +220,7 @@ export const findHoldersTool = tool('secedgar_find_holders', {
       .trim()
       .min(1, 'Issuer cannot be blank')
       .describe(
-        'The portfolio company: a ticker ("AAPL"), 10-digit CIK, or name. Without cusip, its EDGAR name, minus a qualifier such as \\DE\\ or /OH/, is phrase-matched against 13F information tables, so it must identify one company; with cusip, it only labels the result.',
+        'The portfolio company: a ticker ("AAPL"), 10-digit CIK, or name, which must identify one company. A ticker searches its own share class; a CIK or name, the company\'s main ticker. With cusip, it only labels the result.',
       ),
     cusip: z
       .union([
@@ -205,7 +232,7 @@ export const findHoldersTool = tool('secedgar_find_holders', {
       ])
       .optional()
       .describe(
-        'The issuer\'s 9-character CUSIP ("037833100", Apple common) or CINS ("H1467J104"): the precise match key, free of name-phrase misses. Each share class has its own, so call once per class. Read one off the holdings secedgar_get_institutional_holdings returns.',
+        'The issuer\'s 9-character CUSIP ("037833100", Apple common) or CINS ("H1467J104"), searched as given. Omit it to have the ticker\'s looked up. Each share class has its own, so call once per class.',
       ),
     quarter: z
       .union([
@@ -230,7 +257,9 @@ export const findHoldersTool = tool('secedgar_find_holders', {
     resolved_issuer_name: z
       .string()
       .optional()
-      .describe('EDGAR-conformed name the issuer resolved to. Absent when cusip was supplied.'),
+      .describe(
+        'EDGAR-conformed name the issuer resolved to. Absent when cusip was supplied, and for a fund ticker.',
+      ),
     resolved_issuer_cik: z
       .string()
       .optional()
@@ -240,7 +269,7 @@ export const findHoldersTool = tool('secedgar_find_holders', {
     search_mode: z
       .enum(['cusip', 'name'])
       .describe(
-        '"cusip" matches the information table\'s identifier; "name" phrase-matches filing text, looser both ways.',
+        '"cusip" matches the information table\'s identifier, given or looked up; "name" phrase-matches filing text, looser both ways.',
       ),
     search_key: z
       .string()
@@ -319,7 +348,9 @@ export const findHoldersTool = tool('secedgar_find_holders', {
     truncated: z.boolean().optional().describe('True when the inline holders list was capped.'),
     shown: z.number().optional().describe('Number of filers shown inline.'),
     cap: z.number().optional().describe('The limit cap applied.'),
-    resolvedAs: resolvedAsField,
+    resolvedAs: resolvedAsField.describe(
+      'How the issuer was read, and the CUSIP looked up for it with its settlement date.',
+    ),
   },
 
   enrichmentTrailer: {
@@ -330,14 +361,31 @@ export const findHoldersTool = tool('secedgar_find_holders', {
     const limit = holdersLimit.apply(input.limit, ctx);
     const api = getEdgarApiService();
     const scope = new CallScope(ctx.signal);
-    const cusip = input.cusip?.toUpperCase() || undefined;
+    const callerCusip = input.cusip?.toUpperCase() || undefined;
+
+    // The newest quarter past its deadline, so an unqualified call reads one institutions have
+    // filed for rather than an empty in-flight one.
+    const quarter =
+      input.quarter ||
+      latestClosedQuarter(new Date().toISOString().slice(0, 10), FILING_DEADLINE_DAYS);
+    const bounds = parseQuarter(quarter);
+    // The schema admits only "YYYY-QN", the form the default is built in too.
+    if (!bounds) throw internalError(`Quarter "${quarter}" passed the schema but does not parse.`);
+    const quarterEnd = bounds.end;
+    // The window runs from the day after the reporting quarter to the end of the
+    // next one. It covers the 45-day deadline with room for late filers, and stops
+    // before the following quarter's originals start arriving — those report a
+    // different period and would otherwise be counted as this quarter's holders.
+    const filedFrom = addDays(quarterEnd, 1);
+    const filedTo = bounds.nextEnd;
 
     // With a CUSIP in hand the information tables are matched directly, so no
     // company lookup runs and the issuer input is carried through as a label.
     let resolvedName: string | undefined;
     let resolvedCik: string | undefined;
     let phrase: string | undefined;
-    if (!cusip) {
+    let lookup: CusipLookup | undefined;
+    if (!callerCusip) {
       const resolved = await api.resolveCik(input.issuer, scope);
       const candidates = Array.isArray(resolved) ? resolved : [resolved];
       if (candidates.length > 1) {
@@ -350,33 +398,49 @@ export const findHoldersTool = tool('secedgar_find_holders', {
         );
       }
       const match = candidates[0];
-      // A bare numeric CIK absent from the ticker cache resolves without a name,
-      // leaving nothing to phrase-match — that is a miss, not a silent broadening.
-      if (!match?.name) {
-        const note = nonUsListingNote(input.issuer.trim());
-        throw ctx.fail(
+      const issuerNotFound = (why: string | undefined) =>
+        ctx.fail(
           'issuer_not_found',
-          `No EDGAR company name found for issuer '${input.issuer}', so there is nothing to match against 13F information tables.${note ? ` ${note}` : ''}`,
+          `No EDGAR company name found for issuer '${input.issuer}', so there is nothing to match against 13F information tables.${why ? ` ${why}` : ''}`,
         );
+      if (!match) throw issuerNotFound(nonUsListingNote(input.issuer.trim()));
+
+      // Information tables carry the CUSIP in force at the quarter's end, so the lookup reads
+      // the quarter's last month, never the newest one (#329).
+      lookup = await api.findCusip(input.issuer, match, quarterEnd.slice(0, 7), scope);
+      const renamed = await currentListing(match, scope);
+      const name = renamed?.name ?? match.name;
+      const readings = [
+        renamed
+          ? `${input.issuer} read as a former name of ${renamed.name} (${renamed.ticker})`
+          : match.reading,
+      ];
+      if (lookup.kind === 'mapped') {
+        const { holder, security, ticker } = lookup;
+        // A typed ticker another company held then is searched as that company's.
+        resolvedName = holder ? holder.title : name;
+        resolvedCik = holder ? holder.cik : match.cik;
+        readings.push(
+          `${ticker} read as CUSIP ${security.cusip} (${security.description}) from SEC fails-to-deliver data settled ${security.settled}`,
+        );
+      } else {
+        // A bare CIK and a fund ticker resolve without a name, leaving nothing to
+        // phrase-match — that is a miss, not a silent broadening.
+        if (!name) {
+          throw issuerNotFound(
+            match.ticker && `${cusipMissText(lookup.miss, quarterEnd.slice(0, 7))}.`,
+          );
+        }
+        resolvedName = name;
+        resolvedCik = match.cik;
+        phrase = namePhrase(name);
       }
-      if (match.reading) ctx.enrich({ resolvedAs: match.reading });
-      resolvedName = match.name;
-      resolvedCik = match.cik;
-      phrase = namePhrase(match.name);
+      const resolvedAs = readings.filter(Boolean).join('; ');
+      if (resolvedAs) ctx.enrich({ resolvedAs });
     }
 
-    const quarter = input.quarter || latestClosedQuarter(new Date().toISOString().slice(0, 10));
-    const bounds = parseQuarter(quarter);
-    // The schema admits only "YYYY-QN", the form the default is built in too.
-    if (!bounds) throw internalError(`Quarter "${quarter}" passed the schema but does not parse.`);
-    const quarterEnd = bounds.end;
-    // The window runs from the day after the reporting quarter to the end of the
-    // next one. It covers the 45-day deadline with room for late filers, and stops
-    // before the following quarter's originals start arriving — those report a
-    // different period and would otherwise be counted as this quarter's holders.
-    const filedFrom = addDays(quarterEnd, 1);
-    const filedTo = bounds.nextEnd;
-
+    const mapped = lookup?.kind === 'mapped' ? lookup : undefined;
+    const cusip = callerCusip ?? mapped?.security.cusip;
     const searchKey = cusip ?? `"${phrase}"`;
     const searchMode = cusip ? ('cusip' as const) : ('name' as const);
 
@@ -502,14 +566,17 @@ export const findHoldersTool = tool('secedgar_find_holders', {
     }
     if (total === 0) {
       const deadline = addDays(quarterEnd, FILING_DEADLINE_DAYS);
+      // A name search's own cause is the name-match notice below.
       const cause =
         deadline > new Date().toISOString().slice(0, 10)
-          ? `13F-HR filings for ${quarter} are not due until ${deadline}, so few or none exist yet — search an earlier quarter.`
-          : searchMode === 'cusip'
-            ? 'Verify the CUSIP identifies a 13(f)-reportable security and covers the intended share class, or drop cusip to phrase-match the issuer name instead.'
-            : 'The issuer name is phrase-matched against filing text and managers may write it differently — pass cusip for an exact match, read one off any secedgar_get_institutional_holdings result.';
+          ? ` 13F-HR filings for ${quarter} are not due until ${deadline}, so few or none exist yet — search an earlier quarter.`
+          : mapped
+            ? ` SEC's data listed ${mapped.ticker} under that CUSIP on ${mapped.security.settled}, but managers report only securities on SEC's 13(f) list, and this one may not be on it.`
+            : searchMode === 'cusip'
+              ? ' Verify the CUSIP identifies a 13(f)-reportable security and covers the intended share class, or drop cusip to look the issuer up instead.'
+              : '';
       notices.push(
-        `No 13F-HR filings matched ${searchedTerm} filed ${filedFrom} to ${filedTo}. ${cause}`,
+        `No 13F-HR filings matched ${searchedTerm} filed ${filedFrom} to ${filedTo}.${cause}`,
       );
     } else if (rows.length === 0) {
       notices.push(
@@ -521,12 +588,18 @@ export const findHoldersTool = tool('secedgar_find_holders', {
           ? `${total} filings matched in the window; the fetch budget of ${FETCH_PAGE_BUDGET * EFTS_PAGE_SIZE} retrieved ${hitsFetched}, resolving to ${rows.length} managers reporting ${quarter}. ${dataframeGuidance(dataset)}`
           : dataframeGuidance(dataset)
         : limit < INLINE_HOLDER_CAP
-          ? 'Raise limit to see more inline, or narrow to a single share class with cusip.'
+          ? `Raise limit to see more inline${searchMode === 'name' ? ', or narrow to a single share class with cusip' : ''}.`
           : searchMode === 'name'
             ? 'Narrow to a single share class with cusip.'
             : `Page the remaining managers with secedgar_search_filings ${searchFilingsCall({ query: searchKey, forms: ['13F-HR'], filed_after: filedFrom, filed_before: filedTo, sort: 'relevance', offset: 0, limit: EFTS_PAGE_SIZE })}, keeping period_ending="${quarterEnd}" and deduplicating by CIK.`;
       notices.push(guidance);
     }
+    if (lookup?.kind === 'unmapped') {
+      notices.push(
+        `${cusipMissText(lookup.miss, quarterEnd.slice(0, 7))}. Holders were matched by name instead, which misses managers that write the name differently, so this count is not the holder count; pass cusip for an exact match (secedgar_get_beneficial_owners can return the issuer's in cusips).`,
+      );
+    }
+    if (lookup && lookup.others.length > 0) notices.push(otherSecuritiesText(lookup.others));
     if (truncated) {
       const reachable = Math.min(total, 10_000);
       const recipe =
@@ -574,9 +647,12 @@ export const findHoldersTool = tool('secedgar_find_holders', {
     const lines = [
       `**13F holders of ${escapeMarkdownInline(result.issuer)}** — ${result.quarter}, filed ${result.filed_from} to ${result.filed_to}`,
     ];
-    if (result.resolved_issuer_name) {
+    // A fund ticker resolves to its registrant's CIK without a name.
+    if (result.resolved_issuer_cik) {
       lines.push(
-        `Resolved issuer: ${escapeMarkdownInline(result.resolved_issuer_name)} (CIK ${result.resolved_issuer_cik})`,
+        result.resolved_issuer_name
+          ? `Resolved issuer: ${escapeMarkdownInline(result.resolved_issuer_name)} (CIK ${result.resolved_issuer_cik})`
+          : `Resolved issuer: CIK ${result.resolved_issuer_cik}`,
       );
     }
     lines.push(

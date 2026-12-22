@@ -1,0 +1,457 @@
+{
+  "0": {
+    "cik_str": 1652044,
+    "ticker": "GOOGL",
+    "title": "Alphabet Inc."
+  },
+  "1": {
+    "cik_str": 1326801,
+    "ticker": "META",
+    "title": "Meta Platforms, Inc."
+  },
+  "2": {
+    "cik_str": 1067983,
+    "ticker": "BRK-B",
+    "title": "BERKSHIRE HATHAWAY INC"
+  },
+  "3": {
+    "cik_str": 80424,
+    "ticker": "PG",
+    "title": "PROCTER & GAMBLE Co"
+  },
+  "4": {
+    "cik_str": 70858,
+    "ticker": "BAC",
+    "title": "BANK OF AMERICA CORP /DE/"
+  },
+  "5": {
+    "cik_str": 732717,
+    "ticker": "T",
+    "title": "AT&T INC."
+  },
+  "6": {
+    "cik_str": 927971,
+    "ticker": "BMO",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "7": {
+    "cik_str": 26172,
+    "ticker": "CMI",
+    "title": "CUMMINS INC"
+  },
+  "8": {
+    "cik_str": 756894,
+    "ticker": "B",
+    "title": "BARRICK MINING CORP"
+  },
+  "9": {
+    "cik_str": 92380,
+    "ticker": "LUV",
+    "title": "SOUTHWEST AIRLINES CO"
+  },
+  "10": {
+    "cik_str": 1025378,
+    "ticker": "WPC",
+    "title": "W. P. Carey Inc."
+  },
+  "11": {
+    "cik_str": 1625297,
+    "ticker": "SUPN",
+    "title": "Supernus, Inc."
+  },
+  "12": {
+    "cik_str": 1603923,
+    "ticker": "WFRD",
+    "title": "Weatherford International Corp"
+  },
+  "13": {
+    "cik_str": 77543,
+    "ticker": "TPC",
+    "title": "TUTOR PERINI CORP"
+  },
+  "14": {
+    "cik_str": 1409970,
+    "ticker": "HAPN",
+    "title": "Happen, Inc."
+  },
+  "15": {
+    "cik_str": 846617,
+    "ticker": "DCOM",
+    "title": "Dime Commercial Bancshares, Inc. /NY/"
+  },
+  "16": {
+    "cik_str": 1591588,
+    "ticker": "GOLD",
+    "title": "Gold.com, Inc."
+  },
+  "17": {
+    "cik_str": 1728117,
+    "ticker": "GOSS",
+    "title": "Gossamer Bio, Inc."
+  },
+  "18": {
+    "cik_str": 1046179,
+    "ticker": "TSM",
+    "title": "TAIWAN SEMICONDUCTOR MANUFACTURING CO LTD"
+  },
+  "19": {
+    "cik_str": 1652044,
+    "ticker": "GOOG",
+    "title": "Alphabet Inc."
+  },
+  "20": {
+    "cik_str": 1067983,
+    "ticker": "BRK-A",
+    "title": "BERKSHIRE HATHAWAY INC"
+  },
+  "21": {
+    "cik_str": 1046179,
+    "ticker": "TSMWF",
+    "title": "TAIWAN SEMICONDUCTOR MANUFACTURING CO LTD"
+  },
+  "22": {
+    "cik_str": 70858,
+    "ticker": "BML-PG",
+    "title": "BANK OF AMERICA CORP /DE/"
+  },
+  "23": {
+    "cik_str": 70858,
+    "ticker": "BML-PL",
+    "title": "BANK OF AMERICA CORP /DE/"
+  },
+  "24": {
+    "cik_str": 70858,
+    "ticker": "BAC-PB",
+    "title": "BANK OF AMERICA CORP /DE/"
+  },
+  "25": {
+    "cik_str": 70858,
+    "ticker": "BAC-PK",
+    "title": "BANK OF AMERICA CORP /DE/"
+  },
+  "26": {
+    "cik_str": 732717,
+    "ticker": "TBB",
+    "title": "AT&T INC."
+  },
+  "27": {
+    "cik_str": 927971,
+    "ticker": "FNGD",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "28": {
+    "cik_str": 927971,
+    "ticker": "BRZL",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "29": {
+    "cik_str": 70858,
+    "ticker": "BAC-PE",
+    "title": "BANK OF AMERICA CORP /DE/"
+  },
+  "30": {
+    "cik_str": 70858,
+    "ticker": "BAC-PL",
+    "title": "BANK OF AMERICA CORP /DE/"
+  },
+  "31": {
+    "cik_str": 70858,
+    "ticker": "BAC-PM",
+    "title": "BANK OF AMERICA CORP /DE/"
+  },
+  "32": {
+    "cik_str": 70858,
+    "ticker": "BAC-PN",
+    "title": "BANK OF AMERICA CORP /DE/"
+  },
+  "33": {
+    "cik_str": 70858,
+    "ticker": "BAC-PO",
+    "title": "BANK OF AMERICA CORP /DE/"
+  },
+  "34": {
+    "cik_str": 70858,
+    "ticker": "BAC-PP",
+    "title": "BANK OF AMERICA CORP /DE/"
+  },
+  "35": {
+    "cik_str": 70858,
+    "ticker": "BAC-PQ",
+    "title": "BANK OF AMERICA CORP /DE/"
+  },
+  "36": {
+    "cik_str": 70858,
+    "ticker": "BAC-PS",
+    "title": "BANK OF AMERICA CORP /DE/"
+  },
+  "37": {
+    "cik_str": 70858,
+    "ticker": "BACRP",
+    "title": "BANK OF AMERICA CORP /DE/"
+  },
+  "38": {
+    "cik_str": 70858,
+    "ticker": "BML-PH",
+    "title": "BANK OF AMERICA CORP /DE/"
+  },
+  "39": {
+    "cik_str": 70858,
+    "ticker": "BML-PJ",
+    "title": "BANK OF AMERICA CORP /DE/"
+  },
+  "40": {
+    "cik_str": 70858,
+    "ticker": "MER-PK",
+    "title": "BANK OF AMERICA CORP /DE/"
+  },
+  "41": {
+    "cik_str": 732717,
+    "ticker": "T-PA",
+    "title": "AT&T INC."
+  },
+  "42": {
+    "cik_str": 732717,
+    "ticker": "T-PC",
+    "title": "AT&T INC."
+  },
+  "43": {
+    "cik_str": 846617,
+    "ticker": "DCBG",
+    "title": "Dime Commercial Bancshares, Inc. /NY/"
+  },
+  "44": {
+    "cik_str": 846617,
+    "ticker": "DCOM-P",
+    "title": "Dime Commercial Bancshares, Inc. /NY/"
+  },
+  "45": {
+    "cik_str": 927971,
+    "ticker": "AIQD",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "46": {
+    "cik_str": 927971,
+    "ticker": "AIQU",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "47": {
+    "cik_str": 927971,
+    "ticker": "BERZ",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "48": {
+    "cik_str": 927971,
+    "ticker": "BNKD",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "49": {
+    "cik_str": 927971,
+    "ticker": "BNKU",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "50": {
+    "cik_str": 927971,
+    "ticker": "BRZD",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "51": {
+    "cik_str": 927971,
+    "ticker": "BULZ",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "52": {
+    "cik_str": 927971,
+    "ticker": "CARD",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "53": {
+    "cik_str": 927971,
+    "ticker": "CARU",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "54": {
+    "cik_str": 927971,
+    "ticker": "DULL",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "55": {
+    "cik_str": 927971,
+    "ticker": "FLYD",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "56": {
+    "cik_str": 927971,
+    "ticker": "FLYU",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "57": {
+    "cik_str": 927971,
+    "ticker": "FNGO",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "58": {
+    "cik_str": 927971,
+    "ticker": "FNGS",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "59": {
+    "cik_str": 927971,
+    "ticker": "FNGU",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "60": {
+    "cik_str": 927971,
+    "ticker": "GDXD",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "61": {
+    "cik_str": 927971,
+    "ticker": "GDXU",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "62": {
+    "cik_str": 927971,
+    "ticker": "GLLD",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "63": {
+    "cik_str": 927971,
+    "ticker": "HYGD",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "64": {
+    "cik_str": 927971,
+    "ticker": "HYGU",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "65": {
+    "cik_str": 927971,
+    "ticker": "JETD",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "66": {
+    "cik_str": 927971,
+    "ticker": "JETU",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "67": {
+    "cik_str": 927971,
+    "ticker": "JPND",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "68": {
+    "cik_str": 927971,
+    "ticker": "JPNU",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "69": {
+    "cik_str": 927971,
+    "ticker": "LQDD",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "70": {
+    "cik_str": 927971,
+    "ticker": "LQDU",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "71": {
+    "cik_str": 927971,
+    "ticker": "MNGU",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "72": {
+    "cik_str": 927971,
+    "ticker": "NRGD",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "73": {
+    "cik_str": 927971,
+    "ticker": "NRGU",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "74": {
+    "cik_str": 927971,
+    "ticker": "OILD",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "75": {
+    "cik_str": 927971,
+    "ticker": "OILU",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "76": {
+    "cik_str": 927971,
+    "ticker": "SMHD",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "77": {
+    "cik_str": 927971,
+    "ticker": "SMHU",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "78": {
+    "cik_str": 927971,
+    "ticker": "SPYU",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "79": {
+    "cik_str": 927971,
+    "ticker": "TAWN",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "80": {
+    "cik_str": 927971,
+    "ticker": "TPEI",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "81": {
+    "cik_str": 927971,
+    "ticker": "WTID",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "82": {
+    "cik_str": 927971,
+    "ticker": "WTIU",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "83": {
+    "cik_str": 927971,
+    "ticker": "XLCD",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "84": {
+    "cik_str": 927971,
+    "ticker": "XLCU",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "85": {
+    "cik_str": 927971,
+    "ticker": "XLPD",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "86": {
+    "cik_str": 927971,
+    "ticker": "XLPU",
+    "title": "BANK OF MONTREAL /CAN/"
+  },
+  "87": {
+    "cik_str": 1326801,
+    "ticker": "METAM",
+    "title": "Meta Platforms, Inc."
+  },
+  "88": {
+    "cik_str": 1652044,
+    "ticker": "GOOGM",
+    "title": "Alphabet Inc."
+  },
+  "89": {
+    "cik_str": 1652044,
+    "ticker": "GOOGN",
+    "title": "Alphabet Inc."
+  },
+  "90": {
+    "cik_str": 2128115,
+    "ticker": "AAC-UN",
+    "title": "Ares Acquisition Corp III"
+  }
+}

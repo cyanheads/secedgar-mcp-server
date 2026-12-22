@@ -1,8 +1,8 @@
 /**
  * @fileoverview Tests for EdgarApiService helpers — `pickPreferredTicker` (CIK
  * tie-breaker), `normalizeCompanySuffix` (corporate-suffix comparison form),
- * `foldNamePunctuation` (the comma, period, apostrophe, word-internal hyphen, whitespace,
- * and leading `the` fold),
+ * `foldNamePunctuation` (the accent, dash, comma, period, apostrophe, word-internal hyphen and
+ * slash, `and`/`&`, whitespace, and leading `the` fold),
  * `joinSpacedInitials` and `containsFromWordStart` (the name passes' initials join and
  * word-start substring test, with their linear-time bounds),
  * `trigramScorer`/`suggestCompanies` (near-match suggestions),
@@ -23,6 +23,7 @@ import {
 } from '@/services/edgar/edgar-api-service.js';
 import { trigramScorer } from '@/services/edgar/trigram-similarity.js';
 import type { CikMatch } from '@/services/edgar/types.js';
+import { expectLinearTime } from '../../support/linear-time.js';
 
 const match = (ticker: string, cik = '0000000001', name?: string): CikMatch => ({
   cik,
@@ -148,7 +149,7 @@ describe('normalizeCompanySuffix', () => {
 });
 
 // ---------------------------------------------------------------------------
-// foldNamePunctuation (#210, #219, #326)
+// foldNamePunctuation (#210, #219, #326, #334)
 // ---------------------------------------------------------------------------
 
 describe('foldNamePunctuation', () => {
@@ -170,7 +171,8 @@ describe('foldNamePunctuation', () => {
     expect(foldNamePunctuation('A.-B.')).toBe('A B');
     expect(foldNamePunctuation('3-m co')).toBe('3 m co');
     expect(foldNamePunctuation('a-b-c')).toBe('a b c');
-    expect(foldNamePunctuation('é-è holdings')).toBe('é è holdings');
+    // Accents go before hyphen folding, so a hyphen between two accented letters still folds.
+    expect(foldNamePunctuation('é-è holdings')).toBe('e e holdings');
   });
 
   it('leaves leading, trailing, double, and spaced hyphens untouched (#326)', () => {
@@ -204,8 +206,114 @@ describe('foldNamePunctuation', () => {
     expect(foldNamePunctuation('beyond the sea')).toBe('beyond the sea');
   });
 
+  it.each([
+    ['‘', 'U+2018'],
+    ['’', 'U+2019'],
+    ['‛', 'U+201B'],
+    ['ʼ', 'U+02BC'],
+    ['ʻ', 'U+02BB'],
+    ['′', 'U+2032'],
+    ['´', 'U+00B4'],
+    ['`', 'U+0060'],
+    ["'", 'U+0027'],
+  ])('deletes %s (%s) as an apostrophe (#334)', (mark) => {
+    expect(foldNamePunctuation(`macy${mark}s, inc.`)).toBe('macys inc');
+    expect(foldNamePunctuation(`jeffs${mark} brands`)).toBe('jeffs brands');
+  });
+
+  it.each([
+    ['estée lauder', 'estee lauder'],
+    // Typed as a letter and a combining mark, and with marks of two kinds on one letter.
+    ['este\u0301e lauder', 'estee lauder'],
+    ['e\u0323\u0302 holdings', 'e holdings'],
+    ['itaú unibanco', 'itau unibanco'],
+    // `İ` lowercases to `i` and U+0307.
+    ['İletişim'.toLowerCase(), 'iletisim'],
+    ['lindt & sprüngli', 'lindt & sprungli'],
+  ])('drops the diacritics in %s (#334)', (input, expected) => {
+    expect(foldNamePunctuation(input)).toBe(expected);
+  });
+
+  it.each([
+    ['ø', 'o'],
+    ['ł', 'l'],
+    ['đ', 'd'],
+    ['ð', 'd'],
+    ['ı', 'i'],
+    ['ħ', 'h'],
+    ['ŧ', 't'],
+    ['æ', 'ae'],
+    ['œ', 'oe'],
+    ['ß', 'ss'],
+    ['þ', 'th'],
+    // An accented one loses its accent first.
+    ['ǿ', 'o'],
+    ['ǽ', 'ae'],
+  ])('spells %s, which has no plain-letter decomposition, as %s (#334)', (letter, spelled) => {
+    expect(foldNamePunctuation(`x${letter}x ${letter}`)).toBe(`x${spelled}x ${spelled}`);
+  });
+
+  it('reads full-width letters and marks as their ASCII forms (#334)', () => {
+    expect(foldNamePunctuation('ａｔ＆ｔ　ｉｎｃ．')).toBe('at & t inc');
+    expect(foldNamePunctuation('ａ／ｓ')).toBe('a s');
+  });
+
+  it('leaves letters of a script with no ASCII spelling in place (#334)', () => {
+    expect(foldNamePunctuation('株式会社 газпром')).toBe('株式会社 газпром');
+  });
+
+  it.each([
+    ['‐', 'U+2010'],
+    ['‑', 'U+2011'],
+    ['‒', 'U+2012'],
+    ['–', 'U+2013'],
+    ['—', 'U+2014'],
+    ['―', 'U+2015'],
+    ['−', 'U+2212'],
+    ['﹣', 'U+FE63'],
+    ['－', 'U+FF0D'],
+  ])('reads the dash %s (%s) as a hyphen, spaced only inside a word (#334)', (dash) => {
+    expect(foldNamePunctuation(`coca${dash}cola co`)).toBe('coca cola co');
+    expect(foldNamePunctuation(`foo ${dash} bar`)).toBe('foo - bar');
+    expect(foldNamePunctuation(`${dash}foo${dash}`)).toBe('-foo-');
+  });
+
+  it('replaces word-internal slashes with a space, and no other slash (#334)', () => {
+    expect(foldNamePunctuation('novo nordisk a/s')).toBe('novo nordisk a s');
+    expect(foldNamePunctuation('cullen/frost bankers, inc.')).toBe('cullen frost bankers inc');
+    expect(foldNamePunctuation('a/b/c')).toBe('a b c');
+    expect(foldNamePunctuation('itau unibanco s.a./adr')).toBe('itau unibanco sa adr');
+    expect(foldNamePunctuation('corp /de/')).toBe('corp /de/');
+    expect(foldNamePunctuation('corp/oh/')).toBe('corp oh/');
+    expect(foldNamePunctuation('southern copper corp/')).toBe('southern copper corp/');
+    expect(foldNamePunctuation('/foo')).toBe('/foo');
+    expect(foldNamePunctuation('a//b')).toBe('a//b');
+  });
+
+  it.each([
+    ['at&t inc.', 'at & t inc'],
+    ['at & t inc.', 'at & t inc'],
+    ['at and t inc.', 'at & t inc'],
+    ['AT AND T Inc.', 'AT & T Inc'],
+    ['h&r block inc', 'h & r block inc'],
+    ['johnson and johnson', 'johnson & johnson'],
+    ['johnson, and johnson', 'johnson & johnson'],
+    ['rock-and-roll', 'rock & roll'],
+    ['a\tand\r\nb and c', 'a & b & c'],
+    ['a&&b', 'a & & b'],
+    ['&b', '& b'],
+  ])('writes the "and" or "&" of %s as a spaced "&" (#334)', (input, expected) => {
+    expect(foldNamePunctuation(input)).toBe(expected);
+  });
+
+  it('keeps "and" at either end of the name or inside a word (#334)', () => {
+    expect(foldNamePunctuation('and')).toBe('and');
+    expect(foldNamePunctuation('and sons')).toBe('and sons');
+    expect(foldNamePunctuation('hartford and')).toBe('hartford and');
+    expect(foldNamePunctuation('andersons anderson brand')).toBe('andersons anderson brand');
+  });
+
   it('leaves every other character in place, spaced initials included', () => {
-    expect(foldNamePunctuation('h&r block inc')).toBe('h&r block inc');
     expect(foldNamePunctuation('us bancorp \\de\\')).toBe('us bancorp \\de\\');
     expect(foldNamePunctuation('acme co / ltd')).toBe('acme co / ltd');
     expect(foldNamePunctuation('j m smucker co')).toBe('j m smucker co');
@@ -296,10 +404,10 @@ describe('containsFromWordStart', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Name-matching helpers over caller-sized text (#218, #219)
+// Name-matching helpers over caller-sized text (#218, #219, #326, #334)
 // ---------------------------------------------------------------------------
 
-describe('name-matching helpers — linear in the text’s length (#218, #219, #326)', () => {
+describe('name-matching helpers — linear in the text’s length (#218, #219, #326, #334)', () => {
   const fill = (unit: string, chars: number) => unit.repeat(Math.ceil(chars / unit.length));
 
   /**
@@ -349,11 +457,26 @@ describe('name-matching helpers — linear in the text’s length (#218, #219, #
     ['leading the followed by hyphens', (n) => `the ${fill('-', n)}`],
   ];
 
+  /** What only the fold reads: `and`, `&`, slashes, accents, mapped letters, and dashes (#334). */
+  const foldShapes: typeof shapes = [
+    ['a long run of "and"', (n) => fill('and ', n)],
+    ['"and" on a line of its own throughout', (n) => fill('and\r\n', n)],
+    ['a long run of ampersands', (n) => fill('&', n)],
+    ['a long run of slashes', (n) => `a${fill('/', n)}a`],
+    ['repeated word-internal slashes', (n) => fill('a/', n)],
+    ['one letter under a long run of one combining mark', (n) => `a${fill('\u0301', n)}`],
+    ['one letter under marks above and below it in turn', (n) => `a${fill('\u0301\u0316', n)}`],
+    ['letters each holding two accents', (n) => fill('ệ', n)],
+    ['letters written out from the map', (n) => fill('æ', n)],
+    ['word-internal en dashes', (n) => fill('a–', n)],
+    ['accents on one long line ending in a break', (n) => `${fill('é and x', n)}\ny`],
+  ];
+
   // Timeout 0: a sync body can't be interrupted; a wall-clock limit only fails it under load.
-  it.each(shapes)(
+  it.each([...shapes, ...foldShapes])(
     'foldNamePunctuation: %s (5k → 320k)',
     (_label, build) => {
-      expectLinear(foldNamePunctuation, build);
+      expectLinearTime(foldNamePunctuation, build, 300);
     },
     0,
   );

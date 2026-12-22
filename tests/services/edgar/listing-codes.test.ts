@@ -92,6 +92,13 @@ describe('listedSymbol', () => {
     expect(listedSymbol('BIP.PB', INDEX.byTicker)).toBeUndefined();
     expect(listedSymbol('ZZZZ', INDEX.byTicker)).toBeUndefined();
   });
+
+  it('answers a class written with a slash in its hyphenated form (#334)', () => {
+    expect(listedSymbol('BIP/PA', INDEX.byTicker)).toBe(BIP_PA);
+    expect(listedSymbol('BIP/PB', INDEX.byTicker)).toBeUndefined();
+    expect(listedSymbol('BIP/', INDEX.byTicker)).toBeUndefined();
+    expect(listedSymbol('/', INDEX.byTicker)).toBeUndefined();
+  });
 });
 
 describe('readTickerSpelling', () => {
@@ -107,6 +114,13 @@ describe('readTickerSpelling', () => {
       expect(readTickerSpelling('BIP.PA.N', INDEX)).toEqual({
         ...BIP_PA,
         reading: 'BIP.PA.N read as BIP-PA (Brookfield Infrastructure Partners L.P.)',
+      });
+    });
+
+    it('reads a class written with a slash before the code the same way (#334)', () => {
+      expect(readTickerSpelling('BIP/PA.N', INDEX)).toEqual({
+        ...BIP_PA,
+        reading: 'BIP/PA.N read as BIP-PA (Brookfield Infrastructure Partners L.P.)',
       });
     });
 

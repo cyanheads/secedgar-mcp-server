@@ -34,26 +34,29 @@ export interface ListingIndex {
   readonly byTicker: ReadonlyMap<string, CikMatch>;
 }
 
+/** A symbol with the period or slash of a share class written as the hyphen SEC lists it with. */
+export function hyphenateClass(symbol: string): string {
+  return symbol.replace(/[./]/g, '-');
+}
+
 /**
- * The listing an uppercase symbol names: the symbol itself, else a dotted share class in the
- * hyphenated form `company_tickers.json` lists it under (`BRK.B` → BRK-B, #110).
+ * The listing an uppercase symbol names: the symbol itself, else a share class written with a
+ * period or a slash in the hyphenated form `company_tickers.json` lists it under (`BRK.B` and
+ * `BRK/B` → BRK-B, #110, #334).
  */
 export function listedSymbol(
   symbol: string,
   byTicker: ListingIndex['byTicker'],
 ): CikMatch | undefined {
-  return (
-    byTicker.get(symbol) ??
-    (symbol.includes('.') ? byTicker.get(symbol.replaceAll('.', '-')) : undefined)
-  );
+  return byTicker.get(symbol) ?? byTicker.get(hyphenateClass(symbol));
 }
 
 /**
  * Read a ticker spelling the index does not list, for input typed in uppercase whose exact and
- * dotted-class lookups ({@link listedSymbol}) both missed:
+ * share-class lookups ({@link listedSymbol}) both missed:
  *
  * - `<symbol>.<code>`, a {@link US_VENUE_CODES} code: the symbol, when it is listed or a dotted
- *   class (`UEC.N` → UEC, `BIP.PA.N` → BIP-PA)
+ *   or slashed class (`UEC.N` → UEC, `BIP.PA.N` → BIP-PA)
  * - `<base>P<letter>` or `<base>PR<letter>`, a base of two or more letters: the listed class
  *   `<base>-P<letter>` (`CFGPH` → CFG-PH, `PCGPRE` → PCG-PE)
  * - a root listed only as hyphenated classes: their company, one match per CIK the classes

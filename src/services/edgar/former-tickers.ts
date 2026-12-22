@@ -7,7 +7,7 @@
  * @module services/edgar/former-tickers
  */
 
-import type { ListingIndex } from './listing-codes.js';
+import { hyphenateClass, type ListingIndex } from './listing-codes.js';
 import type { CikMatch } from './types.js';
 
 /**
@@ -53,14 +53,13 @@ export function buildFormerTickerIndex(rows: Iterable<FormerTickerRow>): FormerT
  * Read `input` (any case) as a former ticker: the company that held the symbol last, as its
  * current listing when it has one (`AMRK` → Gold.com, Inc., GOLD) and else by its title as last
  * listed, with no ticker. The match's `reading` names that company, the month, and any earlier
- * holders. A dotted input also matches the hyphenated symbol, as the listed-symbol lookup does
- * (#110). `undefined` when the asset holds neither spelling.
+ * holders. A dotted or slashed input also matches the hyphenated symbol, as the listed-symbol
+ * lookup does (#110, #334). `undefined` when the asset holds no such spelling.
  */
 export function readFormerTicker(input: string, lookup: FormerTickerLookup): CikMatch | undefined {
   const symbol = input.toUpperCase();
   const holders =
-    lookup.formerTickers.get(symbol) ??
-    (symbol.includes('.') ? lookup.formerTickers.get(symbol.replaceAll('.', '-')) : undefined);
+    lookup.formerTickers.get(symbol) ?? lookup.formerTickers.get(hyphenateClass(symbol));
   const [latest, ...earlier] = holders ?? [];
   if (!latest) return;
   const company = lookup.byCik.get(latest.cik) ?? { cik: latest.cik, name: latest.title };
