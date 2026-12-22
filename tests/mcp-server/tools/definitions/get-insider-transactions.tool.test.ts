@@ -55,6 +55,7 @@ import {
   blockText,
   caught,
   recoveryHint,
+  untypedWhenAllNull,
   wireError,
 } from '../../../support/assertions.js';
 import { readCommonMark } from '../../../support/commonmark.js';
@@ -177,6 +178,10 @@ const PURCHASE_XML = `<?xml version="1.0"?>
 const mockApi = {
   resolveCik: vi.fn(),
   resolveEntityByName: vi.fn(),
+  /** The ticker SEC's file lists for a CIK; none unless a test says so. */
+  cikToTicker: vi.fn<(cik: string, scope: CallScope) => Promise<string | undefined>>(
+    async () => undefined,
+  ),
   tryGetFilingDocument: vi.fn(),
   getSubmissions: vi.fn(),
   fetchArchivePage: vi.fn(),
@@ -430,6 +435,43 @@ describe('getInsiderTransactionsTool', () => {
     },
   );
 
+  it.each([
+    ['D', 'disposed'],
+    ['A', 'acquired'],
+  ])('prints every digit of a share count in content[] (code %s)', async (code, verb) => {
+    mockApi.tryGetFilingDocument.mockResolvedValue(
+      SALE_XML.replace('<value>10000</value>', '<value>1234567.8915</value>')
+        .replace('<value>500000</value>', '<value>0.0004</value>')
+        .replace(
+          '<transactionAcquiredDisposedCode><value>D</value>',
+          `<transactionAcquiredDisposedCode><value>${code}</value>`,
+        ),
+    );
+    const result = await runToolContract(getInsiderTransactionsTool, { company: 'AAPL' });
+
+    expect(result.structuredContent).toMatchObject({
+      transactions: [{ shares_traded: 1_234_567.8915, shares_owned_after: 0.0004 }],
+    });
+    expect(blockText(result.content)).toContain(
+      `| 1,234,567.8915 shares ${verb} @ $175.50 | owns 0.0004 after `,
+    );
+  });
+
+  it('says a transaction date is not reported rather than showing the filing date for it', async () => {
+    mockApi.tryGetFilingDocument.mockResolvedValue(
+      SALE_XML.replace('<transactionDate><value>2024-03-15</value></transactionDate>', ''),
+    );
+    const result = await runToolContract(getInsiderTransactionsTool, { company: 'AAPL' });
+
+    expect(result.structuredContent).toMatchObject({
+      transactions: [{ transaction_date: undefined, filing_date: '2024-03-16' }],
+    });
+    const lines = blockText(result.content).split('\n');
+    expect(lines.filter((line) => line.includes('| Common Stock |'))).toEqual([
+      expect.stringMatching(/^transaction date not reported \| Common Stock \| 10,000 shares /),
+    ]);
+  });
+
   it('formats transaction output correctly (#46: magnitude + direction)', () => {
     const output = {
       issuer_name: 'Apple Inc.',
@@ -579,7 +621,7 @@ describe('getInsiderTransactionsTool', () => {
           security_title: 'Stock Option',
           transaction_date: '2024-01-01',
           transaction_code: 'M',
-          transaction_type: 'exercise_of_derivative',
+          transaction_type: 'exercise_or_conversion',
           is_derivative: true,
           shares_traded: 10000,
           price_per_share: 50.0,
@@ -2040,9 +2082,9 @@ describe('getInsiderTransactionsTool — format() values read back under CommonM
  * The success schema 0.20.0 advertised (`output.extend(enrichment)`), descriptions
  * stripped: generated with `z.toJSONSchema` from that release's tool source, plus the
  * keys added since on purpose, each allowed and none required — the owner CIKs (#264),
- * the form and amendment keys (#267), and the Rule 10b5-1 flag, footnote references, and
- * footnote texts (#285). Every object is closed, so any other key the default path starts
- * emitting fails the parse.
+ * the form and amendment keys (#267), the Rule 10b5-1 flag, footnote references, and
+ * footnote texts (#285), the equity-swap flag (#331), and the derivative terms (#339). Every
+ * object is closed, so any other key the default path starts emitting fails the parse.
  */
 const OUTPUT_SCHEMA_0_20_0 = {
   type: 'object',
@@ -2101,6 +2143,15 @@ const OUTPUT_SCHEMA_0_20_0 = {
               additionalProperties: false,
             },
           },
+          // Added by #331.
+          equity_swap: { type: 'boolean' },
+          // Added by #339, on derivative rows.
+          conversion_or_exercise_price: { type: 'number' },
+          exercise_date: { type: 'string' },
+          expiration_date: { type: 'string' },
+          underlying_security_title: { type: 'string' },
+          underlying_security_shares: { type: 'number' },
+          underlying_security_value: { type: 'number' },
         },
         required: [
           'filing_date',
@@ -2338,6 +2389,22 @@ describe('getInsiderTransactionsTool — role reporting_owner (#260)', () => {
         mockApi.resolveCik.mockResolvedValue({ cik: NVDA_CIK, name: 'NVIDIA CORP' });
         mockApi.tryGetFilingDocument.mockResolvedValue(NVDA_FORM4_XML);
         return { company: 'NVDA' };
+      },
+    ],
+    [
+      'a warrant exercise and a swap, with every derivative term (#331, #339)',
+      () => {
+        mockApi.resolveCik.mockResolvedValue({ cik: '0001576873', name: 'ABTC', ticker: 'ABAT' });
+        const swap = {
+          ...WARRANT,
+          swap: '1',
+          terms: `<underlyingSecurity>
+            <underlyingSecurityTitle><value>Common Stock</value></underlyingSecurityTitle>
+            <underlyingSecurityValue><value>50000</value></underlyingSecurityValue>
+          </underlyingSecurity>`,
+        };
+        mockApi.tryGetFilingDocument.mockResolvedValue(warrantForm4Xml([EXERCISED, WARRANT, swap]));
+        return { company: 'ABAT' };
       },
     ],
   ])(
@@ -4685,6 +4752,365 @@ describe('getInsiderTransactionsTool — Rule 10b5-1 flag and footnotes (#285)',
         expectLinearTime(run, build, 2000);
       },
       0,
+    );
+  });
+});
+
+// --- A warrant exercise: transaction codes and swaps (#331) ---
+
+/** One Form 4 transaction: its coding, then the derivative terms filed beside it, if any. */
+interface TransactionSpec {
+  acquired: 'A' | 'D';
+  code: string;
+  price: string;
+  shares: number;
+  swap?: string;
+  /** The derivative table's own elements; a row without them goes in the non-derivative table. */
+  terms?: string;
+  title: string;
+}
+
+/** American Battery Technology's Form 4 of 2025-12-08 (0001493152-25-026671) holding `rows`. */
+function warrantForm4Xml(rows: TransactionSpec[]): string {
+  const transaction = (tag: string, row: TransactionSpec) => `
+    <${tag}>
+      <securityTitle><value>${row.title}</value></securityTitle>
+      <transactionDate><value>2025-12-04</value></transactionDate>
+      <transactionCoding>
+        <transactionFormType>4</transactionFormType>
+        <transactionCode>${row.code}</transactionCode>
+        <equitySwapInvolved>${row.swap ?? '0'}</equitySwapInvolved>
+      </transactionCoding>
+      <transactionAmounts>
+        <transactionShares><value>${row.shares}</value></transactionShares>
+        <transactionPricePerShare><value>${row.price}</value></transactionPricePerShare>
+        <transactionAcquiredDisposedCode><value>${row.acquired}</value></transactionAcquiredDisposedCode>
+      </transactionAmounts>
+      ${row.terms ?? ''}
+      <ownershipNature><directOrIndirectOwnership><value>D</value></directOrIndirectOwnership></ownershipNature>
+    </${tag}>`;
+  const table = (name: string, kept: TransactionSpec[]) =>
+    `<${name}Table>${kept.map((row) => transaction(`${name}Transaction`, row)).join('')}</${name}Table>`;
+  return `<?xml version="1.0"?>
+<ownershipDocument>
+  <periodOfReport>2025-12-04</periodOfReport>
+  <issuer>
+    <issuerCik>0001576873</issuerCik>
+    <issuerName>AMERICAN BATTERY TECHNOLOGY Co</issuerName>
+    <issuerTradingSymbol>ABAT</issuerTradingSymbol>
+  </issuer>
+  <reportingOwner>
+    <reportingOwnerId>
+      <rptOwnerCik>0002037821</rptOwnerCik>
+      <rptOwnerName>Wu Steven</rptOwnerName>
+    </reportingOwnerId>
+    <reportingOwnerRelationship>
+      <isOfficer>1</isOfficer>
+      <officerTitle>Chief Operating Officer</officerTitle>
+    </reportingOwnerRelationship>
+  </reportingOwner>
+  ${table(
+    'nonDerivative',
+    rows.filter((row) => row.terms === undefined),
+  )}
+  ${table(
+    'derivative',
+    rows.filter((row) => row.terms !== undefined),
+  )}
+</ownershipDocument>`;
+}
+
+const EXERCISED: TransactionSpec = {
+  title: 'Common Stock',
+  code: 'X',
+  shares: 50_000,
+  price: '1.00',
+  acquired: 'A',
+};
+const SOLD: TransactionSpec = {
+  title: 'Common Stock',
+  code: 'S',
+  shares: 12_333,
+  price: '4.054',
+  acquired: 'D',
+};
+const WARRANT: TransactionSpec = {
+  title: 'Warrants to Purchase Common Stock',
+  code: 'X',
+  shares: 50_000,
+  price: '0',
+  acquired: 'A',
+  terms: `
+      <conversionOrExercisePrice><value>1.00</value></conversionOrExercisePrice>
+      <exerciseDate><value>2024-08-04</value></exerciseDate>
+      <expirationDate><value>2025-12-23</value></expirationDate>
+      <underlyingSecurity>
+        <underlyingSecurityTitle><value>Common Stock</value></underlyingSecurityTitle>
+        <underlyingSecurityShares><value>50000</value></underlyingSecurityShares>
+      </underlyingSecurity>`,
+};
+
+/** Serves one Form 4 holding `rows` to a call on ABAT, over a canvas that records what is staged. */
+async function callWarrantForm4(rows: TransactionSpec[], args: Record<string, unknown> = {}) {
+  mockApi.resolveCik.mockResolvedValue({
+    cik: '0001576873',
+    name: 'American Battery Technology Co',
+    ticker: 'ABAT',
+  });
+  mockApi.getSubmissions.mockResolvedValue(
+    submissionsWith([{ accession: '0001493152-25-026671', date: '2025-12-08' }]),
+  );
+  mockApi.tryGetFilingDocument.mockResolvedValue(warrantForm4Xml(rows));
+  const bridge = stubBridge();
+  vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+
+  const result = await runToolContract(getInsiderTransactionsTool, {
+    company: 'ABAT',
+    ...args,
+  } as never);
+
+  expect(result.isError).toBeFalsy();
+  return {
+    rows: bag(result.structuredContent).transactions as Array<Record<string, unknown>>,
+    dataframe: bridge.registerDataframe.mock.calls[0]?.[1],
+    staged: bridge.registerDataframe.mock.calls[0]?.[1].rows ?? [],
+    text: readCommonMark(blockText(result.content)),
+  };
+}
+
+describe('getInsiderTransactionsTool — transaction labels and equity swaps (#331)', () => {
+  it('labels a warrant exercise as one on every surface, its code and direction as filed', async () => {
+    const { rows, staged, text } = await callWarrantForm4([EXERCISED, SOLD, WARRANT]);
+
+    const labels = [
+      ['X', 'in_or_at_the_money_exercise', 'acquire'],
+      ['S', 'sale', 'dispose'],
+      ['X', 'in_or_at_the_money_exercise', 'acquire'],
+    ];
+    const read = (row: Record<string, unknown>) => [
+      row.transaction_code,
+      row.transaction_type,
+      row.direction,
+    ];
+    expect(rows.map(read)).toEqual(labels);
+    expect(staged.map(read)).toEqual(labels);
+    expect(text).toContain('— in_or_at_the_money_exercise [derivative]');
+  });
+
+  it('flags a swap trade on every surface, and only that row', async () => {
+    const swap = { ...WARRANT, title: 'Equity Swap', code: 'P', swap: '1' };
+    const open = { ...EXERCISED, code: 'P' };
+    const { rows, staged, text } = await callWarrantForm4([open, swap], {
+      transaction_type: 'purchase',
+    });
+
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).not.toHaveProperty('equity_swap');
+    expect(rows[1]).toMatchObject({ transaction_type: 'purchase', equity_swap: true });
+    expect(staged.map((row) => row.equity_swap)).toEqual([null, true]);
+    expect(text.match(/Code: P \| [^\n]*/g)).toEqual([
+      'Code: P | Form 4 | Filed: 2025-12-08 [0001493152-25-026671]',
+      'Code: P | Form 4 | Filed: 2025-12-08 [0001493152-25-026671] | Equity swap: true',
+    ]);
+  });
+});
+
+describe('getInsiderTransactionsTool — derivative terms (#339)', () => {
+  const TERMS = [
+    'conversion_or_exercise_price',
+    'exercise_date',
+    'expiration_date',
+    'underlying_security_title',
+    'underlying_security_shares',
+    'underlying_security_value',
+  ];
+  const termsOf = (row: Record<string, unknown> | undefined) => TERMS.map((field) => row?.[field]);
+
+  it('returns a warrant’s terms inline, in the dataframe, and in content[], beside its own title', async () => {
+    const { rows, staged, text } = await callWarrantForm4([EXERCISED, WARRANT]);
+    const terms = [1, '2024-08-04', '2025-12-23', 'Common Stock', 50_000];
+
+    expect(rows[1]).toMatchObject({
+      security_title: 'Warrants to Purchase Common Stock',
+      price_per_share: 0,
+    });
+    expect(termsOf(rows[1])).toEqual([...terms, undefined]);
+    expect(rows[1]).not.toHaveProperty('underlying_security_value');
+    expect(termsOf(staged[1])).toEqual([...terms, null]);
+    expect(text).toContain(
+      '\nConversion or exercise price: 1 (as filed) | Date exercisable: 2024-08-04 | Expiration date: 2025-12-23 | Underlying security: Common Stock | Underlying shares: 50,000\n',
+    );
+  });
+
+  it('keeps every number and flag queryable when no row has a value for it', async () => {
+    const { dataframe } = await callWarrantForm4([
+      EXERCISED,
+      { ...WARRANT, title: 'Equity Swap', swap: '1' },
+    ]);
+
+    expect(untypedWhenAllNull(dataframe, ['is_derivative'])).toEqual([]);
+    expect(dataframe).toMatchObject({
+      typeWhenAllNull: {
+        shares_owned_after: 'BIGINT',
+        underlying_security_value: 'BIGINT',
+        rule10b5_1: 'BOOLEAN',
+      },
+    });
+  });
+
+  it('adds nothing to a non-derivative row, whose dataframe columns are NULL', async () => {
+    const { rows, staged, text } = await callWarrantForm4([EXERCISED]);
+
+    // Through JSON, as a client reads the row.
+    expect(Object.keys(JSON.parse(JSON.stringify(rows[0]))).sort()).toEqual([
+      'accession_number',
+      'direction',
+      'filing_date',
+      'form',
+      'is_derivative',
+      'ownership_type',
+      'period_of_report',
+      'price_per_share',
+      'relationship',
+      'reporting_person',
+      'reporting_person_cik',
+      'security_title',
+      'shares_traded',
+      'transaction_code',
+      'transaction_date',
+      'transaction_type',
+    ]);
+    expect(termsOf(staged[0])).toEqual(TERMS.map(() => null));
+    expect(text).not.toMatch(/exercise price|exercisable|Expiration date|Underlying/);
+  });
+
+  it('leaves a term given only as a footnote to the footnote, on every surface', async () => {
+    const noted = (element: string, id: string) =>
+      `<${element}><footnoteId id="${id}"/></${element}>`;
+    const { rows, staged, text } = await callWarrantForm4([
+      {
+        ...WARRANT,
+        terms: `${noted('conversionOrExercisePrice', 'F1')}${noted('exerciseDate', 'F2')}
+          <expirationDate><value>2030-01-01</value><footnoteId id="F3"/></expirationDate>`,
+      },
+    ]);
+
+    expect(TERMS.filter((field) => rows[0] && field in rows[0])).toEqual(['expiration_date']);
+    expect(rows[0]).toMatchObject({
+      expiration_date: '2030-01-01',
+      footnotes: [
+        { id: 'F1', field: 'conversion_or_exercise_price' },
+        { id: 'F2', field: 'exercise_date' },
+        { id: 'F3', field: 'expiration_date' },
+      ],
+    });
+    expect(termsOf(staged[0])).toEqual([null, null, '2030-01-01', null, null, null]);
+    expect(text).toContain('\nExpiration date: 2030-01-01\nCode: X ');
+    expect(text).toContain(
+      '\nFootnotes: F1 (conversion_or_exercise_price), F2 (exercise_date), F3 (expiration_date)\n',
+    );
+  });
+
+  it('keeps a price of 0, every digit of an amount, and the title as filed under CommonMark', async () => {
+    const { rows, text } = await callWarrantForm4([
+      {
+        ...WARRANT,
+        terms: `
+          <conversionOrExercisePrice><value>0</value></conversionOrExercisePrice>
+          <underlyingSecurity>
+            <underlyingSecurityTitle><value>Class [A](b) *Units* \`x\`</value></underlyingSecurityTitle>
+            <underlyingSecurityShares><value>1234.5678</value></underlyingSecurityShares>
+          </underlyingSecurity>`,
+      },
+      {
+        ...WARRANT,
+        terms: `
+          <conversionOrExercisePrice><value>0.00015</value></conversionOrExercisePrice>
+          <underlyingSecurity>
+            <underlyingSecurityTitle><value>Notes</value></underlyingSecurityTitle>
+            <underlyingSecurityValue><value>999999999999.9999</value></underlyingSecurityValue>
+          </underlyingSecurity>`,
+      },
+    ]);
+
+    expect(rows.map(termsOf)).toEqual([
+      [0, undefined, undefined, 'Class [A](b) *Units* `x`', 1234.5678, undefined],
+      [0.000_15, undefined, undefined, 'Notes', undefined, 999_999_999_999.9999],
+    ]);
+    expect(text).toContain(
+      '\nConversion or exercise price: 0 (as filed) | Underlying security: Class [A](b) *Units* `x` | Underlying shares: 1,234.5678\n',
+    );
+    expect(text).toContain(
+      '\nConversion or exercise price: 0.00015 (as filed) | Underlying security: Notes | Underlying value: 999,999,999,999.9999 (as filed)\n',
+    );
+    expect(text).not.toMatch(/⟨(em|code_inline|a )/);
+  });
+});
+
+describe('getInsiderTransactionsTool — the name of the resolved filer', () => {
+  it.each([
+    [
+      'a listed company its ticker-file name',
+      { cik: '0000320193', ticker: 'AAPL', name: 'Apple Inc.' },
+      'APPLE INC /CA/',
+      'Apple Inc.',
+    ],
+    [
+      'a match made on a former name its current one',
+      { cik: '0001318605', name: 'tesla motors inc' },
+      'Tesla, Inc.',
+      'Tesla, Inc.',
+    ],
+  ])('gives %s, inline, staged, and in content[]', async (_case, match, submissionsName, name) => {
+    const bridge = stubBridge();
+    vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+    mockApi.resolveCik.mockResolvedValue(match);
+    mockApi.getSubmissions.mockResolvedValue({
+      ...submissionsWith([{ accession: 'acc-a', date: '2024-03-16' }]),
+      name: submissionsName,
+    });
+    mockApi.tryGetFilingDocument.mockResolvedValue(SALE_XML.replace('0000320193', match.cik));
+
+    const result = await runToolContract(getInsiderTransactionsTool, { company: 'the company' });
+
+    expect(result.isError).toBeFalsy();
+    expect(bag(result.structuredContent).issuer_name).toBe(name);
+    expect(bridge.registerDataframe.mock.calls[0]?.[1].rows).toMatchObject([{ issuer_name: name }]);
+    expect(readCommonMark(blockText(result.content)).split('\n')[0]).toContain(
+      `⟨strong⟩Insider Transactions⟨/strong⟩ — ${name} (CIK ${match.cik}`,
+    );
+  });
+
+  it.each([
+    ['listed', 'TSLA', '(CIK 0001318605, TSLA)'],
+    ['no longer listed', undefined, '(CIK 0001318605)'],
+  ])('gives a former-name match the ticker of its CIK: %s', async (_case, ticker, header) => {
+    const bridge = stubBridge();
+    vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+    mockApi.resolveCik.mockResolvedValue({ cik: '0001318605', name: 'tesla motors inc' });
+    mockApi.cikToTicker.mockResolvedValueOnce(ticker);
+    mockApi.getSubmissions.mockResolvedValue({
+      ...submissionsWith([{ accession: 'acc-a', date: '2024-03-16' }]),
+      name: 'Tesla, Inc.',
+    });
+    mockApi.tryGetFilingDocument.mockResolvedValue(SALE_XML.replace('0000320193', '0001318605'));
+
+    const result = await runToolContract(getInsiderTransactionsTool, {
+      company: 'Tesla Motors Inc',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockApi.cikToTicker).toHaveBeenCalledWith('0001318605', expect.any(CallScope));
+    // The ticker names the listing; the name still comes from the submissions document.
+    expect(result.structuredContent).toMatchObject({
+      issuer_name: 'Tesla, Inc.',
+      issuer_ticker: ticker,
+    });
+    expect(bridge.registerDataframe.mock.calls[0]?.[1].rows).toMatchObject([
+      { issuer_ticker: ticker ?? null },
+    ]);
+    expect(blockText(result.content).split('\n')[0]).toBe(
+      `**Insider Transactions** — Tesla, Inc. ${header}`,
     );
   });
 });

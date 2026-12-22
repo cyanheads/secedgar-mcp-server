@@ -17,7 +17,15 @@ import {
 } from '@/mcp-server/tools/definitions/get-beneficial-owners.tool.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
 import type { FilingsRecent } from '@/services/edgar/types.js';
-import { allText, at, bag, blockText, records, wireError } from '../../../support/assertions.js';
+import {
+  allText,
+  at,
+  bag,
+  blockText,
+  records,
+  untypedWhenAllNull,
+  wireError,
+} from '../../../support/assertions.js';
 import { readCommonMark } from '../../../support/commonmark.js';
 
 vi.mock('@/services/edgar/edgar-api-service.js', async (importActual) => {
@@ -214,6 +222,23 @@ beforeEach(() => {
 });
 
 describe('getBeneficialOwnersTool', () => {
+  it('prints every digit of an amount owned in content[]', async () => {
+    mockApi.tryGetFilingDocument.mockResolvedValue(
+      thirteenG('The Vanguard Group', 7.4821).replace('>10<', '>1234567.8915<'),
+    );
+
+    const result = await runToolContract(getBeneficialOwnersTool, { issuer: 'AAPL', limit: 1 });
+
+    expect(result.structuredContent).toMatchObject({
+      filings: [
+        {
+          reporting_persons: [{ aggregate_amount_owned: 1_234_567.8915, percent_of_class: 7.4821 }],
+        },
+      ],
+    });
+    expect(blockText(result.content)).toContain('\n  1,234,567.8915 shares | 7.4821% of class\n');
+  });
+
   it('backfills beyond another issuer and failed documents until limit matching successes', async () => {
     mockApi.getSubmissions.mockResolvedValue({
       name: 'Apple Inc.',
@@ -630,6 +655,12 @@ describe('getBeneficialOwnersTool', () => {
       person_types: 'PN',
       has_stated_purpose: true,
     });
+    expect(
+      untypedWhenAllNull(bridge.registerDataframe.mock.calls[0]?.[1], [
+        'has_stated_purpose',
+        'is_amendment',
+      ]),
+    ).toEqual([]);
   });
 
   it('reports the dataframe as truncated when filings remain beyond limit', async () => {

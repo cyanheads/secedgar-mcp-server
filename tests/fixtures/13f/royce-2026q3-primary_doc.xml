@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<edgarSubmission xsi:schemaLocation="http://www.sec.gov/edgar/thirteenffiler eis_13F_Filer.xsd" xmlns="http://www.sec.gov/edgar/thirteenffiler" xmlns:ns1="http://www.sec.gov/edgar/common" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <schemaVersion>X0202</schemaVersion>
+  <headerData>
+    <submissionType>13F-HR</submissionType>
+    <filerInfo>
+      <liveTestFlag>LIVE</liveTestFlag>
+      <flags>
+        <confirmingCopyFlag>false</confirmingCopyFlag>
+        <returnCopyFlag>false</returnCopyFlag>
+        <overrideInternetFlag>false</overrideInternetFlag>
+      </flags>
+      <filer>
+        <credentials>
+          <cik>0000906304</cik>
+          <ccc>XXXXXXXX</ccc>
+        </credentials>
+      </filer>
+      <periodOfReport>09-30-2026</periodOfReport>
+    </filerInfo>
+  </headerData>
+  <formData>
+    <coverPage>
+      <reportCalendarOrQuarter>09-30-2026</reportCalendarOrQuarter>
+      <isAmendment>false</isAmendment>
+      <filingManager>
+        <name>ROYCE &amp; ASSOCIATES LP</name>
+        <address>
+          <ns1:street1>One Madison Avenue</ns1:street1>
+          <ns1:city>New York</ns1:city>
+          <ns1:stateOrCountry>NY</ns1:stateOrCountry>
+          <ns1:zipCode>10010</ns1:zipCode>
+        </address>
+      </filingManager>
+      <reportType>13F COMBINATION REPORT</reportType>
+      <form13FFileNumber>028-03780</form13FFileNumber>
+      <crdNumber>000107689</crdNumber>
+      <secFileNumber>801-8268</secFileNumber>
+      <otherManagersInfo>
+        <otherManager>
+          <cik>0000038777</cik>
+          <form13FFileNumber>028-00734</form13FFileNumber>
+          <name>FRANKLIN TEMPLETON INC</name>
+        </otherManager>
+      </otherManagersInfo>
+      <provideInfoForInstruction>Y</provideInfoForInstruction>
+      <additionalInformation>Legg Mason, Inc., 13F File Number 028-01700 ("LMI"), was acquired by Franklin Resources, Inc., 13F File Number 028-00734 ("FRI") on July 31, 2020. Through the quarter ended June 30, 2020 Royce &amp; Associates LP was an Other Manager Reporting for LMI and reported its holdings of 13F Securities on a 13F Holdings Report. As a result of that acquisition, beginning with the quarter ended September 30, 2020, Royce &amp; Associates LP is now listed as an Other Manager Reporting for FRI and is reporting its holdings of 13F Securities on a 13F Combination Report.</additionalInformation>
+    </coverPage>
+    <signatureBlock>
+      <name>John E. Denneen</name>
+      <title>General Counsel</title>
+      <phone>212-508-4500</phone>
+      <signature>John E. Denneen</signature>
+      <city>New York</city>
+      <stateOrCountry>NY</stateOrCountry>
+      <signatureDate>11-09-2026</signatureDate>
+    </signatureBlock>
+    <summaryPage>
+      <otherIncludedManagersCount>0</otherIncludedManagersCount>
+      <tableEntryTotal>781</tableEntryTotal>
+      <tableValueTotal>10968131907</tableValueTotal>
+    </summaryPage>
+  </formData>
+</edgarSubmission>

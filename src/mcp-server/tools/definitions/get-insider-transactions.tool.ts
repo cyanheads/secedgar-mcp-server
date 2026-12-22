@@ -16,6 +16,7 @@ import {
   filingDateField,
 } from '@/mcp-server/tools/filing-dates.js';
 import { fixedPoint } from '@/mcp-server/tools/fixed-point.js';
+import { groupedDigits } from '@/mcp-server/tools/format-usd.js';
 import {
   type LimitClampOptions,
   limitClamp,
@@ -33,6 +34,7 @@ import {
 } from '@/services/canvas-bridge/canvas-bridge.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
 import { getEdgarApiService, NAME_WORD_CHAR } from '@/services/edgar/edgar-api-service.js';
+import { filerName } from '@/services/edgar/filer-name.js';
 import {
   type Form4Amendments,
   pairAmendments,
@@ -41,6 +43,7 @@ import {
 } from '@/services/edgar/form4-amendments.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
 import {
+  type DerivativeTerms,
   type FootnoteRef,
   type InsiderTransaction,
   parseForm4Xml,
@@ -368,6 +371,32 @@ interface JointFiler {
   relationship: string;
 }
 
+/** One result row: a parsed transaction, its shares as a magnitude, beside the facts of its filing. */
+interface TransactionRow extends InsiderTransaction {
+  accession_number: string;
+  /** The 4/A in this scan restating the row (#267). */
+  amended_by?: string;
+  /** On a 4/A row: the filing date it states for the Form 4 it amends (#267). */
+  amends_filing_date?: string;
+  direction: 'acquire' | 'dispose' | undefined;
+  filing_date: string;
+  form: '4' | '4/A';
+  /** The filing's own issuer, on a `reporting_owner` row only. */
+  issuer_cik?: string;
+  issuer_name?: string;
+  issuer_ticker?: string;
+  /** The filing's other reporting owners, on a joint filing only (#264). */
+  joint_filers?: JointFiler[];
+  period_of_report: string | undefined;
+  relationship: string;
+  reporting_person: string;
+  reporting_person_cik?: string;
+  /** The filing's Rule 10b5-1 checkbox; absent when unknown (#285). */
+  rule10b5_1?: boolean;
+  /** Absolute magnitude — always positive when present. Use `direction` for sign. */
+  shares_traded: number | undefined;
+}
+
 /** `(CIK 0000019617, 10% Owner)`, the CIK left out when the filing gives none; `escapeText` for Markdown. */
 function ownerDetail(
   owner: { cik?: string | undefined; relationship: string },
@@ -392,6 +421,32 @@ function footnoteLabel(
   return `${escapeText(ref.id)} (${escapeText(ref.field)})`;
 }
 
+/** The terms a derivative row carries as content[] lists them, amounts to every digit; empty for any other row (#339). */
+function derivativeTermsLine(
+  tx: {
+    [Term in keyof DerivativeTerms]: DerivativeTerms[Term] | undefined;
+  },
+): string {
+  const {
+    conversion_or_exercise_price: price,
+    exercise_date: exercisable,
+    expiration_date: expiration,
+    underlying_security_title: title,
+    underlying_security_shares: shares,
+    underlying_security_value: value,
+  } = tx;
+  return [
+    price !== undefined && `Conversion or exercise price: ${groupedDigits(price)} (as filed)`,
+    exercisable && `Date exercisable: ${exercisable}`,
+    expiration && `Expiration date: ${expiration}`,
+    title && `Underlying security: ${escapeMarkdownInline(title)}`,
+    shares !== undefined && `Underlying shares: ${groupedDigits(shares)}`,
+    value !== undefined && `Underlying value: ${groupedDigits(value)} (as filed)`,
+  ]
+    .filter(Boolean)
+    .join(' | ');
+}
+
 /** `limit`: the inline list holds at most 100 transactions (#197). */
 const transactionsLimit = limitClamp({
   tool: 'secedgar_get_insider_transactions',
@@ -407,7 +462,7 @@ const transactionsLimit = limitClamp({
 export const getInsiderTransactionsTool = tool('secedgar_get_insider_transactions', {
   title: 'Get Insider Transactions',
   description:
-    'Fetch Form 4 and 4/A insider transactions (purchases, sales, grants, exercises) for a company by parsing SEC EDGAR ownership XML: nonDerivative transactions (open-market buys/sells, gifts) and derivative ones (option exercises, RSU vests). With role "reporting_owner", company is instead the insider who filed (a person, fund, or 10% holder by name or CIK), and the result is that filer\'s own trades across every issuer, each transaction naming its issuer. Without a date window it reads the newest Form 4 filings; filed_after / filed_before read any period since mid-2003, past the recent submissions window into the archive. When a canvas is available, every transaction parsed from the scanned filings is materialized as df_<id> (the inline list is a preview capped at limit) — inspect it with secedgar_dataframe_describe, then aggregate net buy/sell by insider with secedgar_dataframe_query: SUM(CASE WHEN direction=\'dispose\' THEN -shares_traded ELSE shares_traded END) ... WHERE amended_by IS NULL, leaving out rows a 4/A in the scan restates. Use secedgar_search_filings with forms=["4"] to search Form 4 filings across all companies.',
+    'Fetch Form 4 and 4/A insider transactions (purchases, sales, grants, exercises) for a company by parsing SEC EDGAR ownership XML: nonDerivative transactions (buys, sells, gifts) and derivative ones (option exercises, RSU vests). With role "reporting_owner", company is instead the insider who filed (a person, fund, or 10% holder by name or CIK), and the result is that filer\'s own trades across every issuer, each transaction naming its issuer. Without a date window it reads the newest Form 4 filings; filed_after / filed_before read any period since mid-2003, past the recent submissions window into the archive. When a canvas is available, every transaction parsed from the scanned filings is materialized as df_<id> (the inline list is a preview capped at limit) — inspect it with secedgar_dataframe_describe, then aggregate net buy/sell by insider with secedgar_dataframe_query: SUM(CASE WHEN direction=\'dispose\' THEN -shares_traded ELSE shares_traded END) ... WHERE amended_by IS NULL, leaving out rows a 4/A in the scan restates. Use secedgar_search_filings with forms=["4"] to search Form 4 filings across all companies.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   errors: [
@@ -452,7 +507,7 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
         .enum(['purchase', 'sale', 'all'])
         .default('all')
         .describe(
-          'Filter by direction. "purchase" = open-market buys (code P). "sale" = open-market sells (code S). "all" includes grants, awards, exercises, gifts, and other coded transaction types as well.',
+          'Filter by direction. "purchase" and "sale" = open-market or private trades (codes P and S). "all" includes grants, awards, exercises, gifts, and other coded transaction types as well.',
         ),
       limit: transactionsLimit.schema(true),
       filed_after: filingDateField(
@@ -554,13 +609,17 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
             transaction_code: z
               .string()
               .describe(
-                'SEC transaction code: P purchase, S sale, M exercise, A award, G gift, F tax withholding, among others.',
+                'SEC transaction code: P purchase, S sale, M exercise or conversion, A award, G gift, F exercise price or tax paid in securities, among others.',
               ),
             transaction_type: z
               .string()
               .describe(
-                'Plain-language name of the code (e.g., "purchase", "conversion_of_derivative").',
+                'Plain-language name of the code (e.g., "purchase", "exercise_or_conversion"); "unknown" when SEC defines none.',
               ),
+            equity_swap: z
+              .boolean()
+              .optional()
+              .describe('True on a trade made through an equity swap, else absent.'),
             is_derivative: z
               .boolean()
               .describe('True for derivative securities (options, RSUs, convertible notes).'),
@@ -598,6 +657,32 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
               .describe(
                 'Nature of indirect ownership (e.g., "By Trust"). Present only when ownership_type is indirect.',
               ),
+            conversion_or_exercise_price: z
+              .number()
+              .optional()
+              .describe(
+                'Derivative rows: conversion or exercise price as filed, any foreign currency named in its footnote. A term given only in a footnote is absent.',
+              ),
+            exercise_date: z
+              .string()
+              .optional()
+              .describe('Derivative rows: date it becomes exercisable (YYYY-MM-DD).'),
+            expiration_date: z
+              .string()
+              .optional()
+              .describe('Derivative rows: expiration date (YYYY-MM-DD).'),
+            underlying_security_title: z
+              .string()
+              .optional()
+              .describe('Title of the underlying security.'),
+            underlying_security_shares: z
+              .number()
+              .optional()
+              .describe('Shares of the underlying security.'),
+            underlying_security_value: z
+              .number()
+              .optional()
+              .describe('Underlying value as filed, given instead of shares.'),
             rule10b5_1: z
               .boolean()
               .optional()
@@ -730,6 +815,9 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
       }
     }
     if (match.reading) ctx.enrich({ resolvedAs: match.reading });
+    // A match made on a former name carries no ticker, though its CIK may be listed; the ticker
+    // index `resolveCik` just read answers with the ticker the same CIK resolves to.
+    const issuerTicker = match.ticker ?? (await api.cikToTicker(match.cik, scope));
 
     // Every read of the limit takes the applied value, so a call above the cap answers
     // exactly as the same call at the cap does, scan depth included (#197).
@@ -847,45 +935,11 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
       );
     }
 
-    // The ticker file names listed companies only; a person or an unlisted filer takes the
-    // name its submissions document carries, already read (#260).
-    const companyName = match.name ?? submissions.name;
+    // The ticker file names listed companies only; a person, an unlisted filer, or a match made
+    // on a former name takes the name its submissions document carries, already read (#260).
+    const companyName = filerName(match, submissions.name) ?? input.company;
 
-    const transactions: Array<{
-      filing_date: string;
-      period_of_report: string | undefined;
-      accession_number: string;
-      form: '4' | '4/A';
-      /** On a 4/A row: the filing date it states for the Form 4 it amends (#267). */
-      amends_filing_date?: string;
-      /** The 4/A in this scan restating the row (#267). */
-      amended_by?: string;
-      reporting_person: string;
-      reporting_person_cik?: string;
-      relationship: string;
-      /** The filing's other reporting owners, on a joint filing only (#264). */
-      joint_filers?: JointFiler[];
-      /** The filing's own issuer, on a `reporting_owner` row only. */
-      issuer_cik?: string;
-      issuer_name?: string;
-      issuer_ticker?: string;
-      security_title: string;
-      transaction_date: string | undefined;
-      transaction_code: string;
-      transaction_type: string;
-      is_derivative: boolean;
-      /** Absolute magnitude — always positive when present. Use `direction` for sign. */
-      shares_traded: number | undefined;
-      direction: 'acquire' | 'dispose' | undefined;
-      price_per_share: number | undefined;
-      shares_owned_after: number | undefined;
-      ownership_type: 'direct' | 'indirect' | undefined;
-      ownership_nature: string | undefined;
-      /** The filing's Rule 10b5-1 checkbox; absent when unknown (#285). */
-      rule10b5_1?: boolean;
-      /** The footnotes the row cites; absent when none (#285). */
-      footnotes?: FootnoteRef[];
-    }> = [];
+    const transactions: TransactionRow[] = [];
 
     /** The filings whose rows this call reads, for pairing each 4/A with its Form 4 (#267). */
     const scanned: ScannedForm4[] = [];
@@ -1003,19 +1057,10 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
           relationship,
           ...(jointFilers.length > 0 && { joint_filers: jointFilers }),
           ...rowIssuer,
-          security_title: tx.security_title,
-          transaction_date: tx.transaction_date,
-          transaction_code: tx.transaction_code,
-          transaction_type: tx.transaction_type,
-          is_derivative: tx.is_derivative,
+          ...tx,
           shares_traded: sharesMagnitude,
           direction,
-          price_per_share: tx.price_per_share,
-          shares_owned_after: tx.shares_owned_after,
-          ownership_type: tx.ownership_type,
-          ownership_nature: tx.ownership_nature,
           ...(parsed.rule10b5_1 !== undefined && { rule10b5_1: parsed.rule10b5_1 }),
-          ...(tx.footnotes && { footnotes: tx.footnotes }),
         });
       }
     }
@@ -1113,10 +1158,6 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
       }
     }
 
-    // Use issuer data from the resolved entity (the submissions API may not always
-    // surface ticker in the same place).
-    const issuerTicker = match.ticker ?? undefined;
-
     // Register the full scanned transaction set to the canvas; the inline response
     // is a preview sliced to `limit`. Denormalize the issuer onto every row so the
     // dataframe is self-contained for SQL aggregation and cross-issuer joins: the
@@ -1142,6 +1183,7 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
           period_of_report: t.period_of_report ?? null,
           transaction_code: t.transaction_code,
           transaction_type: t.transaction_type,
+          equity_swap: t.equity_swap ?? null,
           is_derivative: t.is_derivative,
           shares_traded: t.shares_traded ?? null,
           direction: t.direction ?? null,
@@ -1149,6 +1191,12 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
           shares_owned_after: t.shares_owned_after ?? null,
           ownership_type: t.ownership_type ?? null,
           ownership_nature: t.ownership_nature ?? null,
+          conversion_or_exercise_price: t.conversion_or_exercise_price ?? null,
+          exercise_date: t.exercise_date ?? null,
+          expiration_date: t.expiration_date ?? null,
+          underlying_security_title: t.underlying_security_title ?? null,
+          underlying_security_shares: t.underlying_security_shares ?? null,
+          underlying_security_value: t.underlying_security_value ?? null,
           accession_number: t.accession_number,
           form: t.form,
           amends_filing_date: t.amends_filing_date ?? null,
@@ -1163,6 +1211,16 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
               })
               .join('\n') ?? null,
         })),
+        typeWhenAllNull: {
+          equity_swap: 'BOOLEAN',
+          shares_traded: 'BIGINT',
+          price_per_share: 'BIGINT',
+          shares_owned_after: 'BIGINT',
+          conversion_or_exercise_price: 'BIGINT',
+          underlying_security_shares: 'BIGINT',
+          underlying_security_value: 'BIGINT',
+          rule10b5_1: 'BOOLEAN',
+        },
         sourceTool: 'secedgar_get_insider_transactions',
         queryParams: {
           company: input.company,
@@ -1289,14 +1347,14 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
       const sharesStr =
         tx.shares_traded !== undefined
           ? tx.direction === 'dispose'
-            ? `${tx.shares_traded.toLocaleString()} shares disposed`
-            : `${tx.shares_traded.toLocaleString()} shares acquired`
+            ? `${groupedDigits(tx.shares_traded)} shares disposed`
+            : `${groupedDigits(tx.shares_traded)} shares acquired`
           : 'shares not reported';
       const priceStr =
         tx.price_per_share !== undefined ? `@ $${fixedPoint(tx.price_per_share, 2)}` : '';
       const ownedStr =
         tx.shares_owned_after !== undefined
-          ? ` | owns ${tx.shares_owned_after.toLocaleString()} after`
+          ? ` | owns ${groupedDigits(tx.shares_owned_after)} after`
           : '';
       const derivStr = tx.is_derivative ? ' [derivative]' : '';
       const ownershipStr = tx.ownership_nature
@@ -1314,18 +1372,21 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
           `Joint filers: ${tx.joint_filers.map((owner) => jointFilerLabel(owner, escapeMarkdownInline)).join('; ')}`,
         );
       }
-      const txDate = tx.transaction_date ?? tx.filing_date;
+      const txDate = tx.transaction_date ?? 'transaction date not reported';
       const periodStr = tx.period_of_report ? ` | report period: ${tx.period_of_report}` : '';
       lines.push(
         `${txDate} | ${escapeMarkdownInline(tx.security_title)} | ${sharesStr} ${priceStr}${ownedStr}${ownershipStr}${periodStr}`,
       );
+      const terms = derivativeTermsLine(tx);
+      if (terms) lines.push(terms);
       const amendsStr = tx.amends_filing_date
         ? ` | Amends: Form 4 filed ${tx.amends_filing_date}`
         : '';
       const amendedStr = tx.amended_by ? ` | Amended by: ${tx.amended_by}` : '';
       const planStr = tx.rule10b5_1 === undefined ? '' : ` | Rule 10b5-1: ${tx.rule10b5_1}`;
+      const swapStr = tx.equity_swap === undefined ? '' : ` | Equity swap: ${tx.equity_swap}`;
       lines.push(
-        `Code: ${tx.transaction_code} | Form ${tx.form} | Filed: ${tx.filing_date} [${tx.accession_number}]${amendsStr}${amendedStr}${planStr}`,
+        `Code: ${tx.transaction_code} | Form ${tx.form} | Filed: ${tx.filing_date} [${tx.accession_number}]${amendsStr}${amendedStr}${planStr}${swapStr}`,
       );
       if (tx.footnotes) {
         lines.push(

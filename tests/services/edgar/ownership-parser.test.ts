@@ -224,6 +224,113 @@ describe('parseForm4Xml', () => {
     );
     expect(parseForm4Xml(amendment).date_of_original_submission).toBe(read);
   });
+
+  it.each([
+    ['2026-05-27', '2026-05-27'],
+    ['2026-05-27-05:00', '2026-05-27'],
+    ['2026-05-27+09:00', '2026-05-27'],
+    ['2026-05-27Z', '2026-05-27'],
+    ['05/27/2026', undefined],
+    ['', undefined],
+  ])('reads the transaction date and period of report %j as %j', (written, read) => {
+    const parsed = parseForm4Xml(FORM4_SIMPLE.replaceAll('2026-05-27', written));
+    expect(parsed.period_of_report).toBe(read);
+    expect(parsed.transactions[0]?.transaction_date).toBe(read);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Transaction codes and equity swaps (#331)
+// ---------------------------------------------------------------------------
+
+/** FORM4_SIMPLE's sale with `coding` in place of its transactionCoding element. */
+const withCoding = (coding: string) =>
+  FORM4_SIMPLE.replace(/<transactionCoding>[\s\S]*<\/transactionCoding>/, coding);
+
+describe('parseForm4Xml — transaction codes (#331)', () => {
+  // The 18 codes SEC's ownership XML schema admits (TRANS_CODE_PICKLIST).
+  it.each([
+    ['A', 'grant_or_award'],
+    ['C', 'conversion'],
+    ['D', 'return_to_issuer'],
+    ['E', 'expiration_short'],
+    ['F', 'exercise_price_or_tax_payment'],
+    ['G', 'gift'],
+    ['H', 'expiration_or_cancellation_long'],
+    ['I', 'discretionary'],
+    ['J', 'other'],
+    ['L', 'small_acquisition'],
+    ['M', 'exercise_or_conversion'],
+    ['O', 'out_of_money_exercise'],
+    ['P', 'purchase'],
+    ['S', 'sale'],
+    ['U', 'tender'],
+    ['W', 'will_or_inheritance'],
+    ['X', 'in_or_at_the_money_exercise'],
+    ['Z', 'voting_trust_deposit_or_withdrawal'],
+  ])('names code %s %s', (code, type) => {
+    const coding = `<transactionCoding><transactionCode>${code}</transactionCode></transactionCoding>`;
+    expect(parseForm4Xml(withCoding(coding)).transactions).toMatchObject([
+      { transaction_code: code, transaction_type: type },
+    ]);
+  });
+
+  it.each([
+    ['no transactionCoding', '', ''],
+    ['no transactionCode', '<transactionCoding></transactionCoding>', ''],
+    [
+      'a blank code',
+      '<transactionCoding><transactionCode> </transactionCode></transactionCoding>',
+      '',
+    ],
+    // EDGAR adds V and K to the code it displays; the schema admits neither here.
+    [
+      'V, which EDGAR only displays',
+      '<transactionCoding><transactionCode>V</transactionCode></transactionCoding>',
+      'V',
+    ],
+    [
+      'K, which EDGAR only displays',
+      '<transactionCoding><transactionCode>K</transactionCode></transactionCoding>',
+      'K',
+    ],
+  ])('reads %s as unknown', (_case, coding, code) => {
+    expect(parseForm4Xml(withCoding(coding)).transactions).toMatchObject([
+      { transaction_code: code, transaction_type: 'unknown' },
+    ]);
+  });
+});
+
+describe('parseForm4Xml — equity swaps (#331)', () => {
+  const swapXml = (element: string) =>
+    withCoding(
+      `<transactionCoding><transactionCode>P</transactionCode>${element}</transactionCoding>`,
+    );
+
+  it.each(['1', 'true', ' 1 '])('flags a row whose equitySwapInvolved is %j', (written) => {
+    const xml = swapXml(`<equitySwapInvolved>${written}</equitySwapInvolved>`);
+    const derivative = xml.replaceAll('nonDerivative', 'derivative');
+
+    for (const [document, isDerivative] of [
+      [xml, false],
+      [derivative, true],
+    ] as const) {
+      expect(parseForm4Xml(document).transactions).toMatchObject([
+        { is_derivative: isDerivative, transaction_type: 'purchase', equity_swap: true },
+      ]);
+    }
+  });
+
+  it.each([
+    ['0', '<equitySwapInvolved>0</equitySwapInvolved>'],
+    ['false', '<equitySwapInvolved>false</equitySwapInvolved>'],
+    ['blank', '<equitySwapInvolved></equitySwapInvolved>'],
+    ['absent', ''],
+  ])('leaves the flag off a row whose equitySwapInvolved is %s', (_case, element) => {
+    const [row] = parseForm4Xml(swapXml(element)).transactions;
+    expect(row).toMatchObject({ transaction_code: 'P' });
+    expect(row).not.toHaveProperty('equity_swap');
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -242,7 +349,7 @@ function transactionXml(inner: string, footnotes = ''): string {
   ).replace('</ownershipDocument>', `${footnotes}</ownershipDocument>`);
 }
 
-/** FORM4_SIMPLE with an option exercise beside its sale, footnotes on elements no row field reads. */
+/** FORM4_SIMPLE with an option exercise beside its sale, a footnote on each element past its coding. */
 const FORM4_OPTION = FORM4_SIMPLE.replace(
   '</nonDerivativeTable>',
   `</nonDerivativeTable>
@@ -455,6 +562,99 @@ describe('parseForm4Xml — footnotes (#285)', () => {
     expect(parseForm4Xml(transactionXml('', '<footnotes></footnotes>'))).not.toHaveProperty(
       'footnotes',
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Derivative terms (#339)
+// ---------------------------------------------------------------------------
+
+describe('parseForm4Xml — derivative terms (#339)', () => {
+  /** The terms of a row, by the field names they return under. */
+  const termsOf = (row: object | undefined) =>
+    Object.fromEntries(
+      Object.entries(row ?? {}).filter(([key]) =>
+        /^(conversion_or_exercise_price|exercise_date|expiration_date|underlying_security_)/.test(
+          key,
+        ),
+      ),
+    );
+  /** FORM4_OPTION's exercise with `terms` in place of its own, and its footnotes left out. */
+  const optionTerms = (terms: string) => {
+    const xml = FORM4_OPTION.replace(
+      /<conversionOrExercisePrice>.*<\/conversionOrExercisePrice>/,
+      '',
+    )
+      .replace(/<exerciseDate>[\s\S]*<\/underlyingSecurity>/, terms)
+      .replace(/<footnoteId [^>]*\/>/g, '');
+    return termsOf(parseForm4Xml(xml).transactions.find((tx) => tx.is_derivative));
+  };
+
+  it('returns each term with a value, a footnote beside it or not, and omits a footnote-only one', () => {
+    const option = parseForm4Xml(FORM4_OPTION).transactions.find((tx) => tx.is_derivative);
+
+    // exerciseDate and underlyingSecurityValue hold a footnote alone.
+    expect(termsOf(option)).toEqual({
+      conversion_or_exercise_price: 12.5,
+      expiration_date: '2030-01-01',
+      underlying_security_title: 'Common Stock',
+      underlying_security_shares: 100,
+    });
+    expect(option?.security_title).toBe('Stock Option');
+    expect(option?.footnotes?.map((ref) => ref.field)).toEqual(
+      expect.arrayContaining(['exercise_date', 'underlying_security_value']),
+    );
+  });
+
+  it('reads both dates without a zone suffix, a price of 0, and a value filed instead of shares', () => {
+    expect(
+      optionTerms(`
+        <conversionOrExercisePrice><value>0</value></conversionOrExercisePrice>
+        <exerciseDate><value>2026-05-29-05:00</value></exerciseDate>
+        <expirationDate><value>2036-05-29Z</value></expirationDate>
+        <underlyingSecurity>
+          <underlyingSecurityTitle><value>Class A Units</value></underlyingSecurityTitle>
+          <underlyingSecurityValue><value>250000.1234</value></underlyingSecurityValue>
+        </underlyingSecurity>`),
+    ).toEqual({
+      conversion_or_exercise_price: 0,
+      exercise_date: '2026-05-29',
+      expiration_date: '2036-05-29',
+      underlying_security_title: 'Class A Units',
+      underlying_security_value: 250_000.1234,
+    });
+  });
+
+  it.each([
+    ['blank', '<value> </value>'],
+    ['empty', ''],
+  ])('omits every term whose element is %s', (_case, inner) => {
+    expect(
+      optionTerms(`
+        <conversionOrExercisePrice>${inner}</conversionOrExercisePrice>
+        <exerciseDate>${inner}</exerciseDate>
+        <expirationDate>${inner}</expirationDate>
+        <underlyingSecurity>
+          <underlyingSecurityTitle>${inner}</underlyingSecurityTitle>
+          <underlyingSecurityShares>${inner}</underlyingSecurityShares>
+          <underlyingSecurityValue>${inner}</underlyingSecurityValue>
+        </underlyingSecurity>`),
+    ).toEqual({});
+    expect(optionTerms('')).toEqual({});
+  });
+
+  it('reads the terms of derivative rows only', () => {
+    const [sale] = parseForm4Xml(FORM4_OPTION).transactions;
+    expect(sale).toMatchObject({ is_derivative: false });
+    expect(termsOf(sale)).toEqual({});
+
+    const asNonDerivative = FORM4_OPTION.replaceAll(
+      'derivativeTransaction',
+      'nonDerivativeTransaction',
+    );
+    const [, option] = parseForm4Xml(asNonDerivative).transactions;
+    expect(option).toMatchObject({ is_derivative: false, security_title: 'Stock Option' });
+    expect(termsOf(option)).toEqual({});
   });
 });
 
@@ -778,5 +978,74 @@ describe('parseThirteenFCoverPage', () => {
     expect(
       parseThirteenFCoverPage('<x><periodOfReport>2020-09-30</periodOfReport></x>').reportingPeriod,
     ).toBeUndefined();
+  });
+
+  /**
+   * What the page says the information table leaves out (#336). Managers under
+   * `otherManagersInfo` report holdings this filing does not carry; those under
+   * `otherManagers2Info` are included in it.
+   */
+  describe('holdings reported elsewhere or withheld (#336)', () => {
+    const page = (cover: string, summary = '', prefix = '') =>
+      `<edgarSubmission><formData><coverPage>${cover}</coverPage><summaryPage>${summary}</summaryPage></formData></edgarSubmission>`.replaceAll(
+        /<\/?/g,
+        (open) => open + prefix,
+      );
+
+    /** Royce & Associates 2026-Q3 (0000906304-26-000218), its manager's CIK cut to seven digits. */
+    const ROYCE = `<reportType>13F COMBINATION REPORT</reportType><form13FFileNumber>028-03780</form13FFileNumber>
+      <otherManagersInfo><otherManager><cik>0038777</cik><form13FFileNumber>028-00734</form13FFileNumber><name>FRANKLIN TEMPLETON INC</name></otherManager></otherManagersInfo>`;
+
+    it.each(['', 'ns1:'])('reads the report type and its managers under prefix "%s"', (prefix) => {
+      expect(parseThirteenFCoverPage(page(ROYCE, '', prefix))).toEqual({
+        reportType: '13F COMBINATION REPORT',
+        otherManagersReporting: [
+          { name: 'FRANKLIN TEMPLETON INC', cik: '0000038777', file_number: '028-00734' },
+        ],
+      });
+    });
+
+    it('keeps a manager listed without a CIK or a 13F file number', () => {
+      // Balyasny 2026-Q3 (0001193125-26-463223) names one by CRD number alone.
+      const xml = page(
+        '<otherManagersInfo><otherManager><crdNumber>000334726</crdNumber><name>Longaeva Partners L.P.</name></otherManager><otherManager><form13FFileNumber>028-14064</form13FFileNumber><name>Sumitomo Mitsui DS &amp; Co</name></otherManager></otherManagersInfo>',
+      );
+      expect(parseThirteenFCoverPage(xml).otherManagersReporting).toEqual([
+        { name: 'Longaeva Partners L.P.' },
+        { name: 'Sumitomo Mitsui DS & Co', file_number: '028-14064' },
+      ]);
+    });
+
+    it('never reads an included manager as one reporting elsewhere', () => {
+      const included =
+        '<otherManagers2Info><otherManager2><sequenceNumber>1</sequenceNumber><otherManager><cik>42</cik><name>Included LLC</name></otherManager></otherManager2></otherManagers2Info>';
+
+      expect(
+        parseThirteenFCoverPage(page('<reportType>13F HOLDINGS REPORT</reportType>', included)),
+      ).toEqual({ reportType: '13F HOLDINGS REPORT' });
+      expect(
+        parseThirteenFCoverPage(page(ROYCE, included)).otherManagersReporting?.map((m) => m.name),
+      ).toEqual(['FRANKLIN TEMPLETON INC']);
+    });
+
+    it.each([
+      ['<isConfidentialOmitted>true</isConfidentialOmitted>', true],
+      ['<isConfidentialOmitted> false </isConfidentialOmitted>', false],
+      ['<isConfidentialOmitted/>', undefined],
+      ['<isConfidentialOmitted>N/A</isConfidentialOmitted>', undefined],
+      ['', undefined],
+    ])('reads %j as an omission answer of %s', (summary, answer) => {
+      expect(parseThirteenFCoverPage(page('', summary)).confidentialOmitted).toBe(answer);
+    });
+
+    it.each(['', 'not xml', '<html><body>Request limit</body></html>', '<edgarSubmission/>'])(
+      'leaves all three absent on an unreadable page: %j',
+      (xml) => {
+        const cover = parseThirteenFCoverPage(xml);
+        expect(cover.reportType).toBeUndefined();
+        expect(cover.otherManagersReporting).toBeUndefined();
+        expect(cover.confidentialOmitted).toBeUndefined();
+      },
+    );
   });
 });

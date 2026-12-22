@@ -10,42 +10,75 @@
 import type { Element } from 'domhandler';
 import { textContent } from 'domutils';
 import { parseDocument } from 'htmlparser2';
-import { childText, findTag, findTags, isTag, localName, parseNumber } from './xml-nodes.js';
+import {
+  childText,
+  findTag,
+  findTags,
+  isTag,
+  localName,
+  parseNumber,
+  xsDate,
+} from './xml-nodes.js';
 
-/** Transaction type codes used in Form 4 nonDerivativeTransaction/derivativeTransaction. */
-const TRANSACTION_CODE_MAP: Record<string, string> = {
-  P: 'purchase',
-  S: 'sale',
-  V: 'voluntary_conversion',
-  A: 'grant_or_award',
-  D: 'return_to_issuer',
-  F: 'tax_withholding',
-  G: 'gift',
-  M: 'conversion_of_derivative',
-  X: 'expiration',
-  C: 'conversion',
-  E: 'expiration_short',
-  H: 'expiration_long',
-  I: 'discretionary',
-  O: 'out_of_money_exercise',
-  U: 'tender',
-  W: 'acquired_by_will',
-  Z: 'deposit_into_voting_trust',
-  J: 'other',
-};
+/**
+ * Name of each `transactionCode` SEC's ownership XML schema admits, after SEC's code table
+ * (https://www.sec.gov/edgar/searchedgar/ownershipformcodes.html). That table also lists V and
+ * K, which EDGAR adds to the code it displays, from `transactionFormType` and
+ * `equitySwapInvolved`; neither is ever filed as a `transactionCode`.
+ */
+const TRANSACTION_CODE_MAP: ReadonlyMap<string, string> = new Map([
+  ['P', 'purchase'],
+  ['S', 'sale'],
+  ['A', 'grant_or_award'],
+  ['D', 'return_to_issuer'],
+  ['F', 'exercise_price_or_tax_payment'],
+  ['I', 'discretionary'],
+  ['M', 'exercise_or_conversion'],
+  ['C', 'conversion'],
+  ['E', 'expiration_short'],
+  ['H', 'expiration_or_cancellation_long'],
+  ['O', 'out_of_money_exercise'],
+  ['X', 'in_or_at_the_money_exercise'],
+  ['G', 'gift'],
+  ['L', 'small_acquisition'],
+  ['W', 'will_or_inheritance'],
+  ['Z', 'voting_trust_deposit_or_withdrawal'],
+  ['J', 'other'],
+  ['U', 'tender'],
+]);
 
 /**
  * One footnote a transaction row cites (#285). `field` is the output field the citing element
  * feeds (`transactionCoding` → `transaction_code`), else that element's name in snake_case
- * (`exerciseDate` → `exercise_date`).
+ * (`deemedExecutionDate` → `deemed_execution_date`).
  */
 export interface FootnoteRef {
   field: string;
   id: string;
 }
 
+/**
+ * What a derivative row states of its instrument (#339), each key absent when its element holds
+ * no value. A filer often gives a term as a footnote alone, which the row's `footnotes` cites
+ * under the same field name.
+ */
+export interface DerivativeTerms {
+  /** As filed: the XML names no currency. */
+  conversion_or_exercise_price?: number;
+  /** The date the derivative becomes exercisable, YYYY-MM-DD — not the date it was exercised. */
+  exercise_date?: string;
+  /** YYYY-MM-DD. */
+  expiration_date?: string;
+  underlying_security_shares?: number;
+  underlying_security_title?: string;
+  /** Filed in place of `underlying_security_shares`, never beside it; no currency named. */
+  underlying_security_value?: number;
+}
+
 /** Parsed insider transaction from Form 4 nonDerivativeTransaction or derivativeTransaction. */
-export interface InsiderTransaction {
+export interface InsiderTransaction extends DerivativeTerms {
+  /** `equitySwapInvolved`: the trade was made through an equity swap. Present only when true. */
+  equity_swap?: true;
   /** Every footnote the row cites, in document order; absent when it cites none. */
   footnotes?: FootnoteRef[];
   /** True for derivative (options, RSUs, etc.), false for nonDerivative. */
@@ -62,8 +95,9 @@ export interface InsiderTransaction {
   shares_traded: number | undefined;
   /** Raw 1-letter SEC code, e.g. "S", "P", "M". */
   transaction_code: string;
+  /** YYYY-MM-DD. */
   transaction_date: string | undefined;
-  /** Human-readable description of the code, e.g. "sale", "purchase". */
+  /** Name of the code, e.g. "sale", "purchase"; "unknown" for no code or one SEC does not define. */
   transaction_type: string;
 }
 
@@ -90,6 +124,7 @@ export interface ParsedForm4 {
   issuer_cik: string;
   issuer_name: string;
   issuer_ticker: string | undefined;
+  /** YYYY-MM-DD. */
   period_of_report: string | undefined;
   reporting_owners: ReportingOwner[];
   /**
@@ -125,14 +160,29 @@ export interface ParsedInfoTable {
   holdings: HoldingRow[];
 }
 
-/** Identity fields from a 13F cover page (`primary_doc.xml`). */
+/** A manager whose own 13F reports holdings the filing that names it leaves out. */
+export interface OtherReportingManager {
+  /** Zero-padded to 10 digits. Absent when the filer names the manager another way. */
+  cik?: string;
+  /** Form 13F file number, `028-NNNNN`. */
+  file_number?: string;
+  name: string;
+}
+
+/** Identity and completeness fields from a 13F's `primary_doc.xml`: its cover and summary pages. */
 export interface ThirteenFCoverPage {
   /** Cover-page amendment classification, when the filer supplies a recognized value. */
   amendmentType?: 'RESTATEMENT' | 'NEW HOLDINGS';
+  /** Whether positions were withheld from the public table. Absent when the page does not say. */
+  confidentialOmitted?: boolean;
   /** `coverPage/filingManager/name`, entities decoded. */
   filerName: string | undefined;
+  /** The managers under `otherManagersInfo`, in filing order. Absent when it lists none. */
+  otherManagersReporting?: OtherReportingManager[];
   /** Period of report as YYYY-MM-DD. */
   reportingPeriod: string | undefined;
+  /** `13F HOLDINGS REPORT`, `13F COMBINATION REPORT`, or `13F NOTICE`, as filed. */
+  reportType?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -153,8 +203,8 @@ function parseBool(s: string | undefined): boolean {
   return s === 'true' || s === '1';
 }
 
-/** The `aff10b5One` spellings xs:boolean allows; anything else, an absent element included, is unknown. */
-const RULE_10B5_1_VALUES = new Map([
+/** The spellings xs:boolean allows; anything else, an absent element included, is unknown. */
+const XS_BOOLEANS = new Map([
   ['1', true],
   ['true', true],
   ['0', false],
@@ -162,8 +212,9 @@ const RULE_10B5_1_VALUES = new Map([
 ]);
 
 /**
- * Elements whose footnotes annotate a value a transaction row carries, by lowercased name, and
- * that row field. Every other citing element is named by `snakeCase`.
+ * Elements whose footnotes annotate a value every transaction row carries, by lowercased name,
+ * and that row field. Every other citing element is named by `snakeCase`, which is also the name
+ * of the `DerivativeTerms` field it feeds, if it feeds one.
  */
 const FOOTNOTE_FIELDS = new Map([
   ['securitytitle', 'security_title'],
@@ -222,6 +273,24 @@ function footnoteTexts(root: Element): Map<string, string> {
 // Form 4 parser
 // ---------------------------------------------------------------------------
 
+/** The terms a `derivativeTransaction` states, one key per element that holds a value. */
+function derivativeTerms(el: Element): DerivativeTerms {
+  const price = parseNumber(valueChild(el, 'conversionOrExercisePrice'));
+  const exerciseDate = xsDate(valueChild(el, 'exerciseDate'));
+  const expirationDate = xsDate(valueChild(el, 'expirationDate'));
+  const title = valueChild(el, 'underlyingSecurityTitle');
+  const shares = parseNumber(valueChild(el, 'underlyingSecurityShares'));
+  const value = parseNumber(valueChild(el, 'underlyingSecurityValue'));
+  return {
+    ...(price !== undefined && { conversion_or_exercise_price: price }),
+    ...(exerciseDate && { exercise_date: exerciseDate }),
+    ...(expirationDate && { expiration_date: expirationDate }),
+    ...(title && { underlying_security_title: title }),
+    ...(shares !== undefined && { underlying_security_shares: shares }),
+    ...(value !== undefined && { underlying_security_value: value }),
+  };
+}
+
 function parseTransaction(el: Element, isDerivative: boolean): InsiderTransaction {
   const code = valueChild(el, 'transactionCode') ?? valueChild(el, 'transactionCoding') ?? '';
   // transactionCode may be nested: <transactionCoding><transactionCode><value>S</value>...
@@ -229,6 +298,7 @@ function parseTransaction(el: Element, isDerivative: boolean): InsiderTransactio
   // directly under it — we need just the transactionCode value inside transactionCoding.
   const codingEl = findTag(el.children, 'transactionCoding');
   const rawCode = codingEl ? (valueChild(codingEl, 'transactionCode') ?? '') : code;
+  const transactionCode = rawCode.toUpperCase();
 
   const acqDispCode = valueChild(el, 'transactionAcquiredDisposedCode') ?? 'A';
   const sharesRaw = parseNumber(valueChild(el, 'transactionShares'));
@@ -248,15 +318,17 @@ function parseTransaction(el: Element, isDerivative: boolean): InsiderTransactio
   return {
     ...(footnotes.length > 0 && { footnotes }),
     security_title: valueChild(el, 'securityTitle') ?? '',
-    transaction_date: valueChild(el, 'transactionDate'),
-    transaction_code: rawCode.toUpperCase(),
-    transaction_type: TRANSACTION_CODE_MAP[rawCode.toUpperCase()] ?? 'other',
+    transaction_date: xsDate(valueChild(el, 'transactionDate')),
+    transaction_code: transactionCode,
+    transaction_type: TRANSACTION_CODE_MAP.get(transactionCode) ?? 'unknown',
+    ...(parseBool(valueChild(el, 'equitySwapInvolved')) && { equity_swap: true as const }),
     is_derivative: isDerivative,
     shares_traded: shares,
     price_per_share: parseNumber(valueChild(el, 'transactionPricePerShare')),
     shares_owned_after: parseNumber(valueChild(el, 'sharesOwnedFollowingTransaction')),
     ownership_type: ownershipType,
     ownership_nature: ownershipNature,
+    ...(isDerivative && derivativeTerms(el)),
   };
 }
 
@@ -292,21 +364,19 @@ export function parseForm4Xml(xml: string): ParsedForm4 {
     ...findTags(rootEl?.children, 'derivativeTransaction').map((el) => parseTransaction(el, true)),
   ];
 
-  // An xs:date, which may carry a timezone suffix (`2026-05-29-05:00`); the day is the first ten characters.
-  const originalSubmission = childText(rootEl, 'dateOfOriginalSubmission');
   // Tri-state, unlike parseBool: a filing without the element has no answer, not a "no".
   const aff10b5One = childText(rootEl, 'aff10b5One');
-  const rule10b5_1 = aff10b5One === undefined ? undefined : RULE_10B5_1_VALUES.get(aff10b5One);
+  const rule10b5_1 = aff10b5One === undefined ? undefined : XS_BOOLEANS.get(aff10b5One);
   const footnotes = rootEl ? footnoteTexts(rootEl) : undefined;
 
   return {
-    date_of_original_submission: originalSubmission?.match(/^\d{4}-\d{2}-\d{2}/)?.[0],
+    date_of_original_submission: xsDate(childText(rootEl, 'dateOfOriginalSubmission')),
     ...(footnotes && footnotes.size > 0 && { footnotes }),
     ...(rule10b5_1 !== undefined && { rule10b5_1 }),
     issuer_cik: childText(issuerEl, 'issuerCik') ?? '',
     issuer_name: childText(issuerEl, 'issuerName') ?? '',
     issuer_ticker: childText(issuerEl, 'issuerTradingSymbol'),
-    period_of_report: childText(rootEl, 'periodOfReport'),
+    period_of_report: xsDate(childText(rootEl, 'periodOfReport')),
     reporting_owners: findTags(rootEl?.children, 'reportingOwner').map(parseReportingOwner),
     transactions,
   };
@@ -361,24 +431,49 @@ export function parseInfoTableXml(xml: string): ParsedInfoTable {
   return { holdings };
 }
 
+/** One `otherManager`. Only `name` is required by the schema, and a CIK may be filed unpadded. */
+function parseOtherManager(el: Element): OtherReportingManager {
+  const cik = childText(el, 'cik');
+  const fileNumber = childText(el, 'form13FFileNumber');
+  return {
+    name: childText(el, 'name') ?? '',
+    ...(cik && { cik: cik.padStart(10, '0') }),
+    ...(fileNumber && { file_number: fileNumber }),
+  };
+}
+
 /**
- * Parse the filer name and period of report from a 13F cover page (`primary_doc.xml`).
+ * Parse a 13F cover page (`primary_doc.xml`): filer name, period of report, amendment type, and
+ * what the information table leaves out (#336).
  * Read through the XML parser rather than a pattern over the raw text, so the name
  * arrives with its entities decoded (`JPMORGAN CHASE &amp; CO` → `JPMORGAN CHASE & CO`) —
  * the five predefined entities and numeric references, with an unknown entity left as
  * written. Tag lookups ignore a namespace prefix. The period prefers `periodOfReport`
  * over the cover page's `reportCalendarOrQuarter`; both are MM-DD-YYYY.
+ *
+ * `otherManager` also appears under the summary page's `otherManagers2Info`, where it names a
+ * manager whose holdings the table includes, so only `otherManagersInfo`'s own children count.
  */
 export function parseThirteenFCoverPage(xml: string): ThirteenFCoverPage {
   const nodes = parseDocument(xml, { xmlMode: true, decodeEntities: true }).children;
-  const period = [findTag(nodes, 'periodOfReport'), findTag(nodes, 'reportCalendarOrQuarter')]
-    .map((el) => (el ? textContent(el).trim() : ''))
-    .find((text) => /^\d{2}-\d{2}-\d{4}$/.test(text));
+  const text = (tagName: string) => textContent(findTag(nodes, tagName) ?? []).trim();
+  const period = [text('periodOfReport'), text('reportCalendarOrQuarter')].find((date) =>
+    /^\d{2}-\d{2}-\d{4}$/.test(date),
+  );
   const amendmentType = childText(findTag(nodes, 'amendmentInfo'), 'amendmentType');
+  const reportType = text('reportType');
+  // A page without the element gives no answer.
+  const confidentialOmitted = XS_BOOLEANS.get(text('isConfidentialOmitted'));
+  const managers = (findTag(nodes, 'otherManagersInfo')?.children ?? [])
+    .filter(isTag('otherManager'))
+    .map(parseOtherManager);
   return {
     ...(amendmentType === 'RESTATEMENT' || amendmentType === 'NEW HOLDINGS'
       ? { amendmentType }
       : {}),
+    ...(confidentialOmitted !== undefined && { confidentialOmitted }),
+    ...(managers.length > 0 && { otherManagersReporting: managers }),
+    ...(reportType && { reportType }),
     filerName: childText(findTag(nodes, 'filingManager'), 'name'),
     reportingPeriod: period && `${period.slice(6)}-${period.slice(0, 2)}-${period.slice(3, 5)}`,
   };

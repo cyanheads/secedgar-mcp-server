@@ -12,9 +12,13 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { ambiguousMatches } from '@/mcp-server/tools/ambiguous-matches.js';
-import { parseQuarter, quarterOf } from '@/mcp-server/tools/calendar-quarter.js';
+import {
+  latestClosedQuarter,
+  parseQuarter,
+  quarterOf,
+} from '@/mcp-server/tools/calendar-quarter.js';
 import { datasetSchema } from '@/mcp-server/tools/dataset-schema.js';
-import { formatUsd } from '@/mcp-server/tools/format-usd.js';
+import { formatUsd, groupedDigits } from '@/mcp-server/tools/format-usd.js';
 import {
   type LimitClampOptions,
   limitClamp,
@@ -32,11 +36,13 @@ import {
 } from '@/services/canvas-bridge/canvas-bridge.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
 import { getEdgarApiService, NAME_WORD_CHAR } from '@/services/edgar/edgar-api-service.js';
+import { AND } from '@/services/edgar/fiscal-periods.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
 import {
   type HoldingRow,
   parseInfoTableXml,
   parseThirteenFCoverPage,
+  type ThirteenFCoverPage,
 } from '@/services/edgar/ownership-parser.js';
 import {
   ARCHIVE_PAGE_SCAN_CAP,
@@ -290,6 +296,9 @@ interface ThirteenFRow {
   reportDate: string;
 }
 
+const isReport = (row: ThirteenFRow) => row.form === HOLDINGS_REPORT_FORM;
+const isNotice = (row: ThirteenFRow) => NOTICE_FORMS.has(row.form);
+
 /**
  * Composition order: acceptance time, which separates two amendments filed the same day
  * (Advisors Asset Management's 2020-Q2 restatement and new-holdings amendment, 2026-08-27,
@@ -330,29 +339,123 @@ function thirteenFRows(block: FilingsRecent): ThirteenFRow[] {
 function forPeriod(rows: ThirteenFRow[], periodEnd: string) {
   const inPeriod = rows.filter((r) => r.reportDate === periodEnd);
   return {
-    report: inPeriod.find((r) => r.form === HOLDINGS_REPORT_FORM),
-    notice: inPeriod.find((r) => NOTICE_FORMS.has(r.form)),
+    report: inPeriod.find(isReport),
+    notice: inPeriod.find(isNotice),
   };
 }
 
 /**
- * The newest original 13F-HR among `rows` that closes a calendar quarter: the latest period,
- * the latest filed on a tie, which is the filing this tool reads for that quarter. A 13F-HR/A
- * or a 13F-NT never counts, since this tool answers no quarter from either (#133, #198).
+ * The row for the latest period, the latest filed on a tie. Filing order alone is no guide: a
+ * manager can file years of old quarters in one day, after its current report (#330). A row
+ * whose period SEC lists as blank ranks below every dated one.
  */
-function newestReport(rows: ThirteenFRow[]): { quarter: string; row: ThirteenFRow } | undefined {
-  let newest: { quarter: string; row: ThirteenFRow } | undefined;
+function latestPeriod(rows: ThirteenFRow[]): ThirteenFRow | undefined {
+  let latest: ThirteenFRow | undefined;
   for (const row of rows) {
-    const quarter = row.form === HOLDINGS_REPORT_FORM ? quarterOf(row.reportDate) : undefined;
-    if (!quarter) continue;
     if (
-      !newest ||
-      (row.reportDate.localeCompare(newest.row.reportDate) || compositionOrder(row, newest.row)) > 0
+      !latest ||
+      (row.reportDate.localeCompare(latest.reportDate) || compositionOrder(row, latest)) > 0
     ) {
-      newest = { quarter, row };
+      latest = row;
     }
   }
-  return newest;
+  return latest;
+}
+
+/**
+ * The newest original 13F-HR among `rows` that closes a calendar quarter, which is the filing
+ * this tool reads for that quarter. A 13F-HR/A or a 13F-NT never counts, since this tool
+ * answers no quarter from either (#133, #198).
+ */
+function newestReport(rows: ThirteenFRow[]): { quarter: string; row: ThirteenFRow } | undefined {
+  const row = latestPeriod(rows.filter((r) => isReport(r) && quarterOf(r.reportDate)));
+  const quarter = row && quarterOf(row.reportDate);
+  return quarter ? { quarter, row } : undefined;
+}
+
+/** How to follow a notice to the managers whose 13F-HRs carry the holdings. */
+const noticeRecovery = (notice: ThirteenFRow) =>
+  `Read notice ${notice.accessionNumber} with secedgar_get_filing — its cover page lists the managers reporting these holdings — then call this tool with one of those managers' CIKs.`;
+
+/**
+ * Days after a quarter ends by which its 13F reports are on EDGAR: the 45-day deadline, up to
+ * 3 more when it falls on a weekend that Presidents Day extends, and next-day posting.
+ */
+const REPORTS_POSTED_DAYS = 50;
+
+/**
+ * Why the holdings read for a call without a quarter are out of date, or undefined when they
+ * are not (#330). `rows` are the 13F rows read, `complete` whether they reach every filing
+ * since `period` ended. States what is on file, never why a manager filed nothing.
+ */
+function currencyNotice(
+  rows: ThirteenFRow[],
+  period: string,
+  complete: boolean,
+): string | undefined {
+  const lead = `These holdings are as of ${period} and are not current:`;
+
+  const later = rows.filter((r) => r.reportDate > period);
+  const report = latestPeriod(later.filter(isReport));
+  const notice = latestPeriod(later.filter(isNotice));
+  // The manager's own report answers a period it also filed a notice for, as in `forPeriod`.
+  const newest =
+    report && report.reportDate >= (notice?.reportDate ?? '')
+      ? report
+      : (notice ?? latestPeriod(later));
+  if (newest) {
+    const onFile = `${lead} a ${newest.form} for the later period ${newest.reportDate} is on file (accession ${newest.accessionNumber}, filed ${newest.filingDate})`;
+    if (isNotice(newest)) {
+      return `${onFile}, so other managers now report this manager's holdings. ${noticeRecovery(newest)}`;
+    }
+    const quarter = isReport(newest) ? quarterOf(newest.reportDate) : undefined;
+    return `${onFile}. ${quarter ? `Pass quarter "${quarter}" to read it.` : 'Read it with secedgar_get_filing.'}`;
+  }
+
+  const today = new Date().toISOString().slice(0, 10);
+  const due = latestClosedQuarter(today, REPORTS_POSTED_DAYS + 1);
+  // By quarter, not by date: a report dated 2008-03-30 is its filer's 2008-Q1 report.
+  const covered = `${period.slice(0, 4)}-Q${Math.ceil(Number(period.slice(5, 7)) / 3)}`;
+  if (due <= covered) return;
+  const ended = `${due} ended more than ${REPORTS_POSTED_DAYS} days ago`;
+  return complete
+    ? `${lead} no later 13F is on file for any period after that, and ${ended}.`
+    : `${lead} ${ended}. No 13F for a later period was found, but the filings read do not cover every one since then, so one may be on file.`;
+}
+
+/** Other managers a combination report's notice names before counting the rest. */
+const NAMED_MANAGERS = 3;
+
+/**
+ * What a combination report leaves to other managers' filings, or undefined for any other
+ * report type (#336). A holdings report that lists managers anyway gets no notice: SEC's own
+ * rendering shows that list for combination reports and notices only.
+ */
+function combinationNotice(cover: ThirteenFCoverPage | undefined): string | undefined {
+  if (cover?.reportType !== '13F COMBINATION REPORT') return;
+  const managers = cover.otherManagersReporting ?? [];
+  const named = managers
+    .slice(0, NAMED_MANAGERS)
+    .map((m) => `${escapeMarkdownInline(m.name)}${m.cik ? ` (CIK ${m.cik})` : ''}`);
+  if (managers.length > named.length) {
+    named.push(`${managers.length - named.length} more in other_managers_reporting`);
+  }
+  const rest = named.length > 0 ? `: ${AND.format(named)}` : ', and the page names none of them';
+  return `This report carries only part of the manager's holdings: its cover page is marked 13F COMBINATION REPORT, so other managers' 13F filings carry the rest${rest}.`;
+}
+
+/**
+ * That composed filings withhold positions, and whether a NEW HOLDINGS amendment, which is how
+ * they are published later, is composed in (#336). An amendment never shows that it lists all
+ * of them, so the notice stands beside one.
+ */
+function omissionNotice(omitting: string[], added: string[]): string | undefined {
+  if (omitting.length === 0) return;
+  return `The cover page of ${omitting.join(', ')} says positions were omitted under a confidential treatment request, so a security absent here may still be held. ${
+    added.length > 0
+      ? `NEW HOLDINGS amendments composed in: ${added.join(', ')}. They may add omitted positions, but nothing says they add all of them.`
+      : 'No NEW HOLDINGS amendment is composed in to add any of them.'
+  }`;
 }
 
 /** SEC lookup failures that can leave optional disclosure unavailable. */
@@ -458,13 +561,13 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
       .string()
       .min(1)
       .describe(
-        'The 13F filer, never the portfolio company: a 10-digit CIK (most reliable; "0000102909" is VANGUARD GROUP INC), ticker, or name. A name shared by several filers returns the candidates. An operating company files no 13F: secedgar_find_holders lists who holds one.',
+        'The 13F filer, never the portfolio company: a 10-digit CIK (most reliable; "0000315066" is FMR LLC), ticker, or name. A name shared by several filers returns the candidates. An operating company files no 13F: secedgar_find_holders lists who holds one.',
       ),
     quarter: z
       .string()
       .optional()
       .describe(
-        'Quarter, "YYYY-QN" (e.g. "2025-Q4"), matched against each 13F-HR\'s period of report; Q4 2025 is filed about Jan–Mar 2026. Omit for the newest 13F-HR in the recent submissions window; an older quarter is read from the archive. A quarter covered by a 13F-NT notice fails, naming it.',
+        'Quarter, "YYYY-QN" (e.g. "2025-Q4"), matched against each 13F-HR\'s period of report; Q4 2025 is filed about Jan–Mar 2026. Omit for the latest in the recent submissions window, flagged when out of date; older ones are read from the archive. A quarter covered by a 13F-NT notice fails, naming it.',
       ),
     limit: holdingsLimit.schema(true),
     offset: z
@@ -494,6 +597,30 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
       .describe('Cover-page quarter end (YYYY-MM-DD). Absent if omitted.'),
     filing_date: z.string().describe('Original 13F-HR filing date (YYYY-MM-DD).'),
     accession_number: z.string().describe('Original 13F-HR accession for secedgar_get_filing.'),
+    report_type: z
+      .string()
+      .optional()
+      .describe(
+        'Cover-page report type, as filed. "13F COMBINATION REPORT": other managers report part of the holdings.',
+      ),
+    other_managers_reporting: z
+      .array(
+        z
+          .object({
+            name: z.string().describe('Manager name, as filed.'),
+            cik: z.string().optional().describe('Zero-padded CIK. Absent if not filed.'),
+            file_number: z.string().optional().describe('Form 13F file number.'),
+          })
+          .describe('One other manager.'),
+      )
+      .optional()
+      .describe('Managers the cover page lists as reporting holdings absent here.'),
+    confidential_omitted: z
+      .boolean()
+      .optional()
+      .describe(
+        'True if a composed filing omits positions under a confidential treatment request. Absent if not stated.',
+      ),
     amendments: z
       .array(amendmentSchema.describe('Same-period 13F-HR/A.'))
       .optional()
@@ -572,7 +699,9 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
     notice: z
       .string()
       .optional()
-      .describe('Amendment composition, discovery, paging, and dataframe guidance.'),
+      .describe(
+        'Report currency and completeness, amendment composition, discovery, paging, and dataframe guidance.',
+      ),
     truncated: z
       .boolean()
       .optional()
@@ -677,7 +806,7 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
     }
 
     // Each 13F-HR carries a reportDate (the period-end), so a requested quarter is
-    // matched exactly. No quarter → most-recent; with a quarter, a miss is reported,
+    // matched exactly. No quarter → the latest period; with a quarter, a miss is reported,
     // never silently the latest filing.
     const recentRows = thirteenFRows(submissions.filings.recent);
     const discoveredRows = [...recentRows];
@@ -689,10 +818,10 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
     let walk: SubmissionsArchiveWalk | undefined;
 
     if (!periodEnd) {
-      filingMeta = recentRows.find((r) => r.form === HOLDINGS_REPORT_FORM);
+      filingMeta = latestPeriod(recentRows.filter(isReport));
       // A manager whose recent filings are notices only: name its newest notice rather
       // than calling it a non-filer (#133).
-      if (!filingMeta) notice = recentRows.find((r) => NOTICE_FORMS.has(r.form));
+      if (!filingMeta) notice = latestPeriod(recentRows.filter(isNotice));
     } else {
       ({ report: filingMeta, notice } = forPeriod(recentRows, periodEnd));
       // A quarter the recent window does not reach: a 13F-HR is filed after its period
@@ -729,7 +858,7 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
           `No 13F-HR filed by '${input.company}' (${submissions.name}) ${scope} — it filed a ${notice.form} notice (accession ${notice.accessionNumber}, period ${notice.reportDate}, filed ${notice.filingDate}) instead: its holdings for that quarter are reported by other managers in their own 13F-HR filings.`,
           {
             recovery: {
-              hint: `Read notice ${notice.accessionNumber} with secedgar_get_filing — its cover page lists the managers reporting these holdings — then call this tool with one of those managers' CIKs.`,
+              hint: noticeRecovery(notice),
             },
             notice_accession_number: notice.accessionNumber,
             notice_form: notice.form,
@@ -864,9 +993,9 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
       'primary_doc.xml',
       callScope,
     );
-    const { filerName, reportingPeriod } = primaryXml
-      ? parseThirteenFCoverPage(primaryXml)
-      : { filerName: undefined, reportingPeriod: undefined };
+    const originalCover = primaryXml ? parseThirteenFCoverPage(primaryXml) : undefined;
+    const filerName = originalCover?.filerName;
+    const reportingPeriod = originalCover?.reportingPeriod;
 
     const originalRows = toHoldingRows(
       originalTable.holdings,
@@ -909,12 +1038,12 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
       ).values(),
     ].sort((a, b) => b.filingDate.localeCompare(a.filingDate));
     const entries: Array<{
-      amendmentType: 'RESTATEMENT' | 'NEW HOLDINGS' | undefined;
+      cover: ThirteenFCoverPage | undefined;
       step: CompositionStep;
       unavailableReason: UnavailableReason;
     }> = [];
     for (const amendment of samePeriod) {
-      let amendmentType: 'RESTATEMENT' | 'NEW HOLDINGS' | undefined;
+      let cover: ThirteenFCoverPage | undefined;
       let unavailableReason: UnavailableReason = 'lookup_stopped';
       if (!disclosureBlocked) {
         try {
@@ -924,7 +1053,7 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
             'primary_doc.xml',
             callScope,
           );
-          if (header) amendmentType = parseThirteenFCoverPage(header).amendmentType;
+          if (header) cover = parseThirteenFCoverPage(header);
           unavailableReason = header ? 'unreadable_header' : 'missing_header';
         } catch (err) {
           callScope.signal.throwIfAborted();
@@ -935,10 +1064,10 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
         }
       }
       entries.push({
-        amendmentType,
+        cover,
         step: {
           accession: amendment.accessionNumber,
-          kind: amendmentType,
+          kind: cover?.amendmentType,
           row: amendment,
           status: 'superseded',
         },
@@ -978,10 +1107,24 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
       accession_number: e.step.accession,
       filing_date: e.step.row.filingDate,
       applied_as: e.step.status,
-      ...(e.amendmentType
-        ? { amendment_type: e.amendmentType }
+      ...(e.cover?.amendmentType
+        ? { amendment_type: e.cover.amendmentType }
         : { amendment_type: 'UNAVAILABLE' as const, unavailable_reason: e.unavailableReason }),
     }));
+
+    // What the composed filings say the table leaves out (#336). The first one is the base, the
+    // original or the last applied restatement, and it answers for the report; an omission in
+    // any of them leaves the composed holdings short.
+    const covers = new Map([
+      [filingMeta.accessionNumber, originalCover],
+      ...entries.map((e) => [e.step.accession, e.cover] as const),
+    ]);
+    const composedCovers = composed.accessions.map((accession) => ({
+      accession,
+      cover: covers.get(accession),
+    }));
+    const baseCover = composedCovers[0]?.cover;
+    const omitting = composedCovers.filter((c) => c.cover?.confidentialOmitted);
     const positions = input.consolidate ? consolidatePositions(composed.rows) : composed.rows;
     const notApplied = amendments.filter((a) => a.applied_as === 'not_applied');
 
@@ -1028,6 +1171,7 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
           investment_discretion: p.investment_discretion ?? null,
           source_accession_numbers: p.source_accession_numbers,
         })),
+        typeWhenAllNull: { shares_or_principal_amount: 'BIGINT', market_value_usd: 'BIGINT' },
         sourceTool: 'secedgar_get_institutional_holdings',
         queryParams: {
           company: input.company,
@@ -1050,8 +1194,23 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
 
     // One chain, because `notice` is last-wins across notice/truncated: each arm
     // composes the staged-dataframe pointer into its own string rather than
-    // emitting a second notice that would clobber the first (#104).
-    const notices: string[] = amendmentNotice ? [amendmentNotice] : [];
+    // emitting a second notice that would clobber the first (#104). What limits the
+    // holdings as an answer comes before how to page them.
+    const notices = [
+      // A caller that names a quarter asked for that period; one that names none asked for
+      // the current holdings.
+      !periodEnd && amendmentPeriod
+        ? currencyNotice(discoveredRows, amendmentPeriod, amendmentSearchComplete)
+        : undefined,
+      combinationNotice(baseCover),
+      omissionNotice(
+        omitting.map((c) => c.accession),
+        composedCovers
+          .filter((c) => c.cover?.amendmentType === 'NEW HOLDINGS')
+          .map((c) => c.accession),
+      ),
+      amendmentNotice || undefined,
+    ].filter((n) => n !== undefined);
     if (holdings.length === 0 && input.offset > 0) {
       notices.push(
         `Offset (${input.offset}) is at or past the ${positions.length} positions in this filing. ` +
@@ -1092,6 +1251,9 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
       reporting_period: reportingPeriod,
       filing_date: filingMeta.filingDate,
       accession_number: filingMeta.accessionNumber,
+      report_type: baseCover?.reportType,
+      other_managers_reporting: baseCover?.otherManagersReporting,
+      confidential_omitted: omitting.length > 0 || baseCover?.confidentialOmitted,
       amendments: amendments.length > 0 ? amendments : undefined,
       amendment_search_complete: amendmentSearchComplete,
       composed_accessions: composed.accessions,
@@ -1119,6 +1281,18 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
       countLine,
       `Composed from: ${result.composed_accessions.join(', ')} (${result.total_holdings_composed} rows; original 13F-HR: ${result.total_holdings_in_filing})`,
     ];
+    if (result.report_type) lines.push(`Report type: ${escapeMarkdownInline(result.report_type)}`);
+    if (result.other_managers_reporting) {
+      const managers = result.other_managers_reporting.map((m) => {
+        const ids = [m.cik && `CIK ${m.cik}`, m.file_number && `file ${m.file_number}`];
+        const idText = ids.filter(Boolean).join(', ');
+        return `${escapeMarkdownInline(m.name)}${idText && ` (${escapeMarkdownInline(idText)})`}`;
+      });
+      lines.push(`Other managers reporting: ${managers.join('; ')}`);
+    }
+    if (result.confidential_omitted !== undefined) {
+      lines.push(`Positions confidentially omitted: ${result.confidential_omitted ? 'yes' : 'no'}`);
+    }
     lines.push(`Page offset: ${result.offset} (${result.holdings.length} shown)`);
     for (const amendment of result.amendments ?? []) {
       lines.push(
@@ -1143,7 +1317,7 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
           : 'value N/A';
       const sharesStr =
         h.shares_or_principal_amount !== undefined
-          ? `${h.shares_or_principal_amount.toLocaleString()} ${h.shares_or_principal_type ?? 'shares'}`
+          ? `${groupedDigits(h.shares_or_principal_amount)} ${h.shares_or_principal_type ?? 'shares'}`
           : 'shares N/A';
       const putCallStr = h.put_call ? ` [${h.put_call}]` : '';
       const cusipStr = h.cusip ? ` CUSIP ${h.cusip}` : '';

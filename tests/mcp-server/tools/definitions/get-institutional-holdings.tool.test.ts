@@ -58,6 +58,7 @@ import {
   caught,
   records,
   recoveryHint,
+  untypedWhenAllNull,
   wireError,
 } from '../../../support/assertions.js';
 import { readCommonMark } from '../../../support/commonmark.js';
@@ -240,6 +241,9 @@ const mockApi = {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  // Today decides whether a report is out of date (#330). On this day the default fixture's
+  // 2024-Q4 report is the newest one due.
+  vi.setSystemTime(new Date('2025-05-15T12:00:00Z'));
   // Default to no canvas — individual tests opt in by returning a stub bridge.
   vi.mocked(getCanvasBridge).mockReturnValue(undefined as never);
   vi.mocked(getEdgarApiService).mockReturnValue(mockApi as any);
@@ -276,6 +280,10 @@ beforeEach(() => {
       return null;
     },
   );
+});
+
+afterEach(() => {
+  vi.useRealTimers();
 });
 
 describe('getInstitutionalHoldingsTool', () => {
@@ -1207,6 +1215,7 @@ describe('getInstitutionalHoldingsTool — canvas registration (#39)', () => {
     const opts = bridge.registerDataframe.mock.calls[0]![1];
     expect(opts.sourceTool).toBe('secedgar_get_institutional_holdings');
     expect(opts.rows).toHaveLength(2);
+    expect(untypedWhenAllNull(opts)).toEqual([]);
     // Filer + period metadata is denormalized onto every row for self-contained joins.
     expect(opts.rows[0]).toMatchObject({
       filer_cik: '0000102909',
@@ -2840,6 +2849,353 @@ describe('getInstitutionalHoldingsTool — the quarter miss names the filer and 
 });
 
 /**
+ * With no quarter the tool reads the 13F-HR with the latest period, and says when the manager
+ * has filed a 13F for a later one or none for a quarter whose reports are in (#330). Filing
+ * rows are SEC's own unless a case names its own.
+ */
+describe('getInstitutionalHoldingsTool — the newest report, and whether it is current (#330)', () => {
+  const row = (
+    form: string,
+    reportDate: string,
+    filingDate: string,
+    accessionNumber: string,
+  ): FilingSpec => ({ form, reportDate, filingDate, accessionNumber });
+
+  /** Serve `filings`, a cover for `period`, and hold today to `today`. */
+  function file(
+    filings: FilingSpec[],
+    {
+      period,
+      today = '2026-12-21',
+      files = [],
+    }: { period: string; today?: string; files?: SubmissionsResponse['filings']['files'] },
+  ) {
+    vi.setSystemTime(new Date(`${today}T12:00:00Z`));
+    mockApi.getSubmissions.mockResolvedValue(buildSubmissions({ filings, files }));
+    const [year, month, day] = period.split('-');
+    const cover = PRIMARY_DOC_XML.replace('12-31-2024', period ? `${month}-${day}-${year}` : '');
+    mockApi.tryGetFilingDocument.mockImplementation(async (_cik, _accession, document) =>
+      document === 'primary_doc.xml' ? cover : INFO_TABLE_XML,
+    );
+  }
+
+  const call = (args: Record<string, unknown> = {}) =>
+    runToolContract(getInstitutionalHoldingsTool, { company: '0000102909', ...args } as never);
+  const noticeOf = (result: Awaited<ReturnType<typeof call>>) =>
+    (result.structuredContent as { notice?: string }).notice;
+  const accessionOf = (result: Awaited<ReturnType<typeof call>>) =>
+    (result.structuredContent as { accession_number?: string }).accession_number;
+  const NOT_CURRENT = 'are not current';
+
+  const VANGUARD = [
+    row('13F-NT', '2026-09-30', '2026-11-13', '0000102909-26-002727'),
+    row('13F-NT', '2026-06-30', '2026-08-13', '0000102909-26-002714'),
+    row('13F-NT', '2026-03-31', '2026-05-08', '0000102909-26-002707'),
+    row('13F-HR', '2025-12-31', '2026-01-29', '0000102909-26-000031'),
+    row('13F-HR', '2025-09-30', '2025-11-07', '0000102909-25-000353'),
+  ];
+  const VANGUARD_SUPERSEDED =
+    "These holdings are as of 2025-12-31 and are not current: a 13F-NT for the later period 2026-09-30 is on file (accession 0000102909-26-002727, filed 2026-11-13), so other managers now report this manager's holdings. Read notice 0000102909-26-002727 with secedgar_get_filing — its cover page lists the managers reporting these holdings — then call this tool with one of those managers' CIKs.";
+
+  it('names the newest 13F-NT covering a later period, on both surfaces, with no added request (Vanguard)', async () => {
+    file(VANGUARD, { period: '2025-12-31' });
+    const result = await call();
+
+    expect(accessionOf(result)).toBe('0000102909-26-000031');
+    expect(noticeOf(result)).toBe(VANGUARD_SUPERSEDED);
+    expect(readCommonMark(allText(result))).toContain(VANGUARD_SUPERSEDED);
+    expect(serviceCalls()).toEqual({
+      resolveCik: 1,
+      getSubmissions: 1,
+      tryGetFilingIndex: 1,
+      tryGetFilingDocument: 2,
+    });
+  });
+
+  it('leaves a call that names the quarter as it was', async () => {
+    file(VANGUARD, { period: '2025-12-31' });
+    const result = await call({ quarter: '2025-Q4' });
+
+    expect(accessionOf(result)).toBe('0000102909-26-000031');
+    expect(noticeOf(result)).toBeUndefined();
+  });
+
+  it('returns the latest period, never an older quarter filed after it (Permanent Capital)', async () => {
+    file(
+      [
+        row('13F-HR', '2024-03-31', '2026-12-11', '0001951757-26-002006'),
+        row('13F-HR', '2024-09-30', '2026-12-11', '0001951757-26-002005'),
+        row('13F-HR', '2025-06-30', '2026-12-11', '0001951757-26-002004'),
+        row('13F-HR', '2026-09-30', '2026-11-12', '0001951757-26-001913'),
+        row('13F-HR', '2026-06-30', '2026-08-12', '0001951757-26-001242'),
+      ],
+      { period: '2026-09-30' },
+    );
+    const result = await call();
+
+    expect(accessionOf(result)).toBe('0001951757-26-001913');
+    expect(noticeOf(result)).toBeUndefined();
+  });
+
+  it('takes the latest filed of two 13F-HRs for the latest period, whatever the listing order', async () => {
+    file(
+      [
+        row('13F-HR', '2026-09-30', '2026-11-02', 'first'),
+        row('13F-HR', '2026-09-30', '2026-11-13', 'second'),
+      ],
+      { period: '2026-09-30' },
+    );
+    expect(accessionOf(await call())).toBe('second');
+  });
+
+  const BLACKROCK_FINANCE = [
+    row('13F-HR', '2024-06-30', '2024-08-13', '0001086364-24-008417'),
+    row('13F-HR', '2024-03-31', '2024-05-10', '0001086364-24-007638'),
+    row('13F-HR', '2023-12-31', '2024-02-13', '0001086364-24-006999'),
+  ];
+
+  it('says no later 13F is on file, on both surfaces, for a manager that filed none (BlackRock Finance)', async () => {
+    file(BLACKROCK_FINANCE, { period: '2024-06-30' });
+    const result = await call();
+    const notice =
+      'These holdings are as of 2024-06-30 and are not current: no later 13F is on file for any period after that, and 2026-Q3 ended more than 50 days ago.';
+
+    expect(accessionOf(result)).toBe('0001086364-24-008417');
+    expect(noticeOf(result)).toBe(notice);
+    expect(readCommonMark(allText(result))).toContain(notice);
+    expect(notice).not.toMatch(/late\b|delinquent|overdue|stopped/i);
+  });
+
+  it.each([
+    // 2026-Q3 ended 09-30: 11-19 is day 50, 11-20 day 51.
+    ['2026-06-30', '2026-11-19', undefined],
+    ['2026-06-30', '2026-11-20', '2026-Q3'],
+    // The year turns: 2025-Q4 ended 12-31, so 2026-02-19 is day 50.
+    ['2025-09-30', '2026-02-19', undefined],
+    ['2025-09-30', '2026-02-20', '2025-Q4'],
+    // The newest quarter due is the report's own.
+    ['2026-09-30', '2026-12-21', undefined],
+    ['2026-09-30', '2027-02-19', undefined],
+    // A 13F-HR dated a day short of its quarter's end is that quarter's report
+    // (Research Affiliates, 0001337848-08-000005, period 2008-03-30).
+    ['2008-03-30', '2008-05-21', undefined],
+    ['2008-03-30', '2008-08-20', '2008-Q2'],
+  ])('a report for %s, read on %s, is behind %s', async (period, today, quarter) => {
+    file([row('13F-HR', period, today, 'only')], { period, today });
+    const result = await call();
+
+    expect(accessionOf(result)).toBe('only');
+    expect(noticeOf(result)).toBe(
+      quarter &&
+        `These holdings are as of ${period} and are not current: no later 13F is on file for any period after that, and ${quarter} ended more than 50 days ago.`,
+    );
+  });
+
+  it.each<[string, FilingSpec[]]>([
+    ['the same period', [row('13F-NT', '2026-09-30', '2026-11-16', 'nt')]],
+    ['an earlier period', [row('13F-NT', '2026-06-30', '2026-08-14', 'nt')]],
+    [
+      'an old period, amended recently (PIMCO filed 2017 periods in 2024)',
+      [row('13F-NT/A', '2017-09-30', '2026-12-01', 'nt-a')],
+    ],
+  ])('adds nothing for a notice covering %s', async (_label, notices) => {
+    file([...notices, row('13F-HR', '2026-09-30', '2026-11-13', 'report')], {
+      period: '2026-09-30',
+    });
+    const result = await call();
+
+    expect(accessionOf(result)).toBe('report');
+    expect(noticeOf(result)).toBeUndefined();
+  });
+
+  it.each<[string, string, FilingSpec[]]>([
+    [
+      'the 13F-NT/A filed after the 13F-NT (Mendon Capital)',
+      '13F-NT/A for the later period 2026-09-30 is on file (accession 0001177043-26-000007, filed 2026-11-17)',
+      [
+        row('13F-NT', '2026-09-30', '2026-11-13', '0001177043-26-000006'),
+        row('13F-NT/A', '2026-09-30', '2026-11-17', '0001177043-26-000007'),
+      ],
+    ],
+    [
+      'the latest period over an earlier one amended after it (Research Affiliates)',
+      '13F-NT/A for the later period 2025-12-31 is on file (accession 0001337848-26-000002, filed 2026-03-04)',
+      [
+        row('13F-NT/A', '2025-09-30', '2026-03-04', '0001337848-26-000003'),
+        row('13F-NT/A', '2025-12-31', '2026-03-04', '0001337848-26-000002'),
+        row('13F-NT', '2025-12-31', '2026-02-06', '0001337848-26-000001'),
+      ],
+    ],
+  ])('names %s', async (_label, named, notices) => {
+    file([...notices, row('13F-HR', '2025-06-30', '2025-08-11', 'report')], {
+      period: '2025-06-30',
+    });
+    expect(noticeOf(await call())).toContain(named);
+  });
+
+  it('adds nothing for a manager back to filing its own report after a notice', async () => {
+    file(
+      [
+        row('13F-HR', '2026-09-30', '2026-11-13', 'newest'),
+        row('13F-NT', '2026-06-30', '2026-08-13', 'notice'),
+        row('13F-HR', '2026-03-31', '2026-05-13', 'older'),
+      ],
+      { period: '2026-09-30' },
+    );
+    const result = await call();
+
+    expect(accessionOf(result)).toBe('newest');
+    expect(noticeOf(result)).toBeUndefined();
+  });
+
+  it.each([
+    ['blank in the feed and on the cover page', '', '', undefined],
+    ['off a quarter end', '2026-08-31', '2026-08-31', undefined],
+    // The cover page supplies what the feed leaves out.
+    ['blank in the feed only', '', '2024-06-30', '2024-06-30'],
+  ])('returns the only 13F-HR when its period is %s', async (_label, feed, cover, asOf) => {
+    file([row('13F-HR', feed, '2026-11-13', 'only')], { period: cover });
+    const result = await call();
+
+    expect(result.isError).toBeFalsy();
+    expect(accessionOf(result)).toBe('only');
+    if (asOf) expect(noticeOf(result)).toContain(`as of ${asOf} and ${NOT_CURRENT}`);
+    // An unknown period supports no claim about being current.
+    else expect(noticeOf(result) ?? '').not.toContain(NOT_CURRENT);
+  });
+
+  it('prefers a dated 13F-HR to one with a blank period', async () => {
+    file(
+      [
+        row('13F-HR', '', '2026-12-01', 'undated'),
+        row('13F-HR', '2026-09-30', '2026-11-13', 'dated'),
+      ],
+      { period: '2026-09-30' },
+    );
+    expect(accessionOf(await call())).toBe('dated');
+  });
+
+  /** A late report for 2024-Q1 alone in the recent window, its later filings on an archive page. */
+  const LATE = row('13F-HR', '2024-03-31', '2026-12-11', 'late');
+  const ARCHIVE = [
+    { name: 'archive', filingCount: 1, filingFrom: '2024-04-01', filingTo: '2026-12-10' },
+  ];
+
+  it.each<[string, FilingSpec[], string]>([
+    [
+      'a 13F-HR, over a notice for the same period, with the quarter to pass',
+      [
+        row('13F-NT/A', '2026-09-30', '2026-11-20', 'nt'),
+        row('13F-HR', '2026-09-30', '2026-11-13', 'newer'),
+        row('13F-NT', '2026-06-30', '2026-08-13', 'nt-2'),
+      ],
+      'a 13F-HR for the later period 2026-09-30 is on file (accession newer, filed 2026-11-13). Pass quarter "2026-Q3" to read it.',
+    ],
+    [
+      'a 13F-HR no quarter names, by accession',
+      [row('13F-HR', '2026-08-31', '2026-11-13', 'off')],
+      'a 13F-HR for the later period 2026-08-31 is on file (accession off, filed 2026-11-13). Read it with secedgar_get_filing.',
+    ],
+    [
+      'an amendment whose original was not found, by accession',
+      [row('13F-HR/A', '2026-09-30', '2026-11-13', 'hr-a')],
+      'a 13F-HR/A for the later period 2026-09-30 is on file (accession hr-a, filed 2026-11-13). Read it with secedgar_get_filing.',
+    ],
+  ])('names a later report the amendment search found: %s', async (_label, archived, named) => {
+    file([LATE], { period: '2024-03-31', files: ARCHIVE });
+    mockApi.fetchArchivePage.mockResolvedValue(filingsBlock(archived));
+    const result = await call();
+
+    expect(accessionOf(result)).toBe('late');
+    expect(noticeOf(result)).toBe(
+      `These holdings are as of 2024-03-31 and are not current: ${named}`,
+    );
+    expect(mockApi.fetchArchivePage).toHaveBeenCalledTimes(1);
+  });
+
+  it.each<[string, () => void]>([
+    [
+      'SEC fails the archive read',
+      () =>
+        mockApi.fetchArchivePage.mockRejectedValue(
+          new McpError(JsonRpcErrorCode.ServiceUnavailable, 'SEC unavailable'),
+        ),
+    ],
+    ['the page cap stops it', () => mockApi.fetchArchivePage.mockResolvedValue(filingsBlock([]))],
+  ])('claims no absence when the filings read are incomplete: %s', async (_label, arrange) => {
+    file([LATE], {
+      period: '2024-03-31',
+      files: Array.from({ length: 11 }, (_, i) => ({ ...at(ARCHIVE, 0), name: `archive-${i}` })),
+    });
+    arrange();
+    const result = await call();
+
+    expect(result.structuredContent).toMatchObject({ amendment_search_complete: false });
+    const notice = noticeOf(result) ?? '';
+    expect(notice).toMatch(
+      /^These holdings are as of 2024-03-31 and are not current: 2026-Q3 ended more than 50 days ago\. No 13F for a later period was found, but the filings read do not cover every one since then, so one may be on file\. Amendment discovery is incomplete/,
+    );
+    expect(notice).not.toContain('no later 13F is on file');
+  });
+
+  it('still names a later notice when the archive read fails', async () => {
+    file([row('13F-NT', '2026-09-30', '2026-12-14', 'nt'), LATE], {
+      period: '2024-03-31',
+      files: ARCHIVE,
+    });
+    mockApi.fetchArchivePage.mockRejectedValue(
+      new McpError(JsonRpcErrorCode.ServiceUnavailable, 'SEC unavailable'),
+    );
+    expect(noticeOf(await call())).toMatch(
+      /^These holdings are as of 2024-03-31 and are not current: a 13F-NT for the later period 2026-09-30 is on file .* Amendment discovery is incomplete/,
+    );
+  });
+
+  it.each([
+    ['a capped page', { limit: 1 }, 'secedgar_dataframe_describe'],
+    ['a whole page', {}, 'secedgar_dataframe_describe'],
+    ['an offset past the end', { offset: 50 }, 'Offset (50) is at or past the 2 positions'],
+  ])('comes first in the one notice, before the text for %s', async (_label, args, after) => {
+    file(VANGUARD, { period: '2025-12-31' });
+    vi.mocked(getCanvasBridge).mockReturnValue(stubBridge() as never);
+    const notice = noticeOf(await call(args)) ?? '';
+
+    expect(notice.startsWith(VANGUARD_SUPERSEDED)).toBe(true);
+    expect(notice.indexOf(after)).toBeGreaterThan(VANGUARD_SUPERSEDED.length);
+  });
+
+  it('comes before the empty-table text', async () => {
+    file(BLACKROCK_FINANCE, { period: '2024-06-30' });
+    mockApi.tryGetFilingDocument.mockImplementation(async (_cik, _accession, document) =>
+      document === 'primary_doc.xml'
+        ? PRIMARY_DOC_XML.replace('12-31-2024', '06-30-2024')
+        : '<informationTable/>',
+    );
+    expect(noticeOf(await call())).toMatch(
+      /^These holdings are as of 2024-06-30 and are not current: .* ago\. The information table for this filing contained no holdings rows\./,
+    );
+  });
+
+  it('names a notice-only manager’s notice for the latest period, not the last filed', async () => {
+    file(
+      [
+        row('13F-NT/A', '2025-09-30', '2026-03-04', '0001337848-26-000003'),
+        row('13F-NT/A', '2025-12-31', '2026-03-04', '0001337848-26-000002'),
+        row('13F-NT', '2025-12-31', '2026-02-06', '0001337848-26-000001'),
+      ],
+      { period: '2025-12-31' },
+    );
+    const error = wireError(await call());
+
+    expect(error.data).toMatchObject({
+      reason: 'no_filings_found',
+      notice_accession_number: '0001337848-26-000002',
+      notice_period: '2025-12-31',
+    });
+  });
+});
+
+/**
  * The #86 operating-company miss carries `resolved_cik` and its `suggestions` in `data`; its
  * message names the CIK and every suggested tool, so `content[]` carries the same facts (#254).
  */
@@ -3020,6 +3376,27 @@ describe('getInstitutionalHoldingsTool — market value rendering (#222)', () =>
 
   it("puts a negative value's sign before the $ in both the scaled and the exact amount", () => {
     expect(render(-375_000)).toContain('100 SH | -$375.00K (-$375,000) |');
+  });
+});
+
+/** A share or principal amount prints every digit structuredContent carries. */
+describe('getInstitutionalHoldingsTool — share amounts in content[]', () => {
+  it.each([
+    ['1234567.89125', 1_234_567.89125, '1,234,567.89125 SH'],
+    ['0.0004', 0.0004, '0.0004 SH'],
+    ['26000', 26_000, '26,000 SH'],
+  ])('prints %s with every digit', async (filed, amount, printed) => {
+    mockApi.tryGetFilingDocument.mockImplementation(async (_cik, _accession, document) =>
+      document === 'primary_doc.xml'
+        ? PRIMARY_DOC_XML
+        : INFO_TABLE_XML.replace('<sshPrnamt>26000</sshPrnamt>', `<sshPrnamt>${filed}</sshPrnamt>`),
+    );
+    const result = await runToolContract(getInstitutionalHoldingsTool, { company: '0000102909' });
+
+    expect(result.structuredContent).toMatchObject({
+      holdings: [{ shares_or_principal_amount: amount }, {}],
+    });
+    expect(allText(result)).toContain(`${printed} |`);
   });
 });
 
@@ -3644,6 +4021,341 @@ describe('getInstitutionalHoldingsTool — amendment composition (#198)', () => 
     expect(scopes).toHaveLength(6);
     expect(new Set(scopes).size).toBe(1);
     expect(scopes[0]).toBeInstanceOf(CallScope);
+  });
+
+  /**
+   * A cover page can say its table is not the whole portfolio: other managers report the rest,
+   * or positions were omitted under a confidential treatment request (#336). The parse is tabled
+   * in tests/services/edgar/ownership-parser.test.ts; these cases prove which cover answers.
+   */
+  describe('what the cover page says is missing (#336)', () => {
+    interface Page {
+      managers?: string[];
+      omitted?: boolean;
+      reportType?: string;
+      type?: string;
+    }
+    const page = ({ managers = [], omitted, reportType, type }: Page) =>
+      cover(type)
+        .replace(
+          '</coverPage>',
+          `${reportType ? `<reportType>${reportType}</reportType>` : ''}${managers.length > 0 ? `<otherManagersInfo>${managers.map((name) => `<otherManager><name>${name}</name></otherManager>`).join('')}</otherManagersInfo>` : ''}</coverPage>`,
+        )
+        .replace(
+          '</formData>',
+          `${omitted === undefined ? '' : `<summaryPage><isConfidentialOmitted>${omitted}</isConfidentialOmitted></summaryPage>`}</formData>`,
+        );
+
+    const call = (args: Record<string, unknown> = {}) =>
+      runToolContract(getInstitutionalHoldingsTool, { company: '0000102909', ...args } as never);
+    type Result = Awaited<ReturnType<typeof call>>;
+    const noticeOf = (result: Result) =>
+      (result.structuredContent as { notice?: string }).notice ?? '';
+    /** The three cover-page fields as returned, absent ones left out. */
+    const coverFields = (result: Result) =>
+      Object.fromEntries(
+        Object.entries(result.structuredContent as Record<string, unknown>).filter(
+          ([key, value]) =>
+            value !== undefined &&
+            ['report_type', 'other_managers_reporting', 'confidential_omitted'].includes(key),
+        ),
+      );
+
+    const ROYCE_NOTICE =
+      "This report carries only part of the manager's holdings: its cover page is marked 13F COMBINATION REPORT, so other managers' 13F filings carry the rest: FRANKLIN TEMPLETON INC (CIK 0000038777).";
+
+    it('returns a combination report’s type and the managers reporting the rest (Royce 2026-Q3)', async () => {
+      const accession = '0000906304-26-000218';
+      submissionsOf([hr(accession, '2026-11-09', '2026-09-30')]);
+      serve({
+        [accession]: { cover: fixture('royce-2026q3-primary_doc.xml'), table: table([A]) },
+      });
+      const result = await call();
+
+      expect(coverFields(result)).toEqual({
+        report_type: '13F COMBINATION REPORT',
+        other_managers_reporting: [
+          { name: 'FRANKLIN TEMPLETON INC', cik: '0000038777', file_number: '028-00734' },
+        ],
+      });
+      expect(noticeOf(result)).toBe(ROYCE_NOTICE);
+      const text = contentOf(result);
+      expect(text).toContain('Report type: 13F COMBINATION REPORT');
+      expect(text).toContain(
+        'Other managers reporting: FRANKLIN TEMPLETON INC (CIK 0000038777, file 028-00734)',
+      );
+      expect(text).toContain(ROYCE_NOTICE);
+      expect(text).not.toContain('confidentially');
+      expect(serviceCalls()).toEqual({
+        resolveCik: 1,
+        getSubmissions: 1,
+        tryGetFilingIndex: 1,
+        tryGetFilingDocument: 2,
+      });
+    });
+
+    it('returns an omission the original states and its amendment does not (Berkshire 2025-Q1)', async () => {
+      serveBerkshire();
+      const result = await call({ quarter: '2025-Q1' });
+
+      // Neither the 14 managers the original's table includes nor the amendment's "false".
+      expect(coverFields(result)).toEqual({
+        report_type: '13F HOLDINGS REPORT',
+        confidential_omitted: true,
+      });
+      const notice = `The cover page of ${BRK_ORIGINAL} says positions were omitted under a confidential treatment request, so a security absent here may still be held. NEW HOLDINGS amendments composed in: ${BRK_NEW}. They may add omitted positions, but nothing says they add all of them.`;
+      expect(noticeOf(result).startsWith(`${notice} Holdings and dataframe compose`)).toBe(true);
+      const text = contentOf(result);
+      expect(text).toContain('Positions confidentially omitted: yes');
+      expect(text).toContain(notice);
+      expect(text).not.toContain('Other managers reporting');
+      // An index, a cover, and a table for each of the two filings.
+      expect(mockApi.tryGetFilingIndex).toHaveBeenCalledTimes(2);
+      expect(mockApi.tryGetFilingDocument).toHaveBeenCalledTimes(4);
+    });
+
+    it.each<[string, Page, Record<string, unknown>]>([
+      [
+        'a holdings report that omits nothing',
+        { reportType: '13F HOLDINGS REPORT', omitted: false },
+        { report_type: '13F HOLDINGS REPORT', confidential_omitted: false },
+      ],
+      // Schema-valid, and SEC's own rendering shows no such list on a holdings report.
+      [
+        'a holdings report that lists other managers',
+        { reportType: '13F HOLDINGS REPORT', managers: ['Stray LLC'] },
+        {
+          report_type: '13F HOLDINGS REPORT',
+          other_managers_reporting: [{ name: 'Stray LLC' }],
+        },
+      ],
+      ['a page stating none of the three', {}, {}],
+    ])('adds no notice for %s', async (_label, original, fields) => {
+      submissionsOf([hr('orig', '2025-02-14')]);
+      serve({ orig: { cover: page(original), table: table([A]) } });
+      const result = await call();
+
+      expect(coverFields(result)).toEqual(fields);
+      expect(noticeOf(result)).toBe('');
+      if (original.omitted === false) {
+        expect(contentOf(result)).toContain('Positions confidentially omitted: no');
+      }
+    });
+
+    it.each([null, '', '<html><body>Undergoing maintenance</body></html>', '<edgarSubmission/>'])(
+      'leaves all three absent for an unreadable cover page: %j',
+      async (unreadable) => {
+        submissionsOf([hr('orig', '2025-02-14')]);
+        serve({ orig: { cover: unreadable, table: table([A]) } });
+        const result = await call();
+
+        expect(result.isError).toBeFalsy();
+        expect(coverFields(result)).toEqual({});
+        expect(noticeOf(result)).toBe('');
+      },
+    );
+
+    it.each<[string[], string]>([
+      [[], '13F filings carry the rest, and the page names none of them.'],
+      [['M1', 'M2', 'M3'], '13F filings carry the rest: M1, M2, and M3.'],
+      [
+        ['M1', 'M2', 'M3', 'M4'],
+        '13F filings carry the rest: M1, M2, M3, and 1 more in other_managers_reporting.',
+      ],
+      [
+        ['M1', 'M2', 'M3', 'M4', 'M5'],
+        '13F filings carry the rest: M1, M2, M3, and 2 more in other_managers_reporting.',
+      ],
+    ])('names up to three other managers and counts the rest: %j', async (managers, tail) => {
+      submissionsOf([hr('orig', '2025-02-14')]);
+      serve({
+        orig: {
+          cover: page({ reportType: '13F COMBINATION REPORT', managers }),
+          table: table([A]),
+        },
+      });
+      const result = await call();
+
+      expect(noticeOf(result).endsWith(tail)).toBe(true);
+      expect(coverFields(result).other_managers_reporting).toEqual(
+        managers.length > 0 ? managers.map((name) => ({ name })) : undefined,
+      );
+      // content[] lists every manager, not only the three the notice names.
+      if (managers.length > 0) {
+        expect(contentOf(result)).toContain(`Other managers reporting: ${managers.join('; ')}`);
+      }
+    });
+
+    it('renders a manager name so a CommonMark parse reads it back', async () => {
+      const name = 'Smith *Growth* [II] & <Co>_LP_';
+      submissionsOf([hr('orig', '2025-02-14')]);
+      serve({
+        orig: {
+          cover: page({
+            reportType: '13F COMBINATION REPORT',
+            managers: [name.replaceAll('&', '&amp;').replaceAll('<', '&lt;')],
+          }),
+          table: table([A]),
+        },
+      });
+      const result = await call();
+
+      expect(coverFields(result).other_managers_reporting).toEqual([{ name }]);
+      const text = contentOf(result);
+      expect(text).toContain(`Other managers reporting: ${name}`);
+      expect(text).toContain(`carry the rest: ${name}.`);
+    });
+
+    const COMBINATION = { reportType: '13F COMBINATION REPORT', managers: ['Rest LLC'] };
+    const HOLDINGS = { reportType: '13F HOLDINGS REPORT' };
+    const combined = {
+      report_type: '13F COMBINATION REPORT',
+      other_managers_reporting: [{ name: 'Rest LLC' }],
+    };
+    const omissionFrom = (accession: string, added?: string) =>
+      `The cover page of ${accession} says positions were omitted under a confidential treatment request, so a security absent here may still be held. ${added ? `NEW HOLDINGS amendments composed in: ${added}. They may add omitted positions, but nothing says they add all of them.` : 'No NEW HOLDINGS amendment is composed in to add any of them.'}`;
+
+    it.each<
+      [
+        string,
+        {
+          amendment: Page;
+          fields: Record<string, unknown>;
+          omission?: string;
+          original: Page;
+          rows?: Row[] | null;
+        },
+      ]
+    >([
+      [
+        'takes the type and managers from an applied restatement',
+        {
+          original: { ...HOLDINGS, omitted: false },
+          amendment: { type: 'RESTATEMENT', ...COMBINATION },
+          // The restatement omits the element, so nothing is known of its rows.
+          fields: combined,
+        },
+      ],
+      [
+        'keeps the original’s type and managers beside an added NEW HOLDINGS',
+        {
+          original: { ...COMBINATION, omitted: false },
+          amendment: { type: 'NEW HOLDINGS', ...HOLDINGS, omitted: false },
+          fields: { ...combined, confidential_omitted: false },
+        },
+      ],
+      [
+        'drops an omission a restatement replaced',
+        {
+          original: { ...HOLDINGS, omitted: true },
+          amendment: { type: 'RESTATEMENT', ...HOLDINGS, omitted: false },
+          fields: { report_type: '13F HOLDINGS REPORT', confidential_omitted: false },
+        },
+      ],
+      [
+        'reports an omission a restatement still states',
+        {
+          original: { ...HOLDINGS, omitted: true },
+          amendment: { type: 'RESTATEMENT', ...HOLDINGS, omitted: true },
+          fields: { report_type: '13F HOLDINGS REPORT', confidential_omitted: true },
+          omission: omissionFrom('amend'),
+        },
+      ],
+      [
+        'reports an omission only the NEW HOLDINGS states',
+        {
+          original: { ...HOLDINGS, omitted: false },
+          amendment: { type: 'NEW HOLDINGS', omitted: true },
+          fields: { report_type: '13F HOLDINGS REPORT', confidential_omitted: true },
+          omission: omissionFrom('amend', 'amend'),
+        },
+      ],
+      [
+        'takes no "no" from a NEW HOLDINGS when the original does not say',
+        {
+          original: HOLDINGS,
+          amendment: { type: 'NEW HOLDINGS', omitted: false },
+          fields: { report_type: '13F HOLDINGS REPORT' },
+        },
+      ],
+      [
+        'reads a NEW HOLDINGS that repeats every row as the restatement it is',
+        {
+          original: { ...HOLDINGS, omitted: true },
+          amendment: { type: 'NEW HOLDINGS', ...COMBINATION, omitted: true },
+          rows: [A, B],
+          fields: { ...combined, confidential_omitted: true },
+          omission: omissionFrom('amend', 'amend'),
+        },
+      ],
+      [
+        'ignores an amendment that was not applied, and says none is composed in',
+        {
+          original: { ...HOLDINGS, omitted: true },
+          amendment: { type: 'NEW HOLDINGS', ...COMBINATION },
+          rows: null,
+          fields: { report_type: '13F HOLDINGS REPORT', confidential_omitted: true },
+          omission: omissionFrom('orig'),
+        },
+      ],
+      [
+        'ignores the omission of a restatement that was not applied',
+        {
+          original: HOLDINGS,
+          amendment: { type: 'RESTATEMENT', ...COMBINATION, omitted: true },
+          rows: null,
+          fields: { report_type: '13F HOLDINGS REPORT' },
+        },
+      ],
+    ])('%s', async (_label, { original, amendment, rows = [B], fields, omission }) => {
+      submissionsOf([hra('amend', '2025-04-01'), hr('orig', '2025-02-14')]);
+      serve({
+        orig: { cover: page(original), table: table([A]) },
+        amend: { cover: page(amendment), table: rows && table(rows) },
+      });
+      const result = await call();
+
+      expect(coverFields(result)).toEqual(fields);
+      const notice = noticeOf(result);
+      if (omission) expect(notice).toContain(omission);
+      else expect(notice).not.toContain('confidential treatment');
+      const isCombination = fields.report_type === '13F COMBINATION REPORT';
+      expect(notice.includes('carries only part of')).toBe(isCombination);
+      if (isCombination) expect(notice).toContain('carry the rest: Rest LLC.');
+    });
+
+    it.each<[string, Record<string, unknown>, Row[], string]>([
+      ['a capped page', { limit: 1 }, [A, B], 'df_TEST0_TEST1'],
+      ['a whole page', {}, [A], 'df_TEST0_TEST1'],
+      ['an offset past the end', { offset: 50 }, [A], 'Offset (50) is at or past'],
+      ['an empty table', {}, [], 'contained no holdings rows'],
+    ])('orders every notice into one, before the text for %s', async (_label, args, rows, last) => {
+      vi.setSystemTime(new Date('2026-12-21T12:00:00Z'));
+      vi.mocked(getCanvasBridge).mockReturnValue(stubBridge() as never);
+      submissionsOf([
+        { ...hr('nt', '2026-11-13', '2026-09-30'), form: '13F-NT' },
+        hra('unread', '2025-04-01'),
+        hr('orig', '2025-02-14'),
+      ]);
+      serve({
+        orig: { cover: page({ ...COMBINATION, omitted: true }), table: table(rows) },
+        unread: { cover: null },
+      });
+      const result = await call(args);
+
+      const notice = noticeOf(result);
+      const positions = [
+        'a 13F-NT for the later period 2026-09-30 is on file',
+        'its cover page is marked 13F COMBINATION REPORT',
+        omissionFrom('orig'),
+        'Holdings and dataframe compose',
+        'Not applied, since the type or information table could not be read: unread',
+        last,
+      ].map((part) => notice.indexOf(part));
+      expect(positions).not.toContain(-1);
+      expect(positions).toEqual(positions.toSorted((a, b) => a - b));
+      expect(contentOf(result)).toContain('carry the rest: Rest LLC.');
+    });
   });
 });
 

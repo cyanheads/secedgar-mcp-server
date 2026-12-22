@@ -22,6 +22,7 @@ import {
   describeWindow,
   filingDateField,
 } from '@/mcp-server/tools/filing-dates.js';
+import { groupedDigits } from '@/mcp-server/tools/format-usd.js';
 import {
   type LimitClampOptions,
   limitClamp,
@@ -794,6 +795,14 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
     if (bridge && rows.length > 0) {
       const registered = await bridge.registerDataframe(ctx, {
         rows,
+        typeWhenAllNull: {
+          percent_of_class: 'BIGINT',
+          aggregate_amount_owned: 'BIGINT',
+          sole_voting_power: 'BIGINT',
+          shared_voting_power: 'BIGINT',
+          sole_dispositive_power: 'BIGINT',
+          shared_dispositive_power: 'BIGINT',
+        },
         sourceTool: 'secedgar_get_beneficial_owners',
         queryParams: {
           issuer: input.issuer,
@@ -989,7 +998,7 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
           p.percent_of_class !== undefined ? `${p.percent_of_class}% of class` : 'percent N/A';
         const owned =
           p.aggregate_amount_owned !== undefined
-            ? `${p.aggregate_amount_owned.toLocaleString()} shares`
+            ? `${groupedDigits(p.aggregate_amount_owned)} shares`
             : 'amount N/A';
         const idBits: string[] = [];
         if (p.cik) idBits.push(`CIK ${escapeMarkdownInline(p.cik)}`);
