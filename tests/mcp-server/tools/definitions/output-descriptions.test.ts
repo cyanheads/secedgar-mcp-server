@@ -20,9 +20,11 @@ import { buildToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
  * `secedgar_search_concepts` company-mode output (`company`, `cik`, `reported_tags`,
  * truncation/resolvedAs enrichment) and the updated caveat/archive-cap descriptions, then
  * for that mode's `dataset` (#321), `related_tags` naming the parts of a total (#319), and
- * the fund `available_report_periods` saying it is partial (#320).
+ * the fund `available_report_periods` saying it is partial (#320), then for the insider
+ * `equity_swap` flag (#331) and derivative terms (#339), the 13F cover-page fields (#336),
+ * the fund debt and derivative terms (#338), and `first_reported` (#337).
  */
-const TOTAL_BYTE_BUDGET = 43_018;
+const TOTAL_BYTE_BUDGET = 45_421;
 /**
  * Combined UTF-8 bytes, across every definition, of the tool description plus the
  * serialized `z.toJSONSchema` of its input schema (as clients see it, `io: 'input'`)
@@ -33,11 +35,12 @@ const TOTAL_BYTE_BUDGET = 43_018;
  * `offset` inputs, and the `secedgar_search_concepts` `company`/`limit` mode, `get_financials`
  * limit clamp, 8-K item `6.10`, and updated input/output descriptions, then for the
  * `secedgar_search_concepts` `dataset` and the sentence naming it in its description (#321),
- * and the `related_tags` (#319) and `available_report_periods` (#320) wording. A change that
- * adds bytes pays for itself in the same change: trim elsewhere, or raise this constant
- * deliberately.
+ * and the `related_tags` (#319) and `available_report_periods` (#320) wording, then for the
+ * fields of #331, #336, #337, #338, and #339 and the `search_filings` `query` syntax (#333).
+ * A change that adds bytes pays for itself in the same change: trim elsewhere, or raise this
+ * constant deliberately.
  */
-const SURFACE_BYTE_BUDGET = 131_157;
+const SURFACE_BYTE_BUDGET = 136_261;
 /** UTF-8 bytes any one description may take, input and output alike. */
 const DESCRIPTION_BYTE_LIMIT = 300;
 /** Sentences at least this long may appear in only one description string per tool. */

@@ -2679,3 +2679,150 @@ describe('companySearchTool — a name SEC’s ticker file misses (#236)', () =>
     expect(sec.requested.filter((url) => url.hostname === 'www.sec.gov')).toEqual([]);
   });
 });
+
+// --- A name typed with an accent, an "and", or a leading "The" (#327, #334) ---
+
+/**
+ * SEC's entity-index answers by `keysTyped`, captured live 2026-12-21. The same names typed
+ * `Nestlé`, `Dodge and Cox`, and `The Vanguard Group` got 0 hits, as every name not here does.
+ */
+const FOLDED_NAME_ANSWERS: Record<string, object> = {
+  nestle: entityIndex({ value: 11, relation: 'eq' }, [
+    ['792990', 'NESTLE SA'],
+    ['800921', 'NESTLE SA                                               /FI'],
+    ['71088', 'NESTLERODE & LOY, INC.'],
+    ['923122', 'NESTLE HOLDINGS INC'],
+  ]),
+  'dodge & cox': entityIndex({ value: 3, relation: 'eq' }, [
+    ['200217', 'DODGE & COX'],
+    ['1424610', 'Dodge & Cox Inc'],
+    ['29440', 'DODGE & COX FUNDS'],
+  ]),
+  'vanguard group': entityIndex({ value: 4, relation: 'eq' }, [
+    ['735286', 'VANGUARD GROUP INC'],
+    ['102909', 'VANGUARD GROUP INC'],
+    ['1321511', 'VANGUARD ENERGY GROUP, INC.'],
+    ['1370828', 'VANGUARD CAR RENTAL GROUP INC.'],
+  ]),
+};
+
+/**
+ * What a caller gets for a name the entity index holds only in SEC's spelling: the folded
+ * request's hits, ranked against the name as typed (#327, #334). Driven through
+ * `runToolContract` over the real `EdgarApiService`, with fake timers and `fetch` stubbed.
+ */
+describe('companySearchTool — a name typed as people write it (#327, #334)', () => {
+  let edgar: typeof import('@/services/edgar/edgar-api-service.js');
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    edgar = await vi.importActual<typeof import('@/services/edgar/edgar-api-service.js')>(
+      '@/services/edgar/edgar-api-service.js',
+    );
+    edgar.initEdgarApiService();
+    vi.mocked(getEdgarApiService).mockReturnValue(edgar.getEdgarApiService());
+  });
+
+  afterEach(() => {
+    edgar.disposeEdgarApiService();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  /** Run the tool over an entity index answering `answers` by name, recording each name sent. */
+  async function search(query: string, answers: Record<string, object> = FOLDED_NAME_ANSWERS) {
+    const typed: string[] = [];
+    const sec = stubSec({
+      index: () => {
+        // stubSec records a request before it answers it.
+        const name = sec.requested.at(-1)?.searchParams.get('keysTyped') ?? '';
+        typed.push(name);
+        return Promise.resolve(Response.json(answers[name.toLowerCase()] ?? NO_INDEX_HITS));
+      },
+      fullText: NO_DOCUMENTS,
+      submissions: {
+        '/submissions/CIK0000792990.json': bareSubmissions('0000792990', 'NESTLE SA'),
+        '/submissions/CIK0001286681.json': bareSubmissions('0001286681', "DOMINO'S PIZZA, INC."),
+      },
+    });
+    const call = runToolContract(companySearchTool, { query, include_filings: false } as never);
+    await vi.advanceTimersByTimeAsync(60_000);
+    return { result: await call, sec, typed };
+  }
+
+  it('resolves Nestlé to NESTLE SA, its one exact hit, quoting the name as typed on both surfaces', async () => {
+    const { result, sec, typed } = await search('Nestlé');
+
+    const reading =
+      "'Nestlé' matched NESTLE SA (CIK 0000792990) in EDGAR's entity index, with no listed ticker";
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      cik: '0000792990',
+      name: 'NESTLE SA',
+      resolvedAs: reading,
+    });
+    expect(readCommonMark(allText(result))).toContain(
+      `⟨strong⟩Resolved as:⟨/strong⟩ ⟨code_inline:${reading}⟩`,
+    );
+    expect(typed).toEqual(['Nestlé', 'nestle']);
+    expect(sec.unrouted).toEqual([]);
+  });
+
+  it.each([
+    [
+      'Dodge and Cox',
+      "'Dodge and Cox' matches multiple companies: 0000200217 DODGE & COX, 0001424610 Dodge & Cox Inc. Retry with one of these tickers or 10-digit CIKs.",
+      ['0000200217', '0001424610'],
+    ],
+    [
+      'The Vanguard Group',
+      "'The Vanguard Group' matches multiple companies: 0000735286 VANGUARD GROUP INC, 0000102909 VANGUARD GROUP INC. Retry with one of these tickers or 10-digit CIKs.",
+      ['0000735286', '0000102909'],
+    ],
+  ])(
+    'fails %s as ambiguous_company listing its exact hits, ahead of the prefix ones',
+    async (query, message, ciks) => {
+      const { result, sec } = await search(query);
+
+      const error = wireError(result);
+      expect(error).toMatchObject({ code: JsonRpcErrorCode.ValidationError, message });
+      expect(error.data).toMatchObject({ reason: 'ambiguous_company', query, total_matches: 2 });
+      expect(records(error.data.matches).map((match) => match.cik)).toEqual(ciks);
+      expect(readCommonMark(blockText(result.content))).toContain(message);
+      expect(sec.efts()).toEqual(['index', 'index']);
+    },
+  );
+
+  it('fails a name neither form finds as no_match, after both and one exhibit search', async () => {
+    const { result, sec, typed } = await search('The Nonexistent Widget Makers');
+
+    const error = wireError(result);
+    expect(error.data.reason).toBe('no_match');
+    expect(error.message).toContain("No company found for 'The Nonexistent Widget Makers'.");
+    expect(typed).toEqual(['The Nonexistent Widget Makers', 'nonexistent widget makers']);
+    expect(sec.efts()).toEqual(['index', 'index', 'full-text']);
+  });
+
+  it('fails with SEC’s own reason, never no_match, when only the folded request fails', async () => {
+    const { result, sec } = await search('The Vanguard Group', {
+      'vanguard group': {
+        errorType: 'ResponseError',
+        errorMessage: 'search_phase_execution_exception',
+        trace: [],
+      },
+    });
+
+    const error = wireError(result);
+    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(error.data.reason).toBe('efts_degraded_response');
+    expect(sec.efts()).toEqual(['index', 'index']);
+  });
+
+  it('sends no index request for a name the ticker file holds in another spelling', async () => {
+    const { result, sec } = await search('Domino´s Pizza');
+
+    expect(result.structuredContent).toMatchObject({ cik: '0001286681' });
+    expect(result.structuredContent).not.toHaveProperty('resolvedAs');
+    expect(sec.efts()).toEqual([]);
+  });
+});

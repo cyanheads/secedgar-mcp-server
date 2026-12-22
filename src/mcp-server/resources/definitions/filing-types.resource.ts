@@ -46,9 +46,9 @@ const FILING_TYPES = [
     use_cases: 'Tracking institutional ownership, portfolio analysis',
   },
   {
-    form: 'Form 4',
+    form: '4',
     cadence: 'Per-transaction',
-    description: 'Insider buy/sell report: date, shares, price, and transaction code.',
+    description: 'Form 4, insider buy/sell report: date, shares, price, and transaction code.',
     use_cases: 'Insider trading activity, management confidence signals',
   },
   {

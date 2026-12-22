@@ -74,7 +74,7 @@
             {
               "type": "string",
               "minLength": 1,
-              "description": "Full-text search query. Supports: exact phrases (\"material weakness\"), boolean operators (revenue OR income), exclusion (-preliminary), wildcard suffix (account*), entity targeting (one ticker:AAPL or cik:320193 term, never led by - or NOT). Terms are AND'd by default."
+              "description": "Full-text search query. Terms are AND'd. Supports: exact phrases (\"material weakness\"), one OR group (a OR b c needs c), exclusion (-preliminary, NOT preliminary), wildcard suffix (account*), NEAR(5) from 2001 on, entity targeting (one ticker:AAPL or cik:320193 term, never led by - or NOT)."
             }
           ]
         },
@@ -158,7 +158,7 @@
           "maximum": 1000000
         },
         "document": {
-          "description": "Specific document filename within the filing (e.g., \"ex-21.htm\" for subsidiaries list). Omitted or blank: the primary document. Available documents are listed in the response metadata under documents, and a primary_document value is accepted too; entries marked binary hold no text and are rejected.",
+          "description": "Document filename within the filing (e.g., \"ex-21.htm\" for subsidiaries). Omitted or blank: the primary document, or EDGAR's text extract of a PDF one. The response lists filenames under documents, and a primary_document value is accepted too; entries marked binary hold no text and are rejected.",
           "type": "string"
         },
         "include_xbrl": {
@@ -373,7 +373,7 @@
         },
         "transaction_type": {
           "default": "all",
-          "description": "Filter by direction. \"purchase\" = open-market buys (code P). \"sale\" = open-market sells (code S). \"all\" includes grants, awards, exercises, gifts, and other coded transaction types as well.",
+          "description": "Filter by direction. \"purchase\" and \"sale\" = open-market or private trades (codes P and S). \"all\" includes grants, awards, exercises, gifts, and other coded transaction types as well.",
           "type": "string",
           "enum": ["purchase", "sale", "all"]
         },
@@ -423,10 +423,10 @@
         "company": {
           "type": "string",
           "minLength": 1,
-          "description": "The 13F filer, never the portfolio company: a 10-digit CIK (most reliable; \"0000102909\" is VANGUARD GROUP INC), ticker, or name. A name shared by several filers returns the candidates. An operating company files no 13F: secedgar_find_holders lists who holds one."
+          "description": "The 13F filer, never the portfolio company: a 10-digit CIK (most reliable; \"0000315066\" is FMR LLC), ticker, or name. A name shared by several filers returns the candidates. An operating company files no 13F: secedgar_find_holders lists who holds one."
         },
         "quarter": {
-          "description": "Quarter, \"YYYY-QN\" (e.g. \"2025-Q4\"), matched against each 13F-HR's period of report; Q4 2025 is filed about Jan–Mar 2026. Omit for the newest 13F-HR in the recent submissions window; an older quarter is read from the archive. A quarter covered by a 13F-NT notice fails, naming it.",
+          "description": "Quarter, \"YYYY-QN\" (e.g. \"2025-Q4\"), matched against each 13F-HR's period of report; Q4 2025 is filed about Jan–Mar 2026. Omit for the latest in the recent submissions window, flagged when out of date; older ones are read from the archive. A quarter covered by a 13F-NT notice fails, naming it.",
           "type": "string"
         },
         "limit": {
@@ -459,10 +459,10 @@
         "issuer": {
           "type": "string",
           "minLength": 1,
-          "description": "The portfolio company: a ticker (\"AAPL\"), 10-digit CIK, or name. Without cusip, its EDGAR name, minus a qualifier such as \\DE\\ or /OH/, is phrase-matched against 13F information tables, so it must identify one company; with cusip, it only labels the result."
+          "description": "The portfolio company: a ticker (\"AAPL\"), 10-digit CIK, or name, which must identify one company. A ticker searches its own share class; a CIK or name, the company's main ticker. With cusip, it only labels the result."
         },
         "cusip": {
-          "description": "The issuer's 9-character CUSIP (\"037833100\", Apple common) or CINS (\"H1467J104\"): the precise match key, free of name-phrase misses. Each share class has its own, so call once per class. Read one off the holdings secedgar_get_institutional_holdings returns.",
+          "description": "The issuer's 9-character CUSIP (\"037833100\", Apple common) or CINS (\"H1467J104\"), searched as given. Omit it to have the ticker's looked up. Each share class has its own, so call once per class.",
           "anyOf": [
             {
               "type": "string",
@@ -872,7 +872,7 @@
             {
               "type": "string",
               "minLength": 1,
-              "description": "Full-text search query. Supports: exact phrases (\"material weakness\"), boolean operators (revenue OR income), exclusion (-preliminary), wildcard suffix (account*), entity targeting (one ticker:AAPL or cik:320193 term, never led by - or NOT). Terms are AND'd by default."
+              "description": "Full-text search query. Terms are AND'd. Supports: exact phrases (\"material weakness\"), one OR group (a OR b c needs c), exclusion (-preliminary, NOT preliminary), wildcard suffix (account*), NEAR(5) from 2001 on, entity targeting (one ticker:AAPL or cik:320193 term, never led by - or NOT)."
             }
           ]
         },
@@ -956,7 +956,7 @@
           "maximum": 200000
         },
         "document": {
-          "description": "Specific document filename within the filing (e.g., \"ex-21.htm\" for subsidiaries list). Omitted or blank: the primary document. Available documents are listed in the response metadata under documents, and a primary_document value is accepted too; entries marked binary hold no text and are rejected.",
+          "description": "Document filename within the filing (e.g., \"ex-21.htm\" for subsidiaries). Omitted or blank: the primary document, or EDGAR's text extract of a PDF one. The response lists filenames under documents, and a primary_document value is accepted too; entries marked binary hold no text and are rejected.",
           "type": "string"
         },
         "include_xbrl": {
@@ -1171,7 +1171,7 @@
         },
         "transaction_type": {
           "default": "all",
-          "description": "Filter by direction. \"purchase\" = open-market buys (code P). \"sale\" = open-market sells (code S). \"all\" includes grants, awards, exercises, gifts, and other coded transaction types as well.",
+          "description": "Filter by direction. \"purchase\" and \"sale\" = open-market or private trades (codes P and S). \"all\" includes grants, awards, exercises, gifts, and other coded transaction types as well.",
           "type": "string",
           "enum": ["purchase", "sale", "all"]
         },
@@ -1221,10 +1221,10 @@
         "company": {
           "type": "string",
           "minLength": 1,
-          "description": "The 13F filer, never the portfolio company: a 10-digit CIK (most reliable; \"0000102909\" is VANGUARD GROUP INC), ticker, or name. A name shared by several filers returns the candidates. An operating company files no 13F: secedgar_find_holders lists who holds one."
+          "description": "The 13F filer, never the portfolio company: a 10-digit CIK (most reliable; \"0000315066\" is FMR LLC), ticker, or name. A name shared by several filers returns the candidates. An operating company files no 13F: secedgar_find_holders lists who holds one."
         },
         "quarter": {
-          "description": "Quarter, \"YYYY-QN\" (e.g. \"2025-Q4\"), matched against each 13F-HR's period of report; Q4 2025 is filed about Jan–Mar 2026. Omit for the newest 13F-HR in the recent submissions window; an older quarter is read from the archive. A quarter covered by a 13F-NT notice fails, naming it.",
+          "description": "Quarter, \"YYYY-QN\" (e.g. \"2025-Q4\"), matched against each 13F-HR's period of report; Q4 2025 is filed about Jan–Mar 2026. Omit for the latest in the recent submissions window, flagged when out of date; older ones are read from the archive. A quarter covered by a 13F-NT notice fails, naming it.",
           "type": "string"
         },
         "limit": {
@@ -1257,10 +1257,10 @@
         "issuer": {
           "type": "string",
           "minLength": 1,
-          "description": "The portfolio company: a ticker (\"AAPL\"), 10-digit CIK, or name. Without cusip, its EDGAR name, minus a qualifier such as \\DE\\ or /OH/, is phrase-matched against 13F information tables, so it must identify one company; with cusip, it only labels the result."
+          "description": "The portfolio company: a ticker (\"AAPL\"), 10-digit CIK, or name, which must identify one company. A ticker searches its own share class; a CIK or name, the company's main ticker. With cusip, it only labels the result."
         },
         "cusip": {
-          "description": "The issuer's 9-character CUSIP (\"037833100\", Apple common) or CINS (\"H1467J104\"): the precise match key, free of name-phrase misses. Each share class has its own, so call once per class. Read one off the holdings secedgar_get_institutional_holdings returns.",
+          "description": "The issuer's 9-character CUSIP (\"037833100\", Apple common) or CINS (\"H1467J104\"), searched as given. Omit it to have the ticker's looked up. Each share class has its own, so call once per class.",
           "anyOf": [
             {
               "type": "string",

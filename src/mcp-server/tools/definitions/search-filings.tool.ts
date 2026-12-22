@@ -7,21 +7,27 @@
  */
 
 import { type Context, tool, z } from '@cyanheads/mcp-ts-core';
-import {
-  JsonRpcErrorCode,
-  McpError,
-  notFound,
-  validationError,
-} from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError, notFound } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
-import { ambiguousMatches } from '@/mcp-server/tools/ambiguous-matches.js';
 import { datasetSchema } from '@/mcp-server/tools/dataset-schema.js';
 import {
   eightKItemSchema,
   eightKItemText,
 } from '@/mcp-server/tools/definitions/get-material-events.tool.js';
+import { readEntityToken, resolveEntityToken } from '@/mcp-server/tools/entity-token.js';
 import { checkFilingDates, filingDateField } from '@/mcp-server/tools/filing-dates.js';
-import { normalizeFormFilter } from '@/mcp-server/tools/form-filter.js';
+import {
+  foldDoubleQuotes,
+  parseFilingQuery,
+  queryRefusal,
+  queryText,
+  textMatcher,
+} from '@/mcp-server/tools/filing-query.js';
+import {
+  type FormNotices,
+  formNotices,
+  normalizeFormFilter,
+} from '@/mcp-server/tools/form-filter.js';
 import {
   type LimitClampOptions,
   limitClamp,
@@ -50,7 +56,6 @@ import {
   parseEightKItems,
 } from '@/services/edgar/eight-k-items.js';
 import { filingToExtract } from '@/services/edgar/filing-to-text.js';
-import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
 import { SubmissionsArchiveWalk } from '@/services/edgar/submissions-archive.js';
 import type { EftsHit, EftsResponse, FilingSource, FilingsRecent } from '@/services/edgar/types.js';
 
@@ -454,318 +459,6 @@ function extractTicker(displayName: string): string | null {
   return first ? first : null;
 }
 
-/** A `ticker:` or `cik:` term in a query (#243). */
-interface EntityToken {
-  /** Where {@link EntityToken.text} ends in the query. */
-  end: number;
-  kind: 'ticker' | 'cik';
-  /** Led by `-` or a `NOT` term: an exclusion, which no entity scope can express. */
-  negated: boolean;
-  /** Where {@link EntityToken.text} starts in the query. */
-  start: number;
-  /** The term as typed, its `+`, `-`, or `NOT ` included. */
-  text: string;
-  /** What follows the colon, up to the next whitespace, `)`, or `"`. */
-  value: string;
-}
-
-/** A word boundary, then `ticker:` or `cik:` and a value stopping before whitespace, `)`, or `"`; never backtracks. */
-const ENTITY_TOKEN_RE = /\b(ticker|cik):([^\s)"]+)/gi;
-
-/**
- * Expand `[start, end)` outward across immediately enclosing empty `()` or `""`
- * wrappers, given the number of `"` characters strictly before `start`. Quote
- * parity ensures a token between two quoted phrases (`"Apple" ticker:AAPL "Inc"`)
- * never steals their quotes (#299).
- */
-function enclosingWrapperSpan(
-  query: string,
-  start: number,
-  end: number,
-  quotesBefore: number,
-): { lo: number; hi: number } {
-  let lo = start;
-  let hi = end;
-  let qb = quotesBefore;
-  while (lo > 0 && hi < query.length) {
-    let left = lo;
-    while (left > 0 && /\s/.test(query[left - 1] ?? '')) left--;
-    let right = hi;
-    while (right < query.length && /\s/.test(query[right] ?? '')) right++;
-    const open = query[left - 1];
-    const close = query[right];
-    if (open === '(' && close === ')') {
-      lo = left - 1;
-      hi = right + 1;
-    } else if (open === '"' && close === '"' && (qb - 1) % 2 === 0) {
-      lo = left - 1;
-      hi = right + 1;
-      qb--;
-    } else {
-      break;
-    }
-  }
-  return { lo, hi };
-}
-
-/** Return the start index of a standalone uppercase `NOT` immediately preceding `pos` (across whitespace), or `-1`. */
-function precedingNotIndex(query: string, pos: number): number {
-  let gap = pos;
-  while (gap > 0 && /\s/.test(query[gap - 1] ?? '')) gap--;
-  const notStart = gap - 3;
-  if (
-    gap < pos &&
-    notStart >= 0 &&
-    query.slice(notStart, gap) === 'NOT' &&
-    (notStart === 0 || /[\s(]/.test(query[notStart - 1] ?? ''))
-  ) {
-    return notStart;
-  }
-  return -1;
-}
-
-/**
- * Every entity token in the query, in order. A `-` or `+` touching the token is part of it, and
- * so is an uppercase `NOT` term before it (EDGAR full-text search reads `NOT` as exclusion) —
- * including `-` or `NOT` immediately before an enclosing `()` or `""` wrapper that
- * `stripEntityToken` peels (#299). One forward scan over the query, so linear in its length.
- */
-function entityTokens(query: string): EntityToken[] {
-  const tokens: EntityToken[] = [];
-  let quoteScan = 0;
-  let quotesBefore = 0;
-  for (const match of query.matchAll(ENTITY_TOKEN_RE)) {
-    const at = match.index;
-    const end = at + match[0].length;
-    const kind = match[1]?.toLowerCase() === 'cik' ? 'cik' : 'ticker';
-    const value = match[2] ?? '';
-    const sign = query[at - 1];
-    if (sign === '-') {
-      tokens.push({
-        kind,
-        value,
-        negated: true,
-        text: query.slice(at - 1, end),
-        start: at - 1,
-        end,
-      });
-      continue;
-    }
-    // A `+` is part of the token; a NOT term before it still negates it.
-    const lead = sign === '+' ? at - 1 : at;
-    const bareNot = precedingNotIndex(query, lead);
-    if (bareNot >= 0) {
-      const term = query.slice(lead, end);
-      tokens.push({
-        kind,
-        value,
-        negated: true,
-        text: `NOT ${term}`,
-        start: bareNot,
-        end,
-      });
-      continue;
-    }
-    while (quoteScan < lead) {
-      if (query[quoteScan++] === '"') quotesBefore++;
-    }
-    const wrap = enclosingWrapperSpan(query, lead, end, quotesBefore);
-    if (wrap.lo < lead) {
-      if (query[wrap.lo - 1] === '-') {
-        tokens.push({
-          kind,
-          value,
-          negated: true,
-          text: query.slice(wrap.lo - 1, wrap.hi),
-          start: wrap.lo - 1,
-          end: wrap.hi,
-        });
-        continue;
-      }
-      const wrappedNot = precedingNotIndex(query, wrap.lo);
-      if (wrappedNot >= 0) {
-        tokens.push({
-          kind,
-          value,
-          negated: true,
-          text: `NOT ${query.slice(wrap.lo, wrap.hi)}`,
-          start: wrappedNot,
-          end: wrap.hi,
-        });
-        continue;
-      }
-    }
-    tokens.push({
-      kind,
-      value,
-      negated: false,
-      text: query.slice(lead, end),
-      start: lead,
-      end,
-    });
-  }
-  return tokens;
-}
-
-/**
- * Remove `[start, end)` from `query`, peeling any immediately enclosing empty
- * `()` or `""` wrappers left behind so EFTS never receives empty parens or quotes
- * (#299). Tracks quote parity in one linear pass so a token between two quoted
- * phrases (`"Apple" ticker:AAPL "Inc"`) never steals their quotes.
- */
-function stripEntityToken(query: string, start: number, end: number): string {
-  let quotesBefore = 0;
-  for (let i = 0; i < start; i++) {
-    if (query[i] === '"') quotesBefore++;
-  }
-  const { lo, hi } = enclosingWrapperSpan(query, start, end, quotesBefore);
-  return `${query.slice(0, lo)}${query.slice(hi)}`.replace(/\s+/g, ' ').trim();
-}
-
-/**
- * Extract entity targeting (cik: or ticker:) from a query string and resolve it
- * to a CIK. Returns the free-text query with the token stripped (no company name
- * injected) plus the resolved CIK — the caller applies the CIK to EFTS's
- * server-side `ciks` param, so the scope is independent of the document's name
- * text and filings made under a former company name (same CIK) are matched (#35).
- *
- * An unresolved `ticker:` or non-numeric `cik:` token fails with a typed
- * validation error instead of stripping the token and proceeding unscoped —
- * a silently-broadened search misleads, and a stripped token can leave EFTS
- * with a blank query it rejects (#61). A `ticker:` token naming several companies
- * fails the same way, listing them, rather than scoping to the first (#223).
- *
- * One bare token scopes, a `+` before it removed with it. A token led by `-` or `NOT`, or a
- * second token, fails `unsupported_entity_scope` before any request: EDGAR's `ciks` param only
- * scopes in, full-text search ignores a `-ticker:` term, and a second token sent as text matches
- * nothing (#243). A token inside a quoted phrase scopes like a bare one.
- *
- * `reading` is how `resolveCik` read a ticker spelling EDGAR does not list (#235), for the
- * caller to name beside the CIK in `effectiveQuery`; every page of a search resolves the token
- * again, so it reads the same each time.
- */
-async function resolveEntityTargeting(
-  query: string,
-  ctx: Context,
-  scope: CallScope,
-): Promise<{ query: string; entityCik?: string; reading?: string | undefined }> {
-  const tokens = entityTokens(query);
-  const negated = tokens.find((token) => token.negated);
-  if (negated) {
-    throw validationError(
-      `Entity targeting token '${negated.text}' is negated; an entity token scopes a search to a company and cannot exclude one.`,
-      {
-        reason: 'unsupported_entity_scope',
-        recovery: {
-          hint: "To leave a company out, drop the token and skip the result rows whose cik is that company's.",
-        },
-      },
-    );
-  }
-  if (tokens.length > 1) {
-    throw validationError(
-      `The query holds ${tokens.length} entity targeting tokens (${tokens.map((t) => `'${t.text}'`).join(', ')}); a search is scoped to one company.`,
-      {
-        reason: 'unsupported_entity_scope',
-        recovery: { hint: 'Keep one ticker: or cik: token and run one search per company.' },
-      },
-    );
-  }
-  const [token] = tokens;
-  if (!token) return { query };
-  const rest = stripEntityToken(query, token.start, token.end);
-
-  if (token.kind === 'ticker') {
-    const resolved = await getEdgarApiService().resolveCik(token.value, scope);
-    if (Array.isArray(resolved) && resolved.length > 1) {
-      // The token stops at whitespace, so a fuller name with spaces cannot be retried through it.
-      const { list, showing, data } = ambiguousMatches(resolved, { singleToken: true });
-      throw validationError(
-        `Entity targeting token 'ticker:${token.value}' matches multiple companies: ${list}. Retry with ticker: or cik: and one of these tickers or 10-digit CIKs.${showing}`,
-        {
-          reason: 'ambiguous_company',
-          ...ctx.recoveryFor('ambiguous_company'),
-          ...data,
-        },
-      );
-    }
-    const match = Array.isArray(resolved) ? resolved[0] : resolved;
-    if (!match?.cik) {
-      const note = nonUsListingNote(token.value);
-      throw validationError(
-        `Entity targeting token 'ticker:${token.value}' does not resolve to a known company.${note ? ` ${note}` : ''}`,
-        { reason: 'unresolved_ticker', ...ctx.recoveryFor('unresolved_ticker') },
-      );
-    }
-    return { query: rest, entityCik: match.cik, reading: match.reading };
-  }
-
-  if (!/^\d{1,10}$/.test(token.value)) {
-    throw validationError(
-      `Entity targeting token 'cik:${token.value}' is not a valid CIK — expected 1-10 digits.`,
-      { reason: 'invalid_cik', ...ctx.recoveryFor('invalid_cik') },
-    );
-  }
-  return { query: rest, entityCik: token.value.padStart(10, '0') };
-}
-
-/**
- * A free-text query compiled for the pre-2001 local document scan. `groups` are
- * OR-alternatives — a document matches when every term of any one group is
- * present — mirroring the query syntax the 2001+ full-text path documents:
- * quoted phrases, `-exclusion`, `wildcard*` suffix, and terms AND'd by default.
- */
-type LocalQuery = { groups: RegExp[][]; exclusions: RegExp[] };
-
-/**
- * Compile one query term to a matcher over converted filing text. Bare words and
- * phrases are word-boundary anchored so `revenue` does not match `unrevenued`;
- * a `*` suffix drops the trailing boundary for prefix matching. Whitespace inside
- * a phrase matches any run, because line wrapping in the converted text is not
- * the filer's.
- */
-function termToRegExp(term: string): RegExp {
-  const wildcard = term.endsWith('*');
-  const body = wildcard ? term.slice(0, -1) : term;
-  const escaped = body.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
-  const lead = /^\w/.test(body) ? '\\b' : '';
-  const tail = wildcard ? '' : /\w$/.test(body) ? '\\b' : '';
-  return new RegExp(`${lead}${escaped}${tail}`, 'i');
-}
-
-/**
- * Parse a free-text query into {@link LocalQuery}. Tokens are whitespace-separated
- * except inside double quotes; a leading `-` marks an exclusion; a bare uppercase
- * `OR` opens a new alternative group (EDGAR's own convention — lowercase "or" is
- * an ordinary search term).
- */
-function parseLocalQuery(query: string): LocalQuery {
-  const groups: RegExp[][] = [];
-  const exclusions: RegExp[] = [];
-  let current: RegExp[] = [];
-  for (const token of query.match(/-?"[^"]*"|\S+/g) ?? []) {
-    if (token === 'OR') {
-      groups.push(current);
-      current = [];
-      continue;
-    }
-    const negated = token.startsWith('-');
-    const term = (negated ? token.slice(1) : token).replaceAll('"', '').trim();
-    if (!term) continue;
-    if (negated) exclusions.push(termToRegExp(term));
-    else current.push(termToRegExp(term));
-  }
-  groups.push(current);
-  return { groups: groups.filter((group) => group.length > 0), exclusions };
-}
-
-/** True when the converted filing text satisfies the compiled query. */
-function matchesLocalQuery(text: string, parsed: LocalQuery): boolean {
-  if (parsed.exclusions.some((re) => re.test(text))) return false;
-  if (parsed.groups.length === 0) return true;
-  return parsed.groups.some((group) => group.every((re) => re.test(text)));
-}
-
 /**
  * Order rows for the inline window. The archives carry no relevance score, so
  * relevance collapses to date-descending; only an explicit ascending request
@@ -809,6 +502,7 @@ async function finishAssembledResult(
     totalIsExact: boolean;
     /** The full-text side's matching-document count, when a full-text side ran. */
     totalDocuments?: number | undefined;
+    notices: FormNotices;
     sort: 'filing_date_desc' | 'filing_date_asc' | 'relevance';
     limit: number;
     offset: number;
@@ -845,7 +539,7 @@ async function finishAssembledResult(
 
   ctx.enrich.echo(args.effectiveQuery);
   if (total === 0) {
-    ctx.enrich.notice(`No filings matched ${args.zeroHitCriteria}. ${args.coverageNote}`);
+    args.notices.noMatch(`No filings matched ${args.zeroHitCriteria}. ${args.coverageNote}`);
   } else if (results.length === 0) {
     // When the sources held more than was read, the coverage note names the way to
     // the rest (a window searched on its own, a capped scan), as the truncation does.
@@ -855,7 +549,7 @@ async function finishAssembledResult(
     if (truncated) notice.push(args.coverageNote, MORE_MATCHES_BEYOND_ROWS);
     else if (args.floorNote) notice.push(args.floorNote);
     if (dataset) notice.push(dataframeGuidance(dataset));
-    ctx.enrich.notice(notice.join(' '));
+    args.notices.notice(notice.join(' '));
   } else if (nextOffset !== undefined || truncated) {
     // `notice` is last-wins across notice/truncated, so every applicable clause —
     // coverage, the next page, the fetch boundary, the staged-dataframe pointer — is
@@ -865,15 +559,15 @@ async function finishAssembledResult(
     if (truncated) guidance.push(MORE_MATCHES_BEYOND_ROWS);
     if (dataset) guidance.push(dataframeGuidance(dataset));
 
-    ctx.enrich.truncated({
+    args.notices.truncated({
       shown: results.length,
       cap: args.limit,
       guidance: guidance.join(' '),
     });
   } else if (dataset) {
-    ctx.enrich.notice(`${args.coverageNote} ${dataframeGuidance(dataset)}`);
+    args.notices.notice(`${args.coverageNote} ${dataframeGuidance(dataset)}`);
   } else if (args.floorNote) {
-    ctx.enrich.notice(args.floorNote);
+    args.notices.notice(args.floorNote);
   }
 
   return {
@@ -1081,7 +775,7 @@ async function scanFilingText(
   ctx: Context,
   scope: CallScope,
   candidates: SearchRow[],
-  parsed: LocalQuery,
+  matches: (text: string) => boolean,
 ): Promise<{ rows: SearchRow[]; scan: ScanSummary }> {
   const api = getEdgarApiService();
   const targets = candidates.slice(0, DOCUMENT_SCAN_CAP);
@@ -1095,7 +789,7 @@ async function scanFilingText(
         scope,
       );
       if (text === null) return null;
-      return matchesLocalQuery(filingToExtract(text), parsed) ? row : null;
+      return matches(filingToExtract(text)) ? row : null;
     }),
   );
 
@@ -1233,6 +927,13 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
       thrownBy: 'service',
     },
     {
+      reason: 'unsupported_query_syntax',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A range reaching 2001 needs more than one OR group, OR or NOT around a group of required terms, an exclusion or NEAR() pair joined by OR, * outside a required word, or NEAR() between anything but two words; or a range reaching before 2001 holds NEAR()',
+      recovery:
+        'Run the searches the error lists, one call each, and combine their rows. NEAR() needs a range starting at 2001-01-01 or later.',
+    },
+    {
       reason: 'missing_criteria',
       code: JsonRpcErrorCode.ValidationError,
       when: 'Neither a full-text query nor a forms filter was provided (a date range cannot stand alone)',
@@ -1267,7 +968,7 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
             .trim()
             .min(1, 'Query cannot be blank')
             .describe(
-              'Full-text search query. Supports: exact phrases ("material weakness"), boolean operators (revenue OR income), exclusion (-preliminary), wildcard suffix (account*), entity targeting (one ticker:AAPL or cik:320193 term, never led by - or NOT). Terms are AND\'d by default.',
+              'Full-text search query. Terms are AND\'d. Supports: exact phrases ("material weakness"), one OR group (a OR b c needs c), exclusion (-preliminary, NOT preliminary), wildcard suffix (account*), NEAR(5) from 2001 on, entity targeting (one ticker:AAPL or cik:320193 term, never led by - or NOT).',
             ),
         ])
         .optional()
@@ -1377,7 +1078,7 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
                     name: z
                       .string()
                       .describe(
-                        'Document filename — pass as secedgar_get_filing document to read it.',
+                        'Document filename. Pass it as secedgar_get_filing document to read it, unless it is a PDF, which holds no readable text there.',
                       ),
                     type: z
                       .string()
@@ -1463,13 +1164,16 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
     // exactly as the same call at the cap does, the relevance fetch size included (#197).
     const limit = resultsLimit.apply(input.limit, ctx);
 
+    // One reading of the query serves both eras (#333): quotes made straight, the entity
+    // token taken out and shape-checked (#61, #243), and the rest parsed. No request yet.
+    const { text, token } = readEntityToken(foldDoubleQuotes(input.query ?? ''), ctx);
+    const parsed = parseFilingQuery(text);
+
     // Browse mode (#79): EFTS accepts a forms-only or entity-scoped request with no
-    // full-text term, but rejects one with neither ("Blank search not valid"). Guard
-    // the both-absent shape here — checked against the RAW query (before the entity
-    // token is stripped), so a bare cik:/ticker: query still passes (it has raw content
-    // even though it strips to blank). A date range does not stand alone, and neither
-    // does a forms list of blanks.
-    if (!input.query?.trim() && !forms) {
+    // full-text term, but rejects one with neither ("Blank search not valid"). Guard the
+    // shape with none of the three here, a query of bare operators or empty groups
+    // included. A date range does not stand alone, and neither does a forms list of blanks.
+    if (!parsed.root && !parsed.tooDeep && !token && !forms) {
       throw ctx.fail(
         'missing_criteria',
         'A full-text query or a forms filter is required — a date range alone is not a valid search.',
@@ -1505,20 +1209,41 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
       );
     }
 
-    // Resolve ticker:/cik: entity targeting → stripped query + CIK for the
-    // server-side ciks param. Throws typed validation errors on bad tokens (#61).
-    // Default to '' so a browse request (undefined query) resolves cleanly.
-    const scope = new CallScope(ctx.signal);
-    const { query, entityCik, reading } = await resolveEntityTargeting(
-      input.query ?? '',
-      ctx,
-      scope,
+    // Syntax a side of the range cannot evaluate fails here, before any request, rather
+    // than answering a different query with an exact count (#333).
+    const refusal = queryRefusal(
+      parsed,
+      {
+        archive: dates !== undefined && dates.startDate < EFTS_FULLTEXT_FLOOR,
+        fullText: !dates || dates.endDate >= EFTS_FULLTEXT_FLOOR,
+      },
+      token && `${token.kind}:${token.value}`,
     );
+    if (refusal) {
+      const { problem, hint, parts, searches } = refusal;
+      throw ctx.fail(
+        'unsupported_query_syntax',
+        `${problem} ${hint}`,
+        { recovery: { hint }, searches },
+        // content[] prints each search as code, unescaped, to be sent back as written.
+        { literals: [...parts, ...searches] },
+      );
+    }
+    const query = queryText(parsed);
+
+    // Resolve the ticker:/cik: token to the CIK for the server-side ciks param (#61).
+    const scope = new CallScope(ctx.signal);
+    const { entityCik, reading } = token
+      ? await resolveEntityToken(token, ctx, scope)
+      : { entityCik: undefined, reading: undefined };
     // The scope as effectiveQuery names it on every path: the CIK, and how a ticker spelling
     // EDGAR does not list was read (#235).
     const entityNote = entityCik && `CIK ${entityCik}${reading ? `, ${reading}` : ''}`;
 
-    const hasFreeText = query.trim().length > 0;
+    // Every notice below goes through this, which opens it with a respelled form's reading (#335).
+    const notices = formNotices(ctx, input.forms);
+
+    const hasFreeText = query !== '';
     if (dates && dates.startDate < EFTS_FULLTEXT_FLOOR) {
       const { startDate, endDate } = dates;
       const straddles = endDate >= EFTS_FULLTEXT_FLOOR;
@@ -1559,7 +1284,7 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
             ctx,
             scope,
             sortRows(archive.rows, input.sort),
-            parseLocalQuery(query),
+            textMatcher(parsed),
           );
           archive = { rows: scanned.rows, scanTruncated: archive.scanTruncated };
           scan = scanned.scan;
@@ -1627,6 +1352,7 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
         matched: [...archive.rows, ...(efts?.rows ?? [])],
         totalIsExact: !archiveIncomplete && !eftsWindowIncomplete,
         totalDocuments: efts?.totalDocuments,
+        notices,
         sort: input.sort,
         limit,
         offset: input.offset,
@@ -1787,13 +1513,13 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
       if (forms) criteria.push(`forms [${escapeMarkdownInline(forms.join(', '))}]`);
       if (dates) criteria.push(`dates ${dates.startDate} to ${dates.endDate}`);
       const criteriaText = criteria.length > 0 ? criteria.join(', ') : 'the given criteria';
-      ctx.enrich.notice(
+      notices.noMatch(
         `No filings matched ${criteriaText}. Broaden the query, remove the form filter, or widen the date range.`,
       );
     } else if (results.length === 0 && !wideFetch) {
       // A relevance page past the last match: EDGAR's `from` counts documents, which on
       // a browse are filings.
-      ctx.enrich.notice(
+      notices.notice(
         countsFilings
           ? `Offset (${input.offset}) is past the ${total} matching filings — lower it.`
           : `Offset (${input.offset}) is past the ${totalDocuments} matching documents — under sort=relevance offset counts documents, not filings, so lower it.`,
@@ -1811,7 +1537,7 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
       const fetchedWindow = split
         ? `the fetched windows (the first of each forms group, ${SPLIT_SEARCH_NOTE}: ${windowsCoverage(windows)} matching ${unit})`
         : `the fetched window (the first ${fetchedDocuments} of ${documentCount} matching ${unit} — date sorts fetch a single window)`;
-      ctx.enrich.notice(
+      notices.notice(
         (windowComplete
           ? `Offset (${input.offset}) exceeds the ${rows.length} matching filings — lower the offset.`
           : `Offset (${input.offset}) exceeds the ${rows.length} filings in ${fetchedWindow}: ${deeperPaging}.`) +
@@ -1858,9 +1584,9 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
         );
       }
       if (dataset) guidance.push(dataframeGuidance(dataset));
-      ctx.enrich.truncated({ shown: results.length, cap: limit, guidance: guidance.join(' ') });
+      notices.truncated({ shown: results.length, cap: limit, guidance: guidance.join(' ') });
     } else if (dataset) {
-      ctx.enrich.notice(dataframeGuidance(dataset));
+      notices.notice(dataframeGuidance(dataset));
     }
 
     return {

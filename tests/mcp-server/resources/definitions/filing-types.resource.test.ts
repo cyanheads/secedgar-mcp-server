@@ -6,6 +6,7 @@
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it } from 'vitest';
 import { filingTypesResource } from '@/mcp-server/resources/definitions/filing-types.resource.js';
+import { COMMON_FORMS, normalizeFormFilter } from '@/mcp-server/tools/form-filter.js';
 import { listResources } from '../../../support/assertions.js';
 
 describe('filingTypesResource', () => {
@@ -28,7 +29,15 @@ describe('filingTypesResource', () => {
     expect(text).toContain('DEF 14A');
     expect(text).toContain('S-1');
     expect(text).toContain('13F-HR');
-    expect(text).toContain('Form 4');
+    expect(text).toContain('| **4** |');
+  });
+
+  it('writes each form as the forms filter takes it, a common form both tools know (#335)', () => {
+    const text = filingTypesResource.handler({}, createMockContext()) as string;
+    const listed = [...text.matchAll(/^\| \*\*(.+?)\*\* \|/gm)].map(([, form]) => form ?? '');
+    expect(listed).toHaveLength(11);
+    expect(normalizeFormFilter(listed)).toEqual(listed);
+    expect(listed.filter((form) => !COMMON_FORMS.some((common) => common === form))).toEqual([]);
   });
 
   it('includes descriptions and use cases', () => {

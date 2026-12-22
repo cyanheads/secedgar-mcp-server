@@ -10,7 +10,7 @@ import { escapeMarkdownInline, markdown } from '@cyanheads/mcp-ts-core/utils';
 import { ambiguousMatches, type MatchTotal } from '@/mcp-server/tools/ambiguous-matches.js';
 import { datasetSchema } from '@/mcp-server/tools/dataset-schema.js';
 import { checkFilingDates, filingDateField } from '@/mcp-server/tools/filing-dates.js';
-import { normalizeFormFilter } from '@/mcp-server/tools/form-filter.js';
+import { formNotices, normalizeFormFilter } from '@/mcp-server/tools/form-filter.js';
 import {
   type LimitClampOptions,
   limitClamp,
@@ -537,6 +537,9 @@ export const companySearchTool = tool('secedgar_company_search', {
     const hasDateFilter = Boolean(filedAfter || filedBefore);
     // Blank elements are no filter: they must not trigger the under-fill archive walk (#194).
     const formTypes = normalizeFormFilter(input.forms);
+    // Every notice below goes through this, which opens it with a respelled form's reading
+    // (#335). An entity-only lookup reads no filings, so it has no reading to give.
+    const notices = formNotices(ctx, input.include_filings ? input.forms : undefined);
 
     if (input.include_filings) {
       const matches = (f: FilingEntry) =>
@@ -636,7 +639,7 @@ export const companySearchTool = tool('secedgar_company_search', {
       // The notice is authored Markdown, so the caller's form types are escaped.
       const escapedForms = escapeMarkdownInline(formTypes.join(', '));
       if (archiveCapHit) ctx.enrich({ truncated: true });
-      ctx.enrich.notice(
+      notices.noMatch(
         depthNote
           ? `No filings matched form types [${escapedForms}] as far back as the scan reached.${depthNote} Try different form types or remove the filter.`
           : `No filings matched form types [${escapedForms}] for this entity. Try different form types or remove the filter.`,
@@ -667,14 +670,14 @@ export const companySearchTool = tool('secedgar_company_search', {
           forms: formTypes,
         });
       }
-      ctx.enrich.truncated({
+      notices.truncated({
         shown: filings.length,
         cap: filingLimit,
         guidance: `Showing ${filings.length} of ${totalFilings} matching filings. ${route}${depthNote}`,
       });
     } else if (depthNote) {
       ctx.enrich({ truncated: true });
-      ctx.enrich.notice(depthNote.trimStart());
+      notices.notice(depthNote.trimStart());
     }
 
     return {
