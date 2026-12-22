@@ -517,3 +517,62 @@ describe('the engine reads the SQL and answers a missing table (#251)', () => {
     expect(err.data.recovery).toEqual({ hint: SYSTEM_CATALOG_HINT });
   });
 });
+
+describe('a column with no value in any row', () => {
+  const rows = [
+    { shares: 100, price: null, revised: null, swap: null, note: null },
+    { shares: 50, price: null, revised: 7, swap: null, note: null },
+  ];
+
+  async function stageNullable(): Promise<{ name: string; types: Record<string, string> }> {
+    const registered = await bridge.registerDataframe(ctx(), {
+      rows,
+      sourceTool: 'secedgar_get_insider_transactions',
+      queryParams: {},
+      typeWhenAllNull: { price: 'BIGINT', revised: 'BIGINT', swap: 'BOOLEAN' },
+    });
+    if (!registered) throw new Error('registerDataframe staged nothing');
+    return {
+      name: registered.tableName,
+      types: Object.fromEntries(registered.columnSchema.map((c) => [c.name, c.type])),
+    };
+  }
+
+  it('answers the arithmetic and boolean SQL a populated column answers', async () => {
+    const { name } = await stageNullable();
+    const { result } = await bridge.query(
+      ctx(),
+      `SELECT SUM(price) AS total, SUM(shares * price) AS cost, SUM(COALESCE(price, shares)) AS filled, COUNT(*) FILTER (WHERE swap = true) AS swaps FROM ${name}`,
+    );
+
+    expect(result.rows).toHaveLength(1);
+    expect(result.rows[0]).toMatchObject({ total: null, cost: null });
+    expect(Number(result.rows[0]?.filled)).toBe(150);
+    expect(Number(result.rows[0]?.swaps)).toBe(0);
+  });
+
+  it('types only the declared columns, and leaves one with a value to inference', async () => {
+    const { name, types } = await stageNullable();
+
+    expect(types).toEqual({
+      shares: 'BIGINT',
+      price: 'BIGINT',
+      revised: 'BIGINT',
+      swap: 'BOOLEAN',
+      note: 'VARCHAR',
+    });
+    const [described] = await bridge.describe(ctx(), name);
+    expect(described?.columnSchema.find((c) => c.name === 'swap')?.type).toBe('BOOLEAN');
+  });
+
+  it('never overrides a column that holds text', async () => {
+    const registered = await bridge.registerDataframe(ctx(), {
+      rows: [{ v: null }, { v: 'n/a' }],
+      sourceTool: 'secedgar_fetch_frames',
+      queryParams: {},
+      typeWhenAllNull: { v: 'BIGINT' },
+    });
+
+    expect(registered?.columnSchema).toEqual([{ name: 'v', type: 'VARCHAR', nullable: true }]);
+  });
+});

@@ -107,6 +107,13 @@ export interface RegisterDataframeOptions {
   rows: Record<string, unknown>[];
   sourceTool: string;
   truncated?: boolean;
+  /**
+   * What to type a number or boolean column no row has a value for. Inference
+   * sees only nulls there and types it VARCHAR, on which SUM, arithmetic, and
+   * COALESCE with a number fail to bind. BIGINT serves any number: a null of it
+   * takes the type of whatever it is combined with.
+   */
+  typeWhenAllNull?: Readonly<Record<string, 'BIGINT' | 'BOOLEAN'>>;
 }
 
 /** Options accepted by {@link CanvasBridge.query}. */
@@ -221,7 +228,12 @@ export class CanvasBridge {
       const tableName = this.mintTableName();
       // inferSchemaFromRows always emits nullable: true since mcp-ts-core 0.10.4,
       // so the explicit force-nullable pass is no longer needed.
-      const schema = inferSchemaFromRows(options.rows);
+      const schema = inferSchemaFromRows(options.rows).map((column) => {
+        const declared = options.typeWhenAllNull?.[column.name];
+        return declared && options.rows.every((row) => row[column.name] == null)
+          ? { ...column, type: declared }
+          : column;
+      });
 
       const now = Date.now();
       const ttlMs = getServerConfig().datasetTtlSeconds * 1000;

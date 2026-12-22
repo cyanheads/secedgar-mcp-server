@@ -89,6 +89,32 @@ export function listResources<T>(list: (extra: ListExtra) => T): T {
   return list({} as ListExtra);
 }
 
+/**
+ * The number and boolean columns of a staged row set that `typeWhenAllNull`
+ * leaves out or mistypes. Such a column is typed as text, and refuses SQL
+ * arithmetic, on a result where no row has a value for it. `always` names the
+ * columns every row of the tool fills.
+ */
+export function untypedWhenAllNull(
+  staged:
+    | {
+        rows: ReadonlyArray<Record<string, unknown>>;
+        typeWhenAllNull?: Readonly<Record<string, string>>;
+      }
+    | undefined,
+  always: readonly string[] = [],
+): string[] {
+  if (staged === undefined) throw new Error('Expected a staged row set.');
+  const untyped = new Set<string>();
+  for (const [name, value] of staged.rows.flatMap((row) => Object.entries(row))) {
+    const type = { number: 'BIGINT', boolean: 'BOOLEAN' }[typeof value as string];
+    if (type && !always.includes(name) && staged.typeWhenAllNull?.[name] !== type) {
+      untyped.add(name);
+    }
+  }
+  return [...untyped];
+}
+
 /** Narrows an untyped JSON-RPC `data` field to a record. */
 export function bag(value: unknown): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
