@@ -11,6 +11,7 @@ import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 import {
   clearExtractCache,
   detectHeadings,
+  encodedDocumentNames,
   extractCacheSize,
   filingToExtract,
   filingToText,
@@ -19,6 +20,7 @@ import {
   getExtractCache,
   hasExtractCache,
   headingKey,
+  isBlankDocument,
   isTocHeading,
   matchSectionLine,
   setExtractCache,
@@ -26,6 +28,7 @@ import {
   withoutSubItemLabel,
 } from '@/services/edgar/filing-to-text.js';
 import { at } from '../../support/assertions.js';
+import { expectLinearTime } from '../../support/linear-time.js';
 
 // Only the service singleton is mocked, for the `get_filing` round trips below;
 // every conversion and heading test runs the real module.
@@ -5090,4 +5093,55 @@ describe('get_filing section — a merger proxy summary entry over its page refe
     const sc = result.structuredContent as { content: string };
     expect(sc.content).toBe(full.slice(full.indexOf('No Solicitation\n(page 94)')));
   });
+});
+
+describe('what the <TEXT> bodies of an SGML file hold (#343)', () => {
+  const doc = (filename: string | undefined, body: string) =>
+    `<DOCUMENT>\n<TYPE>LETTER\n${filename === undefined ? '' : `<FILENAME>${filename}\n`}<TEXT>\n${body}\n</TEXT>\n</DOCUMENT>\n`;
+  const PDF = '<PDF>\nbegin 644 a.pdf\nM)5!$1BTQ<BR\n`\nend\n</PDF>';
+  const GIF = 'begin 644 g.gif\nM1TE&.#EA\n`\nend';
+
+  it.each([
+    ['a PDF behind its tag', doc('a.pdf', PDF), ['a.pdf']],
+    ['a PDF and an image', doc('a.pdf', PDF) + doc('g.gif', GIF), ['a.pdf', 'g.gif']],
+    ['an encoded document filed under no name', doc(undefined, GIF), ['']],
+    ['a blank document, then a PDF', doc('b.txt', '<PAGE>\n') + doc('a.pdf', PDF), ['a.pdf']],
+    ['encoded documents before a text one', doc('a.pdf', PDF) + doc('b.txt', 'Text.'), undefined],
+    ['a text document that quotes the marker', doc('b.txt', 'See:\nbegin 644 a.pdf'), undefined],
+    ['blank documents alone', doc('b.txt', ' '), undefined],
+    ['an image, then text cut off', `${doc('g.gif', GIF)}<TEXT>\nText.`, undefined],
+    ['no <TEXT> body', '<html><body>Text.</body></html>', undefined],
+    ['nothing', '', undefined],
+  ])('encodedDocumentNames reads %s', (_label, sgml, names) => {
+    expect(encodedDocumentNames(sgml)).toEqual(names);
+  });
+
+  it.each([
+    ['nothing', '', true],
+    ['whitespace with no wrapper', ' \r\n', true],
+    ['a wrapper with an empty body', doc('b.txt', ''), true],
+    ['a wrapper with page marks and a form feed', doc('b.txt', '<PAGE>\f\n<PAGE>'), true],
+    ['a wrapper with one word', doc('b.txt', '<PAGE>\nText'), false],
+    ['text with no wrapper', 'Text', false],
+  ])('isBlankDocument reads %s', (_label, document, blank) => {
+    expect(isBlankDocument(document)).toBe(blank);
+  });
+
+  const fill = (unit: string, n: number) => unit.repeat(Math.ceil(n / unit.length));
+  it.each([
+    ['body openers with no closer', (n: number) => fill('<TEXT>', n)],
+    ['empty bodies', (n: number) => fill('<TEXT></TEXT>', n)],
+    ['encoded bodies', (n: number) => fill('<FILENAME>a\n<TEXT>begin 644 a\n</TEXT>', n)],
+    ['tag openers with no closer', (n: number) => `<TEXT>${fill('<a', n)}`],
+    ['one tag with no closer', (n: number) => `<TEXT><a${'b'.repeat(n)}`],
+    ['one long line, then a break', (n: number) => `<TEXT>${fill('<PDF> ', n)}\ny</TEXT>`],
+    ['breaks throughout', (n: number) => `<TEXT>${fill('  \r\n', n)}</TEXT>`],
+    ['breaks after a PDF tag', (n: number) => `<TEXT><PDF>${fill('  \r\n', n)}</TEXT>`],
+  ])(
+    'both read %s in time linear in its length',
+    (_label, build) => {
+      expectLinearTime((sgml) => [encodedDocumentNames(sgml), isBlankDocument(sgml)], build, 400);
+    },
+    0,
+  );
 });

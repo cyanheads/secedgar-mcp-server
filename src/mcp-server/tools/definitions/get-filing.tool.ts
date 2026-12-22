@@ -19,6 +19,7 @@ import {
   type CachedExtract,
   deleteExtractCache,
   detectHeadings,
+  encodedDocumentNames,
   type FilingHeading,
   filingToExtract,
   findPhrase,
@@ -26,6 +27,7 @@ import {
   getExtractCache,
   headingKey,
   type InDocumentLink,
+  isBlankDocument,
   isTocHeading,
   linkedSectionStart,
   MARKER_TITLE_RE,
@@ -93,11 +95,35 @@ interface FilingRecords {
  * What this tool caches per `accession:document` key: the extract, its in-document
  * links (#239), the document it was read from, and the CIK whose archive served
  * it. A hit resolves its metadata under that CIK, so it reports the `cik` and
- * `filing_url` the miss did (#158), and lands `section` where the miss did. This
- * tool is the extract cache's only writer, so every entry carries the CIK.
+ * `filing_url` the miss did (#158), and lands `section` where the miss did. Text
+ * read from an extract EDGAR filed keeps what it stands in for, so a hit says the
+ * same without the header page that typed it (#343). This tool is the extract
+ * cache's only writer, so every entry carries the CIK.
  */
 interface FilingExtract extends CachedExtract {
   cik: string;
+  textExtract?: TextExtractRead;
+}
+
+/** The binary primary a default call read EDGAR's text extract in place of (#343). */
+interface TextExtractRead {
+  /**
+   * True when the extract is the filing's first by sequence, which is the
+   * primary's. A later one, read because those before it are blank, may be an
+   * extract of another document.
+   */
+  ofPrimary: boolean;
+  primary: string;
+  /** Type label of the primary: GRAPHIC, PDF, or BINARY. */
+  primaryType: string;
+  /** The extracts after the one read, in sequence, which the call left unread. */
+  unread: string[];
+}
+
+/** The document a failed read's hint names in place of the one that failed. */
+interface ReadableDocument {
+  name: string;
+  role: 'extract' | 'other' | 'primary';
 }
 
 interface DocumentEntry {
@@ -131,6 +157,8 @@ type ResolveOutcome =
        * the full submission was read in its place (#158).
        */
       unservedPrimary?: string | undefined;
+      /** The binary primary this text extract was read in place of (#343). */
+      textExtract?: TextExtractRead | undefined;
       records: FilingRecords;
     }
   | {
@@ -141,6 +169,7 @@ type ResolveOutcome =
       notServed: boolean;
       /** Filing documents grouped by category, typed as on the success path. */
       documents: CategorizedDocuments;
+      readable: ReadableDocument | undefined;
       /** True when SEC was unavailable for a lookup of the filing's filers (#215). */
       filerLookupFailed: boolean;
     }
@@ -149,17 +178,12 @@ type ResolveOutcome =
       kind: 'no_documents';
       /** Filing documents grouped by category, typed as on the success path. */
       documents: CategorizedDocuments;
+      readable: ReadableDocument | undefined;
+      /** The document the default call tried and the archive did not serve. */
+      unserved: UnservedDocument;
       filerLookupFailed: boolean;
     }
-  | {
-      ok: false;
-      kind: 'binary_document';
-      requestedDocument: string;
-      /** Type label of the rejected entry — GRAPHIC, PDF, or BINARY. */
-      documentType: string;
-      /** Filing documents grouped by category, typed as on the success path. */
-      documents: CategorizedDocuments;
-    }
+  | BinaryOutcome
   | {
       ok: false;
       kind: 'filing_not_served';
@@ -174,6 +198,30 @@ type ResolveOutcome =
       providedCik: string | undefined;
       filerLookupFailed: boolean;
     };
+
+interface BinaryOutcome {
+  /** Filing documents grouped by category, typed as on the success path. */
+  documents: CategorizedDocuments;
+  /** Type label of the rejected entry — GRAPHIC, PDF, or BINARY. */
+  documentType: string;
+  kind: 'binary_document';
+  /**
+   * What was read and held no text: the filing's text extracts, or its full
+   * submission file, whose documents are all encoded (#343). Absent when the
+   * refusal came before any read.
+   */
+  noTextIn?: 'extract' | 'submission' | undefined;
+  ok: false;
+  readable: ReadableDocument | undefined;
+  requestedDocument: string;
+}
+
+/** A document a directory's listing names and the archive answered 404 for. */
+interface UnservedDocument {
+  name: string;
+  /** Whether it is the primary, or the text extract read in place of a binary one (#343). */
+  role: 'extract' | 'primary';
+}
 
 /**
  * What shows EDGAR holds a filing whose directory listing every CIK tried answered
@@ -227,7 +275,7 @@ export const getFilingTool = tool('secedgar_get_filing', {
       .string()
       .optional()
       .describe(
-        'Later filings amending this one; how to read the next page or list more occurrences of find; which file was read when the archive lacks the indexed primary; a section landing on a document line; the detected-heading count when the outline lists fewer.',
+        'Later filings amending this one; how to read the next page or list more occurrences of find; which file was read when the indexed primary is binary or not served; a section landing on a document line; the detected-heading count when the outline lists fewer.',
       ),
     truncated: z
       .boolean()
@@ -255,8 +303,9 @@ export const getFilingTool = tool('secedgar_get_filing', {
     {
       reason: 'binary_document',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The requested document is a binary entry (scanned image, PDF, archive) with no text to return',
-      recovery: 'Pick a text document (.htm, .txt, .xml) from the list in the error message.',
+      when: 'The requested document is a binary entry (scanned image, PDF, archive), or no document was requested and the filing holds a binary primary with no text extract',
+      recovery:
+        'Pick a text document (.htm, .txt, .xml) from the list in the error message, when it lists one.',
     },
     {
       reason: 'filing_not_found',
@@ -317,7 +366,7 @@ export const getFilingTool = tool('secedgar_get_filing', {
       .string()
       .optional()
       .describe(
-        'Specific document filename within the filing (e.g., "ex-21.htm" for subsidiaries list). Omitted or blank: the primary document. Available documents are listed in the response metadata under documents, and a primary_document value is accepted too; entries marked binary hold no text and are rejected.',
+        'Document filename within the filing (e.g., "ex-21.htm" for subsidiaries). Omitted or blank: the primary document, or EDGAR\'s text extract of a PDF one. The response lists filenames under documents, and a primary_document value is accepted too; entries marked binary hold no text and are rejected.',
       ),
     include_xbrl: z
       .boolean()
@@ -393,7 +442,7 @@ export const getFilingTool = tool('secedgar_get_filing', {
     primary_document: z
       .string()
       .describe(
-        "Primary document as read: an XML form's SEC rendering (xsl…/form4.xml) up to 600 KB raw; a 2000–2001 name SEC does not serve, as <accession>-<name>, else the full submission <accession>.txt.",
+        "Primary document as read: a PDF's text extract; an XML form's SEC rendering (xsl…/form4.xml) up to 600 KB raw; a 2000–2001 name SEC does not serve, as <accession>-<name>, else the full submission <accession>.txt.",
       ),
     requested_document: z
       .string()
@@ -494,6 +543,7 @@ export const getFilingTool = tool('secedgar_get_filing', {
     let targetName: string;
     let filingPrimaryName: string;
     let unservedPrimary: string | undefined;
+    let textExtract: TextExtractRead | undefined;
     let records: FilingRecords;
 
     if (cached === undefined) {
@@ -513,26 +563,30 @@ export const getFilingTool = tool('secedgar_get_filing', {
           // otherwise cannot discover any filename but the primary. Same shape
           // section_not_found already uses for its outline, bounded per category.
           const catalogBlock = renderDocumentCatalog(resolved.documents);
-          const primaryName = resolved.documents.primary[0]?.name;
+          const { readable } = resolved;
+          const primary = resolved.documents.primary[0];
           const submission = `${accn}.txt`;
           // A document the index lists but the archive serves under neither its
           // name nor, for a 2000–2001 sequence-numbered one, its accession-prefixed
           // spelling (#213) is readable only through the full submission file
-          // (#158) — unless that is the document that just failed, when only the
-          // filer's CIK is left (#203).
-          // Otherwise: a non-empty primary bucket is exactly the condition under
-          // which the no-document call succeeds — the loop only reaches this
-          // branch past findPrimaryDocument. Without one, that call fails the
-          // same way, so don't advertise a route that dead-ends.
+          // (#158) — unless that is the document that just failed, or it holds a
+          // binary primary's encoded bytes (#343), when only the filer's CIK is
+          // left (#203).
+          // Otherwise the call without document is offered only where it answers:
+          // on a readable primary or a text extract, never on a binary primary.
           const hint = resolved.notServed
             ? resolved.requestedDocument === submission
               ? `${lookupNote}The SEC archive does not serve the full submission file under the CIKs tried; pass ${FILER_CIK}.`
-              : `${lookupNote}Use document="${submission}", the full submission file, which holds every document of this filing, or pass ${FILER_CIK}.`
-            : primaryName
-              ? `Use document="${primaryName}" (the primary), or pick another filename from the list above. Call secedgar_get_filing again with the same accession_number and no document argument for the complete catalog.`
-              : catalogBlock
-                ? 'Pick a filename from the list above.'
-                : 'Pick a filename from documents.primary or exhibits in error data.';
+              : primary?.binary
+                ? `${lookupNote}The SEC archive does not serve it under the CIKs tried; pass ${FILER_CIK}.`
+                : `${lookupNote}Use document="${submission}", the full submission file, which holds every document of this filing, or pass ${FILER_CIK}.`
+            : readable
+              ? `${useDocument(readable)}, or pick another filename from the list above.${
+                  readable.role === 'other'
+                    ? ''
+                    : ' Call secedgar_get_filing again with the same accession_number and no document argument for the complete catalog.'
+                }`
+              : noReadableDocument(primary?.name === submission);
           const problem = resolved.notServed
             ? "is listed in this filing's index, but the SEC archive does not serve it."
             : 'not found in this filing.';
@@ -548,10 +602,14 @@ export const getFilingTool = tool('secedgar_get_filing', {
         }
         if (resolved.kind === 'binary_document') {
           const catalogBlock = renderDocumentCatalog(resolved.documents);
-          const primaryName = resolved.documents.primary[0]?.name;
-          const hint = primaryName
-            ? `Use document="${primaryName}" (the primary) or another entry not marked binary. Binary entries hold image, PDF, or archive bytes and have no text to return.`
-            : 'Pick an entry not marked binary from the list above — binary entries hold image, PDF, or archive bytes and have no text to return.';
+          const { noTextIn, readable } = resolved;
+          const hint = readable
+            ? `${useDocument(readable)} or another entry not marked binary. Binary entries hold image, PDF, or archive bytes and have no text to return.`
+            : noTextIn === 'submission'
+              ? 'This filing holds no readable text: every document in its full submission file is encoded image, PDF, or archive data.'
+              : noTextIn === 'extract'
+                ? "This filing holds no readable text: its primary document is binary, and EDGAR's text extract is blank."
+                : noReadableDocument(resolved.documents.primary[0]?.name === `${accn}.txt`);
           throw ctx.fail(
             'binary_document',
             `Document '${resolved.requestedDocument}' is a ${resolved.documentType} entry and holds no readable text.${catalogBlock}`,
@@ -565,14 +623,16 @@ export const getFilingTool = tool('secedgar_get_filing', {
         }
         if (resolved.kind === 'no_documents') {
           const catalogBlock = renderDocumentCatalog(resolved.documents);
-          // A primary always stands in when the index lists anything, and this
-          // branch is reached only with a listing (filing_not_found otherwise).
-          const primaryName = resolved.documents.primary[0]?.name ?? '';
+          const { unserved } = resolved;
+          const missing =
+            unserved.role === 'extract'
+              ? `EDGAR's text extract of the primary document, ${unserved.name},`
+              : `the primary document, ${unserved.name},`;
           // No `document` was requested here — that is what this branch means — so
           // omitting it is the call that just failed and is not a route out. Neither
-          // is the primary that just failed, nor the full submission tried in its
-          // place (#158); another listed document may be served.
-          const another = listsAnotherReadable(resolved.documents, [primaryName, `${accn}.txt`])
+          // is the document that just failed, nor the full submission tried in a
+          // primary's place (#158); another listed document may be served.
+          const another = resolved.readable
             ? ' Or set document to another filename listed above.'
             : '';
           throw ctx.fail(
@@ -582,7 +642,7 @@ export const getFilingTool = tool('secedgar_get_filing', {
               accession_number: accn,
               documents: resolved.documents,
               recovery: {
-                hint: `${lookupNote}Pass ${FILER_CIK}: the SEC archive does not serve the primary document, ${primaryName}, under the CIKs tried.${another}`,
+                hint: `${lookupNote}Pass ${FILER_CIK}: the SEC archive does not serve ${missing} under the CIKs tried.${another}`,
               },
             },
           );
@@ -631,6 +691,7 @@ export const getFilingTool = tool('secedgar_get_filing', {
       targetName = resolved.targetName;
       filingPrimaryName = resolved.filingPrimaryName;
       unservedPrimary = resolved.unservedPrimary;
+      textExtract = resolved.textExtract;
       records = resolved.records;
 
       links = [];
@@ -640,6 +701,7 @@ export const getFilingTool = tool('secedgar_get_filing', {
         links,
         document: targetName,
         cik: resolvedCik,
+        ...(textExtract && { textExtract }),
       };
       setExtractCache(cacheKey, extract);
     } else {
@@ -665,7 +727,8 @@ export const getFilingTool = tool('secedgar_get_filing', {
       fullText = cached.text;
       links = cached.links;
       targetName = cached.document;
-      filingPrimaryName = metaResolved.filingPrimaryName;
+      textExtract = cached.textExtract;
+      filingPrimaryName = textExtract?.primary ?? metaResolved.filingPrimaryName;
       // A primary read cached from the full submission keeps reporting it (#158).
       if (
         !document &&
@@ -831,7 +894,7 @@ export const getFilingTool = tool('secedgar_get_filing', {
     // page, so the cut always has guidance to join.
     const fallbackNotice = unservedPrimary
       ? `The filing index names ${escapeMarkdownInline(unservedPrimary)} as the primary document, but the SEC archive does not serve it, so this text is the full submission file ${escapeMarkdownInline(targetName)}.`
-      : undefined;
+      : textExtract && textExtractNotice(targetName, textExtract);
     if (truncated) {
       // section outranks offset, so a caller who keeps it reads this page again;
       // one who keeps find searches on from next_offset instead of reading it.
@@ -872,15 +935,17 @@ export const getFilingTool = tool('secedgar_get_filing', {
       inRecentWindow: idx >= 0,
       headersResolved: headers !== null,
       unservedPrimary,
+      extractOf: textExtract?.primary,
     });
 
     const requestedDocument = document && document !== filingPrimaryName ? document : undefined;
-    // A primary read under a name the index does not list — its accession-prefixed
-    // spelling (#213) or SEC's rendering (#216) — is reported by that name, as
+    // A primary read as another file — its text extract (#343), its accession-prefixed
+    // spelling (#213), or SEC's rendering (#216) — is reported by that name, as
     // filing_url is; documents keeps the index's names.
     const primaryDocument =
       !document &&
-      (targetName === renderingOf(filingPrimaryName, accn, records) ||
+      (textExtract !== undefined ||
+        targetName === renderingOf(filingPrimaryName, accn, records) ||
         archiveSpellings(filingPrimaryName, accn).includes(targetName))
         ? targetName
         : filingPrimaryName;
@@ -1409,11 +1474,61 @@ function renderDocumentCatalog(documents: CategorizedDocuments): string {
   return `\n\nAvailable documents (up to ${MAX_DOCUMENTS_IN_ERROR} shown per category):\n${sections.join('\n')}`;
 }
 
-/** True when the catalog lists a readable filing document other than `excluded` and SEC's index pages. */
-function listsAnotherReadable(documents: CategorizedDocuments, excluded: string[]): boolean {
-  return [...documents.primary, ...documents.exhibits, ...documents.auxiliary].some(
-    (entry) => !entry.binary && isNonIndexFile(entry.name) && !excluded.includes(entry.name),
-  );
+/**
+ * The document a failed read's hint names (#343): the filing's first text extract
+ * by sequence, else its primary, else another listed document — never a binary
+ * entry, one of `failed`, the full submission file, or SEC's own index pages,
+ * matched by accession since a filer's document can be named for an index fund.
+ */
+function findReadableDocument(
+  documents: CategorizedDocuments,
+  extracts: string[],
+  accessionNumber: string,
+  failed: string[],
+): ReadableDocument | undefined {
+  const isReadable = ({ binary, name }: DocumentEntry) =>
+    !binary &&
+    name !== `${accessionNumber}.txt` &&
+    !name.startsWith(`${accessionNumber}-index`) &&
+    !failed.includes(name);
+  const extract = extracts.find((name) => !failed.includes(name));
+  if (extract) return { name: extract, role: 'extract' };
+  const primary = documents.primary.find(isReadable);
+  if (primary) return { name: primary.name, role: 'primary' };
+  const other = [...documents.exhibits, ...documents.auxiliary].find(isReadable);
+  return other && { name: other.name, role: 'other' };
+}
+
+/** Opens a hint naming the document to read instead. */
+function useDocument({ name, role }: ReadableDocument): string {
+  const label = { extract: " (EDGAR's text extract)", primary: ' (the primary)', other: '' }[role];
+  return `Use document="${name}"${label}`;
+}
+
+/**
+ * The hint for a filing whose listing names nothing readable. A listing shows only
+ * named documents, so when the full submission stands in as the primary, the call
+ * without document can still find text there (#203).
+ */
+function noReadableDocument(readsSubmission: boolean): string {
+  const route = readsSubmission
+    ? ' Leave document out to read any text it holds under no filename of its own.'
+    : '';
+  return `This filing lists no document with readable text.${route}`;
+}
+
+/** Says that the text is an extract EDGAR filed, what it stands in for, and which extracts are left. */
+function textExtractNotice(
+  name: string,
+  { ofPrimary, primary, primaryType, unread }: TextExtractRead,
+): string {
+  const source = ofPrimary
+    ? `EDGAR's extract of it, ${escapeMarkdownInline(name)}`
+    : `${escapeMarkdownInline(name)}, the first of the filing's EDGAR text extracts that is not blank`;
+  const others = unread.length
+    ? ` To read the filing's other text extracts, pass as document: ${unread.map((other) => escapeMarkdownInline(other)).join(', ')}.`
+    : '';
+  return `The primary document, ${escapeMarkdownInline(primary)}, is a ${primaryType} entry with no readable text, so this text is ${source}.${others}`;
 }
 
 /**
@@ -1437,12 +1552,15 @@ const FALLBACK_FILER_CAP = 3;
 interface ArchiveSearch {
   /** The last archive path whose index exists, with its records, for the error catalog. */
   lastIndexed?: { items: FilingIndexItem[]; records: FilingRecords } | undefined;
-  /** True once a directory listed the primary and the archive served neither it nor the full submission. */
-  primaryNotServed: boolean;
   /** True once a directory listed the requested document and the archive answered 404 for it. */
   requestedNotServed: boolean;
   /** CIKs whose directory has been asked for the filing's index, padded to 10 digits. */
   tried: Set<string>;
+  /**
+   * What the default call reads, once a directory listed it and the archive served
+   * neither it nor, for a primary, the full submission.
+   */
+  unserved?: UnservedDocument | undefined;
 }
 
 /**
@@ -1479,11 +1597,7 @@ async function resolveFilingArchive(
   const candidates = await resolveCandidateCiks(api, scope, accessionNumber, providedCik);
   let filerLookupFailed = candidates.filerLookupFailed;
   let evidence: FilingEvidence | undefined = candidates.listed ? 'full_text_search' : undefined;
-  const search: ArchiveSearch = {
-    tried: new Set(),
-    requestedNotServed: false,
-    primaryNotServed: false,
-  };
+  const search: ArchiveSearch = { tried: new Set(), requestedNotServed: false };
 
   const found = await searchArchive(
     api,
@@ -1495,7 +1609,7 @@ async function resolveFilingArchive(
   );
   if (found) return found;
 
-  if (!search.lastIndexed?.items.length || search.requestedNotServed || search.primaryNotServed) {
+  if (!search.lastIndexed?.items.length || search.requestedNotServed || search.unserved) {
     const parties = await readFilingParties(api, scope, accessionNumber);
     filerLookupFailed ||= parties === undefined;
     // The page answering at all shows the filing exists, whatever parties it names.
@@ -1545,6 +1659,9 @@ async function resolveFilingArchive(
     lastIndexed.records.headers?.documents ?? null,
     false,
   );
+  const extracts = textExtractNames(lastIndexed.items, lastIndexed.records.headers);
+  const readableExcept = (failed: string) =>
+    findReadableDocument(documents, extracts, accessionNumber, [failed]);
 
   if (requestedDocument) {
     return {
@@ -1553,10 +1670,20 @@ async function resolveFilingArchive(
       requestedDocument,
       notServed: search.requestedNotServed,
       documents,
+      readable: readableExcept(requestedDocument),
       filerLookupFailed,
     };
   }
-  return { ok: false, kind: 'no_documents', documents, filerLookupFailed };
+  // Any listing yields a primary, so a default call that got here was not served one.
+  const unserved = search.unserved ?? { name: errorPrimaryName, role: 'primary' };
+  return {
+    ok: false,
+    kind: 'no_documents',
+    documents,
+    readable: readableExcept(unserved.name),
+    unserved,
+    filerLookupFailed,
+  };
 }
 
 /**
@@ -1565,8 +1692,9 @@ async function resolveFilingArchive(
  * or holds it as a binary entry, else `undefined`. Each directory reads the target
  * under every name SEC may serve it by before the next is tried: a sequence-numbered
  * name, then its accession-prefixed spelling (#213); for an XML form's primary, SEC's
- * rendering, then the raw file (#216). A primary none of these directories serves is
- * then read from the full submission (#158).
+ * rendering, then the raw file (#216). A binary primary is read from the text
+ * extract EDGAR filed beside it (#343). A primary none of these directories serves
+ * is then read from the full submission (#158).
  */
 async function searchArchive(
   api: ReturnType<typeof getEdgarApiService>,
@@ -1580,6 +1708,7 @@ async function searchArchive(
   let unserved:
     | { cik: string; index: FilingIndex; primary: string; records: FilingRecords }
     | undefined;
+  const submission = `${accessionNumber}.txt`;
 
   for (const cik of ciks) {
     search.tried.add(cik);
@@ -1602,14 +1731,44 @@ async function searchArchive(
     const headerDocuments = records.headers?.documents ?? null;
 
     /**
-     * Reject a binary target BEFORE the body is fetched. `filingToExtract` runs
+     * Reject a binary target BEFORE its body is fetched. `filingToExtract` runs
      * `html-to-text` over whatever bytes arrive and never inspects a content
      * type, so a `.jpg` would come back as its own decoded payload with a
      * plausible length and no error (#96). The header page is already in hand,
      * so its type catches a scan the filer named oddly, as the catalog does.
+     * A binary primary no one named gives way to the filing's text extract
+     * (#343); a document the caller named is refused as it is.
      */
     const documentType = binaryType(targetName, headerDocuments?.get(targetName)?.type);
     if (documentType) {
+      const extracts = textExtractNames(items, records.headers);
+      const failed = [targetName];
+      if (!requestedDocument) {
+        const read = await readTextExtract(api, scope, cik, accessionNumber, extracts);
+        if (read.kind === 'read') {
+          const at = extracts.indexOf(read.name);
+          return {
+            ok: true,
+            cik,
+            html: read.html,
+            index,
+            targetName: read.name,
+            filingPrimaryName,
+            textExtract: {
+              ofPrimary: at === 0,
+              primary: filingPrimaryName,
+              primaryType: documentType,
+              unread: extracts.slice(at + 1),
+            },
+            records,
+          };
+        }
+        if (read.kind === 'not_served') {
+          search.unserved ??= { name: read.name, role: 'extract' };
+          continue;
+        }
+        failed.push(...extracts);
+      }
       const documents = categorizeDocuments(items, filingPrimaryName, headerDocuments, false);
       return {
         ok: false,
@@ -1617,6 +1776,8 @@ async function searchArchive(
         requestedDocument: targetName,
         documentType,
         documents,
+        readable: findReadableDocument(documents, extracts, accessionNumber, failed),
+        noTextIn: failed.length > 1 ? 'extract' : undefined,
       };
     }
 
@@ -1640,7 +1801,12 @@ async function searchArchive(
       const optional = !requestedDocument && name !== filingPrimaryName;
       const html = optional ? await unlessSecUnavailable(scope, read) : await read();
       if (html) {
-        return { ok: true, cik, html, index, targetName: name, filingPrimaryName, records };
+        const encoded =
+          name === submission &&
+          encodedSubmissionOutcome(html, accessionNumber, items, records, requestedDocument);
+        return (
+          encoded || { ok: true, cik, html, index, targetName: name, filingPrimaryName, records }
+        );
       }
     }
     if (requestedDocument) search.requestedNotServed = true;
@@ -1656,20 +1822,80 @@ async function searchArchive(
    * caller named fails with a hint pointing at the submission.
    */
   if (!unserved) return;
-  search.primaryNotServed = true;
-  const submission = `${accessionNumber}.txt`;
+  search.unserved = { name: unserved.primary, role: 'primary' };
   if (unserved.primary === submission) return;
   const html = await api.tryGetFilingDocument(unserved.cik, accessionNumber, submission, scope);
   if (!html) return;
+  const { index, records } = unserved;
+  return (
+    encodedSubmissionOutcome(html, accessionNumber, index.directory.item, records, undefined) ?? {
+      ok: true,
+      cik: unserved.cik,
+      html,
+      index,
+      targetName: submission,
+      filingPrimaryName: submission,
+      unservedPrimary: unserved.primary,
+      records,
+    }
+  );
+}
+
+/**
+ * Read the first of a filing's text extracts that holds text, in sequence (#343).
+ * One the archive answers 404 for ends the read: a later extract may be of another
+ * document, and the next candidate directory may serve this one.
+ */
+async function readTextExtract(
+  api: ReturnType<typeof getEdgarApiService>,
+  scope: CallScope,
+  cik: string,
+  accessionNumber: string,
+  extracts: string[],
+): Promise<
+  | { html: string; kind: 'read'; name: string }
+  | { kind: 'not_served'; name: string }
+  | { kind: 'no_text' }
+> {
+  for (const name of extracts) {
+    const html = await api.tryGetFilingDocument(cik, accessionNumber, name, scope);
+    if (html === null) return { kind: 'not_served', name };
+    if (!isBlankDocument(html)) return { html, kind: 'read', name };
+  }
+  return { kind: 'no_text' };
+}
+
+/**
+ * The refusal a full submission file earns when every document in it is encoded
+ * binary (#343), as a PDF-only letter's is with no header page to type the PDF;
+ * `undefined` when it holds text. Content decides it, since a listing drops the
+ * documents filed under no name. A default call fails on the first listed document
+ * the file holds, as it does where the feed names that document as the primary.
+ */
+function encodedSubmissionOutcome(
+  html: string,
+  accessionNumber: string,
+  items: FilingIndexItem[],
+  { headers }: FilingRecords,
+  requestedDocument: string | undefined,
+): BinaryOutcome | undefined {
+  const encoded = encodedDocumentNames(html);
+  if (!encoded) return;
+  const submission = `${accessionNumber}.txt`;
+  const primary = encoded.find((name) => items.some((item) => item.name === name)) ?? submission;
+  const failed = requestedDocument ?? primary;
+  const documents = categorizeDocuments(items, primary, headers?.documents ?? null, false);
+  for (const entry of [...documents.primary, ...documents.auxiliary]) {
+    if (entry.name === submission) entry.binary = true;
+  }
   return {
-    ok: true,
-    cik: unserved.cik,
-    html,
-    index: unserved.index,
-    targetName: submission,
-    filingPrimaryName: submission,
-    unservedPrimary: unserved.primary,
-    records: unserved.records,
+    ok: false,
+    kind: 'binary_document',
+    requestedDocument: failed,
+    documentType: binaryType(failed, headers?.documents.get(failed)?.type) ?? 'BINARY',
+    documents,
+    readable: undefined,
+    noTextIn: 'submission',
   };
 }
 
@@ -2000,12 +2226,46 @@ async function unlessSecUnavailable<T>(
 /** SEC's XBRL viewer pages (`R1.htm`, `R2.htm`, …), which can outweigh a filing's own documents. */
 const RENDERER_PAGE = /^R\d+\.html?$/;
 
+/** The `<TYPE>` EDGAR gives the text copy it files beside a PDF letter (#343). */
+const TEXT_EXTRACT_TYPE = 'TEXT-EXTRACT';
+
+/** The documents the header page describes and the index lists, by `<SEQUENCE>`. */
+function documentsBySequence(
+  items: FilingIndexItem[],
+  headers: FilingHeaders | null,
+): Array<[string, FilingDocumentHeader]> {
+  if (!headers) return [];
+  const listed = new Set(items.map((item) => item.name));
+  const position = ({ sequence }: FilingDocumentHeader) =>
+    Number.parseInt(sequence ?? '', 10) || Number.MAX_SAFE_INTEGER;
+  return [...headers.documents]
+    .filter(([name]) => listed.has(name))
+    .sort(([, a], [, b]) => position(a) - position(b));
+}
+
+/** Whether a header entry is a text extract EDGAR filed of another document. */
+function isTextExtract([name, { type }]: [string, FilingDocumentHeader]): boolean {
+  return type?.toUpperCase() === TEXT_EXTRACT_TYPE && binaryType(name, type) === undefined;
+}
+
+/**
+ * The filing's text extracts in sequence (#343). Only the header page types one:
+ * the directory listing gives an extract the icon of any text file.
+ */
+function textExtractNames(items: FilingIndexItem[], headers: FilingHeaders | null): string[] {
+  return documentsBySequence(items, headers)
+    .filter(isTextExtract)
+    .map(([name]) => name);
+}
+
 /**
  * The filing's primary document: the first name SEC records for it (see
- * {@link recordedPrimaryNames}) that the index lists. With none, the largest
- * readable document stands in, preferring real filing documents over SEC index
- * pages. Size alone picks a press-release exhibit over a shorter 8-K, so it is
- * only the fallback (#161).
+ * {@link recordedPrimaryNames}) that the index lists. A filing with a text extract
+ * and no such name — a staff letter outside the feed's window, typed `LETTER` on
+ * form `UPLOAD` — takes the first document by sequence that is not an extract
+ * (#343). Otherwise the largest readable document stands in, preferring real filing
+ * documents over SEC index pages. Size alone picks a press-release exhibit over a
+ * shorter 8-K, so it is only the fallback (#161).
  */
 function findPrimaryDocument(
   items: FilingIndexItem[],
@@ -2016,6 +2276,11 @@ function findPrimaryDocument(
     (name) => name && items.some((item) => item.name === name),
   );
   if (listed) return listed;
+
+  const described = documentsBySequence(items, records.headers);
+  if (described.some(isTextExtract)) {
+    return (described.find((entry) => !isTextExtract(entry)) ?? described[0])?.[0];
+  }
 
   const htmlDocs = items.filter(
     (item) =>

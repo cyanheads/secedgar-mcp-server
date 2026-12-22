@@ -102,6 +102,40 @@ const RENDERER_TYPE = 'XML';
  */
 const MACHINE_READABLE_EXTENSIONS = new Set(['xml', 'xsd', 'css', 'js', 'json']);
 
+/** One `<TEXT>` body of an SGML file, as offsets into it. */
+interface TextBody {
+  /** False when no `</TEXT>` follows, so the body runs to the end of the input. */
+  closed: boolean;
+  /** Where the body ends: at its `</TEXT>`. */
+  end: number;
+  /** Where this document's header begins: past the previous body's `</TEXT>`. */
+  headerStart: number;
+  /** Where its `<TEXT>` tag opens, which ends the header. */
+  open: number;
+  /** Where the body starts, past that tag. */
+  start: number;
+}
+
+/**
+ * Every `<TEXT>` body of an SGML file in one forward scan: each runs from its
+ * opener to the first `</TEXT>` after it. An opener with no closer after it is the
+ * last one yielded, since no later opener can have one either.
+ */
+function* textBodies(sgml: string): Generator<TextBody> {
+  let headerStart = 0;
+  for (;;) {
+    const open = sgml.indexOf(TEXT_OPEN, headerStart);
+    if (open === -1) return;
+    const start = open + TEXT_OPEN.length;
+    const close = sgml.indexOf(TEXT_CLOSE, start);
+    const closed = close !== -1;
+    const end = closed ? close : sgml.length;
+    yield { closed, end, headerStart, open, start };
+    if (!closed) return;
+    headerStart = close + TEXT_CLOSE.length;
+  }
+}
+
 /**
  * Render one plain-text `<TEXT>` body as a `<pre>` block: every tag dropped,
  * then `&`, `<`, and `>` escaped so the parser reads the rest as text. Tags are
@@ -164,27 +198,20 @@ function isReadableDocument(body: string, header: string): boolean {
  * Input with no `<body>` — a plain-only submission — converts whole, header
  * included, as before.
  *
- * One forward scan: a body runs from `<TEXT>` to the first `</TEXT>` after it,
- * and an opener with no closer after it ends the scan, since no later opener can
- * have one either.
+ * A body with no closer ({@link textBodies}) is left as it is.
  */
 function preservePlainTextBodies(sgml: string): string {
   const bodyElementsOnly = BODY_TAG_RE.test(sgml);
   let out = '';
   let copied = 0;
-  let from = 0;
-  for (;;) {
-    const open = sgml.indexOf(TEXT_OPEN, from);
-    if (open === -1) break;
-    const bodyStart = open + TEXT_OPEN.length;
-    const close = sgml.indexOf(TEXT_CLOSE, bodyStart);
-    if (close === -1) break;
-    const body = sgml.slice(bodyStart, close);
+  for (const { headerStart, open, start, end, closed } of textBodies(sgml)) {
+    if (!closed) break;
+    const body = sgml.slice(start, end);
     let replacement: string | undefined;
     if (!bodyElementsOnly) {
       if (!HTML_BODY_RE.test(body)) replacement = plainTextBodyAsPre(body);
     } else {
-      const header = sgml.slice(from, open);
+      const header = sgml.slice(headerStart, open);
       if (headerValue(header, TYPE_TAG)?.toUpperCase() === RENDERER_TYPE) replacement = '';
       else if (!HTML_BODY_RE.test(body)) {
         if (isReadableDocument(body, header)) {
@@ -195,12 +222,47 @@ function preservePlainTextBodies(sgml: string): string {
       }
     }
     if (replacement !== undefined) {
-      out += sgml.slice(copied, bodyStart) + replacement;
-      copied = close;
+      out += sgml.slice(copied, start) + replacement;
+      copied = end;
     }
-    from = close + TEXT_CLOSE.length;
   }
   return copied === 0 ? sgml : out + sgml.slice(copied);
+}
+
+/** Whether a `<TEXT>` body holds nothing but whitespace and SGML tags such as `<PAGE>`. */
+function isBlankBody(body: string): boolean {
+  return body.replace(SGML_TAG_RE, '').trim() === '';
+}
+
+/**
+ * Whether an archive document holds no text (#343). Its SGML wrapper extracts to a
+ * line of its own (`TEXT-EXTRACT 2 filename2.txt`), so the `<TEXT>` bodies decide,
+ * and the whole document does when it has no wrapper.
+ */
+export function isBlankDocument(document: string): boolean {
+  let wrapped = false;
+  for (const { start, end } of textBodies(document)) {
+    if (!isBlankBody(document.slice(start, end))) return false;
+    wrapped = true;
+  }
+  return wrapped || isBlankBody(document);
+}
+
+/**
+ * The `<FILENAME>` of every encoded document in a full submission that holds no
+ * readable one (#343): each `<TEXT>` body is a uuencoded payload or blank, and at
+ * least one is encoded. `undefined` when any body holds text, and for a file with
+ * no encoded body. An encoded document with no filename is an empty string.
+ */
+export function encodedDocumentNames(sgml: string): string[] | undefined {
+  const names: string[] = [];
+  for (const { headerStart, open, start, end } of textBodies(sgml)) {
+    const body = sgml.slice(start, end);
+    if (UUENCODED_BODY_RE.test(body)) {
+      names.push(headerValue(sgml.slice(headerStart, open), FILENAME_TAG) ?? '');
+    } else if (!isBlankBody(body)) return;
+  }
+  return names.length > 0 ? names : undefined;
 }
 
 /**
@@ -220,8 +282,9 @@ export interface CachedExtract {
    * The document the text came from. Under a primary-document key this can
    * differ from the index's primary — `get_filing` reads an XML form's SEC
    * rendering (#216), a 2000–2001 primary under its accession-prefixed name
-   * (#213), or the full submission when the archive serves neither spelling
-   * (#158) — so a cache hit reports the same document the miss did.
+   * (#213), the full submission when the archive serves neither spelling (#158),
+   * or EDGAR's text extract of a PDF (#343) — so a cache hit reports the same
+   * document the miss did.
    */
   document: string;
   /** The links {@link filingToExtract} recorded, in text order, so a cache hit lands where the miss did (#239). */

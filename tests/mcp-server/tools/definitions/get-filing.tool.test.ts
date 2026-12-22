@@ -57,6 +57,8 @@ vi.mock('@/services/edgar/filing-to-text.js', async (importOriginal) => {
     extractCacheSize: vi.fn(),
     detectHeadings: vi.fn(),
     windowText: vi.fn(),
+    encodedDocumentNames: actual.encodedDocumentNames,
+    isBlankDocument: actual.isBlankDocument,
     foldForHeadingMatch: actual.foldForHeadingMatch,
     headingKey: actual.headingKey,
     MARKER_TITLE_RE: actual.MARKER_TITLE_RE,
