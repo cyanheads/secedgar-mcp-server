@@ -4,7 +4,7 @@ description: Route SEC EDGAR research across the secedgar_* tools — which owne
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.8"
+  version: "1.9"
 ---
 
 ## Scope
@@ -43,7 +43,7 @@ Not here: market prices, quotes, or returns (the only prices are the per-share p
 ### Before stating a number
 
 - **Label each value by its period end, never by `fiscal_year`.** On secedgar_get_financials rows, `fiscal_year` and `fiscal_period` (`source_filing_fy` / `source_filing_fp` in the dataframe) belong to the filing that reported the value, and a restated comparative carries the later filing's year. Key time on `end` (`period_end` in the dataframe). That dataframe also names `company` as `entity_name` and `start` as `period_start`.
-- **Consecutive annual rows may not be consecutive years.** Before computing year-over-year change from secedgar_get_financials, read its caveats: one names each span with no annual row and where SEC's data has those years, if anywhere.
+- **Consecutive annual rows may not be consecutive years.** Before computing year-over-year change from secedgar_get_financials or secedgar_compare_companies, read its caveats: one names each span with no annual row or cell and where SEC's data has those years, if anywhere.
 - **A restatement can put neighboring values on different bases** (a spin-off, a split). When a caveat names such a pair, compute growth with the value it gives on the neighbor's basis. Where it gives only what the value was last, no like-for-like figure is on hand, so say the change may not be growth.
 - **A `CY` key is SEC's calendar frame, not a fiscal-year label.** One column of secedgar_compare_companies holds fiscal years that end on different dates. Name each company's fiscal year from the cell's `period_end`.
 - **Derived metrics are not concepts.** Free cash flow is `operating_cash_flow` − `capex`, EBITDA is `operating_income` + `depreciation_amortization`, and working capital is `current_assets` − `current_liabilities`. `debt` is long-term debt excluding current maturities, and no concept gives total debt; a bank's or other filer's total-only line is `LongTermDebt`, passed as a raw tag. `notes_payable` reads the combined `NotesPayable` total with its two parts, `LongTermNotesPayable` and `NotesPayableCurrent`, as related tags (it does not fall back to `LongTermDebt`), and `intangible_assets` reads the combined `IntangibleAssetsNetExcludingGoodwill` total with its two parts, `FiniteLivedIntangibleAssetsNet` and `IndefiniteLivedIntangibleAssetsExcludingGoodwill`, as related tags. When a filer tags the parts and not the total, read both and add them at a period end both report, unless both carry the same value there: some filers tag one balance under both parts, and the sum would double it. For industry-specific or unlisted raw tags, call `secedgar_search_concepts({ company, search })` to discover what the filer actually reports.

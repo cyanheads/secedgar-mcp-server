@@ -6,13 +6,20 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import type {
-  FramedUnit,
-  RelatedTagReading,
-  TagPrioritizedUnit,
+import {
+  companyFactsUnits,
+  type FramedUnit,
+  type RelatedTagReading,
+  seriesFromCompanyFacts,
+  type TagPrioritizedUnit,
 } from '@/services/edgar/concept-series.js';
-import { type AnnualHoleSources, annualHoleCaveat } from '@/services/edgar/series-holes.js';
-import { recordedSeries } from '../../support/recorded-series.js';
+import { filerFiscalYearEndsWithComparatives } from '@/services/edgar/fact-periods.js';
+import {
+  type AnnualHoleSources,
+  type AnnualSeriesRow,
+  annualHoleCaveat,
+} from '@/services/edgar/series-holes.js';
+import { recordedFacts, recordedSeries } from '../../support/recorded-series.js';
 
 /** The hole caveat of a recorded filer's full annual series. */
 function recordedHoles(
@@ -331,5 +338,147 @@ describe('annualHoleCaveat rules (#342)', () => {
     expect(caveat).toContain('OtherTag reports 6 USD for 2021-01-01 to 2021-12-31');
     expect(caveat).toContain('This series reads one tag and leaves OtherTag out.');
     expect(caveat).not.toContain('no frame');
+  });
+});
+
+describe('annualHoleCaveat for compare_companies (#344)', () => {
+  it('uses cell and in concepts wording while leaving get_financials wording unchanged', () => {
+    const tsla = recordedSeries('TSLA', 'operating_cash_flow', 'annual');
+    const compare = annualHoleCaveat(tsla.rows, {
+      facts: tsla.facts,
+      related: tsla.related,
+      target: 'compare_companies',
+      yearEnds: tsla.yearEnds,
+    });
+    expect(compare).toContain(
+      `No annual cell covers 2014-01-01 to 2015-12-31, between CY2013 and CY2016. The related tag ${CASH_FLOW_TAG} holds CY2014 and CY2015.`,
+    );
+    expect(compare).toContain(`Pass "${CASH_FLOW_TAG}" in concepts to read it.`);
+    expect(compare).not.toContain('as concept');
+    expect(compare).not.toContain('No annual row');
+
+    const wdc = recordedSeries('WDC', 'revenue', 'annual');
+    const wdcCompare = annualHoleCaveat(wdc.rows, {
+      facts: wdc.facts,
+      related: wdc.related,
+      target: 'compare_companies',
+      yearEnds: wdc.yearEnds,
+    });
+    expect(wdcCompare).toContain(
+      'No annual cell covers 2011-07-02 to 2012-06-29, between CY2011 and CY2012;',
+    );
+    expect(wdcCompare).toContain('SEC gives those periods no frame, so no cell holds them.');
+    expect(wdcCompare).not.toMatch(/CY2014|CY2019|CY2025/);
+
+    const wdcInterest = recordedSeries('WDC', 'interest_expense', 'annual');
+    const interestCompare = annualHoleCaveat(wdcInterest.rows, {
+      facts: wdcInterest.facts,
+      related: wdcInterest.related,
+      target: 'compare_companies',
+      yearEnds: wdcInterest.yearEnds,
+    });
+    expect(interestCompare).toContain(
+      'SEC frames 2023-07-01 to 2024-06-28 as CY2023, the key another cell holds, so no cell holds it.',
+    );
+    expect(interestCompare).toContain(
+      'SEC gives 2016-07-06 to 2017-06-30 no frame, so no cell holds it.',
+    );
+  });
+
+  it('recognizes aligned-key collisions on balance-sheet instants without false setAside', () => {
+    // Late-June 52/53-week filers (WDC, STX) map both 2023-06-30 (CY2023Q2I) and
+    // 2024-06-28 (CY2024Q2I) onto CY2023 in compare_companies.
+    const payload = recordedFacts('WDC');
+    const yearEnds = filerFiscalYearEndsWithComparatives(payload);
+    const keyByEnd = new Map<string, string>([
+      ['2008-06-27', 'CY2007'],
+      ['2009-07-03', 'CY2009'],
+      ['2010-07-02', 'CY2010'],
+      ['2011-07-01', 'CY2011'],
+      ['2012-06-29', 'CY2012'],
+      ['2013-06-28', 'CY2012'],
+      ['2014-06-27', 'CY2013'],
+      ['2015-07-03', 'CY2015'],
+      ['2016-07-01', 'CY2016'],
+      ['2017-06-30', 'CY2017'],
+      ['2018-06-29', 'CY2017'],
+      ['2019-06-28', 'CY2018'],
+      ['2020-07-03', 'CY2020'],
+      ['2021-07-02', 'CY2021'],
+      ['2022-07-01', 'CY2022'],
+      ['2023-06-30', 'CY2023'],
+      ['2024-06-28', 'CY2023'],
+      ['2025-06-27', 'CY2024'],
+      ['2026-07-03', 'CY2026'],
+    ]);
+    const series = seriesFromCompanyFacts(payload, 'us-gaap', ['Assets'])?.series ?? [];
+    const seen = new Set<string>();
+    const aligned: AnnualSeriesRow[] = [];
+    for (const unit of series) {
+      const period = keyByEnd.get(unit.end);
+      if (!period || seen.has(period)) continue;
+      seen.add(period);
+      aligned.push({ ...unit, period });
+    }
+    const caveat = annualHoleCaveat(aligned, {
+      facts: companyFactsUnits(payload, 'us-gaap', ['Assets']),
+      periodOf: (item) => (item.frame ? keyByEnd.get(item.end) : undefined),
+      related: [],
+      target: 'compare_companies',
+      yearEnds,
+    });
+    expect(caveat).toContain(
+      'No annual cell falls on the fiscal-year end 2012-06-29, between CY2011 and CY2012; the fiscal-year end 2017-06-30, between CY2016 and CY2017; the fiscal-year end 2023-06-30, between CY2022 and CY2023.',
+    );
+    expect(caveat).toContain(
+      '2023-06-30 aligns to CY2023 (frame CY2023Q2I), the key another cell holds, so no cell holds it.',
+    );
+    expect(caveat).not.toContain('This series reads one tag and leaves Assets out.');
+    expect(caveat).not.toContain('CY2022Q2I');
+  });
+
+  it('still reports genuine setAside and quarterly-framed fills under compare_companies', () => {
+    const coverageRows: AnnualSeriesRow[] = [
+      { ...year(2022), period: 'CY2022' },
+      { ...year(2020), period: 'CY2020' },
+    ];
+    const setAsideCaveat = annualHoleCaveat(coverageRows, {
+      facts: [{ ...year(2021, { tag: 'OtherTag', val: 6 }), tagIndex: 1 }],
+      periodOf: (item) => item.frame,
+      related: [],
+      target: 'compare_companies',
+    });
+    expect(setAsideCaveat).toContain('This series reads one tag and leaves OtherTag out.');
+
+    const quarterlyCaveat = annualHoleCaveat(coverageRows, {
+      facts: [fact('2021-01-01', '2021-03-31', { frame: 'CY2021Q1', val: 3 })],
+      periodOf: () => undefined,
+      related: [],
+      target: 'compare_companies',
+    });
+    expect(quarterlyCaveat).toContain(
+      'SEC frames 2021-01-01 to 2021-03-31 as CY2021Q1, a quarter, so no annual cell holds it.',
+    );
+  });
+
+  it('inherits unit-aware rounding suppression for unframed own-tag fills (#348)', () => {
+    const rows: AnnualSeriesRow[] = [
+      { ...year(2022, { unit: 'USD/shares' }), period: 'CY2022' },
+      { ...year(2020, { unit: 'USD/shares' }), period: 'CY2020' },
+    ];
+    const rounded = [
+      fact('2021-01-01', '2021-12-31', { filed: '2022-02-15', unit: 'USD/shares', val: 0.39 }),
+      fact('2021-01-01', '2021-12-31', { filed: '2023-02-15', unit: 'USD/shares', val: 0.385 }),
+    ];
+    const suppressed = annualHoleCaveat(rows, { facts: rounded, related: [] });
+    expect(suppressed).toContain('OwnTag reports 0.385 USD/shares for 2021-01-01 to 2021-12-31');
+    expect(suppressed).not.toContain('first reported as');
+
+    const revised = [
+      fact('2021-01-01', '2021-12-31', { filed: '2022-02-15', unit: 'USD/shares', val: 3.7 }),
+      fact('2021-01-01', '2021-12-31', { filed: '2023-02-15', unit: 'USD/shares', val: 3.71 }),
+    ];
+    const kept = annualHoleCaveat(rows, { facts: revised, related: [] });
+    expect(kept).toContain('first reported as 3.7 USD/shares');
   });
 });

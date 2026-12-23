@@ -66,6 +66,7 @@ import {
   singleQuarterCaveats,
 } from '@/services/edgar/fiscal-periods.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
+import { annualHoleCaveat } from '@/services/edgar/series-holes.js';
 import {
   basisBreakCaveat,
   indexPeriodFacts,
@@ -625,7 +626,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
     caveats: z
       .array(z.string())
       .describe(
-        'Warnings, company ones prefixed by name: a newer taxonomy; an annual report missing XBRL statements; missing quarters; mixed reporting bases, period ends, or units; stale lines, related tags, or ASC 606 revenue below Revenues; annual instants off year-end; merged inputs; ticker readings.',
+        'Warnings (company ones prefixed): a newer taxonomy; an annual report missing XBRL; missing quarters or annual years; mixed reporting bases, period ends, or units; stale lines, related tags, or ASC 606 revenue below Revenues; annual instants off year-end; merged inputs; ticker readings.',
       ),
     dataset: datasetSchema
       .optional()
@@ -779,9 +780,12 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
     /** Each company-concept series behind the cells, newest first, with the facts it was read from. */
     const alignedLines: Array<{
       concept: string;
+      defined: string[];
       facts: CompanyFactsResponse;
+      fiscalYearKey: () => ReadonlyMap<string, string>;
       name: string;
-      rows: SeriesRow[];
+      related: RelatedTagReading[];
+      rows: Array<FramedUnit & SeriesRow>;
       target: { tags: readonly string[]; taxonomy: string };
     }> = [];
     const gaps: Array<{
@@ -1025,7 +1029,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
          * snapshot can take a year's place.
          */
         const seen = new Set<string>();
-        const aligned: SeriesRow[] = [];
+        const aligned: Array<FramedUnit & SeriesRow> = [];
         const units = unitsByConcept.get(concept) ?? new Set<string>();
         /** Newest instant an annual matrix left out for not falling on a fiscal-year end. */
         let offYearEnd: FramedUnit | undefined;
@@ -1096,7 +1100,16 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
           }
         }
         unitsByConcept.set(concept, units);
-        alignedLines.push({ concept, facts, name, rows: aligned, target });
+        alignedLines.push({
+          concept,
+          defined: relatedTagsAhead(checked.newest, checked.related).map(({ tag }) => tag),
+          facts,
+          fiscalYearKey,
+          name,
+          related: checked.related,
+          rows: aligned,
+          target,
+        });
         checkedLines.push({ ...checked, resolved: { tag: series.tag, label: series.label } });
       }
 
@@ -1197,11 +1210,36 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
     const inlineSet = new Set(inlinePeriods);
     const inlineCells = cells.filter((c) => inlineSet.has(c.period));
 
-    // Restatements separating values shown side by side (#337), per company and concept.
-    for (const { concept, facts, name, rows, target } of alignedLines) {
+    // Interior annual holes (#344, over the full aligned series) and restatements separating
+    // values shown side by side (#337), per company and concept — both from facts in hand.
+    for (const {
+      concept,
+      defined,
+      facts,
+      fiscalYearKey,
+      name,
+      related,
+      rows,
+      target,
+    } of alignedLines) {
+      const ownFacts = companyFactsUnits(facts, target.taxonomy, target.tags);
+      if (input.period_type === 'annual') {
+        const hole = annualHoleCaveat(rows, {
+          defined,
+          facts: ownFacts,
+          periodOf: (fact) =>
+            fact.frame
+              ? periodKey({ ...fact, frame: fact.frame }, 'annual', fiscalYearKey)
+              : undefined,
+          related,
+          target: 'compare_companies',
+          yearEnds: rows[0]?.start === undefined ? filerFiscalYearEndsWithComparatives(facts) : [],
+        });
+        if (hole) caveatSet.add(`${name} / ${concept}: ${hole}`);
+      }
       const caveat = basisBreakCaveat(
         rows.filter(({ period }) => inlineSet.has(period)),
-        indexPeriodFacts(companyFactsUnits(facts, target.taxonomy, target.tags)),
+        indexPeriodFacts(ownFacts),
         input.period_type,
       );
       if (caveat) caveatSet.add(`${name} / ${concept}: ${caveat}`);

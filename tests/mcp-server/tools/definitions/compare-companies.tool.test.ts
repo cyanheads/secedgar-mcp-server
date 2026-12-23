@@ -48,6 +48,7 @@ import { getCanvasBridge, toDatasetField } from '@/services/canvas-bridge/canvas
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 import { allText, at, bag, blockText, records, wireError } from '../../../support/assertions.js';
 import { readCommonMark } from '../../../support/commonmark.js';
+import { recordedFacts } from '../../../support/recorded-series.js';
 import { feed } from '../../../support/submissions-feed.js';
 
 function fact(overrides: Partial<CompanyConceptUnit> & { frame: string }): CompanyConceptUnit {
@@ -5509,5 +5510,288 @@ describe('one SEC name per company (#340)', () => {
     const text = blockText(result.content);
     expect(text).toContain('Tesla, Inc. [Tesla Motors Inc → CIK 0001318605, TSLA]');
     expect(text).toContain('SVB Financial Group [719739 → CIK 0000719739]');
+  });
+});
+
+describe('annual interior holes (#344) and unit-aware rounding (#348)', () => {
+  it('emits annual hole caveats for WDC and STX revenue with zero extra requests, combining with WDC basis break', async () => {
+    const wdc = recordedFacts('WDC');
+    const stx = recordedFacts('STX');
+    wireFilers({
+      WDC: { cik: '0000106040', name: wdc.entityName ?? 'WESTERN DIGITAL CORP', facts: wdc },
+      STX: {
+        cik: '0001137789',
+        name: stx.entityName ?? 'Seagate Technology Holdings plc',
+        facts: stx,
+      },
+    });
+
+    const result = await runToolContract(compareCompaniesTool, {
+      companies: ['WDC', 'STX'],
+      concepts: ['revenue'],
+      period_type: 'annual',
+      periods: 12,
+    });
+    const output = compareCompaniesTool.output.parse(result.structuredContent);
+
+    // Zero extra SEC requests: exactly one tryGetCompanyFacts per company.
+    expect(mockApi.tryGetCompanyFacts).toHaveBeenCalledTimes(2);
+    expect(output.gaps).toEqual([]);
+    expect(output.periods).toHaveLength(12);
+    expect(output.periods).toEqual([
+      'CY2026',
+      'CY2024',
+      'CY2023',
+      'CY2022',
+      'CY2021',
+      'CY2020',
+      'CY2018',
+      'CY2017',
+      'CY2016',
+      'CY2015',
+      'CY2013',
+      'CY2012',
+    ]);
+
+    const wdcHoleIdx = output.caveats.findIndex((c) =>
+      c.startsWith(`${wdc.entityName} / revenue: No annual cell covers `),
+    );
+    const wdcBreakIdx = output.caveats.findIndex((c) =>
+      c.startsWith(`${wdc.entityName} / revenue: These consecutive values`),
+    );
+    const stxHole = output.caveats.find((c) =>
+      c.startsWith(`${stx.entityName} / revenue: No annual cell covers `),
+    );
+    expect(wdcHoleIdx).toBeGreaterThanOrEqual(0);
+    expect(wdcBreakIdx).toBeGreaterThan(wdcHoleIdx);
+    expect(stxHole).toBeDefined();
+
+    const wdcHole = output.caveats[wdcHoleIdx];
+    expect(wdcHole).toContain('2011-07-02 to 2012-06-29, between CY2011 and CY2012');
+    expect(wdcHole).toContain('2016-07-02 to 2017-06-30, between CY2016 and CY2017');
+    expect(wdcHole).toContain('2022-07-02 to 2023-06-30, between CY2022 and CY2023');
+    expect(wdcHole).toContain('12,478,000,000 USD');
+    expect(wdcHole).toContain('19,093,000,000 USD');
+    expect(wdcHole).toContain('6,255,000,000 USD');
+    expect(wdcHole).toContain('0000106040-25-000038');
+    expect(wdcHole).not.toMatch(/CY2014|CY2019|CY2025/);
+
+    expect(stxHole).toContain('2011-07-02 to 2012-06-29, between CY2011 and CY2012');
+    expect(stxHole).toContain('2016-07-02 to 2017-06-30, between CY2016 and CY2017');
+    expect(stxHole).toContain('2022-07-02 to 2023-06-30, between CY2022 and CY2023');
+    expect(stxHole).toContain('14,939,000,000 USD');
+    expect(stxHole).toContain('10,771,000,000 USD');
+    expect(stxHole).toContain('7,384,000,000 USD');
+    expect(stxHole).toContain('0001137789-25-000157');
+    expect(stxHole).not.toMatch(/CY2014|CY2019|CY2025/);
+
+    // content[] matches structuredContent.caveats identically.
+    const text = blockText(result.content);
+    for (const caveat of output.caveats) {
+      expect(text).toContain(`Caveat: ${escapeMarkdownInline(caveat)}`);
+    }
+  });
+
+  it('catches boundary holes straddling periods slice, gives in concepts recipe, and avoids duplicate definitions', async () => {
+    const tsla = recordedFacts('TSLA');
+    const cat = recordedFacts('CAT');
+    wireFilers({
+      TSLA: { cik: '0001318605', name: tsla.entityName ?? 'Tesla, Inc.', facts: tsla },
+      CAT: { cik: '0000018230', name: cat.entityName ?? 'CATERPILLAR INC', facts: cat },
+    });
+
+    // periods: 4 leaves CY2013/CY2009 well outside the inline slice, yet full aligned series still catches both holes.
+    const result = await runToolContract(compareCompaniesTool, {
+      companies: ['TSLA', 'CAT'],
+      concepts: ['operating_cash_flow', 'cash', 'net_income'],
+      period_type: 'annual',
+      periods: 4,
+    });
+    const output = compareCompaniesTool.output.parse(result.structuredContent);
+
+    const tslaOcf = output.caveats.find((c) =>
+      c.startsWith(`${tsla.entityName} / operating_cash_flow: No annual cell covers `),
+    );
+    expect(tslaOcf).toContain('2014-01-01 to 2015-12-31, between CY2013 and CY2016');
+    expect(tslaOcf).toContain(
+      'NetCashProvidedByUsedInOperatingActivitiesContinuingOperations holds CY2014 and CY2015.',
+    );
+    expect(tslaOcf).toContain(
+      'Pass "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations" in concepts to read it.',
+    );
+
+    const catCash = output.caveats.find((c) =>
+      c.startsWith(`${cat.entityName} / cash: No annual cell falls on `),
+    );
+    expect(catCash).toContain('2010-12-31 to 2019-12-31, between CY2009 and CY2020');
+    expect(catCash).toContain(
+      'CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents holds 2015-12-31 to 2019-12-31.',
+    );
+    expect(catCash).toContain(
+      'Pass "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents" in concepts to read it.',
+    );
+
+    // CAT net_income already defines ProfitLoss via conceptLineCaveats, so the hole caveat omits the duplicate definition.
+    const catNiCaveats = output.caveats.filter((c) =>
+      c.startsWith(`${cat.entityName} / net_income: `),
+    );
+    const catNiHole = catNiCaveats.find((c) => c.includes('No annual cell covers '));
+    expect(catNiHole).toMatch(/The related tag ProfitLoss holds CY2011 to CY2020\.$/);
+    expect(catNiCaveats.filter((c) => c.includes('noncontrolling interests'))).toHaveLength(1);
+
+    const text = blockText(result.content);
+    for (const caveat of output.caveats) {
+      expect(text).toContain(`Caveat: ${escapeMarkdownInline(caveat)}`);
+    }
+  });
+
+  it('reports aligned-key collisions accurately on WDC and STX balance-sheet instants beside duration concepts', async () => {
+    const wdc = recordedFacts('WDC');
+    const stx = recordedFacts('STX');
+    wireFilers({
+      WDC: { cik: '0000106040', name: wdc.entityName ?? 'WESTERN DIGITAL CORP', facts: wdc },
+      STX: {
+        cik: '0001137789',
+        name: stx.entityName ?? 'Seagate Technology Holdings plc',
+        facts: stx,
+      },
+    });
+
+    const result = await runToolContract(compareCompaniesTool, {
+      companies: ['WDC', 'STX'],
+      concepts: ['assets', 'revenue'],
+      period_type: 'annual',
+      periods: 12,
+    });
+    const output = compareCompaniesTool.output.parse(result.structuredContent);
+
+    for (const entity of [wdc.entityName, stx.entityName]) {
+      const assetsHole = output.caveats.find((c) =>
+        c.startsWith(`${entity} / assets: No annual cell falls on `),
+      );
+      expect(assetsHole).toContain('the fiscal-year end 2023-06-30, between CY2022 and CY2023');
+      expect(assetsHole).toContain(
+        '2023-06-30 aligns to CY2023 (frame CY2023Q2I), the key another cell holds, so no cell holds it.',
+      );
+      expect(assetsHole).not.toContain('This series reads one tag and leaves Assets out.');
+      expect(assetsHole).not.toContain('CY2022Q2I');
+    }
+    const text = blockText(result.content);
+    for (const caveat of output.caveats) {
+      expect(text).toContain(`Caveat: ${escapeMarkdownInline(caveat)}`);
+    }
+  });
+
+  it('emits no annual-hole caveat under period_type quarterly', async () => {
+    const tsla = recordedFacts('TSLA');
+    const cat = recordedFacts('CAT');
+    wireFilers({
+      TSLA: { cik: '0001318605', name: tsla.entityName ?? 'Tesla, Inc.', facts: tsla },
+      CAT: { cik: '0000018230', name: cat.entityName ?? 'CATERPILLAR INC', facts: cat },
+    });
+
+    const result = await runToolContract(compareCompaniesTool, {
+      companies: ['TSLA', 'CAT'],
+      concepts: ['operating_cash_flow', 'cash'],
+      period_type: 'quarterly',
+      periods: 12,
+    });
+    const output = compareCompaniesTool.output.parse(result.structuredContent);
+    expect(output.caveats.filter((c) => c.includes('No annual cell'))).toEqual([]);
+  });
+
+  it('inherits #348 unit-aware rounding suppression in basisBreakCaveat while preserving real inline breaks', async () => {
+    const hpe = recordedFacts('HPE');
+    const rtx = recordedFacts('RTX');
+    // Synthetic inline window containing BOTH a cent-rounded pair (0.06 -> 0.055) and a real
+    // revision (0.475 -> 0.95) inside the recent periods shown by compare_companies.
+    const unframed = (overrides: Partial<CompanyConceptUnit>): CompanyConceptUnit => ({
+      accn: 'acc-1',
+      end: '2024-12-31',
+      filed: '2025-02-01',
+      form: '10-Q',
+      fp: 'Q1',
+      fy: 2024,
+      val: 1,
+      ...overrides,
+    });
+    const synthDps: CompanyFactsResponse = {
+      entityName: 'SYNTH DPS CO',
+      facts: {
+        'us-gaap': {
+          CommonStockDividendsPerShareDeclared: {
+            label: 'Dividends Per Share',
+            units: {
+              'USD/shares': [
+                // Rounded pair CY2023Q4 -> CY2024Q1 (0.06 -> 0.055): must NOT produce a break.
+                fact({
+                  frame: 'CY2023Q4',
+                  start: '2023-10-01',
+                  end: '2023-12-31',
+                  filed: '2024-02-01',
+                  form: '10-Q',
+                  accn: 's-23q4',
+                  val: 0.06,
+                }),
+                unframed({
+                  start: '2024-01-01',
+                  end: '2024-03-31',
+                  filed: '2024-05-01',
+                  accn: 's-24q1-a',
+                  val: 0.06,
+                }),
+                fact({
+                  frame: 'CY2024Q1',
+                  start: '2024-01-01',
+                  end: '2024-03-31',
+                  filed: '2025-05-01',
+                  form: '10-Q',
+                  accn: 's-24q1-b',
+                  val: 0.055,
+                }),
+                // Genuine revision CY2024Q2 (0.475 -> 0.95): MUST produce a break against CY2024Q1.
+                unframed({
+                  start: '2024-04-01',
+                  end: '2024-06-30',
+                  filed: '2024-08-01',
+                  accn: 's-24q2-a',
+                  val: 0.475,
+                }),
+                fact({
+                  frame: 'CY2024Q2',
+                  start: '2024-04-01',
+                  end: '2024-06-30',
+                  filed: '2025-08-01',
+                  form: '10-Q',
+                  accn: 's-24q2-b',
+                  val: 0.95,
+                }),
+              ],
+            },
+          },
+        },
+      },
+    };
+    wireFilers({
+      SYN: { cik: '0009999001', name: 'SYNTH DPS CO', facts: synthDps },
+      HPE: { cik: '0001645590', name: hpe.entityName ?? 'HPE', facts: hpe },
+      RTX: { cik: '0000101829', name: rtx.entityName ?? 'RTX', facts: rtx },
+    });
+
+    const result = await runToolContract(compareCompaniesTool, {
+      companies: ['SYN', 'HPE', 'RTX'],
+      concepts: ['dividends_per_share'],
+      period_type: 'quarterly',
+      periods: 12,
+    });
+    const output = compareCompaniesTool.output.parse(result.structuredContent);
+
+    const synBreak = output.caveats.find((c) =>
+      c.startsWith('SYNTH DPS CO / dividends_per_share: These consecutive values'),
+    );
+    expect(synBreak).toBeDefined();
+    expect(synBreak).toContain('CY2024Q1 to CY2024Q2:');
+    expect(synBreak).not.toContain('CY2023Q4 to CY2024Q1:');
+    expect(mockApi.tryGetCompanyFacts).toHaveBeenCalledTimes(3);
   });
 });

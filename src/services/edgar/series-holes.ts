@@ -40,13 +40,21 @@ interface Period {
   start?: string;
 }
 
+/** One annual row of a series; `period` is its aligned column key when it differs from `frame`. */
+export interface AnnualSeriesRow extends FramedUnit {
+  period?: string;
+}
+
 /** The dates between two consecutive annual rows that neither covers. */
 interface Hole {
-  newer: FramedUnit;
-  older: FramedUnit;
+  newer: AnnualSeriesRow;
+  older: AnnualSeriesRow;
   /** One duration, or each fiscal-year end no balance falls on. */
   open: Period[];
 }
+
+/** Surface wording target for {@link annualHoleCaveat}. */
+export type AnnualHoleTarget = 'get_financials' | 'compare_companies';
 
 /** What a series' holes are checked against. */
 export interface AnnualHoleSources {
@@ -54,7 +62,14 @@ export interface AnnualHoleSources {
   defined?: readonly string[];
   /** Every fact read under the concept's own tags, framed or not. */
   facts: readonly TagPrioritizedUnit[];
+  /**
+   * The aligned period key a fact maps to in the caller's matrix when it differs from
+   * `fact.frame` (e.g., `compare_companies` mapping fiscal-year-end instants to `CY2023`).
+   */
+  periodOf?: (fact: SourcedUnit) => string | undefined;
   related: readonly RelatedTagReading[];
+  /** Surface wording: `'get_financials'` (default) uses `row`/`as concept`; `'compare_companies'` uses `cell`/`in concepts`. */
+  target?: AnnualHoleTarget;
   /** Related tags whose read failed. */
   unread?: readonly string[];
   /** The filer's fiscal-year ends; a series of balances shows no hole without them. */
@@ -104,7 +119,7 @@ function stillOpen(open: readonly Period[], filled: readonly Period[]): Period[]
 }
 
 /** Every hole in an annual series, oldest first. */
-function findHoles(rows: readonly FramedUnit[], yearEnds: readonly string[]): Hole[] {
+function findHoles(rows: readonly AnnualSeriesRow[], yearEnds: readonly string[]): Hole[] {
   const sorted = [...rows].sort((a, b) => a.end.localeCompare(b.end));
   return sorted.flatMap((newer, i) => {
     const older = sorted[i - 1];
@@ -205,15 +220,18 @@ function nameRuns(items: readonly { at?: number | undefined; name: string }[]): 
 }
 
 /**
- * Values under the concept's own tags: each tag's, then why none of them is a row. A
- * restated one gives its first value too, as a restated row does (#337): Western Digital's
+ * Values under the concept's own tags: each tag's, then why none of them is a row or cell.
+ * A restated one gives its first value too, as a restated row does (#337): Western Digital's
  * fiscal 2023 is on the post-separation basis and the row before it is not.
  */
 function describeOwnFills(
   fills: readonly TagPrioritizedUnit[],
-  rows: readonly FramedUnit[],
+  rows: readonly AnnualSeriesRow[],
   facts: readonly TagPrioritizedUnit[],
+  item: 'row' | 'cell',
+  periodOf?: (fact: SourcedUnit) => string | undefined,
 ): string[] {
+  if (fills.length === 0) return [];
   const sentences: string[] = [];
   const periodFacts = indexPeriodFacts(facts);
   for (const [tag, values] of Map.groupBy(fills, (fill) => fill.tag)) {
@@ -233,24 +251,34 @@ function describeOwnFills(
   const unframed: TagPrioritizedUnit[] = [];
   const setAside = new Set<string>();
   for (const fill of fills) {
-    const frame = facts.find(
+    const framed = facts.find(
       (fact) =>
         fact.frame &&
         fact.tag === fill.tag &&
         fact.unit === fill.unit &&
         fact.start === fill.start &&
         fact.end === fill.end,
-    )?.frame;
-    if (!frame) unframed.push(fill);
-    else if (rows.some((row) => row.frame === frame)) {
-      sentences.push(
-        `SEC frames ${dates(fill)} as ${frame}, the key another row holds, so no row holds it.`,
-      );
+    );
+    const frame = framed?.frame;
+    if (!framed || !frame) {
+      unframed.push(fill);
+      continue;
+    }
+    const sameFrame = rows.some((row) => row.frame === frame);
+    const key = sameFrame ? frame : periodOf?.(framed);
+    if (sameFrame || (Boolean(key) && rows.some((row) => (row.period ?? row.frame) === key))) {
+      const subject =
+        key && key !== frame
+          ? `${dates(fill)} aligns to ${key} (frame ${frame})`
+          : `SEC frames ${dates(fill)} as ${frame}`;
+      sentences.push(`${subject}, the key another ${item} holds, so no ${item} holds it.`);
     } else if (fill.start && matchesPeriodType(frame, 'quarterly')) {
       sentences.push(
-        `SEC frames ${dates(fill)} as ${frame}, a quarter, so no annual row holds it.`,
+        `SEC frames ${dates(fill)} as ${frame}, a quarter, so no annual ${item} holds it.`,
       );
-    } else setAside.add(fill.tag);
+    } else {
+      setAside.add(fill.tag);
+    }
   }
   if (unframed.length > 0) {
     const noun = unframed[0]?.start ? 'period' : 'date';
@@ -261,7 +289,7 @@ function describeOwnFills(
           ? `that ${noun}`
           : `those ${noun}s`;
     sentences.push(
-      `SEC gives ${named} no frame, so no row holds ${unframed.length === 1 ? 'it' : 'them'}.`,
+      `SEC gives ${named} no frame, so no ${item} holds ${unframed.length === 1 ? 'it' : 'them'}.`,
     );
   }
   if (setAside.size > 0) {
@@ -276,6 +304,7 @@ function describeRelatedFills(
   fills: readonly SourcedUnit[],
   positions: ReadonlyMap<string, number>,
   defined: boolean,
+  target: AnnualHoleTarget,
 ): string[] {
   const held = nameRuns(
     fills.map((fill) => {
@@ -285,27 +314,40 @@ function describeRelatedFills(
       return { name: `${dates(fill)}${partial ? ` (${partial})` : ''}` };
     }),
   );
+  const recipe =
+    target === 'compare_companies'
+      ? `Pass "${tag}" in concepts to read it.`
+      : `Pass "${tag}" as concept to read it.`;
   return [
     `The related tag ${tag} holds ${AND.format(held)}.`,
     ...(defined
       ? []
       : [
-          `It has a different definition and is never substituted for this concept: ${note} Pass "${tag}" as concept to read it.`,
+          `It has a different definition and is never substituted for this concept: ${note} ${recipe}`,
         ]),
   ];
 }
 
 /**
  * One caveat naming each interior hole of a full annual series, oldest first, and what
- * fills it (#342), or `undefined` when consecutive rows are consecutive years. In order:
- * a value under the concept's own tags from an annual report, which has no row because
- * SEC gives it no frame; the periods a related tag holds in the same unit; a related tag
- * whose read failed; else that no tag holds one. `rows` are every annual row, not the
- * ones a `limit` shows, all in one unit.
+ * fills it (#342, #344), or `undefined` when consecutive rows are consecutive years. In
+ * order: a value under the concept's own tags from an annual report, which has no row
+ * because SEC gives it no frame or because another period holds its key; the periods a
+ * related tag holds in the same unit; a related tag whose read failed; else that no tag
+ * holds one. `rows` are every annual row, not the ones a `limit` or `periods` shows, all
+ * in one unit.
  */
 export function annualHoleCaveat(
-  rows: readonly FramedUnit[],
-  { defined = [], facts, related, unread = [], yearEnds = [] }: AnnualHoleSources,
+  rows: readonly AnnualSeriesRow[],
+  {
+    defined = [],
+    facts,
+    periodOf,
+    related,
+    target = 'get_financials',
+    unread = [],
+    yearEnds = [],
+  }: AnnualHoleSources,
 ): string | undefined {
   const holes = findHoles(rows, yearEnds);
   const unit = rows[0]?.unit;
@@ -344,19 +386,20 @@ export function annualHoleCaveat(
   }
 
   const balances = rows[0]?.start === undefined;
+  const item = target === 'compare_companies' ? 'cell' : 'row';
   const nameOpen = (periods: readonly Period[]) =>
     nameRuns(periods.map((period) => ({ at: positions.get(period.end), name: dates(period) })));
   const lead = holes.map(({ newer, older, open }) => {
     const named = balances
       ? `the fiscal-year end${open.length > 1 ? 's' : ''} ${AND.format(nameOpen(open))}`
       : AND.format(open.map(dates));
-    return `${named}, between ${older.frame} and ${newer.frame}`;
+    return `${named}, between ${older.period ?? older.frame} and ${newer.period ?? newer.frame}`;
   });
   const sentences = [
-    `No annual row ${balances ? 'falls on' : 'covers'} ${lead.join('; ')}.`,
-    ...describeOwnFills(own, rows, facts),
+    `No annual ${item} ${balances ? 'falls on' : 'covers'} ${lead.join('; ')}.`,
+    ...describeOwnFills(own, rows, facts, item, periodOf),
     ...[...held].flatMap(([reading, fills]) =>
-      describeRelatedFills(reading, fills, positions, defined.includes(reading.tag)),
+      describeRelatedFills(reading, fills, positions, defined.includes(reading.tag), target),
     ),
   ];
   if (left.length > 0) {
