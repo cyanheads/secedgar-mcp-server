@@ -51,22 +51,56 @@ export function indexPeriodFacts(facts: Iterable<SourcedUnit>): PeriodFactIndex 
   return index;
 }
 
-/** The unit a filer rounded a value to, millions or thousands; 0 when the value shows neither. */
-function roundedTo(value: number): number {
+/** Whole-number rounding steps for scale-reported totals and share counts. */
+const WHOLE_ROUNDING_STEPS = [1_000_000_000, 1_000_000, 1_000] as const;
+
+/**
+ * Per-share rounding steps (`/shares` units only), with integer reciprocals for exact
+ * decimal divisibility. Stops at the cent (`0.01`) so JSON-trimmed values like `1.4`
+ * (`$1.40`) or `1` (`$1.00`) never pick up a dime or dollar rounding tolerance.
+ */
+const PER_SHARE_ROUNDING_STEPS = [
+  { inv: 100, step: 0.01 },
+  { inv: 1_000, step: 0.001 },
+] as const;
+
+/**
+ * The rounding step a value shows in `unit`: billions, millions, or thousands for
+ * scale-reported figures; cents or mills for `/shares` units. Zero carries no step.
+ */
+function roundedTo(value: number, unit: string): number {
   if (value === 0) return 0;
-  return [1_000_000, 1_000].find((unit) => value % unit === 0) ?? 0;
+  if (unit.endsWith('/shares')) {
+    return (
+      PER_SHARE_ROUNDING_STEPS.find(
+        ({ inv }) => Math.abs(value * inv - Math.round(value * inv)) < 1e-9,
+      )?.step ?? 0
+    );
+  }
+  return WHOLE_ROUNDING_STEPS.find((step) => value % step === 0) ?? 0;
+}
+
+/**
+ * Whether `a` and `b` differ by at most half of the coarser value's own rounding unit
+ * (#337, #348) — e.g. Tesla's 2018 net loss filed as `-976,091,000` then `-976,000,000`,
+ * Citigroup's 2023 assets filed as `2,411,834,000,000` then `2,412,000,000,000`, or HPE's
+ * dividend filed as `0.06` then `0.055`.
+ */
+function isRounding(a: number, b: number, unit: string): boolean {
+  const step = Math.max(roundedTo(a, unit), roundedTo(b, unit));
+  if (step === 0) return false;
+  return Math.abs(a - b) <= step / 2 + (step < 1 ? 1e-9 : 0);
 }
 
 /**
  * The earliest fact for a row's period when its value is not the row's, else
- * `undefined`. A difference smaller than the coarser value's own unit is rounding, not a
- * revision: Tesla's 2018 net loss was filed as 976,091,000 and later as 976,000,000.
+ * `undefined`. A difference within half of the coarser value's rounding unit is rounding,
+ * not a revision.
  */
 export function firstReported(row: SourcedUnit, index: PeriodFactIndex): SourcedUnit | undefined {
   const first = index.get(periodKey(row))?.[0];
   if (!first || first.val === row.val) return;
-  const rounding = Math.max(roundedTo(first.val), roundedTo(row.val));
-  return Math.abs(first.val - row.val) < rounding ? undefined : first;
+  return isRounding(first.val, row.val, row.unit) ? undefined : first;
 }
 
 /** A restatement moves a value by at least this share of it to count as a basis change. */
@@ -120,6 +154,7 @@ function breakBetween(
 
   const like = facts.find(({ accn }) => accn === other.accn);
   const earlier = (like ?? last).val;
+  if (earlier === revised.val || isRounding(earlier, revised.val, revised.unit)) return;
   // The margin keeps a move of exactly 1% on a per-share value from falling to float error.
   if (Math.abs(revised.val / earlier - 1) < MIN_BASIS_SHIFT - 1e-9) return;
   return { earlier, likeForLike: like !== undefined, other, restatement, revised };

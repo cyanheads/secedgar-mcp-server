@@ -5,14 +5,18 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import type { SourcedUnit } from '@/services/edgar/concept-series.js';
+import {
+  companyFactsUnits,
+  type SourcedUnit,
+  seriesFromCompanyFacts,
+} from '@/services/edgar/concept-series.js';
 import {
   basisBreakCaveat,
   firstReported,
   indexPeriodFacts,
   type SeriesRow,
 } from '@/services/edgar/series-revisions.js';
-import { recordedSeries } from '../../support/recorded-series.js';
+import { recordedFacts, recordedSeries } from '../../support/recorded-series.js';
 
 /** Every marked row of a recorded series as `[period, first value, first accession, first filed]`. */
 function marks(ticker: string, concept: string, periodType: 'annual' | 'quarterly', limit = 100) {
@@ -398,6 +402,144 @@ describe('basisBreakCaveat rules (#337)', () => {
     expect(pairs(caveat(facts, [newest, ...years(facts)]))).toEqual([
       'CY2021/CY2022',
       'CY2022/CY2023',
+    ]);
+  });
+});
+
+describe('unit-aware half-unit rounding (#348)', () => {
+  it('suppresses cent rounding on HPE quarterly dividends_per_share (0.06 vs 0.055)', () => {
+    expect(marks('HPE', 'dividends_per_share', 'quarterly')).toEqual([]);
+    expect(recordedBreaks('HPE', 'dividends_per_share', 'quarterly')).toBeUndefined();
+  });
+
+  it('drops cent-rounded periods on RTX dividends_per_share while keeping genuine 2020 revisions', () => {
+    const marked = marks('RTX', 'dividends_per_share', 'quarterly');
+    expect(marked.map(([period, first]) => [period, first])).toEqual([
+      ['CY2020Q3', 0.475],
+      ['CY2020Q2', 0.475],
+    ]);
+    const caveat = recordedBreaks('RTX', 'dividends_per_share', 'quarterly');
+    expect(pairs(caveat)).toEqual(['CY2020Q1/CY2020Q2']);
+    expect(caveat).not.toContain('CY2008Q3');
+    expect(caveat).not.toContain('CY2009Q1');
+  });
+
+  it('suppresses cent and 3-vs-4-decimal rounding on PG quarterly dividends_per_share', () => {
+    expect(marks('PG', 'dividends_per_share', 'quarterly')).toEqual([]);
+    expect(recordedBreaks('PG', 'dividends_per_share', 'quarterly')).toBeUndefined();
+  });
+
+  it('drops billions-rounded Citigroup assets while keeping genuine revisions and CY2021Q2I break', () => {
+    const payload = recordedFacts('C');
+    const series = seriesFromCompanyFacts(payload, 'us-gaap', ['Assets']);
+    const facts = companyFactsUnits(payload, 'us-gaap', ['Assets']);
+    const index = indexPeriodFacts(facts);
+    const rows = (series?.series ?? []).map((item) => ({ ...item, period: item.frame }));
+    const marked = rows.flatMap((item) => {
+      const first = firstReported(item, index);
+      return first ? [[item.period, item.val, first.val]] : [];
+    });
+    expect(marked).toEqual([
+      ['CY2021Q2I', 2_291_000_000_000, 2_327_868_000_000],
+      ['CY2021Q1I', 2_291_000_000_000, 2_314_266_000_000],
+      ['CY2014Q4I', 1_842_181_000_000, 1_842_530_000_000],
+      ['CY2013Q4I', 1_880_035_000_000, 1_880_382_000_000],
+    ]);
+    const caveat = basisBreakCaveat(rows, index, 'all');
+    expect(pairs(caveat)).toEqual(['CY2021Q2I/CY2021Q3I']);
+  });
+
+  it('preserves recorded 1-cent revisions on WMT (3.7 -> 3.71) and C (1 -> 1.01)', () => {
+    expect(marks('WMT', 'eps_diluted', 'annual')).toContainEqual([
+      'CY2009',
+      3.7,
+      expect.any(String),
+      expect.any(String),
+    ]);
+    expect(marks('C', 'eps_diluted', 'quarterly')).toContainEqual([
+      'CY2013Q3',
+      1,
+      expect.any(String),
+      expect.any(String),
+    ]);
+  });
+
+  it.each([
+    // Cent & mill rounding on /shares units (suppressed)
+    ['cent half-unit (HPE)', 'USD/shares', 0.06, 0.055, false],
+    ['cent half-unit IEEE-754 (RTX 0.39 -> 0.385)', 'USD/shares', 0.39, 0.385, false],
+    ['cent half-unit (RTX 0.43 -> 0.425)', 'USD/shares', 0.43, 0.425, false],
+    ['negative cent half-unit symmetric', 'USD/shares', -0.39, -0.385, false],
+    ['EUR/shares cent rounding', 'EUR/shares', 0.48, 0.4818, false],
+    ['JSON-trimmed whole dollar to sub-cent', 'USD/shares', 1, 1.004, false],
+    ['3-vs-4-decimal rounding (PG)', 'USD/shares', 0.663, 0.6629, false],
+    ['exact half-mill rounding', 'USD/shares', 0.001, 0.0015, false],
+    // Real 1-cent & past-half-unit revisions on /shares units (preserved)
+    ['1-cent revision 1.39 -> 1.4', 'USD/shares', 1.39, 1.4, true],
+    ['1-cent revision IEEE-754 (WMT 3.7 -> 3.71)', 'USD/shares', 3.7, 3.71, true],
+    ['1-cent revision IEEE-754 (JPM 5.34 -> 5.33)', 'USD/shares', 5.34, 5.33, true],
+    ['1-cent revision from integer (C 1 -> 1.01)', 'USD/shares', 1, 1.01, true],
+    ['negative 1-cent revision (-0.93 -> -0.92)', 'USD/shares', -0.93, -0.92, true],
+    ['past half-cent shift (0.05 -> 0.058)', 'USD/shares', 0.05, 0.058, true],
+    ['just past half-cent shift (0.05 -> 0.0551)', 'USD/shares', 0.05, 0.0551, true],
+    ['past half-mill shift (0.663 -> 0.6636)', 'USD/shares', 0.663, 0.6636, true],
+    ['high-priced per-share does not use whole-thousand step', 'USD/shares', 1_000, 1_200, true],
+    // Zero carries no rounding unit (preserved)
+    ['zero to 400 USD', 'USD', 0, 400, true],
+    ['zero to 0.004 USD/shares', 'USD/shares', 0, 0.004, true],
+    ['zero to 0.0004 USD/shares', 'USD/shares', 0, 0.0004, true],
+    ['0.004 to zero USD/shares', 'USD/shares', 0.004, 0, true],
+    // Non-/shares units never get fractional rounding (preserved)
+    ['pure ratio 0.06 -> 0.055', 'pure', 0.06, 0.055, true],
+    ['FX unit USD/EUR 0.06 -> 0.055', 'USD/EUR', 0.06, 0.055, true],
+    // Billions rounding on scale units (both sides of half-billion)
+    [
+      'billions rounding (C 2,411,834M -> 2,412B)',
+      'USD',
+      2_411_834_000_000,
+      2_412_000_000_000,
+      false,
+    ],
+    ['negative billions rounding symmetric', 'USD', -2_412_000_000_000, -2_411_834_000_000, false],
+    ['exact half-billion rounding', 'USD', 2_411_500_000_000, 2_412_000_000_000, false],
+    ['1 dollar past half-billion is a revision', 'USD', 2_411_499_999_999, 2_412_000_000_000, true],
+    ['past half-billion (2,411,200M -> 2,412B)', 'USD', 2_411_200_000_000, 2_412_000_000_000, true],
+    ['past half-billion (1,000M -> 1,800M)', 'USD', 1_000_000_000, 1_800_000_000, true],
+  ])('%s (%s: %d -> %d) is a revision: %s', (_label, unit, first, latest, revised) => {
+    const facts = [
+      reported('CY2022', '2023-02-01', first, { unit }),
+      reported('CY2022', '2024-02-01', latest, { unit }),
+    ];
+    expect(firstReported(row('CY2022', facts), indexPeriodFacts(facts))?.val).toBe(
+      revised ? first : undefined,
+    );
+  });
+
+  it('guards breakBetween against rounding in a 3-filing sequence (0.10 -> 0.055 -> 0.06)', () => {
+    // Filing 1 reported 0.10; Filing 2 restated CY2021 to 0.055 alongside CY2022; Filing 3
+    // repeated CY2021 rounded to the cent (0.06). CY2021 still carries first_reported 0.10,
+    // but CY2021 vs CY2022 shares Filing 2's basis (0.055 vs 0.06 is rounding, not a break).
+    const roundedSequence = [
+      reported('CY2021', '2022-02-01', 0.1, { unit: 'USD/shares' }),
+      reported('CY2021', '2023-02-01', 0.055, { unit: 'USD/shares' }),
+      reported('CY2022', '2023-02-01', 0.06, { unit: 'USD/shares' }),
+      reported('CY2021', '2024-02-01', 0.06, { unit: 'USD/shares' }),
+    ];
+    const index = indexPeriodFacts(roundedSequence);
+    const rows = [row('CY2022', roundedSequence), row('CY2021', roundedSequence)];
+    expect(firstReported(row('CY2021', roundedSequence), index)?.val).toBe(0.1);
+    expect(basisBreakCaveat(rows, index, 'annual')).toBeUndefined();
+
+    // Contrast: when Filing 3 moves past half a cent (0.055 -> 0.07), the break fires.
+    const realMove = [
+      reported('CY2021', '2022-02-01', 0.1, { unit: 'USD/shares' }),
+      reported('CY2021', '2023-02-01', 0.055, { unit: 'USD/shares' }),
+      reported('CY2022', '2023-02-01', 0.06, { unit: 'USD/shares' }),
+      reported('CY2021', '2024-02-01', 0.07, { unit: 'USD/shares' }),
+    ];
+    const realRows = [row('CY2022', realMove), row('CY2021', realMove)];
+    expect(pairs(basisBreakCaveat(realRows, indexPeriodFacts(realMove), 'annual'))).toEqual([
+      'CY2021/CY2022',
     ]);
   });
 });
