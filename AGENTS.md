@@ -157,7 +157,7 @@ Tailor suggestions to what's actually missing or stale — don't recite the full
 | `series-holes` | `src/services/edgar/series-holes.ts` | The interior holes of an annual series and what fills them (`annualHoleCaveat`, #342) |
 | `filer-name` | `src/services/edgar/filer-name.ts` | `filerName`, the one name a tool gives a resolved filer (#340) |
 | `fails-to-deliver` | `src/services/edgar/fails-to-deliver.ts` | Parses one SEC fails-to-deliver zip to each symbol's newest row, and spells a ticker as the files do (#329) |
-| `issuer-cusip` | `src/services/edgar/issuer-cusip.ts` | Which ticker to look up for a past month, and the CUSIP or one of six miss reasons (#329) |
+| `issuer-cusip` | `src/services/edgar/issuer-cusip.ts` | Which ticker to look up for a past month, and the CUSIP or one of seven miss reasons (#329, #346) |
 | `fiscal-periods` | `src/services/edgar/fiscal-periods.ts` | Fiscal-Q4 frame caveat, per-filer missing-quarter detection, and date-aligned one-quarter-a-year caveats (`singleQuarterCaveats`, #289); `quarterSum` says whether a concept's quarters add up to its year (#332) |
 | `eight-k-items` | `src/services/edgar/eight-k-items.ts` | 8-K item-code decode tables for both numbering regimes; shape-driven `decodeEightKItem`; the shared 8-K form test `isMaterialEventForm` and dataframe columns `eightKItemColumns` |
 | `xml-nodes` | `src/services/edgar/xml-nodes.ts` | Prefix-insensitive tag lookup, direct-child readers, and value coercion (`xsDate` among them) shared by the SEC XML parsers |

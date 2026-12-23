@@ -47,11 +47,51 @@ const zipped = (text: string) => zipSync({ 'cnsfails.txt': strToU8(text) });
 const FIRST_HALF = zipped(fixture('cnsfails202609a.txt'));
 const SECOND_HALF = zipped(fixture('cnsfails202609b.txt'));
 
+/** Real SEC FTD rows from 2020-06 and 2017-06b, LF-delimited as SEC serves them (#346). */
+const FTD_HEADER = 'SETTLEMENT DATE|CUSIP|SYMBOL|QUANTITY (FAILS)|DESCRIPTION|PRICE';
+const FTD_2020_06 = zipped(
+  [
+    FTD_HEADER,
+    '20200625|25459Y116|CHAD|1200|DIREXION SHS ETF TR DAILY CSI|45.10',
+    '20200630|78462F103|SPY|50000|SPDR S&P 500 ETF TR|308.36',
+    '20200630|922908363|VOO|10000|VANGUARD INDEX FDS S&P 500 ETF|283.90',
+    '20200630|063679864|FNGD|500|MICROSECTORS FANG+ INDEX -3X I|12.40',
+    '20200630|002120202|LIFE|2500|ATYR PHARMA INC COM NEW|4.15',
+  ].join('\n'),
+);
+const FTD_2017_06 = zipped(
+  [
+    FTD_HEADER,
+    '20170627|G06242104|TEAM|3400|ATLASSIAN CORP PLC CLA (GBR)|35.20',
+    '20170630|46090K109|SNOW|900|INTRAWEST RESORTS HOLDINGS INC|23.70',
+    '20170628|254687106|DIS|8100|WALT DISNEY CO-DISNEY COMMON|106.25',
+    '20170628|02079K305|GOOGL|4000|ALPHABET INC CAP STK CL A|940.00',
+    '20170629|02079K107|GOOG|2000|ALPHABET INC CAP STK CL C|918.00',
+  ].join('\n'),
+);
+
+/** Extra real SEC `company_tickers.json` entries merged for #346 tool-level tests. */
+const EXTRA_TICKERS: Record<string, { cik_str: number; ticker: string; title: string }> = {
+  '900': { cik_str: 1805526, ticker: 'CHAD', title: 'DeFi Development Corp.' },
+  '901': { cik_str: 1650372, ticker: 'TEAM', title: 'Atlassian Corp' },
+  '902': { cik_str: 884394, ticker: 'SPY', title: 'SPDR S&P 500 ETF TRUST' },
+  '903': { cik_str: 1640147, ticker: 'SNOW', title: 'Snowflake Inc.' },
+  '904': { cik_str: 1744489, ticker: 'DIS', title: 'Walt Disney Co' },
+  '905': { cik_str: 1788451, ticker: 'LIFE', title: 'Ethos Technologies Inc.' },
+};
+
+const EXTENDED_TICKER_FILE = JSON.stringify({
+  ...(JSON.parse(TICKER_FILE) as Record<string, unknown>),
+  ...EXTRA_TICKERS,
+});
+
 /** A file's answer: its bytes, a page, a bare status, or `'silent'` for headers that never come. */
 type FileAnswer = Uint8Array<ArrayBuffer> | string | number;
 
 /** Every SEC request the stub answered, in order. */
 let requested: string[];
+/** What `company_tickers.json` returns for the current test. */
+let tickerFile: string;
 /** What each fails-to-deliver file answers, by its month and half; any other answers 404. */
 let files: Record<string, FileAnswer>;
 /** The documents each full-text query matches; any other query matches one. */
@@ -68,8 +108,18 @@ function answerFile(answer: FileAnswer, signal?: AbortSignal | null): Response |
     : new Response(answer);
 }
 
+/** Quarter end matching the filing window's start date (`YYYY-07-01` -> `YYYY-06-30`). */
+function periodEndingFor(startdt: string | null): string {
+  if (startdt === '2020-07-01') return '2020-06-30';
+  if (startdt === '2017-07-01') return '2017-06-30';
+  return '2026-09-30';
+}
+
 function searchAnswer(url: URL): Response {
   const total = totals[url.searchParams.get('q') ?? ''] ?? 1;
+  const periodEnding = periodEndingFor(url.searchParams.get('startdt'));
+  const fileDate =
+    periodEnding === '2026-09-30' ? '2026-11-10' : `${periodEnding.slice(0, 4)}-08-10`;
   const hits = Array.from({ length: Math.min(total, 100) }, (_, i) => {
     const adsh = `0000000000-26-${String(i).padStart(6, '0')}`;
     const cik = String(i + 1).padStart(10, '0');
@@ -79,9 +129,9 @@ function searchAnswer(url: URL): Response {
         adsh,
         ciks: [cik],
         display_names: [`MANAGER ${i}  (CIK ${cik})`],
-        file_date: '2026-11-10',
+        file_date: fileDate,
         form: '13F-HR',
-        period_ending: '2026-09-30',
+        period_ending: periodEnding,
       },
     };
   });
@@ -92,6 +142,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date('2026-12-21T12:00:00.000Z'));
   requested = [];
+  tickerFile = TICKER_FILE;
   totals = {};
   files = { '202609a': FIRST_HALF, '202609b': SECOND_HALF };
   vi.mocked(getCanvasBridge).mockReturnValue(undefined);
@@ -100,7 +151,7 @@ beforeEach(() => {
     vi.fn(async (input: string, init?: RequestInit) => {
       requested.push(input);
       const url = new URL(input);
-      if (url.pathname.endsWith('/company_tickers.json')) return new Response(TICKER_FILE);
+      if (url.pathname.endsWith('/company_tickers.json')) return new Response(tickerFile);
       if (url.pathname.endsWith('/company_tickers_mf.json')) {
         return Response.json({
           fields: ['cik', 'seriesId', 'classId', 'symbol'],
@@ -324,6 +375,7 @@ describe('findHoldersTool — a ticker another company held then (#329)', () => 
     async (issuer) => {
       const result = await holders({ issuer });
 
+      expect(filesRead()).toEqual([]);
       expect(searched()).toEqual(['"Supernus, Inc."']);
       expect(result.structuredContent).toMatchObject({
         search_mode: 'name',
@@ -332,6 +384,134 @@ describe('findHoldersTool — a ticker another company held then (#329)', () => 
       });
     },
   );
+});
+
+describe('findHoldersTool — ETF mismatch guard and stale-holder verification (#346)', () => {
+  beforeEach(() => {
+    tickerFile = EXTENDED_TICKER_FILE;
+    files = {
+      '202006a': 404,
+      '202006b': FTD_2020_06,
+      '201706a': 404,
+      '201706b': FTD_2017_06,
+    };
+  });
+
+  it.each(['CHAD', '0001805526', 'DeFi Development Corp.'])(
+    'falls back to name search for %s in 2020-Q2 and names the ETF description and CUSIP on both surfaces',
+    async (issuer) => {
+      const result = await holders({ issuer, quarter: '2020-Q2' });
+
+      expect(result.isError).toBeFalsy();
+      expect(searched()).toEqual(['"DeFi Development Corp."']);
+      const expectedNotice = `SEC's fails-to-deliver data for 2020-06 lists CHAD as DIREXION SHS ETF TR DAILY CSI (CUSIP 25459Y116, settled 2020-06-25), which appears to be an unrelated fund or trust rather than this issuer. ${NAME_MATCH}`;
+      expect(result.structuredContent).toMatchObject({
+        resolved_issuer_name: 'DeFi Development Corp.',
+        resolved_issuer_cik: '0001805526',
+        search_mode: 'name',
+        search_key: '"DeFi Development Corp."',
+        notice: expectedNotice,
+      });
+      const text = readCommonMark(allText(result));
+      expect(text).toContain('DIREXION SHS ETF TR DAILY CSI');
+      expect(text).toContain('25459Y116');
+      expect(text).toContain(expectedNotice);
+    },
+  );
+
+  it.each(['0001650372', 'Atlassian Corp', 'TEAM'])(
+    'searches verified CUSIP G06242104 for %s in 2017-Q2 on both surfaces',
+    async (issuer) => {
+      const result = await holders({ issuer, quarter: '2017-Q2' });
+
+      expect(result.isError).toBeFalsy();
+      expect(searched()).toEqual(['G06242104']);
+      const expectedReading =
+        'TEAM read as CUSIP G06242104 (ATLASSIAN CORP PLC CLA (GBR)) from SEC fails-to-deliver data settled 2017-06-27';
+      expect(result.structuredContent).toMatchObject({
+        resolved_issuer_name: 'Atlassian Corp',
+        resolved_issuer_cik: '0001650372',
+        search_mode: 'cusip',
+        search_key: 'G06242104',
+      });
+      expect(String(bag(result.structuredContent).resolvedAs)).toContain(expectedReading);
+      expect(readCommonMark(allText(result))).toContain(expectedReading);
+      expect(result.structuredContent).not.toHaveProperty('notice');
+    },
+  );
+
+  it('reuses the cached 2017-06 FTD month across CIK, name, and ticker calls with zero duplicate fetches', async () => {
+    await holders({ issuer: '0001650372', quarter: '2017-Q2' });
+    await holders({ issuer: 'Atlassian Corp', quarter: '2017-Q2' });
+    await holders({ issuer: 'TEAM', quarter: '2017-Q2' });
+
+    expect(filesRead()).toEqual(['201706a', '201706b']);
+    expect(searched()).toEqual(['G06242104', 'G06242104', 'G06242104']);
+  });
+
+  it('unlocks verified primary and secondary tickers for Alphabet in 2017-Q2', async () => {
+    const result = await holders({ issuer: 'Alphabet Inc.', quarter: '2017-Q2' });
+
+    expect(result.structuredContent).toMatchObject({
+      search_mode: 'cusip',
+      search_key: '02079K305',
+      notice:
+        "The issuer's other securities in SEC's data, by CUSIP: GOOG (02079K107). Pass one as issuer or cusip to search it.",
+    });
+  });
+
+  it.each([
+    ['0001640147', 'Snowflake Inc.', 'SNOW', 'Intrawest Resorts Holdings, Inc.'],
+    ['0001744489', 'Walt Disney Co', 'DIS', 'Walt Disney Co'],
+  ])(
+    'keeps stale former-holder CIK %s (%s) in name mode when FTD matches %s',
+    async (cik, name, ticker, formerTitle) => {
+      const result = await holders({ issuer: cik, quarter: '2017-Q2' });
+
+      expect(result.structuredContent).toMatchObject({
+        resolved_issuer_cik: cik,
+        resolved_issuer_name: name,
+        search_mode: 'name',
+        search_key: `"${name}"`,
+      });
+      expect(String(bag(result.structuredContent).notice)).toContain(
+        `SEC's ticker file listed ${ticker} for ${formerTitle}`,
+      );
+      expect(readCommonMark(allText(result))).toContain(formerTitle);
+    },
+  );
+
+  it.each([
+    ['SPY', '78462F103', '0000884394'],
+    ['VOO', '922908363', '0000036405'],
+    ['FNGD', '063679864', '0000927971'],
+  ])(
+    'keeps genuine ETF, fund, and bank ETN ticker %s in cusip mode for 2020-Q2',
+    async (issuer, cusip, cik) => {
+      const result = await holders({ issuer, quarter: '2020-Q2' });
+
+      expect(result.structuredContent).toMatchObject({
+        resolved_issuer_cik: cik,
+        search_mode: 'cusip',
+        search_key: cusip,
+      });
+      expect(searched()).toEqual([cusip]);
+    },
+  );
+
+  it('attributes typed ticker LIFE in 2020-Q2 to aTYR PHARMA INC when both stale and non-stale holders exist', async () => {
+    const result = await holders({ issuer: 'LIFE', quarter: '2020-Q2' });
+
+    expect(result.structuredContent).toMatchObject({
+      resolved_issuer_name: 'aTYR PHARMA INC',
+      resolved_issuer_cik: '0001339970',
+      search_mode: 'cusip',
+      search_key: '002120202',
+    });
+    const text = readCommonMark(allText(result));
+    expect(text).toContain('aTYR PHARMA INC (CIK 0001339970)');
+    expect(text).toContain('002120202');
+  });
 });
 
 describe('findHoldersTool — no CUSIP for the issuer (#329)', () => {

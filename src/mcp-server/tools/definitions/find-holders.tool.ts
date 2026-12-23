@@ -120,6 +120,8 @@ function cusipMissText(miss: CusipMiss, month: string): string {
       return `How SEC's fails-to-deliver files spell ${miss.ticker} is not known here`;
     case 'other_holder':
       return `SEC's ticker file listed ${miss.ticker} for ${escapeMarkdownInline(miss.holder.title)} (CIK ${miss.holder.cik}) as late as ${miss.holder.month}, so its CUSIP in ${month} may be that company's`;
+    case 'other_security':
+      return `SEC's fails-to-deliver data for ${month} lists ${miss.ticker} as ${escapeMarkdownInline(miss.security.description)} (CUSIP ${miss.security.cusip}, settled ${miss.security.settled}), which appears to be an unrelated fund or trust rather than this issuer`;
     case 'not_listed':
       return `${miss.filesRead === 1 ? 'The one fails-to-deliver file' : 'The two fails-to-deliver files'} SEC serves for ${month} ${miss.filesRead === 1 ? 'does' : 'do'} not list ${miss.ticker}`;
     case 'no_files':
