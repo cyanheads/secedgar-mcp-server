@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.23.4](changelog/0.23.x/0.23.4.md) — 2026-12-22
+
+Financial revision checks ignore cent and billions rounding, secedgar_compare_companies caveats missing annual years, secedgar_find_holders rejects unrelated ETF CUSIPs and verifies stale former holders, and secedgar_search_filings normalizes spaced NEAR proximity operators.
+
 ## [0.23.3](changelog/0.23.x/0.23.3.md) — 2026-12-21
 
 secedgar_find_holders searches the issuer's CUSIP, search_filings refuses full-text syntax it cannot evaluate, financial series flag restatements and missing years, and fund, insider, and 13F results return more of what each filing states.

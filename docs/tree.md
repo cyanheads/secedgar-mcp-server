@@ -1,6 +1,6 @@
 # secedgar-mcp-server - Directory Structure
 
-Generated on: 2026-12-21 22:47:02
+Generated on: 2026-12-23 04:59:20
 
 ```text
 secedgar-mcp-server/
@@ -270,12 +270,17 @@ secedgar-mcp-server/
 │   │   │   └── fts10k-vertafore.json
 │   │   ├── companyfacts/
 │   │   │   ├── series/
+│   │   │   │   ├── C.json
 │   │   │   │   ├── CAT.json
 │   │   │   │   ├── GE.json
 │   │   │   │   ├── HD.json
+│   │   │   │   ├── HPE.json
 │   │   │   │   ├── INTC.json
 │   │   │   │   ├── MOS.json
+│   │   │   │   ├── PG.json
+│   │   │   │   ├── RTX.json
 │   │   │   │   ├── SPCE.json
+│   │   │   │   ├── STX.json
 │   │   │   │   ├── TSLA.json
 │   │   │   │   ├── WDC.json
 │   │   │   │   └── WMT.json
