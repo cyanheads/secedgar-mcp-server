@@ -373,3 +373,276 @@ describe('searchFilingsTool — entity tokens beside boolean syntax (#333)', () 
     },
   );
 });
+
+describe('searchFilingsTool — spaced NEAR (n) normalization (#347)', () => {
+  /**
+   * Real Apple 10-K / 10-K/A EFTS hits captured live for `iPod NEAR(5) nano`
+   * (CIK 0000320193, 2001-01-01 onward): 13 matching filings (12 10-K, 1 10-K/A).
+   */
+  const CAPTURED_APPLE_NEAR_HITS = [
+    [
+      '0001628280-16-020309',
+      'a201610-k9242016.htm',
+      '10-K',
+      '2016-10-26',
+      '2016-09-24',
+      'APPLE INC (AAPL) (CIK 0000320193)',
+      '10-K',
+    ],
+    [
+      '0001193125-15-356351',
+      'd17062d10k.htm',
+      '10-K',
+      '2015-10-28',
+      '2015-09-26',
+      'APPLE INC (AAPL) (CIK 0000320193)',
+      'FORM 10-K',
+    ],
+    [
+      '0001193125-14-383437',
+      'd783162d10k.htm',
+      '10-K',
+      '2014-10-27',
+      '2014-09-27',
+      'APPLE INC (AAPL) (CIK 0000320193)',
+      '10-K',
+    ],
+    [
+      '0001193125-13-416534',
+      'd590790d10k.htm',
+      '10-K',
+      '2013-10-30',
+      '2013-09-28',
+      'APPLE INC (AAPL) (CIK 0000320193)',
+      'FORM 10-K',
+    ],
+    [
+      '0001193125-12-444068',
+      'd411355d10k.htm',
+      '10-K',
+      '2012-10-31',
+      '2012-09-29',
+      'APPLE INC (AAPL) (CIK 0000320193)',
+      'FORM 10-K',
+    ],
+    [
+      '0001193125-11-282113',
+      'd220209d10k.htm',
+      '10-K',
+      '2011-10-26',
+      '2011-09-24',
+      'APPLE INC (AAPL) (CIK 0000320193)',
+      'FORM 10-K',
+    ],
+    [
+      '0001193125-10-238044',
+      'd10k.htm',
+      '10-K',
+      '2010-10-27',
+      '2010-09-25',
+      'APPLE INC (AAPL) (CIK 0000320193)',
+      'FOR THE FISCAL YEAR ENDED SEPTEMBER 25, 2010',
+    ],
+    [
+      '0001193125-10-012091',
+      'd10ka.htm',
+      '10-K/A',
+      '2010-01-25',
+      '2009-09-26',
+      'APPLE INC (AAPL) (CIK 0000320193)',
+      'AMENDMENT NO. 1 TO FORM 10-K',
+    ],
+    [
+      '0001193125-09-214859',
+      'd10k.htm',
+      '10-K',
+      '2009-10-27',
+      '2009-09-26',
+      'APPLE INC (AAPL) (CIK 0000320193)',
+      'FOR THE FISCAL YEAR ENDED SEPTEMBER 26, 2009',
+    ],
+    [
+      '0001193125-08-224958',
+      'd10k.htm',
+      '10-K',
+      '2008-11-05',
+      '2008-09-27',
+      'APPLE INC (AAPL) (CIK 0000320193)',
+      'FORM 10-K',
+    ],
+    [
+      '0001047469-07-009340',
+      'a2181030z10-k.htm',
+      '10-K',
+      '2007-11-15',
+      '2007-09-29',
+      'APPLE INC (AAPL) (CIK 0000320193)',
+      '10-K',
+    ],
+    [
+      '0001104659-06-084288',
+      'a06-25759_210k.htm',
+      '10-K',
+      '2006-12-29',
+      '2006-09-30',
+      'APPLE COMPUTER INC (AAPL) (CIK 0000320193)',
+      'ANNUAL REPORT PURSUANT TO SECTION 13 AND 15(D)',
+    ],
+    [
+      '0001104659-05-058421',
+      'a05-20674_110k.htm',
+      '10-K',
+      '2005-12-01',
+      '2005-09-24',
+      'APPLE COMPUTER INC (AAPL) (CIK 0000320193)',
+      'ANNUAL REPORT PURSUANT TO SECTION 13 AND 15(D)',
+    ],
+  ] as const;
+
+  const capturedEftsResponse = {
+    hits: {
+      total: { value: CAPTURED_APPLE_NEAR_HITS.length, relation: 'eq' as const },
+      hits: CAPTURED_APPLE_NEAR_HITS.map(
+        ([adsh, file, form, fileDate, periodEnding, displayName, fileDescription]) => ({
+          _id: `${adsh}:${file}`,
+          _score: 1,
+          _source: {
+            adsh,
+            form,
+            file_type: form,
+            file_date: fileDate,
+            period_ending: periodEnding,
+            display_names: [displayName],
+            ciks: [APPLE.cik],
+            file_description: fileDescription,
+            sics: ['3571'],
+            biz_locations: ['Cupertino, CA'],
+          },
+        }),
+      ),
+    },
+    query: { from: 0, size: 100, query: 'iPod NEAR(5) nano' },
+  };
+
+  it('matches NEAR(5) identically on NEAR (5) with structuredContent and content[] parity', async () => {
+    mockApi.searchFilings.mockResolvedValue(capturedEftsResponse);
+
+    const spaced = await run({
+      query: 'cik:320193 iPod NEAR (5) nano',
+      forms: ['10-K'],
+      ...FROM_2001,
+    });
+    const tight = await run({
+      query: 'cik:320193 iPod NEAR(5) nano',
+      forms: ['10-K'],
+      ...FROM_2001,
+    });
+
+    expect(sentQueries()).toEqual(['iPod NEAR(5) nano', 'iPod NEAR(5) nano']);
+    expect(mockApi.searchFilings).toHaveBeenCalledTimes(2);
+    expect(spaced.structuredContent).toEqual(tight.structuredContent);
+    expect(allText(spaced)).toBe(allText(tight));
+
+    const structured = bag(spaced.structuredContent);
+    expect(structured).toMatchObject({
+      total: 13,
+      total_is_exact: true,
+      total_documents: 13,
+      form_distribution: { '10-K': 12, '10-K/A': 1 },
+      effectiveQuery: 'iPod NEAR(5) nano (entity scope: CIK 0000320193)',
+    });
+    expect(records(structured.results)).toHaveLength(13);
+    expect(allText(spaced)).toContain('Found 13 filings (exact)');
+    expect(allText(spaced)).toContain('iPod NEAR(5) nano (entity scope: CIK 0000320193)');
+  });
+
+  it.each([
+    ['iPod NEAR (5) nano', 'iPod NEAR(5) nano'],
+    ['iPod NEAR  (5) nano', 'iPod NEAR(5) nano'],
+    ['iPod NEAR\t(5) nano', 'iPod NEAR(5) nano'],
+    ['iPod NEAR\n(5) nano', 'iPod NEAR(5) nano'],
+    ['iPod NEAR( 5 ) nano', 'iPod NEAR(5) nano'],
+    ['iPod NEAR ( 5 ) nano', 'iPod NEAR(5) nano'],
+    ['iPod NEAR () nano', 'iPod NEAR() nano'],
+    ['iPod NEAR( ) nano', 'iPod NEAR() nano'],
+    ['iPod NEAR (0) nano', 'iPod NEAR(0) nano'],
+    ['a NEAR (5) b NEAR (3) c', 'a NEAR(5) b NEAR(3) c'],
+    ['a NEAR(5) b NEAR (3) c', 'a NEAR(5) b NEAR(3) c'],
+    ['"iPod" NEAR (5) nano', '"iPod" NEAR(5) nano'],
+    ['iPod NEAR (5) (nano)', 'iPod NEAR(5) nano'],
+    ['iPod NEAR (5) nano AND shuffle', 'iPod NEAR(5) nano shuffle'],
+    ['(iPod NEAR (5) nano) shuffle', 'iPod NEAR(5) nano shuffle'],
+  ])('normalizes %s to %s on 2001+ search', async (query, expected) => {
+    const result = await run({ query, forms: ['10-K'], ...FROM_2001 });
+
+    expect(result.isError).toBeFalsy();
+    expect(sentQueries()).toEqual([expected]);
+    expect(bag(result.structuredContent).effectiveQuery).toBe(expected);
+    expect(allText(result)).toContain(expected);
+  });
+
+  it.each([
+    ['pre-2001', PRE_2001, 'cik:320193 iPod nano'],
+    ['straddling 2001', STRADDLING, 'cik:320193 iPod nano'],
+  ])(
+    'refuses NEAR (5) identically to NEAR(5) on %s with 0 SEC requests',
+    async (_label, window, search) => {
+      const spaced = await run({ query: 'cik:320193 iPod NEAR (5) nano', ...window });
+      const tight = await run({ query: 'cik:320193 iPod NEAR(5) nano', ...window });
+
+      const spacedError = wireError(spaced);
+      const tightError = wireError(tight);
+      expect(spacedError.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(spacedError).toEqual(tightError);
+      expect(spacedError.data).toMatchObject({
+        reason: 'unsupported_query_syntax',
+        searches: [search],
+      });
+      expect(allText(spaced)).toBe(allText(tight));
+      noRequestSent();
+    },
+  );
+
+  it.each([
+    ['iPod NEAR (5)', ['iPod']],
+    ['NEAR (5) nano', ['nano']],
+    ['iPod NEAR (5) "a b"', ['iPod "a b"']],
+    ['iPod NEAR (5) (nano OR shuffle)', ['iPod nano OR shuffle']],
+    ['iPod NEAR (5) nano OR Newton', ['iPod NEAR(5) nano', 'Newton']],
+    ['NOT (iPod NEAR (5) nano)', [] as string[]],
+  ])('refuses malformed %s before any SEC request with searches %j', async (query, searches) => {
+    const result = await run({ query, forms: ['10-K'], ...FROM_2001 });
+
+    const error = wireError(result);
+    expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(error.data).toMatchObject({ reason: 'unsupported_query_syntax', searches });
+    const read = readCommonMark(allText(result)).replace(/⟨code_inline:(.*?)⟩/g, '$1');
+    for (const search of searches) {
+      expect(error.message).toContain(search);
+      expect(allText(result)).toContain(`\`${search}\``);
+    }
+    expect(read).toContain(error.message);
+    noRequestSent();
+  });
+
+  it.each([
+    ['iPod near (5) nano', 'iPod near 5 nano'],
+    ['iPod Near (5) nano', 'iPod Near 5 nano'],
+    ['iPod NEAR (-1) nano', 'iPod NEAR NOT 1 nano'],
+    ['iPod NEAR (abc) nano', 'iPod NEAR abc nano'],
+    ['iPod NEAR "" nano', 'iPod NEAR nano'],
+    ['iPod NEAR ((5)) nano', 'iPod NEAR 5 nano'],
+    ['"NEAR (5)"', '"NEAR (5)"'],
+    ['NEAR (5)a', 'NEAR (5)a'],
+    ['NEAR (5)(a)', 'NEAR (5)(a)'],
+  ])('does not read %s as NEAR() on 2001+ or pre-2001', async (query, expected) => {
+    const post = await run({ query, forms: ['10-K'], ...FROM_2001 });
+    expect(post.isError).toBeFalsy();
+    expect(sentQueries()).toEqual([expected]);
+    expect(bag(post.structuredContent).effectiveQuery).toBe(expected);
+    expect(allText(post)).toContain(expected);
+
+    const pre = await run({ query: `cik:320193 ${query}`, forms: ['10-K'], ...PRE_2001 });
+    expect(pre.isError).toBeFalsy();
+  });
+});

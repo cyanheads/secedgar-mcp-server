@@ -74,6 +74,32 @@ describe('queryText', () => {
     ['„a b‟', '"a b"'],
     ['(a NEAR(5) b) c', 'a NEAR(5) b c'],
     ['(a) NEAR() (b)', 'a NEAR() b'],
+    // Spaced NEAR (n) / NEAR () variants respell to canonical NEAR(n) / NEAR() (#347).
+    ['a NEAR (5) b', 'a NEAR(5) b'],
+    ['a NEAR  (5) b', 'a NEAR(5) b'],
+    ['a NEAR\t(5) b', 'a NEAR(5) b'],
+    ['a NEAR\n(5) b', 'a NEAR(5) b'],
+    ['a NEAR( 5 ) b', 'a NEAR(5) b'],
+    ['a NEAR ( 5 ) b', 'a NEAR(5) b'],
+    ['a NEAR () b', 'a NEAR() b'],
+    ['a NEAR( ) b', 'a NEAR() b'],
+    ['a NEAR ( ) b', 'a NEAR() b'],
+    ['a NEAR (0) b', 'a NEAR(0) b'],
+    ['a NEAR (5) b NEAR (3) c', 'a NEAR(5) b NEAR(3) c'],
+    ['a NEAR(5) b NEAR (3) c', 'a NEAR(5) b NEAR(3) c'],
+    ['"iPod" NEAR (5) nano', '"iPod" NEAR(5) nano'],
+    ['iPod NEAR (5) (nano)', 'iPod NEAR(5) nano'],
+    ['iPod NEAR (5) nano AND shuffle', 'iPod NEAR(5) nano shuffle'],
+    ['(iPod NEAR (5) nano) shuffle', 'iPod NEAR(5) nano shuffle'],
+    ['((iPod NEAR (5) nano))', 'iPod NEAR(5) nano'],
+    // Inputs on the other side of the rule are NOT proximity operators.
+    ['near (5)', 'near 5'],
+    ['Near (5)', 'Near 5'],
+    ['NEAR (-1)', 'NEAR NOT 1'],
+    ['NEAR (abc)', 'NEAR abc'],
+    ['NEAR ""', 'NEAR'],
+    ['iPod NEAR "" nano', 'iPod NEAR nano'],
+    ['NEAR ((5))', 'NEAR 5'],
     ['', ''],
     ['( - ) OR "" NOT', ''],
   ])('sends %s as %j', (typed, expected) => {
@@ -91,10 +117,30 @@ describe('queryText', () => {
     ['"a OR (b)" "a - b" "CANNOT b" "a NOT"'],
     ['a "b c'],
     ['a* b NEAR(12) c NEAR() d'],
+    ['"NEAR (5)"'],
+    ['NEAR (5)a NEAR (5)(a)'],
     ['a’s ‘b’, S&P AT&T $5 50% and/or'],
   ])('leaves %s as typed', (typed) => {
     expect(refusal(typed)).toBeUndefined();
     expect(sent(typed)).toBe(typed);
+  });
+
+  it('sets respelled only when NEAR() whitespace was normalized (#347)', () => {
+    expect(parseFilingQuery('a NEAR(5) b').respelled).toBe(false);
+    expect(parseFilingQuery('a NEAR() b').respelled).toBe(false);
+    for (const spaced of [
+      'a NEAR (5) b',
+      'a NEAR  (5) b',
+      'a NEAR\t(5) b',
+      'a NEAR\n(5) b',
+      'a NEAR( 5 ) b',
+      'a NEAR ( 5 ) b',
+      'a NEAR () b',
+      'a NEAR( ) b',
+      'a NEAR (0) b',
+    ]) {
+      expect(parseFilingQuery(spaced).respelled, spaced).toBe(true);
+    }
   });
 });
 
@@ -165,6 +211,20 @@ describe('queryRefusal', () => {
     ['a NEAR(5)', 'matches NEAR() only between two plain words: a NEAR(5).'],
     ['NEAR(5) a', 'matches NEAR() only between two plain words: NEAR(5) a.'],
     ['a NEAR(5) (b OR c)', 'matches NEAR() only between two plain words: a NEAR(5) (b OR c).'],
+    // Spaced NEAR (n) triggers identical full-text refusals (#347).
+    [
+      'iPod NEAR (5) nano OR Newton',
+      'cannot join a NEAR() pair with OR: iPod NEAR(5) nano OR Newton.',
+    ],
+    ['NOT (iPod NEAR (5) nano)', 'cannot exclude a NEAR() pair: NOT (iPod NEAR(5) nano).'],
+    ['x -iPod NEAR (5) nano', 'cannot exclude a NEAR() pair: NOT (iPod NEAR(5) nano).'],
+    ['iPod NEAR (5) "a b"', 'matches NEAR() only between two plain words: iPod NEAR(5) "a b".'],
+    ['iPod NEAR (5)', 'matches NEAR() only between two plain words: iPod NEAR(5).'],
+    ['NEAR (5) nano', 'matches NEAR() only between two plain words: NEAR(5) nano.'],
+    [
+      'iPod NEAR (5) (nano OR shuffle)',
+      'matches NEAR() only between two plain words: iPod NEAR(5) (nano OR shuffle).',
+    ],
   ])('names what full-text search does with %s', (typed, expected) => {
     expect(does(typed)).toBe(expected);
     // The same query without NEAR() is one the local scan evaluates.
@@ -175,9 +235,38 @@ describe('queryRefusal', () => {
     ['a NEAR(5) b', FULL_TEXT, undefined],
     ['a NEAR(5) b', ARCHIVE, 'alone reads NEAR(): a NEAR(5) b.'],
     ['a NEAR(5) b', BOTH, 'alone reads NEAR(): a NEAR(5) b.'],
+    ['a NEAR (5) b', FULL_TEXT, undefined],
+    ['a NEAR (5) b', ARCHIVE, 'alone reads NEAR(): a NEAR(5) b.'],
+    ['a NEAR (5) b', BOTH, 'alone reads NEAR(): a NEAR(5) b.'],
+    ['a NEAR( 5 ) b', ARCHIVE, 'alone reads NEAR(): a NEAR(5) b.'],
+    ['a NEAR () b', BOTH, 'alone reads NEAR(): a NEAR() b.'],
     ['c OR (d "a b" NEAR() x*)', ARCHIVE, 'alone reads NEAR(): "a b" NEAR() x*.'],
   ])('reads NEAR() in %s on full-text search alone', (typed, readers, expected) => {
     expect(does(typed, readers)).toBe(expected);
+  });
+
+  it.each([
+    ['iPod near (5) nano'],
+    ['iPod Near (5) nano'],
+    ['iPod NEAR (-1) nano'],
+    ['iPod NEAR (abc) nano'],
+    ['iPod NEAR "" nano'],
+    ['iPod NEAR ((5)) nano'],
+    ['"NEAR (5)"'],
+    ['iPod NEAR (5)a nano'],
+    ['iPod NEAR (5)(a) nano'],
+  ])('does not treat %s as NEAR() on either side of 2001 (#347)', (typed) => {
+    expect(refusal(typed, FULL_TEXT)).toBeUndefined();
+    expect(refusal(typed, ARCHIVE)).toBeUndefined();
+    expect(refusal(typed, BOTH)).toBeUndefined();
+  });
+
+  it('produces identical straddling and pre-2001 refusals for NEAR (5) and NEAR(5) (#347)', () => {
+    for (const readers of [ARCHIVE, BOTH]) {
+      expect(refusal('iPod NEAR (5) nano', readers, 'cik:320193')).toEqual(
+        refusal('iPod NEAR(5) nano', readers, 'cik:320193'),
+      );
+    }
   });
 
   it.each([
@@ -388,6 +477,11 @@ describe('reads a query in time linear in its length', () => {
     ['one phrase holding *', (n: number) => `"${fill('a* ')(n)}"`],
     ['curly quotes', fill('“a”')],
     ['NEAR() pairs', fill('a NEAR(5) ')],
+    ['spaced NEAR (5) pairs', fill('a NEAR (5) ')],
+    ['unclosed NEAR ( runs', fill('NEAR ( ')],
+    ['nested NEAR ( runs', (n: number) => `${'NEAR ( '.repeat(n / 9)}5${' )'.repeat(n / 9)}`],
+    ['NEAR with many spaces before (', (n: number) => `NEAR${' '.repeat(n - 7)}(5)`],
+    ['NEAR with spaces inside (', (n: number) => `NEAR(${' '.repeat(n - 7)}5)`],
     ['one long line ending in a break', (n: number) => `${fill('§1 x')(n)}\ny`],
     ['breaks throughout', fill('  \r\n')],
   ])(

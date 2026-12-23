@@ -12,7 +12,7 @@
  * | `(a OR b)` | a group, when the `(` has a partner; an unpaired one is dropped |
  * | `401(k)`, `(re)insurance`, `(a)(2)` | a word, its parentheses holding no space |
  * | `a & b`, `"a", "b"` | both required, the punctuation between them no term |
- * | `a NEAR(5) b` | within 5 words, on full-text search alone |
+ * | `a NEAR(5) b`, `a NEAR (5) b` | within 5 words, on full-text search alone |
  *
  * EDGAR's side of each rule was read from the compiled query its search response echoes.
  * @module mcp-server/tools/filing-query
@@ -96,6 +96,25 @@ const SEARCHABLE_RE = /[\p{L}\p{N}*]/u;
 /** An operator that ends where it stands: before whitespace, a quote, a parenthesis, or the end. */
 const OPERATOR_AT_RE = /(?:AND|NOT|OR)(?![^\s"()])/y;
 const NEAR_RE = /^NEAR\(\d*\)$/;
+
+/**
+ * Digits inside a matched `(...)` pair holding only optional whitespace and ASCII digits, or
+ * `undefined` otherwise. Scans forward and stops on the first mismatch so nested `NEAR (` runs
+ * stay linear in the text (#347).
+ */
+function nearDigits(text: string, open: number, close: number): string | undefined {
+  let at = open + 1;
+  while (at < close && WHITESPACE_RE.test(text[at] ?? '')) at++;
+  const digitsStart = at;
+  while (at < close) {
+    const code = text.charCodeAt(at);
+    if (code < 48 || code > 57) break;
+    at++;
+  }
+  const digitsEnd = at;
+  while (at < close && WHITESPACE_RE.test(text[at] ?? '')) at++;
+  return at === close ? text.slice(digitsStart, digitsEnd) : undefined;
+}
 
 /** Each `(`'s closing index and -1 elsewhere, quoted text skipped. */
 function parenthesisPartners(text: string): Int32Array {
@@ -245,7 +264,21 @@ function tokenize(text: string): { depth: number; respelled: boolean; tokens: To
       if (word === 'AND' || !SEARCHABLE_RE.test(word)) respelled = true;
       else if (word === 'OR') tokens.push({ type: 'or' });
       else if (word === 'NOT') tokens.push({ type: 'not' });
-      else tokens.push({ type: NEAR_RE.test(word) ? 'near' : 'word', text: word });
+      else if (word === 'NEAR') {
+        let open = at;
+        while (open < text.length && WHITESPACE_RE.test(text[open] ?? '')) open++;
+        const partner = text[open] === '(' ? (partners[open] ?? -1) : -1;
+        const digits = partner >= 0 ? nearDigits(text, open, partner) : undefined;
+        if (digits !== undefined && !opensWord(open, partner)) {
+          respelled = true;
+          tokens.push({ type: 'near', text: `NEAR(${digits})` });
+          at = partner + 1;
+        } else {
+          tokens.push({ type: 'word', text: word });
+        }
+      } else {
+        tokens.push({ type: NEAR_RE.test(word) ? 'near' : 'word', text: word });
+      }
     }
   }
   return { tokens, respelled, depth: deepest };
