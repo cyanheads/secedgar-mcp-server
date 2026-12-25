@@ -1013,6 +1013,7 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
     end_date: 'filed_before',
     date_to: 'filed_before',
     form_types: 'forms',
+    form_type: 'forms',
     filing_limit: 'limit',
   },
 

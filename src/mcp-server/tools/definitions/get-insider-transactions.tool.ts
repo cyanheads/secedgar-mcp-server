@@ -22,7 +22,8 @@ import {
   limitClamp,
   withLimitClamps,
 } from '@/mcp-server/tools/limit-clamp.js';
-import { entityIndexMatch, resolvedAsField } from '@/mcp-server/tools/resolved-as.js';
+import { type FilerCandidates, resolveFiler } from '@/mcp-server/tools/resolve-filer.js';
+import { resolvedAsField } from '@/mcp-server/tools/resolved-as.js';
 import {
   EFTS_DEGRADED_ERROR,
   SEC_UPSTREAM_ERRORS,
@@ -33,7 +34,7 @@ import {
   toDatasetField,
 } from '@/services/canvas-bridge/canvas-bridge.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
-import { getEdgarApiService, NAME_WORD_CHAR } from '@/services/edgar/edgar-api-service.js';
+import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 import { filerName } from '@/services/edgar/filer-name.js';
 import {
   type Form4Amendments,
@@ -51,7 +52,7 @@ import {
 } from '@/services/edgar/ownership-parser.js';
 import { sameCik } from '@/services/edgar/same-cik.js';
 import { SubmissionsArchiveWalk } from '@/services/edgar/submissions-archive.js';
-import type { CikMatch, FilingsRecent } from '@/services/edgar/types.js';
+import type { FilingsRecent } from '@/services/edgar/types.js';
 
 /** Transaction type filter → SEC transaction codes. */
 const PURCHASE_CODES = new Set(['P']);
@@ -771,48 +772,28 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
     const api = getEdgarApiService();
     const scope = new CallScope(ctx.signal);
 
-    // Resolve company to CIK. Several companies fail before any Form 4 is read: the first
-    // is often not the one meant — a tie, a looser match, or the current holder of a name
-    // whose former holder filed the window asked for (#223).
-    const resolved = await api.resolveCik(input.company, scope);
-    if (Array.isArray(resolved) && resolved.length > 1) {
-      const { list, showing, data } = ambiguousMatches(resolved);
+    // Several companies fail before any Form 4 is read: the first is often not the one meant — a
+    // tie, a looser match, or the current holder of a name whose former holder filed the window
+    // asked for (#223). A reporting owner is a filer, seldom listed under a ticker (#309).
+    const { candidates, total }: FilerCandidates =
+      input.role === 'reporting_owner'
+        ? await resolveFiler(api, input.company, scope)
+        : { candidates: [await api.resolveCik(input.company, scope)].flat() };
+    if (candidates.length > 1) {
+      const { list, showing, data } = ambiguousMatches(candidates, { total });
       throw ctx.fail(
         'ambiguous_company',
         `'${input.company}' matches multiple companies: ${list}. Retry with one of these tickers or 10-digit CIKs.${showing}`,
         data,
       );
     }
-    let match: CikMatch | undefined = Array.isArray(resolved) ? resolved[0] : resolved;
+    const [match] = candidates;
     if (!match) {
-      const trimmed = input.company.trim();
-      const note = nonUsListingNote(trimmed);
-      if (input.role === 'reporting_owner' && !note && NAME_WORD_CHAR.test(trimmed)) {
-        const index = await api.resolveEntityByName(trimmed, scope);
-        if (index.matches.length > 1) {
-          const { list, showing, data } = ambiguousMatches(index.matches, {
-            total: index.total && {
-              count: index.total.value,
-              lowerBound: index.total.relation === 'gte',
-            },
-          });
-          throw ctx.fail(
-            'ambiguous_company',
-            `'${input.company}' matches multiple companies: ${list}. Retry with one of these tickers or 10-digit CIKs.${showing}`,
-            data,
-          );
-        }
-        const [hit] = index.matches;
-        if (hit) {
-          match = entityIndexMatch(trimmed, hit);
-        }
-      }
-      if (!match) {
-        throw ctx.fail(
-          'company_not_found',
-          `Company '${input.company}' not found.${note ? ` ${note}` : ''}`,
-        );
-      }
+      const note = nonUsListingNote(input.company.trim());
+      throw ctx.fail(
+        'company_not_found',
+        `Company '${input.company}' not found.${note ? ` ${note}` : ''}`,
+      );
     }
     if (match.reading) ctx.enrich({ resolvedAs: match.reading });
     // A match made on a former name carries no ticker, though its CIK may be listed; the ticker

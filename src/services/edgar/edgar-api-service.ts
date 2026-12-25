@@ -29,6 +29,20 @@ import { getServerConfig } from '@/config/server-config.js';
 import { type EdgarMirror, getEdgarMirror } from '@/services/edgar/mirror/index.js';
 import { type BodyCharset, BodyTextDecoder } from './body-text-decoder.js';
 import { CALL_FAILURE_BUDGET_MS, CallScope } from './call-scope.js';
+import {
+  buildWordOrderIndex,
+  isWholeName,
+  LAST_EXACT_TIER,
+  matchesByCik,
+  NAME_TIERS,
+  NAME_WORD_CHAR,
+  type NameQuery,
+  type NameTier,
+  nameQuery,
+  nameTier,
+  withoutTrailingTag,
+  wordOrderQueryKey,
+} from './company-names.js';
 import formerNamesData from './data/former-names.json' with { type: 'json' };
 import formerTickersData from './data/former-tickers.json' with { type: 'json' };
 import {
@@ -45,8 +59,17 @@ import {
   type SubmissionHeader,
 } from './filing-headers.js';
 import {
+  buildFormerListedNames,
+  formerListingMatches,
+  lastListedName,
+  listedNameIn,
+  reorderedListedNames,
+  wholeListedNames,
+} from './former-listed-names.js';
+import {
   buildFormerTickerIndex,
   type FormerTickerIndex,
+  type FormerTickerRow,
   readFormerTicker,
   withEarlierHolders,
 } from './former-tickers.js';
@@ -69,6 +92,11 @@ import type {
   SubmissionsResponse,
 } from './types.js';
 import { childText, findTag, findTags } from './xml-nodes.js';
+
+/** The former-ticker asset: what past captures of the ticker file list and today's does not (#237). */
+const formerTickerRows: readonly FormerTickerRow[] = formerTickersData as Array<
+  [string, string, string, string]
+>;
 
 const MAX_RETRIES = 3;
 const BASE_BACKOFF_MS = 1000;
@@ -532,6 +560,12 @@ interface TickerCache {
   loadedAt: number;
 }
 
+/** One ticker index's word-order keys (#236): of every name, and of each tagged one without its tag. */
+interface WordOrderIndexes {
+  readonly untagged: ReadonlyMap<string, readonly CikMatch[]>;
+  readonly written: ReadonlyMap<string, readonly CikMatch[]>;
+}
+
 /** A candidate suggestion from the trigram scan on no-result name search. */
 export interface CompanySuggestion {
   cik: string;
@@ -626,331 +660,6 @@ export interface SeriesFilingFeed {
   /** Registrant trust the series belongs to. Absent when the series is unknown to EDGAR. */
   registrantCik: string | undefined;
   registrantName: string | undefined;
-}
-
-// ---------------------------------------------------------------------------
-// Corporate-suffix normalization
-// ---------------------------------------------------------------------------
-
-/**
- * Terminal corporate-suffix token → the canonical long form it compares as. Four
- * separate buckets, never merged: the registry carries real distinct registrants
- * that differ only in which suffix they use (`TORO CO` CIK 0000737758 vs
- * `TORO CORP.` CIK 0001941131), so one shared "has a suffix" marker would compare
- * two different companies equal.
- */
-const SUFFIX_CANONICAL = new Map([
-  ['corp', 'corporation'],
-  ['corporation', 'corporation'],
-  ['inc', 'incorporated'],
-  ['incorporated', 'incorporated'],
-  ['co', 'company'],
-  ['company', 'company'],
-  ['ltd', 'limited'],
-  ['limited', 'limited'],
-]);
-
-/**
- * Expand a lowercased company name's trailing corporate-suffix token to its
- * canonical long form, so a query spelling the suffix out matches a registry title
- * abbreviating it (`beacon financial corporation` ↔ `beacon financial corp`) (#107).
- *
- * Only the terminal whitespace-delimited token is considered, and a trailing `.`
- * or `,` is stripped from it as part of recognizing it (`toro corp.`,
- * `society pass incorporated.`). Everything else is left byte-for-byte alone: the
- * long-form words also occur mid-name in titles ending in a different suffix
- * (`american water works company, inc.`), and a terminal token that only contains
- * a suffix (`ltd./adr`) is not one. Names with no recognized terminal suffix come
- * back unchanged, so the result is safe to compare against a raw lowercased name.
- */
-export function normalizeCompanySuffix(name: string): string {
-  const cut = name.lastIndexOf(' ');
-  if (cut < 0) return name;
-  const canonical = SUFFIX_CANONICAL.get(name.slice(cut + 1).replace(/[.,]$/, ''));
-  return canonical ? `${name.slice(0, cut)} ${canonical}` : name;
-}
-
-/**
- * Every terminal token `stripCompanySuffix` drops: the four `SUFFIX_CANONICAL`
- * buckets plus the entity forms that have no bucket — `plc`, `llc`, the `lp` family,
- * `nv`, `sa`, `ag`, `se` — written with or without periods. Dropping only, never
- * normalizing: these forms stay out of `SUFFIX_CANONICAL`, so `lp` never folds into
- * `ltd` (#107). With them, `Rio Tinto` ties RIO TINTO LTD and RIO TINTO PLC instead
- * of silently picking the one whose suffix happens to sit in a bucket (#155).
- */
-const DROPPABLE_SUFFIXES = new Set([
-  ...SUFFIX_CANONICAL.keys(),
-  'plc',
-  'llc',
-  'l.l.c',
-  'lp',
-  'l.p',
-  'nv',
-  'n.v',
-  'sa',
-  's.a',
-  'ag',
-  'se',
-]);
-
-/**
- * Drop a lowercased company name's terminal entity-suffix token, and a comma before
- * it (`itron, inc.` → `itron`), or return `undefined` when it has none. Applied to
- * registry names only — never to the query, whose own suffix must still match, so
- * `Toro Co` never meets `TORO CORP.` and `Rio Tinto plc` never meets RIO TINTO LTD (#155).
- */
-function stripCompanySuffix(name: string): string | undefined {
-  const cut = name.lastIndexOf(' ');
-  if (cut < 0 || !DROPPABLE_SUFFIXES.has(name.slice(cut + 1).replace(/[.,]$/, ''))) return;
-  return name.slice(0, cut).replace(/,$/, '').trimEnd();
-}
-
-/**
- * The end of a lowercased name SEC tags with a state whose code reads as a suffix once its slash
- * folds to a space: Nevada and Colorado. Such a tag is never dropped as one, so `Acme Corp`
- * names ACME CORP/NV no more exactly than ACME CORP/DE (#334).
- */
-const SUFFIX_LIKE_STATE_TAG = /\/(?:nv|co)$/;
-
-/**
- * A letter or digit: the characters a name's word boundary falls between (#218), and the
- * word-char guard for leading-`the` stripping (#326). A query with none names no company.
- */
-export const NAME_WORD_CHAR = /[\p{L}\p{N}]/u;
-
-/** Lowercase letters no accent comes off, each with the ASCII spelling SEC writes it in (#334). */
-const UNDECOMPOSED_LETTERS: ReadonlyMap<string, string> = new Map([
-  ['ø', 'o'],
-  ['ł', 'l'],
-  ['đ', 'd'],
-  ['ð', 'd'],
-  ['ı', 'i'],
-  ['ħ', 'h'],
-  ['ŧ', 't'],
-  ['æ', 'ae'],
-  ['œ', 'oe'],
-  ['ß', 'ss'],
-  ['þ', 'th'],
-]);
-
-/**
- * Spell a lowercased name the way SEC's ASCII ticker file does (#334): accents drop,
- * full-width forms narrow, {@link UNDECOMPOSED_LETTERS} are written out, and every dash and the
- * minus sign become `-`. A character with no ASCII form stays.
- */
-function spellInAscii(name: string): string {
-  return (
-    name
-      // Marks go before NFKD as well as after it: it reorders each run of them, which would cost
-      // more than linear time. `´` goes too, since NFKD leaves a space in its place.
-      .replace(/[\p{M}´]/gu, '')
-      .normalize('NFKD')
-      .replace(/\p{M}/gu, '')
-      .replace(/[\p{Pd}\u2212]/gu, '-')
-      .replace(/\P{ASCII}/gu, (letter) => UNDECOMPOSED_LETTERS.get(letter) ?? letter)
-  );
-}
-
-/**
- * Normalize a lowercased company name for the name passes' folded comparison tiers and the
- * entity index's second request (#327): spell it in ASCII (`spellInAscii`, #334); delete every
- * comma, period, and apostrophe, typographic ones and the backtick included (#210, #334);
- * replace each word-internal hyphen or slash (a letter or digit on both sides) with a space
- * (#326, #334); write `and` between two spaces as `&`, and every `&` with a space on each side
- * (#334); collapse each whitespace run to one space and trim the ends (#219); and drop a
- * leading `the ` when the remainder contains a letter or digit (#326). That lets `QXO Inc` meet
- * `QXO, Inc.`, `U.S. Bancorp` meet `US BANCORP`, `Macys` meet `Macy's, Inc.`, `Estée Lauder`
- * meet `ESTEE LAUDER COMPANIES INC`, `Coca-Cola` meet `COCA COLA CO`, `Novo Nordisk A/S` meet
- * `NOVO NORDISK A S`, `AT and T` meet `AT&T INC.`, and `The Home Depot` meet `HOME DEPOT,
- * INC.`. A period is deleted, never turned into a space, so a dotted initialism meets its
- * undotted spelling. SEC's file holds no word `and`, so writing it as `&` merges no two names.
- * Everything else stays — `\`, a hyphen or slash at a word's edge or doubled, and spaced
- * initials (`joinSpacedInitials` is a separate step) — and a returned name is never folded.
- */
-export function foldNamePunctuation(name: string): string {
-  // Every name SEC's file holds is ASCII, so the Unicode steps run on a caller's text only.
-  const folded = (/\P{ASCII}/u.test(name) ? spellInAscii(name) : name)
-    .replace(/[,.'`‘’‛ʼʻ′]/g, '')
-    .replace(/(?<=[\p{L}\p{N}])[-/](?=[\p{L}\p{N}])/gu, ' ')
-    .replace(/&|(?<=\s)and(?=\s)/gi, ' & ')
-    .replace(/\s{2,}|[^\S ]/g, ' ')
-    .trim();
-  if (folded.length > 4 && folded.slice(0, 4).toLowerCase() === 'the ') {
-    const rest = folded.slice(4);
-    if (NAME_WORD_CHAR.test(rest)) return rest;
-  }
-  return folded;
-}
-
-/**
- * Join each run of two or more one-letter words into one word (`j m smucker co` →
- * `jm smucker co`), so `JM Smucker` meets the conformed name `J M SMUCKER Co` and
- * `WP Carey` meets `W. P. Carey Inc.` once folded (#219). Reads a folded name: words are
- * split on single spaces, and a word is one letter in any script — a digit or a symbol
- * ends the run. A space joins when a one-letter word sits on each side of it; the
- * lookarounds are fixed-width, so the scan stays linear in the name's length.
- */
-export function joinSpacedInitials(name: string): string {
-  return name.replace(/(?<=(?:^| )\p{L}) (?=\p{L}(?: |$))/gu, '');
-}
-
-/**
- * Whether index `at` of `text` is a word boundary — a letter or digit on exactly one side,
- * regex `\b` read over every script (#218). Either end of the string counts as a side
- * with neither.
- */
-function isWordBoundary(text: string, at: number): boolean {
-  return NAME_WORD_CHAR.test(text.charAt(at - 1)) !== NAME_WORD_CHAR.test(text.charAt(at));
-}
-
-/**
- * Whether `name` contains `query` starting at a word boundary, so a substring hit never
- * begins inside a word: `embassy bancorp, inc.` does not contain `sy bancorp, inc.` (#218).
- * The query may end mid-word (`berkshire hath`). Every occurrence is tried, since the first
- * can sit mid-word and a later one at a word start.
- */
-export function containsFromWordStart(name: string, query: string): boolean {
-  for (let at = name.indexOf(query); at >= 0; at = name.indexOf(query, at + 1)) {
-    if (isWordBoundary(name, at)) return true;
-  }
-  return false;
-}
-
-/**
- * Name-search tiers, strongest first: exact as written (`normalizeCompanySuffix` and
- * `stripCompanySuffix` included), exact once folded (`foldNamePunctuation` on both sides,
- * then the same two), exact once spaced initials join (`joinSpacedInitials` on the folded
- * forms, then the same two), prefix of the joined form ending at a word boundary of the
- * name, substring as written starting at a word boundary of the name (#210, #218, #219, #326,
- * #334). The as-written tiers compare the original strings, so an accented query reaches a name
- * only through the folded ones.
- */
-export type NameTier = 0 | 1 | 2 | 3 | 4;
-const NAME_TIERS: readonly NameTier[] = [0, 1, 2, 3, 4];
-/** The loosest exact tier: 0–2 are exact, 3 is prefix, 4 is substring. */
-export const LAST_EXACT_TIER: NameTier = 2;
-
-/** A name query's comparison forms, computed once per search for {@link nameTier}. */
-export interface NameQuery {
-  readonly folded: string;
-  readonly foldedNormalized: string;
-  readonly joined: string;
-  readonly joinedNormalized: string;
-  readonly lower: string;
-  readonly lowerNormalized: string;
-}
-
-/** The comparison forms of `query` (trimmed) that {@link nameTier} reads. */
-export function nameQuery(query: string): NameQuery {
-  const lower = query.trim().toLowerCase();
-  const folded = foldNamePunctuation(lower);
-  const joined = joinSpacedInitials(folded);
-  return {
-    lower,
-    lowerNormalized: normalizeCompanySuffix(lower),
-    folded,
-    foldedNormalized: normalizeCompanySuffix(folded),
-    joined,
-    joinedNormalized: normalizeCompanySuffix(joined),
-  };
-}
-
-/**
- * The {@link NameTier} at which `name` (any case) matches `query`, or `undefined` when no
- * tier reaches it. The three exact tiers also accept a suffix-normalized equality (#107)
- * and the name minus its terminal suffix, so `Apple` names `Apple Inc.` exactly (#155), a
- * state tag aside ({@link SUFFIX_LIKE_STATE_TAG}); the query's own suffix is never dropped, so
- * `Toro Co` never meets `TORO CORP.`.
- */
-export function nameTier(name: string, query: NameQuery): NameTier | undefined {
-  const lowerName = name.toLowerCase();
-  // A suffix-dropped name is a prefix of the full one, so the strip runs on prefix hits only.
-  const isExact = (candidate: string, form: string, formNormalized: string): boolean =>
-    candidate === form ||
-    normalizeCompanySuffix(candidate) === formNormalized ||
-    (candidate.startsWith(form) &&
-      stripCompanySuffix(candidate) === form &&
-      !SUFFIX_LIKE_STATE_TAG.test(lowerName));
-  if (isExact(lowerName, query.lower, query.lowerNormalized)) return 0;
-  const foldedName = foldNamePunctuation(lowerName);
-  if (isExact(foldedName, query.folded, query.foldedNormalized)) return 1;
-  const joinedName = joinSpacedInitials(foldedName);
-  // With no initials joined on either side, this repeats the folded tier's comparison.
-  if (
-    (joinedName !== foldedName || query.joined !== query.folded) &&
-    isExact(joinedName, query.joined, query.joinedNormalized)
-  ) {
-    return 2;
-  }
-  // A query of apostrophes alone (`ʼ` is a letter to Unicode) folds to nothing, which would
-  // start every name.
-  if (
-    query.joined !== '' &&
-    joinedName.startsWith(query.joined) &&
-    isWordBoundary(joinedName, query.joined.length)
-  ) {
-    return 3;
-  }
-  return containsFromWordStart(lowerName, query.lower) ? 4 : undefined;
-}
-
-/**
- * A joined form's words, sorted: the word-order tier's comparison key (#236). One-letter words
- * around an `&` count as one word, in order, as joined initials do: `M&F Bank` is not F&M BANK
- * CORP (#334).
- */
-function sortedWords(joined: string): string {
-  return joined
-    .replace(/(?<=(?:^| )\p{L}) & (?=\p{L}(?: |$))/gu, '&')
-    .split(' ')
-    .sort()
-    .join(' ');
-}
-
-/**
- * The word-order tier's key for a query: its joined form with the terminal suffix normalized,
- * words sorted — the query's own suffix is never dropped (#155). `undefined` for one word,
- * which the exact tiers already compare.
- */
-function wordOrderQueryKey(query: NameQuery): string | undefined {
-  return query.joined.includes(' ') ? sortedWords(query.joinedNormalized) : undefined;
-}
-
-/**
- * The keys a registry or former name meets the word-order tier under (#236): its words once
- * folded and its initials joined, sorted, with the terminal suffix normalized
- * (`normalizeCompanySuffix`) and, when it has one that is no state tag, dropped
- * (`stripCompanySuffix`) — the exact tiers' rules — so `SCHWAB CHARLES CORP` meets `Charles
- * Schwab Corp` and `Charles Schwab`. A key of one word is left out, since a query of one word
- * never reaches the tier.
- */
-function wordOrderKeys(name: string): string[] {
-  const lowerName = name.toLowerCase();
-  const joined = joinSpacedInitials(foldNamePunctuation(lowerName));
-  const stripped = SUFFIX_LIKE_STATE_TAG.test(lowerName) ? undefined : stripCompanySuffix(joined);
-  return [normalizeCompanySuffix(joined), ...(stripped === undefined ? [] : [stripped])]
-    .filter((form) => form.includes(' '))
-    .map(sortedWords);
-}
-
-/** `entries` with each CIK's first entry only, in order: a company's current and former names can both match. */
-function matchesByCik(entries: readonly CikMatch[]): CikMatch[] {
-  const seen = new Set<string>();
-  return entries.filter((entry) => !seen.has(entry.cik) && seen.add(entry.cik));
-}
-
-/** Word-order key → the entries meeting it, in `entries` order (#236). */
-function buildWordOrderIndex(entries: readonly CikMatch[]): Map<string, CikMatch[]> {
-  const index = new Map<string, CikMatch[]>();
-  for (const entry of entries) {
-    if (!entry.name) continue;
-    for (const key of wordOrderKeys(entry.name)) {
-      const hits = index.get(key);
-      if (hits) hits.push(entry);
-      else index.set(key, [entry]);
-    }
-  }
-  return index;
 }
 
 // ---------------------------------------------------------------------------
@@ -1159,8 +868,13 @@ class EdgarApiService {
   );
   /** The newest XBRL acceptance each cached submissions document records, worked out once per document (#234). */
   private readonly xbrlRecency = new WeakMap<SubmissionsResponse, number>();
-  /** Each ticker index's word-order keys, built on the first query that reaches the tier (#236). */
-  private readonly wordOrderIndexes = new WeakMap<readonly CikMatch[], Map<string, CikMatch[]>>();
+  /**
+   * Each ticker index's word-order keys, built on the first query that reaches the tier (#236):
+   * of its names as written, and of its tagged names without their tag (#352).
+   */
+  private readonly wordOrderIndexes = new WeakMap<readonly CikMatch[], WordOrderIndexes>();
+  /** The names the ticker file used to list companies under, from the committed asset (#352). */
+  private readonly formerListedNames = buildFormerListedNames(formerTickerRows);
   /**
    * Filers whose recency read or live point read SEC just failed, keyed by padded CIK, each
    * mapped to the instant the mirror stops answering for it unasked (#234), at most
@@ -1279,6 +993,8 @@ class EdgarApiService {
    *   input exactly, or the former holder is listed no more and the names find one company
    * - No name tier matching and two or more words → the word-order tier (#236)
    * - Then, for input not typed in uppercase, the ticker lookup, then a former ticker
+   * - Then the name fallback (`resolveNameFallback`, #352), which a caller that asks EDGAR's
+   *   entity index leaves out here and runs after it
    * Returns a single match, an array of multiple matches, or an empty array (no match).
    * Multiple matches are every candidate of that tier, deduplicated by CIK, current names
    * first, never cut: a consumer shows the first ten through `ambiguousMatches` and counts
@@ -1286,7 +1002,11 @@ class EdgarApiService {
    * On no-result name search, the returned empty array carries `suggestions` on
    * the thrown error at the handler layer — call `suggestCompanies` there.
    */
-  async resolveCik(query: string, scope: CallScope): Promise<CikMatch | CikMatch[]> {
+  async resolveCik(
+    query: string,
+    scope: CallScope,
+    { nameFallback = true }: { nameFallback?: boolean } = {},
+  ): Promise<CikMatch | CikMatch[]> {
     const cache = await this.getTickerCache(scope);
     const trimmed = query.trim();
 
@@ -1387,33 +1107,101 @@ class EdgarApiService {
 
     // When no tier reaches any name, a query of two or more words may reorder one: SEC writes
     // `SCHWAB CHARLES CORP` for `Charles Schwab` (#236). Current names before former ones (#155).
-    const key = wordOrderQueryKey(forms);
-    if (key !== undefined) {
-      const hits = this.wordOrderIndex(cache.allEntries).get(key) ?? [];
-      const reordered = matchesByCik([
-        ...hits.filter((entry) => entry.ticker !== undefined),
-        ...hits.filter((entry) => entry.ticker === undefined),
-      ]);
-      if (reordered.length > 0) {
-        return reordered.length === 1 ? (reordered[0] as CikMatch) : reordered;
-      }
+    const reordered = this.reordered(forms, cache.allEntries, 'written');
+    if (reordered.length > 0) {
+      return reordered.length === 1 ? (reordered[0] as CikMatch) : reordered;
     }
 
     // A symbol typed in mixed or lower case, outside the short alphabetic shape, keeps the name
     // passes ahead of its ticker lookup (`brk.b`, `Bf.b`), and so does a former ticker (`amrk`,
     // while `bk` keeps the name passes' BK Technologies, #237).
     if (listed) return withEarlierHolders(listed, cache);
-    return (typedUpper ? undefined : readFormerTicker(trimmed, cache)) ?? [];
+    const spelledLower = typedUpper ? undefined : readFormerTicker(trimmed, cache);
+    if (spelledLower) return spelledLower;
+
+    if (!nameFallback) return [];
+    const fallback = await this.resolveNameFallback(trimmed, scope);
+    return fallback.length === 1 ? (fallback[0] as CikMatch) : fallback;
   }
 
-  /** The word-order keys of one ticker index's entries, built once per index (#236). */
-  private wordOrderIndex(entries: readonly CikMatch[]): Map<string, CikMatch[]> {
-    let index = this.wordOrderIndexes.get(entries);
-    if (!index) {
-      index = buildWordOrderIndex(entries);
-      this.wordOrderIndexes.set(entries, index);
+  /**
+   * {@link resolveCik}'s last pass (#352): the companies `name` finds once every pass over the
+   * names listed today has missed. The first of these to find one decides:
+   * - a name listed today, whole but for its trailing tag (`BancFirst Corporation` for
+   *   `BANCFIRST CORP /OK/`)
+   * - a name SEC's ticker file used to list, whole or whole but for its tag (`Twitter`, `Aetna`
+   *   for `AETNA INC /PA/`), each match carrying `reading`
+   * - a name listed today, its words in another order and its tag dropped (`D.R. Horton` for
+   *   `HORTON D R INC /DE/`)
+   * - a name the file used to list, read the same way (`C R Bard` for `BARD C R INC /NJ/`)
+   *
+   * A caller that asks EDGAR's entity index runs this after it, since the index knows filers the
+   * ticker file never listed, such as the adviser that files a delisted parent's 13Fs. Empty for a
+   * name that spells a listed ticker in another case: `brk`, the root of BRK-A and BRK-B, is not
+   * BRK, Inc.
+   */
+  async resolveNameFallback(name: string, scope: CallScope): Promise<CikMatch[]> {
+    const cache = await this.getTickerCache(scope);
+    const trimmed = name.trim();
+    if (!NAME_WORD_CHAR.test(trimmed)) return [];
+    if (readTickerSpelling(trimmed.toUpperCase(), cache) !== undefined) return [];
+
+    const listed = this.formerListedNames;
+    const forms = nameQuery(trimmed);
+    const today = matchesByCik(
+      cache.allEntries.filter(
+        ({ name: title, ticker }) => title && ticker !== undefined && isWholeName(title, forms),
+      ),
+    );
+    if (today.length > 0) return today;
+    const whole = wholeListedNames(forms, listed);
+    if (whole.length > 0) return formerListingMatches(trimmed, whole, listed, cache);
+    const current = this.reordered(forms, cache.allEntries, 'untagged');
+    if (current.length > 0) return current;
+    return formerListingMatches(trimmed, reorderedListedNames(forms, listed), listed, cache);
+  }
+
+  /**
+   * The former name SEC's ticker file listed a company under when `month` (`YYYY-MM`) ended
+   * (#352): KELLOGG CO in 2022, KELLANOVA in 2024. `undefined` for a month after the last one a
+   * former name was listed in, and for a company with none on record.
+   */
+  formerListedNameIn(cik: string, month: string): string | undefined {
+    return listedNameIn(cik, month, this.formerListedNames);
+  }
+
+  /** The name SEC's ticker file last listed `cik` by, for one it lists no more (#352). */
+  lastListedName(cik: string): string | undefined {
+    return lastListedName(cik, this.formerListedNames);
+  }
+
+  /**
+   * The companies of one ticker index whose name holds the query's words in another order (#236),
+   * current names before former ones (#155): the name as written, or without its trailing tag.
+   */
+  private reordered(
+    forms: NameQuery,
+    entries: readonly CikMatch[],
+    names: keyof WordOrderIndexes,
+  ): CikMatch[] {
+    const key = wordOrderQueryKey(forms);
+    if (key === undefined) return [];
+    let indexes = this.wordOrderIndexes.get(entries);
+    if (!indexes) {
+      indexes = {
+        written: buildWordOrderIndex(entries, ({ name }) => name),
+        untagged: buildWordOrderIndex(entries, ({ name }) => {
+          const untagged = name && withoutTrailingTag(name);
+          return untagged === name ? undefined : untagged;
+        }),
+      };
+      this.wordOrderIndexes.set(entries, indexes);
     }
-    return index;
+    const hits = indexes[names].get(key) ?? [];
+    return matchesByCik([
+      ...hits.filter((entry) => entry.ticker !== undefined),
+      ...hits.filter((entry) => entry.ticker === undefined),
+    ]);
   }
 
   /**
@@ -2774,9 +2562,7 @@ class EdgarApiService {
       byCik,
       bySeriesId,
       byTicker,
-      formerTickers: buildFormerTickerIndex(
-        formerTickersData as Array<[string, string, string, string]>,
-      ),
+      formerTickers: buildFormerTickerIndex(formerTickerRows),
       fundRetryAt: funds.retryAt,
       loadedAt,
     };

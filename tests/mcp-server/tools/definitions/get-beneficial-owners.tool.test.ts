@@ -184,6 +184,7 @@ function stubBridge() {
 const mockApi = {
   resolveCik: vi.fn(),
   resolveEntityByName: vi.fn(),
+  resolveNameFallback: vi.fn(),
   getSubmissions: vi.fn(),
   tryGetFilingDocument: vi.fn(),
   fetchArchivePage: vi.fn(),
@@ -198,6 +199,8 @@ beforeEach(() => {
   mockApi.fetchArchivePage.mockRejectedValue(new Error('unexpected archive page read'));
   // Only role: "filer" on a local miss with a real name calls EFTS (#309).
   mockApi.resolveEntityByName.mockRejectedValue(new Error('unexpected entity search'));
+  // A name the index holds no hit for was never listed either, unless a test says so (#352).
+  mockApi.resolveNameFallback.mockResolvedValue([]);
   vi.mocked(getCanvasBridge).mockReturnValue(undefined as never);
   vi.mocked(getEdgarApiService).mockReturnValue(mockApi as never);
   mockApi.resolveCik.mockResolvedValue({ cik: '0000320193', name: 'Apple Inc.', ticker: 'AAPL' });
@@ -3055,6 +3058,71 @@ describe('getBeneficialOwnersTool — EFTS entity fallback under role filer (#30
       ],
     });
     expect(error.message).toContain('Showing 2 of at least 10,000 matches');
+    expect(mockApi.getSubmissions).not.toHaveBeenCalled();
+  });
+
+  it('answers a former listed name the index holds no hit for, with resolvedAs on both surfaces (#352)', async () => {
+    const listedAs = 'Pzena Investment Management, Inc.';
+    const reading = `'Pzena' read as ${listedAs} (CIK 0001399249), listed in SEC's ticker file as late as 2022-11`;
+    mockApi.resolveCik.mockResolvedValue([]);
+    mockApi.resolveEntityByName.mockResolvedValue({
+      matches: [],
+      total: { value: 0, relation: 'eq' },
+    });
+    mockApi.resolveNameFallback.mockResolvedValue([
+      { cik: '0001399249', name: listedAs, listedAs, reading },
+    ]);
+    mockApi.getSubmissions.mockResolvedValue({
+      name: listedAs,
+      filings: {
+        recent: recent([
+          {
+            form: 'SCHEDULE 13G',
+            accessionNumber: '0001399249-26-000001',
+            filingDate: '2026-03-10',
+            fileNumber: '',
+          },
+        ]),
+        files: [],
+      },
+    });
+    mockApi.tryGetFilingDocument.mockResolvedValue(thirteenG(listedAs, 9.1));
+
+    const result = await runToolContract(getBeneficialOwnersTool, {
+      issuer: 'Pzena',
+      role: 'filer',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(bag(result.structuredContent)).toMatchObject({
+      issuer_cik: '0001399249',
+      resolvedAs: reading,
+    });
+    expect(allText(result)).toContain(`**Resolved as:** \`${reading}\``);
+  });
+
+  it('lists several former listed names as ambiguous_issuer (#352)', async () => {
+    mockApi.resolveCik.mockResolvedValue([]);
+    mockApi.resolveEntityByName.mockResolvedValue({
+      matches: [],
+      total: { value: 0, relation: 'eq' },
+    });
+    mockApi.resolveNameFallback.mockResolvedValue([
+      { cik: '0000886158', name: 'BED BATH & BEYOND INC' },
+      { cik: '0001130713', name: 'NEIGHBORHOOD INTELLIGENCE, INC.', ticker: 'NXH' },
+    ]);
+
+    const error = wireError(
+      await runToolContract(getBeneficialOwnersTool, {
+        issuer: 'Bed Bath and Beyond',
+        role: 'filer',
+      }),
+    );
+
+    expect(error.message).toBe(
+      "'Bed Bath and Beyond' matches multiple EDGAR companies: 0000886158 (BED BATH & BEYOND INC), NXH (NEIGHBORHOOD INTELLIGENCE, INC.).",
+    );
+    expect(error.data).toMatchObject({ reason: 'ambiguous_issuer', total_matches: 2 });
     expect(mockApi.getSubmissions).not.toHaveBeenCalled();
   });
 

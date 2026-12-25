@@ -24,10 +24,10 @@ const ALIASES_BY_KEY: Record<string, string[]> = {
   company: ['ticker', 'cik', 'ticker_or_cik'],
   filed_after: ['start_date', 'date_from'],
   filed_before: ['end_date', 'date_to'],
-  forms: ['form_types'],
+  forms: ['form_types', 'form_type'],
 };
 
-const RETIRED_KEYS = ['ticker_or_cik', 'start_date', 'end_date', 'form_types'];
+const RETIRED_KEYS = ['ticker_or_cik', 'start_date', 'end_date', 'form_types', 'form_type'];
 
 /** Tools whose single company input is not named `company` → that key and the spellings it takes (#152). */
 const COMPANY_INPUT_UNDER_ANOTHER_NAME: Record<string, { key: string; spellings: string[] }> = {

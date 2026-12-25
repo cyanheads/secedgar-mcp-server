@@ -115,6 +115,8 @@ const NAME_MATCH =
 const mockApi = {
   findCusip: vi.fn(),
   getAllEntries: vi.fn(),
+  /** No CIK here was ever listed. */
+  lastListedName: vi.fn(),
   resolveCik: vi.fn(),
   searchFilings: vi.fn(),
 };
@@ -820,6 +822,9 @@ describe('findHoldersTool — a trailing qualifier on the conformed name (#205)'
     ['Protagenic Therapeutics, Inc.\\new', '0001022899', 'PTIX', '"Protagenic Therapeutics, Inc."'],
     // Six letters, the longest qualifier dropped.
     ['Blue Acquisition Corp/Cayman', '0002059654', 'BACC', '"Blue Acquisition Corp"'],
+    // Written with a space, or empty: the tag the name matching drops too (#352).
+    ['VERTEX PHARMACEUTICALS INC / MA', '0000875320', 'VRTX', '"VERTEX PHARMACEUTICALS INC"'],
+    ['AMETEK INC/', '0001037868', 'AME', '"AMETEK INC"'],
     // One qualifier only: the `/S` of the company form before it stays.
     ['Zealand Pharma A/S/ADR', '0002068427', 'ZLDPF', '"Zealand Pharma A/S"'],
   ])(

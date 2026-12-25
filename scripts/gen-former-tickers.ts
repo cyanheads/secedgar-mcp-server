@@ -138,7 +138,8 @@ function parseTickerFile(text: string): TickerRow[] | undefined {
     if (typeof entry !== 'object' || entry === null) continue;
     const { cik_str: cik, ticker, title } = entry as Record<string, unknown>;
     if (typeof ticker !== 'string' || typeof title !== 'string' || ticker.trim() === '') continue;
-    if (typeof cik !== 'number' && typeof cik !== 'string') continue;
+    // A 2020 capture lists one row under the CIK "US" (#352).
+    if (!/^\d{1,10}$/.test(String(cik))) continue;
     rows.push({ cik: String(cik).padStart(10, '0'), ticker: ticker.trim().toUpperCase(), title });
   }
   return rows.length > 0 ? rows : undefined;

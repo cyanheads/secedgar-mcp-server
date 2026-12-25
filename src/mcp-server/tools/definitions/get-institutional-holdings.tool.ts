@@ -24,7 +24,8 @@ import {
   limitClamp,
   withLimitClamps,
 } from '@/mcp-server/tools/limit-clamp.js';
-import { entityIndexMatch, resolvedAsField } from '@/mcp-server/tools/resolved-as.js';
+import { resolveFiler } from '@/mcp-server/tools/resolve-filer.js';
+import { resolvedAsField } from '@/mcp-server/tools/resolved-as.js';
 import {
   EFTS_DEGRADED_ERROR,
   SEC_UPSTREAM_ERRORS,
@@ -35,7 +36,7 @@ import {
   toDatasetField,
 } from '@/services/canvas-bridge/canvas-bridge.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
-import { getEdgarApiService, NAME_WORD_CHAR } from '@/services/edgar/edgar-api-service.js';
+import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 import { AND } from '@/services/edgar/fiscal-periods.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
 import {
@@ -48,7 +49,7 @@ import {
   ARCHIVE_PAGE_SCAN_CAP,
   SubmissionsArchiveWalk,
 } from '@/services/edgar/submissions-archive.js';
-import type { CikMatch, FilingsRecent } from '@/services/edgar/types.js';
+import type { FilingsRecent } from '@/services/edgar/types.js';
 
 /** One holdings row as returned to the caller (post unit-normalization / consolidation). */
 interface HoldingOut {
@@ -731,41 +732,11 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
     }
     const periodEnd = quarter?.end;
 
-    // Resolve entity to CIK. Ticker/CIK/name go through the ticker cache first; on a
-    // name miss, fall back to EFTS entity-autocomplete, which resolves any EDGAR filer —
-    // institutional managers, trusts, individuals — that company_tickers.json can never
-    // contain (#73). Non-US listing codes and inputs with no letter or digit skip EFTS,
-    // and a single hit carries its `resolvedAs` reading via `entityIndexMatch` (#314).
-    const resolved = await api.resolveCik(input.company, callScope);
-    const localCandidates = Array.isArray(resolved) ? resolved : [resolved];
-    let candidates: readonly CikMatch[] = localCandidates;
-    let entityTotal: { relation: string; value: number } | undefined;
-    let note: string | undefined;
-    if (localCandidates.length === 0) {
-      const trimmed = input.company.trim();
-      note = nonUsListingNote(trimmed);
-      if (!note && NAME_WORD_CHAR.test(trimmed)) {
-        const entitySearch = await api.resolveEntityByName(trimmed, callScope);
-        entityTotal = entitySearch.total;
-        const [onlyHit] = entitySearch.matches;
-        candidates =
-          entitySearch.matches.length === 1 && onlyHit
-            ? [entityIndexMatch(trimmed, onlyHit)]
-            : entitySearch.matches;
-      }
-    }
-
-    // Several filers match this name (the ticker cache returned multiple, or EFTS
-    // returned distinct entities sharing a legal name) — list them for disambiguation
-    // by CIK, never auto-resolve to the top hit (#73). EFTS returns its first 10 hits
-    // and counts the rest in its own total, a floor when `relation` is `gte` (#230).
+    // Several filers match this name: list them for disambiguation by CIK, never auto-resolve
+    // to the top hit (#73).
+    const { candidates, total } = await resolveFiler(api, input.company, callScope);
     if (candidates.length > 1) {
-      const { shown, showing, data } = ambiguousMatches(candidates, {
-        total: entityTotal && {
-          count: entityTotal.value,
-          lowerBound: entityTotal.relation === 'gte',
-        },
-      });
+      const { shown, showing, data } = ambiguousMatches(candidates, { total });
       const list = shown.map((c) => `${c.cik}${c.name ? ` (${c.name})` : ''}`).join(', ');
       throw ctx.fail(
         'ambiguous_entity',
@@ -775,6 +746,7 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
     }
     const [match] = candidates;
     if (!match) {
+      const note = nonUsListingNote(input.company.trim());
       throw ctx.fail(
         'company_not_found',
         `Entity '${input.company}' not found.${note ? ` ${note}` : ''}`,

@@ -42,11 +42,7 @@ vi.mock('@/services/edgar/edgar-api-service.js', async (importOriginal) => {
     filingArchiveUrl: actual.filingArchiveUrl,
     // Pure frame-window cutoff fetch_frames uses (#311).
     frameWindowClosesMs: actual.frameWindowClosesMs,
-    // The pure name tiering and phrase company_search's miss path reads (#236).
-    LAST_EXACT_TIER: actual.LAST_EXACT_TIER,
-    NAME_WORD_CHAR: actual.NAME_WORD_CHAR,
-    nameQuery: actual.nameQuery,
-    nameTier: actual.nameTier,
+    // The pure phrase company_search's miss path reads (#236).
     subsidiaryPhrase: actual.subsidiaryPhrase,
   };
 });
@@ -107,6 +103,7 @@ const mockApi = {
   tryGetFrames: vi.fn(),
   cikToTicker: vi.fn(),
   resolveEntityByName: vi.fn(),
+  resolveNameFallback: vi.fn(),
   findSubsidiaryParents: vi.fn(),
 };
 
@@ -141,6 +138,7 @@ beforeEach(() => {
   mockApi.findFilingCiks.mockResolvedValue([]);
   // company_search's miss path: nothing in EDGAR's entity index or its 10-K exhibits (#236).
   mockApi.resolveEntityByName.mockResolvedValue({ matches: [], total: undefined });
+  mockApi.resolveNameFallback.mockResolvedValue([]);
   mockApi.findSubsidiaryParents.mockResolvedValue([]);
   vi.mocked(getExtractCache).mockReturnValue(undefined);
   vi.mocked(filingToExtract).mockReturnValue('');

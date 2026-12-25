@@ -9,6 +9,11 @@ export interface CikMatch {
   /** SEC fund class ID (e.g. "C000092055"). Present only for ETF/mutual-fund tickers resolved via company_tickers_mf.json. */
   classId?: string;
   exchange?: string;
+  /**
+   * The former listed name the input matched (#352), whatever `name` the company goes by now.
+   * Present only for that match, whose `reading` therefore reads a name, never a ticker.
+   */
+  listedAs?: string;
   name?: string;
   /**
    * How the input was read, for a match that is more than a current listing or name hit: a ticker
@@ -16,7 +21,9 @@ export interface CikMatch {
    * GasLog Partners LP (GLOP-PA, GLOP-PB, GLOP-PC)`, #235); a former ticker (`AMRK read as a
    * former ticker of Gold.com, Inc. (GOLD, CIK 0001591588) as late as 2025-12 in SEC's ticker
    * file`) or a listed one's earlier holders (`XOM was earlier the ticker of EXXON MOBIL CORP (CIK
-   * 0000034088) …`, #237); or a match in EDGAR's entity index (#236). Absent for every other match.
+   * 0000034088) …`, #237); a match in EDGAR's entity index (#236); or a name the file used to list
+   * the company under (`'Twitter' read as TWITTER, INC. (CIK 0001418091), listed in SEC's ticker
+   * file as late as 2023-02`, #352). Absent for every other match.
    */
   reading?: string;
   /** SEC fund series ID (e.g. "S000002839"). Present only for ETF/mutual-fund tickers resolved via company_tickers_mf.json. */

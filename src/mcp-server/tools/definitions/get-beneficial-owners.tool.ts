@@ -28,7 +28,8 @@ import {
   limitClamp,
   withLimitClamps,
 } from '@/mcp-server/tools/limit-clamp.js';
-import { entityIndexMatch, resolvedAsField } from '@/mcp-server/tools/resolved-as.js';
+import { type FilerCandidates, resolveFiler } from '@/mcp-server/tools/resolve-filer.js';
+import { resolvedAsField } from '@/mcp-server/tools/resolved-as.js';
 import {
   EFTS_DEGRADED_ERROR,
   SEC_UPSTREAM_ERRORS,
@@ -45,11 +46,7 @@ import {
   parseBeneficialOwnershipXml,
 } from '@/services/edgar/beneficial-ownership-parser.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
-import {
-  getEdgarApiService,
-  NAME_WORD_CHAR,
-  rawDocumentName,
-} from '@/services/edgar/edgar-api-service.js';
+import { getEdgarApiService, rawDocumentName } from '@/services/edgar/edgar-api-service.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
 import { sameCik } from '@/services/edgar/same-cik.js';
 import {
@@ -57,7 +54,7 @@ import {
   SubmissionsArchiveWalk,
   selectArchivePages,
 } from '@/services/edgar/submissions-archive.js';
-import type { CikMatch, FilingsRecent } from '@/services/edgar/types.js';
+import type { FilingsRecent } from '@/services/edgar/types.js';
 
 /**
  * First filing date on which every beneficial-ownership filing arrived in the structured
@@ -469,10 +466,13 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
     const api = getEdgarApiService();
     const scope = new CallScope(ctx.signal);
 
-    const resolved = await api.resolveCik(input.issuer, scope);
-    const candidates = Array.isArray(resolved) ? resolved : [resolved];
+    // Under role filer the input names a 13D/G filer, seldom listed under a ticker (#309).
+    const { candidates, total }: FilerCandidates =
+      input.role === 'filer'
+        ? await resolveFiler(api, input.issuer, scope)
+        : { candidates: [await api.resolveCik(input.issuer, scope)].flat() };
     if (candidates.length > 1) {
-      const { shown, showing, data } = ambiguousMatches(candidates);
+      const { shown, showing, data } = ambiguousMatches(candidates, { total });
       const list = shown.map((c) => `${c.ticker ?? c.cik} (${c.name ?? 'Unknown'})`).join(', ');
       throw ctx.fail(
         'ambiguous_issuer',
@@ -480,37 +480,13 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
         data,
       );
     }
-    let match: CikMatch | undefined = candidates[0];
+    const [match] = candidates;
     if (!match) {
-      const trimmed = input.issuer.trim();
-      const note = nonUsListingNote(trimmed);
-      if (input.role === 'filer' && !note && NAME_WORD_CHAR.test(trimmed)) {
-        const index = await api.resolveEntityByName(trimmed, scope);
-        if (index.matches.length > 1) {
-          const { shown, showing, data } = ambiguousMatches(index.matches, {
-            total: index.total && {
-              count: index.total.value,
-              lowerBound: index.total.relation === 'gte',
-            },
-          });
-          const list = shown.map((c) => `${c.ticker ?? c.cik} (${c.name ?? 'Unknown'})`).join(', ');
-          throw ctx.fail(
-            'ambiguous_issuer',
-            `'${input.issuer}' matches multiple EDGAR companies: ${list}.${showing}`,
-            data,
-          );
-        }
-        const [hit] = index.matches;
-        if (hit) {
-          match = entityIndexMatch(trimmed, hit);
-        }
-      }
-      if (!match) {
-        throw ctx.fail(
-          'issuer_not_found',
-          `Issuer '${input.issuer}' not found in EDGAR.${note ? ` ${note}` : ''}`,
-        );
-      }
+      const note = nonUsListingNote(input.issuer.trim());
+      throw ctx.fail(
+        'issuer_not_found',
+        `Issuer '${input.issuer}' not found in EDGAR.${note ? ` ${note}` : ''}`,
+      );
     }
     if (match.reading) ctx.enrich({ resolvedAs: match.reading });
 

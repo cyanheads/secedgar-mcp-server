@@ -203,6 +203,7 @@ const mockApi = {
   getAllEntries: vi.fn(),
   fetchArchivePage: vi.fn(),
   resolveEntityByName: vi.fn(),
+  resolveNameFallback: vi.fn(),
   findSubsidiaryParents: vi.fn(),
 };
 
@@ -220,6 +221,7 @@ beforeEach(() => {
     total: { value: 0, relation: 'eq' },
   });
   mockApi.findSubsidiaryParents.mockResolvedValue([]);
+  mockApi.resolveNameFallback.mockResolvedValue([]);
 });
 
 describe('companySearchTool', () => {
@@ -971,8 +973,14 @@ describe('companySearchTool parameter names (#115)', () => {
     mockApi.resolveCik.mockResolvedValue({ cik: '0000320193', name: 'Apple Inc.', ticker: 'AAPL' });
   });
 
-  it.each(['forms', 'form_types'])('filters filings by form with %s', async (key) => {
-    const result = await call({ query: 'AAPL', [key]: ['10-K'] });
+  it.each<[string, unknown]>([
+    ['forms', ['10-K']],
+    ['form_types', ['10-K']],
+    ['form_type', ['10-K']],
+    // A lone string fills the array, so the singular key reads as one form (#351).
+    ['form_type', '10-K'],
+  ])('filters filings by form with %s: %j', async (key, value) => {
+    const result = await call({ query: 'AAPL', [key]: value });
 
     expect(result.isError).toBeFalsy();
     expect(result.structuredContent).toMatchObject({
@@ -1014,7 +1022,9 @@ describe('companySearchTool parameter names (#115)', () => {
       const result = await call({ [key]: 'AAPL', include_filings: false });
 
       expect(result.isError).toBeFalsy();
-      expect(mockApi.resolveCik).toHaveBeenCalledWith('AAPL', expect.any(CallScope));
+      expect(mockApi.resolveCik).toHaveBeenCalledWith('AAPL', expect.any(CallScope), {
+        nameFallback: false,
+      });
       expect(result.structuredContent).toMatchObject({ cik: '0000320193', name: 'Apple Inc.' });
       expect(blockText(result.content)).toContain('**Apple Inc.** (AAPL)');
     },
@@ -1024,7 +1034,9 @@ describe('companySearchTool parameter names (#115)', () => {
     const result = await call({ cik: 320193, include_filings: false });
 
     expect(result.isError).toBeFalsy();
-    expect(mockApi.resolveCik).toHaveBeenCalledWith('320193', expect.any(CallScope));
+    expect(mockApi.resolveCik).toHaveBeenCalledWith('320193', expect.any(CallScope), {
+      nameFallback: false,
+    });
     expect(result.structuredContent).toMatchObject({ cik: '0000320193' });
   });
 
@@ -2251,63 +2263,62 @@ describe('companySearchTool — a name SEC’s ticker file misses (#236)', () =>
       expect(sec.efts()).toEqual(['index']);
     });
 
-    it('fails Novelis as ambiguous_company listing its 3 exact hits of SEC’s 21, with the Showing sentence', async () => {
+    it('fails Bose as ambiguous_company listing its 5 prefix-tier hits of SEC’s 18, with the Showing sentence', async () => {
       const sec = stubSec({
-        index: entityIndex({ value: 21, relation: 'eq' }, [
-          ['1332463', 'Novelis AG'],
-          ['1304280', 'Novelis Inc.'],
-          ['1332419', 'Novelis CORP'],
-          ['1332462', 'Novelis UK Ltd.'],
-          ['1472102', 'Novelis P.A.E. SAS'],
-          ['1332421', 'Novelis PAE CORP'],
-          ['1382215', 'Novelis Brand LLC'],
-          ['1471998', 'Novelis Services Ltd'],
-          ['1332444', 'Novelis do Brasil Ltda.'],
-          ['1332465', 'Novelis Technology AG'],
+        index: entityIndex({ value: 18, relation: 'eq' }, [
+          ['1253891', 'BOSE ANIK'],
+          ['1272566', 'BOSEN REX'],
+          ['1867943', 'Bose Ruma'],
+          ['1338557', 'BOSE TAPAN'],
+          ['1651318', 'Bose Arani'],
+          ['1896397', 'Boseco, inc.'],
+          ['1647038', 'Bosen John K'],
+          ['1721680', 'BOSEK ROCHE'],
+          ['2099924', 'WAM BOSE, LLC'],
+          ['1702631', 'Bose Arindam'],
         ]),
       });
 
-      const result = await search({ query: 'Novelis' });
+      const result = await search({ query: 'Bose' });
 
       const error = wireError(result);
       const message =
-        "'Novelis' matches multiple companies: 0001332463 Novelis AG, 0001304280 Novelis Inc., 0001332419 Novelis CORP. Retry with one of these tickers or 10-digit CIKs. Showing 3 of 21 matches; for one not listed, retry with a fuller name, its ticker, or its CIK.";
+        "'Bose' matches multiple companies: 0001253891 BOSE ANIK, 0001867943 Bose Ruma, 0001338557 BOSE TAPAN, 0001651318 Bose Arani, 0001702631 Bose Arindam. Retry with one of these tickers or 10-digit CIKs. Showing 5 of 18 matches; for one not listed, retry with a fuller name, its ticker, or its CIK.";
       expect(error).toMatchObject({ code: JsonRpcErrorCode.ValidationError, message });
       expect(error.data).toMatchObject({
         reason: 'ambiguous_company',
-        query: 'Novelis',
+        query: 'Bose',
         matches: [
-          { cik: '0001332463', name: 'Novelis AG' },
-          { cik: '0001304280', name: 'Novelis Inc.' },
-          { cik: '0001332419', name: 'Novelis CORP' },
+          { cik: '0001253891', name: 'BOSE ANIK' },
+          { cik: '0001867943', name: 'Bose Ruma' },
+          { cik: '0001338557', name: 'BOSE TAPAN' },
+          { cik: '0001651318', name: 'Bose Arani' },
+          { cik: '0001702631', name: 'Bose Arindam' },
         ],
-        total_matches: 21,
+        total_matches: 18,
       });
       expect(error.data).not.toHaveProperty('total_matches_is_lower_bound');
       expect(readCommonMark(blockText(result.content))).toContain(message);
       expect(sec.efts()).toEqual(['index']);
     });
 
-    it('fails Google as ambiguous_company listing its 4 exact hits as the whole count, SEC’s page being complete', async () => {
+    it('fails Vanguard Group as ambiguous_company listing its 2 exact hits as the whole count, SEC’s page being complete', async () => {
       stubSec({
-        index: entityIndex({ value: 7, relation: 'eq' }, [
-          ['1136101', 'GOOGLE INC'],
-          ['1288776', 'GOOGLE INC.'],
-          ['1302837', 'Google Inc'],
-          ['1824723', 'Google LLC'],
-          ['1231833', 'GOOGLE TECHNOLOGY INC'],
-          ['1586699', 'Google Ventures 2011, L.P.'],
-          ['1639805', 'Google Ventures 2011 GP, L.L.C.'],
+        index: entityIndex({ value: 4, relation: 'eq' }, [
+          ['735286', 'VANGUARD GROUP INC'],
+          ['102909', 'VANGUARD GROUP INC'],
+          ['1321511', 'VANGUARD ENERGY GROUP, INC.'],
+          ['1370828', 'VANGUARD CAR RENTAL GROUP INC.'],
         ]),
       });
 
-      const error = wireError(await search({ query: 'Google' }));
+      const error = wireError(await search({ query: 'Vanguard Group' }));
 
       expect(error.message).toBe(
-        "'Google' matches multiple companies: 0001136101 GOOGLE INC, 0001288776 GOOGLE INC., 0001302837 Google Inc, 0001824723 Google LLC. Retry with one of these tickers or 10-digit CIKs.",
+        "'Vanguard Group' matches multiple companies: 0000735286 VANGUARD GROUP INC, 0000102909 VANGUARD GROUP INC. Retry with one of these tickers or 10-digit CIKs.",
       );
-      expect(error.data).toMatchObject({ reason: 'ambiguous_company', total_matches: 4 });
-      expect(error.data.matches).toHaveLength(4);
+      expect(error.data).toMatchObject({ reason: 'ambiguous_company', total_matches: 2 });
+      expect(error.data.matches).toHaveLength(2);
     });
 
     it('fails no_match with a lone prefix-tier hit first in data.suggestions, searching no exhibits', async () => {
@@ -2420,6 +2431,151 @@ describe('companySearchTool — a name SEC’s ticker file misses (#236)', () =>
       });
       expect(readCommonMark(blockText(result.content))).toContain(message);
       expect(sec.efts()).toEqual(['index']);
+    });
+  });
+
+  /**
+   * The names SEC's ticker file used to list, read once the index names no one filer (#352). The
+   * names come from the committed asset and SEC's index answers are live captures from
+   * 2026-12-25; the matching is tabled in `former-listed-names.test.ts`.
+   */
+  describe('former listed names (#352)', () => {
+    const AETNA = '0001122304';
+    const AETNA_READING =
+      "'Aetna' read as AETNA INC /PA/ (CIK 0001122304), listed in SEC's ticker file as late as 2021-11";
+    const aetnaIndex = entityIndex({ value: 9, relation: 'eq' }, [
+      ['1013761', 'AETNA INC /CT/'],
+      ['1122304', 'AETNA INC /PA/'],
+      ['1750495', 'Trombley Aetna Wun'],
+      ['2648', 'AETNA SERVICES INC /CT/'],
+      ['1354383', 'Aetna Preserve Investors LLC'],
+    ]);
+    const aetna = {
+      [`/submissions/CIK${AETNA}.json`]: bareSubmissions(AETNA, 'AETNA INC /PA/'),
+    };
+
+    it.each([
+      ['lists several filers', aetnaIndex],
+      [
+        'holds one near match',
+        entityIndex({ value: 1, relation: 'eq' }, [['1354383', 'Aetna Preserve Investors LLC']]),
+      ],
+      ['holds none', NO_INDEX_HITS],
+    ])(
+      'resolves Aetna to the company once listed by it when the index %s, on both surfaces',
+      async (_label, index) => {
+        const sec = stubSec({ index, submissions: aetna });
+
+        const result = await search({ query: ' Aetna ' });
+
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toMatchObject({
+          cik: AETNA,
+          name: 'AETNA INC /PA/',
+          resolvedAs: AETNA_READING,
+        });
+        expect(readCommonMark(allText(result))).toContain(
+          `⟨strong⟩Resolved as:⟨/strong⟩ ⟨code_inline:${AETNA_READING}⟩`,
+        );
+        // No subsidiaries exhibit is searched for a name that resolves.
+        expect(sec.efts()).toEqual(['index']);
+        expect(sec.unrouted).toEqual([]);
+      },
+    );
+
+    it('keeps the index’s one exact hit ahead of the former listed name', async () => {
+      stubSec({
+        index: entityIndex({ value: 2, relation: 'eq' }, [
+          ['1418091', 'TWITTER, INC.'],
+          ['1772696', '17 ICE BOX/SWEETER TWITTER, LLC'],
+        ]),
+        submissions: {
+          '/submissions/CIK0001418091.json': bareSubmissions('0001418091', 'TWITTER, INC.'),
+        },
+      });
+
+      const result = await search({ query: 'Twitter' });
+
+      expect(result.structuredContent).toMatchObject({
+        cik: '0001418091',
+        resolvedAs:
+          "'Twitter' matched TWITTER, INC. (CIK 0001418091) in EDGAR's entity index, with no listed ticker",
+      });
+    });
+
+    it('names the index’s other exact hits beside the company once listed by the name', async () => {
+      // The LLC files the 13Fs; SEC's ticker file listed only its parent.
+      stubSec({
+        index: entityIndex({ value: 2, relation: 'eq' }, [
+          ['1027796', 'PZENA INVESTMENT MANAGEMENT LLC'],
+          ['1399249', 'Pzena Investment Management, Inc.'],
+        ]),
+        submissions: {
+          '/submissions/CIK0001399249.json': bareSubmissions(
+            '0001399249',
+            'Pzena Investment Management, Inc.',
+          ),
+        },
+      });
+
+      const result = await search({ query: 'Pzena Investment Management' });
+
+      const reading =
+        "'Pzena Investment Management' read as Pzena Investment Management, Inc. (CIK 0001399249), listed in SEC's ticker file as late as 2022-11; EDGAR's entity index also holds PZENA INVESTMENT MANAGEMENT LLC (CIK 0001027796) under that name";
+      expect(result.structuredContent).toMatchObject({ cik: '0001399249', resolvedAs: reading });
+      expect(readCommonMark(allText(result))).toContain(reading);
+    });
+
+    it('lists every company named Tesco: the two SEC listed, one with a tag, and the index’s own', async () => {
+      stubSec({
+        index: entityIndex({ value: 2, relation: 'eq' }, [
+          ['1441520', 'TESCO PLC'],
+          ['1022705', 'TESCO CORP'],
+        ]),
+      });
+
+      const error = wireError(await search({ query: 'Tesco' }));
+
+      expect(error.data).toMatchObject({
+        reason: 'ambiguous_company',
+        matches: [
+          { cik: '0000885834', name: 'TESCO PLC /FI' },
+          { cik: '0001022705', name: 'TESCO CORP' },
+          { cik: '0001441520', name: 'TESCO PLC' },
+        ],
+        total_matches: 3,
+      });
+    });
+
+    it('fails as ambiguous_company listing every company once listed by the name', async () => {
+      const sec = stubSec({ index: NO_INDEX_HITS });
+
+      const result = await search({ query: 'Bed Bath and Beyond' });
+
+      const message =
+        "'Bed Bath and Beyond' matches multiple companies: 0001130713 NEIGHBORHOOD INTELLIGENCE, INC., 0000886158 BED BATH & BEYOND INC. Retry with one of these tickers or 10-digit CIKs.";
+      const error = wireError(result);
+      expect(error).toMatchObject({ code: JsonRpcErrorCode.ValidationError, message });
+      expect(error.data).toMatchObject({
+        reason: 'ambiguous_company',
+        query: 'Bed Bath and Beyond',
+        matches: [{ cik: '0001130713' }, { cik: '0000886158' }],
+        total_matches: 2,
+      });
+      expect(readCommonMark(blockText(result.content))).toContain(message);
+      // The index is asked twice: as typed, then with `and` folded to `&` (#327).
+      expect(sec.efts()).toEqual(['index', 'index']);
+    });
+
+    it('fails with the index’s own reason when it fails, never answering a former listed name', async () => {
+      stubSec({
+        index: { errorType: 'ResponseError', errorMessage: 'search_phase_execution_exception' },
+        submissions: aetna,
+      });
+
+      const error = wireError(await search({ query: 'Aetna' }));
+
+      expect(error.data.reason).toBe('efts_degraded_response');
     });
   });
 

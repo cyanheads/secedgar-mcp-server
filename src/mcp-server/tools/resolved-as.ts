@@ -2,11 +2,12 @@
  * @fileoverview The `resolvedAs` enrichment field the company-resolving tools share: how the
  * input was read when it was more than a current listing or name match (`CikMatch.reading`) —
  * an unlisted ticker spelling (#235), a former ticker or a listed one's earlier holders (#237),
- * or an EDGAR entity-index match (#236).
+ * an EDGAR entity-index match (#236), or a name SEC's ticker file used to list (#352).
  * @module mcp-server/tools/resolved-as
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
+import { namedCompanies } from '@/services/edgar/company-names.js';
 import type { EntityNameMatch } from '@/services/edgar/edgar-api-service.js';
 import type { CikMatch } from '@/services/edgar/types.js';
 
@@ -14,7 +15,7 @@ export const resolvedAsField = z
   .string()
   .optional()
   .describe(
-    'How the input was read: a ticker spelling, former ticker, earlier holder, or entity-index match.',
+    'How the input was read: ticker spelling, former ticker or name, earlier holder, or entity index.',
   );
 
 /** `resolvedAs` reading for a match EDGAR's entity index made (#236, #309). */
@@ -22,6 +23,17 @@ function entityIndexReading(query: string, hit: EntityNameMatch): string {
   return hit.ticker === undefined
     ? `'${query}' matched ${hit.name} (CIK ${hit.cik}) in EDGAR's entity index, with no listed ticker`
     : `'${query}' matched ${hit.name} (${hit.ticker}, CIK ${hit.cik}) in EDGAR's entity index`;
+}
+
+/**
+ * `match` with its reading naming the entity index's other exact hits for the name (#352): the
+ * index can hold a registrant SEC's ticker file never listed, such as the adviser beside its parent.
+ */
+export function withIndexNamesakes(match: CikMatch, hits: readonly EntityNameMatch[]): CikMatch {
+  const others = hits.filter(({ cik }) => cik !== match.cik);
+  if (others.length === 0) return match;
+  const namesakes = `EDGAR's entity index also holds ${namedCompanies(others)} under that name`;
+  return { ...match, reading: match.reading ? `${match.reading}; ${namesakes}` : namesakes };
 }
 
 /** Convert an EDGAR entity-index hit into a {@link CikMatch} carrying its `resolvedAs` reading (#236, #309). */

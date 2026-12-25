@@ -2803,7 +2803,7 @@ describe('searchFilingsTool parameter names (#115)', () => {
     expect(blockText(result.content)).toContain('0000320193-23-000106');
   });
 
-  it.each(['forms', 'form_types'])('filters by form with %s', async (key) => {
+  it.each(['forms', 'form_types', 'form_type'])('filters by form with %s', async (key) => {
     const result = await call({ [key]: ['10-K'] });
 
     expect(result.isError).toBeFalsy();
@@ -2909,12 +2909,39 @@ describe('searchFilingsTool parameter names (#115)', () => {
     });
   });
 
-  it('leaves a singular form_type out — one string cannot fill the forms array', async () => {
-    const result = await call({ form_type: '10-K' });
+  // A lone string fills the array forms takes, so the singular key reads as one form (#351).
+  describe('form_type as an alias of forms (#351)', () => {
+    it.each<[string, unknown, string[]]>([
+      ['one form', '10-K', ['10-K']],
+      ['a list', ['10-K', '8-K'], ['10-K', '8-K']],
+    ])('reads %s as forms does', async (_shape, value, forms) => {
+      const viaForms = await call({ query: 'material weakness', forms });
+      const viaAlias = await call({ query: 'material weakness', form_type: value });
 
-    expect(result.isError).toBe(true);
-    expect(blockText(result.content)).toContain('form_type');
-    expect(mockApi.searchFilings).not.toHaveBeenCalled();
+      expect(viaAlias.isError).toBeFalsy();
+      expect(viaAlias).toEqual(viaForms);
+      expect(mockApi.searchFilings).toHaveBeenLastCalledWith(
+        expect.objectContaining({ forms }),
+        expect.any(CallScope),
+      );
+    });
+
+    it('rejects several forms in one string, asking for an array', async () => {
+      const result = await call({ query: 'material weakness', form_type: '10-K,10-Q' });
+
+      const error = wireError(result);
+      expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(blockText(result.content)).toContain('Send forms as an array, not a string.');
+      expect(mockApi.searchFilings).not.toHaveBeenCalled();
+    });
+
+    it('rejects form_type beside forms, naming it as an alias of forms', async () => {
+      const result = await call({ query: 'material weakness', forms: ['10-K'], form_type: '8-K' });
+
+      expect(result.isError).toBe(true);
+      expect(blockText(result.content)).toContain('form_type is an alias of forms');
+      expect(mockApi.searchFilings).not.toHaveBeenCalled();
+    });
   });
 
   it('still rejects an unrelated unknown key by name', async () => {

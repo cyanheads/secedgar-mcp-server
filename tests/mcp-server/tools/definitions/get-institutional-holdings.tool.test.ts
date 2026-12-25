@@ -232,6 +232,7 @@ function buildSubmissions(opts: {
 const mockApi = {
   resolveCik: vi.fn(),
   resolveEntityByName: vi.fn(),
+  resolveNameFallback: vi.fn(),
   getSubmissions: vi.fn(),
   searchFilings: vi.fn(),
   tryGetFilingIndex: vi.fn(),
@@ -254,6 +255,8 @@ beforeEach(() => {
     name: 'Vanguard Group Inc',
     ticker: undefined,
   });
+  // A name the index holds no hit for was never listed either, unless a test says so (#352).
+  mockApi.resolveNameFallback.mockResolvedValue([]);
   // Ticker-cache miss falls back to EFTS entity-autocomplete; default to no hit so tests
   // opt into name resolution explicitly.
   mockApi.resolveEntityByName.mockResolvedValue({
@@ -1629,6 +1632,51 @@ describe('getInstitutionalHoldingsTool — entity-index fallback guards & resolv
     );
   });
 
+  it('answers a former listed name the index holds no hit for, with resolvedAs on both surfaces (#352)', async () => {
+    const listedAs = 'Pzena Investment Management, Inc.';
+    const reading = `'Pzena' read as ${listedAs} (CIK 0001399249), listed in SEC's ticker file as late as 2022-11`;
+    mockApi.resolveCik.mockResolvedValue([]);
+    mockApi.resolveEntityByName.mockResolvedValue({
+      matches: [],
+      total: { value: 0, relation: 'eq' },
+    });
+    mockApi.resolveNameFallback.mockResolvedValue([
+      { cik: '0001399249', name: listedAs, listedAs, reading },
+    ]);
+
+    const result = await call({ company: 'Pzena' });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockApi.getSubmissions).toHaveBeenCalledWith('0001399249', expect.any(CallScope));
+    expect(bag(result.structuredContent)).toMatchObject({
+      filer_cik: '0001399249',
+      resolvedAs: reading,
+    });
+    expect(readCommonMark(allText(result))).toContain(
+      `⟨strong⟩Resolved as:⟨/strong⟩ ⟨code_inline:${reading}⟩`,
+    );
+  });
+
+  it('lists several former listed names as ambiguous_entity (#352)', async () => {
+    mockApi.resolveCik.mockResolvedValue([]);
+    mockApi.resolveEntityByName.mockResolvedValue({
+      matches: [],
+      total: { value: 0, relation: 'eq' },
+    });
+    mockApi.resolveNameFallback.mockResolvedValue([
+      { cik: '0000886158', name: 'BED BATH & BEYOND INC' },
+      { cik: '0001130713', name: 'NEIGHBORHOOD INTELLIGENCE, INC.', ticker: 'NXH' },
+    ]);
+
+    const error = wireError(await call({ company: 'Bed Bath and Beyond' }));
+
+    expect(error.message).toBe(
+      "'Bed Bath and Beyond' matches multiple EDGAR entities: 0000886158 (BED BATH & BEYOND INC), 0001130713 (NEIGHBORHOOD INTELLIGENCE, INC.). Retry with the exact 10-digit CIK.",
+    );
+    expect(error.data).toMatchObject({ reason: 'ambiguous_entity', total_matches: 2 });
+    expect(mockApi.getSubmissions).not.toHaveBeenCalled();
+  });
+
   it('surfaces tickered EFTS match in resolvedAs on both surfaces', async () => {
     mockApi.resolveCik.mockResolvedValue([]);
     mockApi.resolveEntityByName.mockResolvedValue({
@@ -1990,7 +2038,9 @@ describe('getInstitutionalHoldingsTool parameter names (#115)', () => {
     const result = await call({ [key]: value });
 
     expect(result.isError).toBeFalsy();
-    expect(mockApi.resolveCik).toHaveBeenCalledWith(value, expect.any(CallScope));
+    expect(mockApi.resolveCik).toHaveBeenCalledWith(value, expect.any(CallScope), {
+      nameFallback: false,
+    });
     expect(result.structuredContent).toMatchObject({
       filer_cik: '0000102909',
       accession_number: '0000102909-24-000001',

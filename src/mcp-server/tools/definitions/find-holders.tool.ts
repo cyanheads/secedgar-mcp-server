@@ -31,6 +31,7 @@ import {
   toDatasetField,
 } from '@/services/canvas-bridge/canvas-bridge.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
+import { withoutTrailingTag } from '@/services/edgar/company-names.js';
 import {
   cleanDisplayName,
   getEdgarApiService,
@@ -64,26 +65,13 @@ const INLINE_HOLDER_CAP = 100;
 /** Days after a quarter end by which a 13F-HR is due. */
 const FILING_DEADLINE_DAYS = 45;
 
-/**
- * One trailing qualifier on an EDGAR-conformed name: a `\` or `/`, one to six letters,
- * and an optional closing `\` or `/` (`US BANCORP \DE\`, `PROGRESSIVE CORP/OH/`).
- * 13F information tables print the issuer without it, so the name phrase leaves it
- * out; a slash inside the name (`CULLEN/FROST BANKERS, INC.`) stays (#205).
- */
-const TRAILING_QUALIFIER = /[\\/][A-Za-z]{1,6}[\\/]?$/;
-
-/** A registry name as the phrase a name search quotes: minus one trailing qualifier. */
-function namePhrase(name: string): string {
-  return name.replace(TRAILING_QUALIFIER, '').trimEnd();
-}
-
 /** A ticker-file row: a current registrant, which always carries a name and a ticker. */
 type Registrant = CikMatch & { name: string; ticker: string };
 
 const isRegistrant = (entry: CikMatch): entry is Registrant => Boolean(entry.name && entry.ticker);
 
 /**
- * Every current registrant other than `cik` whose registry name, as {@link namePhrase}
+ * Every current registrant other than `cik` whose registry name, as {@link withoutTrailingTag}
  * reduces it, is `phrase` (case-insensitive). The search matches their holders too, since
  * information tables print neither qualifier (#224). Former names carry no ticker and
  * never count; a CIK listed under several tickers counts once, under the ticker its CIK
@@ -94,7 +82,7 @@ function registrantsSharingPhrase(phrase: string, cik: string, entries: CikMatch
   const byCik = new Map<string, Registrant>();
   for (const entry of entries) {
     if (!isRegistrant(entry) || entry.cik === cik) continue;
-    if (namePhrase(entry.name).toLowerCase() !== target) continue;
+    if (withoutTrailingTag(entry.name).toLowerCase() !== target) continue;
     const existing = byCik.get(entry.cik);
     if (!existing || pickPreferredTicker(existing, entry) === entry) byCik.set(entry.cik, entry);
   }
@@ -266,7 +254,7 @@ export const findHoldersTool = tool('secedgar_find_holders', {
       .string()
       .optional()
       .describe(
-        'CIK of the resolved issuer, zero-padded to 10 digits. Absent when cusip was supplied.',
+        '10-digit CIK of the resolved issuer. Absent when cusip was supplied or it is unknown.',
       ),
     search_mode: z
       .enum(['cusip', 'name'])
@@ -409,9 +397,15 @@ export const findHoldersTool = tool('secedgar_find_holders', {
 
       // Information tables carry the CUSIP in force at the quarter's end, so the lookup reads
       // the quarter's last month, never the newest one (#329).
-      lookup = await api.findCusip(input.issuer, match, quarterEnd.slice(0, 7), scope);
+      const month = quarterEnd.slice(0, 7);
+      lookup = await api.findCusip(input.issuer, match, month, scope);
       const renamed = await currentListing(match, scope);
-      const name = renamed?.name ?? match.name;
+      // A CIK listed no more resolves bare; its last listed name is what an ambiguity prints (#352).
+      const delisted =
+        match.name === undefined && match.ticker === undefined
+          ? api.lastListedName(match.cik)
+          : undefined;
+      const name = renamed?.name ?? match.name ?? delisted;
       const readings = [
         renamed
           ? `${input.issuer} read as a former name of ${renamed.name} (${renamed.ticker})`
@@ -420,22 +414,27 @@ export const findHoldersTool = tool('secedgar_find_holders', {
       if (lookup.kind === 'mapped') {
         const { holder, security, ticker } = lookup;
         // A typed ticker another company held then is searched as that company's.
-        resolvedName = holder ? holder.title : name;
-        resolvedCik = holder ? holder.cik : match.cik;
+        if (holder !== 'unknown') {
+          resolvedName = holder ? holder.title : name;
+          resolvedCik = holder ? holder.cik : match.cik;
+        }
         readings.push(
-          `${ticker} read as CUSIP ${security.cusip} (${security.description}) from SEC fails-to-deliver data settled ${security.settled}`,
+          `${ticker} read as CUSIP ${security.cusip} (${security.description}) from SEC fails-to-deliver data settled ${security.settled}${holder === 'unknown' ? '; it is a fund none of the companies named here issued, and its issuer is not identified' : ''}`,
         );
       } else {
         // A bare CIK and a fund ticker resolve without a name, leaving nothing to
         // phrase-match — that is a miss, not a silent broadening.
         if (!name) {
-          throw issuerNotFound(
-            match.ticker && `${cusipMissText(lookup.miss, quarterEnd.slice(0, 7))}.`,
-          );
+          throw issuerNotFound(match.ticker && `${cusipMissText(lookup.miss, month)}.`);
         }
         resolvedName = name;
         resolvedCik = match.cik;
-        phrase = namePhrase(name);
+        // Information tables print the issuer without the state or country tag EDGAR ends its
+        // name with (`US BANCORP \DE\`, #205), and under the name it had then: a company given by
+        // a name it was once listed under may have had that one or another (#352).
+        phrase = withoutTrailingTag(
+          ((match.listedAs || delisted) && api.formerListedNameIn(match.cik, month)) || name,
+        );
       }
       const resolvedAs = readings.filter(Boolean).join('; ');
       if (resolvedAs) ctx.enrich({ resolvedAs });
@@ -649,7 +648,8 @@ export const findHoldersTool = tool('secedgar_find_holders', {
     const lines = [
       `**13F holders of ${escapeMarkdownInline(result.issuer)}** — ${result.quarter}, filed ${result.filed_from} to ${result.filed_to}`,
     ];
-    // A fund ticker resolves to its registrant's CIK without a name.
+    // A fund ticker resolves to its registrant's CIK without a name, or to neither when SEC's
+    // record gives the ticker to a company that quarter (#350).
     if (result.resolved_issuer_cik) {
       lines.push(
         result.resolved_issuer_name

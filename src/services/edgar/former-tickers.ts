@@ -17,6 +17,12 @@ import type { CikMatch } from './types.js';
  */
 export type FormerTickerRow = readonly [symbol: string, cik: string, month: string, title: string];
 
+/**
+ * The last capture of SEC's ticker file that kept companies long gone, such as Wachovia under
+ * Weibo's `WB`: over 8,000 of the record's pairs end by it.
+ */
+export const LAST_STALE_CAPTURE = '2020-05';
+
 /** A former holder of a symbol. */
 export interface FormerHolder {
   readonly cik: string;

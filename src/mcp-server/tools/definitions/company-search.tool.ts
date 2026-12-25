@@ -16,7 +16,11 @@ import {
   limitClamp,
   withLimitClamps,
 } from '@/mcp-server/tools/limit-clamp.js';
-import { entityIndexMatch, resolvedAsField } from '@/mcp-server/tools/resolved-as.js';
+import {
+  entityIndexMatch,
+  resolvedAsField,
+  withIndexNamesakes,
+} from '@/mcp-server/tools/resolved-as.js';
 import {
   EFTS_DEGRADED_ERROR,
   SEC_UPSTREAM_ERRORS,
@@ -28,14 +32,17 @@ import {
 } from '@/services/canvas-bridge/canvas-bridge.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
 import {
-  type EntityNameMatch,
-  type EntityNameResolution,
-  getEdgarApiService,
   LAST_EXACT_TIER,
+  matchesByCik,
   NAME_WORD_CHAR,
   type NameTier,
   nameQuery,
   nameTier,
+} from '@/services/edgar/company-names.js';
+import {
+  type EntityNameMatch,
+  type EntityNameResolution,
+  getEdgarApiService,
   type SubsidiaryParent,
   subsidiaryPhrase,
   suggestCompanies,
@@ -227,7 +234,7 @@ const filingLimitClamp = limitClamp({
 
 export const companySearchTool = tool('secedgar_company_search', {
   description:
-    "Find companies and retrieve entity info with optional recent filings. Entry point for most EDGAR workflows — resolves tickers, names, or CIKs to entity details, with accession numbers in the result feeding secedgar_get_filing for document content. A name SEC's ticker file misses is looked up in EDGAR's entity index of every filer, then in 10-K subsidiaries exhibits, whose filers the not-found error names as possible parents. When a date or form filter carries the scan past the recent submissions window, the full filtered filing history is also staged as df_<id> — inspect it with secedgar_dataframe_describe, then analyze it with secedgar_dataframe_query.",
+    "Find companies and retrieve entity info with optional recent filings. Entry point for most EDGAR workflows — resolves tickers, names, or CIKs to entity details, with accession numbers to pass to secedgar_get_filing. A name SEC's ticker file misses is looked up in EDGAR's entity index of every filer, the file's former listings, then 10-K subsidiaries exhibits, whose filers the not-found error names as possible parents. When a date or form filter carries the scan past the recent submissions window, the full filtered filing history is also staged as df_<id> — inspect it with secedgar_dataframe_describe, then analyze it with secedgar_dataframe_query.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   // Agent-facing context — notice for empty filings (e.g. filtered form types with
@@ -317,6 +324,7 @@ export const companySearchTool = tool('secedgar_company_search', {
     name: 'query',
     search: 'query',
     form_types: 'forms',
+    form_type: 'forms',
     start_date: 'filed_after',
     date_from: 'filed_after',
     end_date: 'filed_before',
@@ -414,40 +422,45 @@ export const companySearchTool = tool('secedgar_company_search', {
   async handler(input, ctx) {
     const api = getEdgarApiService();
     const scope = new CallScope(ctx.signal);
-    const resolved = await api.resolveCik(input.query, scope);
-
-    if (Array.isArray(resolved) && resolved.length > 1) {
-      const { list, showing, data } = ambiguousMatches(resolved);
-      throw ctx.fail('ambiguous_company', ambiguityMessage(input.query, list, showing), {
+    const ambiguous = (matches: readonly CikMatch[], total?: MatchTotal) => {
+      const { list, showing, data } = ambiguousMatches(matches, { total });
+      return ctx.fail('ambiguous_company', ambiguityMessage(input.query, list, showing), {
         query: input.query,
         ...data,
       });
-    }
+    };
 
-    let match: CikMatch | undefined = Array.isArray(resolved) ? resolved[0] : resolved;
+    const local = [await api.resolveCik(input.query, scope, { nameFallback: false })].flat();
+    if (local.length > 1) throw ambiguous(local);
+    let [match] = local;
     if (!match) {
-      // Every local pass missed: EDGAR's entity index, then 10-K subsidiaries exhibits (#236).
-      // Neither index holds a non-US listing code (`7203.T`), and a query with no letter or
-      // digit names nothing, so neither is sent.
+      // Every ticker and name on file missed: EDGAR's entity index, then the names the ticker
+      // file used to list companies under (#352), then 10-K subsidiaries exhibits (#236). None
+      // holds a non-US listing code (`7203.T`), and a query with no letter or digit names nothing,
+      // so neither is looked up.
       const listingNote = nonUsListingNote(input.query);
       const index =
         listingNote || !NAME_WORD_CHAR.test(input.query)
           ? undefined
           : await api.resolveEntityByName(input.query, scope);
       const best = index && bestTierHits(input.query, index.matches);
-      if (index && best && best.hits.length > 1) {
-        const { list, showing, data } = ambiguousMatches(best.hits, {
-          total: partialIndexTotal(index),
-        });
-        throw ctx.fail('ambiguous_company', ambiguityMessage(input.query, list, showing), {
-          query: input.query,
-          ...data,
-        });
-      }
       const [hit] = best?.hits ?? [];
-      if (hit && best && best.tier <= LAST_EXACT_TIER) {
+      const exact = best && best.tier <= LAST_EXACT_TIER ? best.hits : [];
+      if (hit && exact.length === 1) {
         match = entityIndexMatch(input.query, hit);
-      } else {
+      } else if (index) {
+        const formerlyListed = await api.resolveNameFallback(input.query, scope);
+        if (formerlyListed.length > 1) {
+          throw ambiguous(matchesByCik<CikMatch>([...formerlyListed, ...exact]));
+        }
+        [match] = formerlyListed;
+        if (match) {
+          match = withIndexNamesakes(match, exact);
+        } else if (best && best.hits.length > 1) {
+          throw ambiguous(best.hits, partialIndexTotal(index));
+        }
+      }
+      if (!match) {
         // A lone hit at the prefix or substring tier is a near match, never a resolution (#41);
         // only a name the index has no tiered hit for reaches the exhibits.
         const parentSearch =

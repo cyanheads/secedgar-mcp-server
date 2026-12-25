@@ -7,7 +7,8 @@
  * fold (#210), whitespace runs and spaced initials (#219), word boundaries on the prefix and
  * substring tiers (#218), the listed-symbol lookup (including the dotted share-class
  * retry, #110), the ticker-spelling readings and non-US exchange codes (#235), former tickers
- * and a listed symbol's earlier holders (#237), and the word-order tier (#236). The registry
+ * and a listed symbol's earlier holders (#237), the word-order tier (#236), and the names the
+ * file used to list companies under (#352). The registry
  * fixture mirrors live `company_tickers.json` rows verbatim, and the former names are the
  * committed asset — the suffix and share-class shapes these behaviors turn on only exist in
  * real titles. The former-ticker asset is replaced by rows copied from it, so each case pins
@@ -25,17 +26,36 @@ const { config, formerTickerRows } = vi.hoisted(() => ({
     tickerCacheTtl: 3600,
     mirrorFallbackLive: true,
   },
-  /** Rows copied from `src/services/edgar/data/former-tickers.json` (#237). */
+  /** Rows copied from `src/services/edgar/data/former-tickers.json` (#237, #352). */
   formerTickerRows: [
     ['AAIC-PB', '0001209028', '2023-12', 'Arlington Asset Investment Corp.'],
+    ['AET', '0001122304', '2021-11', 'AETNA INC /PA/'],
+    ['AIFLF', '0001065199', '2020-05', 'AIFUL CORP /FI'],
     ['AMRK', '0001591588', '2025-12', 'A-Mark Precious Metals, Inc.'],
+    ['BANFP', '0000867655', '2019-07', 'BancFirst Corporation'],
+    ['BBBY', '0001130713', '2026-09', 'NEIGHBORHOOD INTELLIGENCE, INC.'],
+    ['BBBY', '0000886158', '2023-05', 'BED BATH & BEYOND INC'],
+    ['BBBY-WT', '0001130713', '2026-08', 'BED BATH & BEYOND, INC.'],
+    ['BBBYQ', '0000886158', '2023-10', 'BED BATH & BEYOND INC'],
+    ['BCR', '0000009892', '2020-10', 'BARD C R INC /NJ/'],
     ['BK', '0001390777', '2026-04', 'Bank of New York Mellon Corp'],
     ['BLDE', '0001779128', '2025-08', 'Blade Air Mobility, Inc.'],
+    ['BRKKD', '0001532926', '2020-10', 'BRK, Inc.'],
     ['CHUBB', '0001665658', '2020-05', 'CommerceHub, Inc.'],
+    ['CMFT', '0001179500', '2020-11', 'COMMUNITY FIRST INC'],
     ['DINE', '0000078536', '2020-05', 'REWARDS NETWORK INC'],
+    ['EDNMY', '0001581671', '2021-11', 'Edenred/ADR'],
+    ['GOOG', '0001288776', '2019-07', 'Google Inc.'],
+    ['GOOGL', '0001288776', '2019-07', 'Google Inc.'],
+    ['K', '0000055067', '2025-12', 'KELLANOVA'],
+    ['K-WI', '0000055067', '2023-10', 'KELLOGG CO'],
+    ['LC', '0001409970', '2026-04', 'LendingClub Corp'],
+    ['RAD', '0000084129', '2023-11', 'RITE AID CORP'],
+    ['RADCQ', '0000084129', '2024-09', 'RITE AID CORP'],
     ['STR', '0001949543', '2025-08', 'Sitio Royalties Corp.'],
     ['STR', '0001703785', '2023-01', 'Sitio Royalties Corp.'],
     ['STR', '0000751652', '2020-05', 'DOMINION QUESTAR CORP'],
+    ['TWTR', '0001418091', '2023-02', 'TWITTER, INC.'],
     ['VJET', '0001582581', '2024-04', 'voxeljet AG'],
     ['XOM', '0000034088', '2026-04', 'EXXON MOBIL CORP'],
   ],
@@ -199,6 +219,15 @@ const REGISTRY: Array<{ cik_str: number; ticker: string; title: string }> = [
   { cik_str: 316709, ticker: 'SCHW', title: 'SCHWAB CHARLES CORP' },
   { cik_str: 316709, ticker: 'SCHW-PD', title: 'SCHWAB CHARLES CORP' },
   { cik_str: 316709, ticker: 'SCHW-PJ', title: 'SCHWAB CHARLES CORP' },
+  // Companies listed under another name before (#352), the company one former ticker is now
+  // listed for, and an inverted name SEC ends with a state tag.
+  { cik_str: 1409970, ticker: 'HAPN', title: 'Happen, Inc.' },
+  { cik_str: 1130713, ticker: 'NXH', title: 'NEIGHBORHOOD INTELLIGENCE, INC.' },
+  { cik_str: 1652044, ticker: 'GOOGL', title: 'Alphabet Inc.' },
+  { cik_str: 1652044, ticker: 'GOOG', title: 'Alphabet Inc.' },
+  { cik_str: 882184, ticker: 'DHI', title: 'HORTON D R INC /DE/' },
+  { cik_str: 932781, ticker: 'FCCO', title: 'FIRST COMMUNITY CORP /SC/' },
+  { cik_str: 760498, ticker: 'BANF', title: 'BANCFIRST CORP /OK/' },
   // Hyphenated names SEC lists space-separated and names SEC lists without leading "The" (#326),
   // copied verbatim from `company_tickers.json`.
   { cik_str: 21344, ticker: 'KO', title: 'COCA COLA CO' },
@@ -411,10 +440,12 @@ describe('EdgarApiService.resolveCik', () => {
     expect(await resolveCiks('American Water Works Company, Incorporated')).toEqual(['0001410636']);
   });
 
-  it('leaves a name whose terminal token is not a suffix untouched (#107)', async () => {
-    // 'ltd./adr' is not a recognized suffix token — the /ADR marker stays in place.
-    expect(await resolveCiks('Sanrio Company, Limited')).toEqual([]);
+  it('reads the suffix of a name SEC ends with a tag only without the tag (#107, #352)', async () => {
+    // 'ltd./adr' is not a recognized suffix token, so no exact tier meets `Limited`; the
+    // word-order tier compares the name without `/ADR`, and keeps the query's own suffix.
     expect(await resolveCiks('Sanrio Company, Ltd./ADR')).toEqual(['0001584273']);
+    expect(await resolveCiks('Sanrio Company, Limited')).toEqual(['0001584273']);
+    expect(await resolveCiks('Sanrio Company, Inc.')).toEqual([]);
   });
 
   // --- Dotted share-class tickers (#110) ---
@@ -1089,7 +1120,7 @@ describe('EdgarApiService.resolveCik', () => {
     const all = ['0009000001', '0009000002', '0009000003'];
     expect(await resolveCiks('Zyx Harbor Corp')).toEqual(all);
     expect(await resolveCiks('Zyx Harbor')).toEqual(all);
-    expect(await getEdgarApiService().resolveCik('Harbor Zyx Corp', scope())).toEqual([]);
+    expect(await resolveCiks('Harbor Zyx Corp')).toEqual(all);
     // Typed with the tag, each names its own registrant, with a slash or a space.
     expect(await resolveCiks('Zyx Harbor Corp/NV')).toEqual(['0009000002']);
     expect(await resolveCiks('Zyx Harbor Corp NV')).toEqual(['0009000002']);
@@ -1132,4 +1163,157 @@ describe('EdgarApiService.resolveCik', () => {
   ])('fails %s, %s, as no match rather than every name (#219, #334)', async (query) => {
     expect(await getEdgarApiService().resolveCik(query, scope())).toEqual([]);
   });
+
+  // --- Names the ticker file used to list (#352) ---
+
+  it.each([
+    ['Twitter', '0001418091', 'TWITTER, INC.', '2023-02'],
+    ['twitter inc', '0001418091', 'TWITTER, INC.', '2023-02'],
+    ['TWITTER', '0001418091', 'TWITTER, INC.', '2023-02'],
+    ['Rite Aid', '0000084129', 'RITE AID CORP', '2024-09'],
+    ['Rite-Aid Corporation', '0000084129', 'RITE AID CORP', '2024-09'],
+    // Without the tag SEC ends the name with.
+    ['Aetna', '0001122304', 'AETNA INC /PA/', '2021-11'],
+    ['Aetna Inc.', '0001122304', 'AETNA INC /PA/', '2021-11'],
+    ['Edenred', '0001581671', 'Edenred/ADR', '2021-11'],
+    [
+      'Aiful Corp',
+      '0001065199',
+      'AIFUL CORP /FI',
+      '2020-05 (the file kept long-delisted companies until 2020-05)',
+    ],
+    // With its words in another order, the tag dropped.
+    ['C R Bard', '0000009892', 'BARD C R INC /NJ/', '2020-10'],
+    ['C.R. Bard, Inc.', '0000009892', 'BARD C R INC /NJ/', '2020-10'],
+  ])(
+    'resolves %s, a delisted company’s name, to %s with the last month SEC listed it (#352)',
+    async (query, cik, name, month) => {
+      expect(await resolveOne(query)).toEqual({
+        cik,
+        name,
+        listedAs: name,
+        reading: `'${query}' read as ${name} (CIK ${cik}), listed in SEC's ticker file as late as ${month}`,
+      });
+    },
+  );
+
+  it('gives a company listed again since under another name its newest one (#352)', async () => {
+    expect(await resolveOne('Kellogg')).toEqual({
+      cik: '0000055067',
+      name: 'KELLANOVA',
+      listedAs: 'KELLOGG CO',
+      reading:
+        "'Kellogg' read as KELLANOVA (CIK 0000055067), listed as KELLOGG CO in SEC's ticker file as late as 2023-10",
+    });
+  });
+
+  it('resolves the former name of a listed company to its current listing (#352)', async () => {
+    expect(await resolveOne('LendingClub')).toEqual({
+      cik: '0001409970',
+      ticker: 'HAPN',
+      name: 'Happen, Inc.',
+      listedAs: 'LendingClub Corp',
+      reading:
+        "'LendingClub' read as Happen, Inc. (HAPN, CIK 0001409970), listed as LendingClub Corp in SEC's ticker file as late as 2026-04",
+    });
+  });
+
+  it('names the company an unlisted match’s old ticker belongs to now (#352)', async () => {
+    expect((await resolveOne('Google')).reading).toBe(
+      "'Google' read as Google Inc. (CIK 0001288776), listed in SEC's ticker file as late as 2019-07 (the file kept long-delisted companies until 2020-05); GOOG is now the ticker of Alphabet Inc. (CIK 0001652044)",
+    );
+  });
+
+  it.each(['Bed Bath & Beyond', 'bed bath and beyond', 'Bed Bath & Beyond Inc'])(
+    'lists both companies SEC listed as %s, one by its current listing (#352)',
+    async (query) => {
+      const resolved = await getEdgarApiService().resolveCik(query, scope());
+      expect(resolved).toEqual([
+        expect.objectContaining({
+          cik: '0001130713',
+          name: 'NEIGHBORHOOD INTELLIGENCE, INC.',
+          ticker: 'NXH',
+        }),
+        expect.objectContaining({ cik: '0000886158', name: 'BED BATH & BEYOND INC' }),
+      ]);
+    },
+  );
+
+  it('lists two companies of one former listed name (#352)', async () => {
+    expect(await resolveCiks('Sitio Royalties')).toEqual(['0001949543', '0001703785']);
+  });
+
+  it('leaves a lowercase symbol a miss when its uppercase form is a listed ticker root (#352)', async () => {
+    // BRK-A and BRK-B are listed; BRK, Inc. is another company, listed until 2020.
+    expect(await getEdgarApiService().resolveCik('brk', scope())).toEqual([]);
+    expect(await resolveCiks('BRK, Inc.')).toEqual(['0001532926']);
+  });
+
+  it('matches a former listed name whole, never by its start or a word inside it (#352)', async () => {
+    for (const query of ['Twit', 'Bed Bath', 'Aid Corp', 'Twitter Holdings', 'Twitter Corp']) {
+      expect(await getEdgarApiService().resolveCik(query, scope()), query).toEqual([]);
+    }
+  });
+
+  it('keeps every other pass ahead of the former listed names (#352)', async () => {
+    // A current name's exact, prefix, or reordered form, and a former ticker in any case.
+    expect(await resolveCiks('Neighborhood Intelligence')).toEqual(['0001130713']);
+    expect((await resolveOne('Dominion Questar')).cik).toBe('0000751652');
+    expect((await resolveOne('twtr')).reading).toMatch(/^twtr read as a former ticker of/);
+  });
+
+  it('leaves the name fallback out when asked to, for a caller to run on its own (#352)', async () => {
+    const api = getEdgarApiService();
+    for (const query of ['Twitter', 'C R Bard', 'D.R. Horton']) {
+      expect(await api.resolveCik(query, scope(), { nameFallback: false }), query).toEqual([]);
+    }
+    expect(await api.resolveCik('MSFT', scope(), { nameFallback: false })).toMatchObject({
+      cik: '0000789019',
+    });
+    expect(await api.resolveNameFallback('Twitter', scope())).toMatchObject([
+      { cik: '0001418091' },
+    ]);
+    for (const nothing of ['Zyzzyva Holdings', '.', 'brk', '7203.T']) {
+      expect(await api.resolveNameFallback(nothing, scope()), nothing).toEqual([]);
+    }
+  });
+
+  it('reads a former listed name whole before reordering a name listed today (#236, #352)', async () => {
+    // First Community Corp is listed; Community First Inc, another company, used to be.
+    expect(await resolveOne('Community First')).toMatchObject({
+      cik: '0001179500',
+      listedAs: 'COMMUNITY FIRST INC',
+    });
+    expect((await resolveOne('Community First Corp')).cik).toBe('0000932781');
+  });
+
+  it('reads a name listed today whole, but for its tag, before a former listed one (#352)', async () => {
+    // SEC's file once listed BancFirst Corporation's trust preferred under another CIK.
+    expect(await resolveOne('BancFirst Corporation')).toEqual({
+      cik: '0000760498',
+      ticker: 'BANF',
+      name: 'BANCFIRST CORP /OK/',
+    });
+  });
+
+  it('gives a CIK listed no more its last listed name (#352)', () => {
+    const api = getEdgarApiService();
+    expect(api.lastListedName('0000055067')).toBe('KELLANOVA');
+    expect(api.lastListedName('0000000001')).toBeUndefined();
+  });
+
+  it('sends no request for a former listed name beyond the ticker files (#352)', async () => {
+    await resolveOne('Twitter');
+    const urls = vi.mocked(globalThis.fetch).mock.calls.map(([url]) => String(url));
+    expect(urls.every((url) => url.includes('company_tickers'))).toBe(true);
+    expect(urls.length).toBe(2);
+  });
+
+  it.each(['D.R. Horton', 'D R Horton', 'DR Horton, Inc.'])(
+    'resolves %s, a listed name inverted before its state tag (#236, #352)',
+    async (query) => {
+      const match = await resolveOne(query);
+      expect(match).toEqual({ cik: '0000882184', ticker: 'DHI', name: 'HORTON D R INC /DE/' });
+    },
+  );
 });

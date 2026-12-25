@@ -172,6 +172,13 @@ describe('cusipQuery — a name or CIK', () => {
     });
   });
 
+  it('looks a former listed name up as the company it is, its reading never a ticker’s (#352)', () => {
+    const match = { ...GOOGL, listedAs: 'Google Inc.', reading: "'Google' read as Alphabet Inc." };
+    const query = cusipQuery('Google', match, '2026-09', listings);
+    expect(query.others).toEqual([{ symbol: 'GOOG', ticker: 'GOOG' }]);
+    expect(query.primary).toEqual({ symbol: 'GOOGL', ticker: 'GOOGL' });
+  });
+
   it('has nothing to look up for a company without a ticker', () => {
     const query = cusipQuery('9999999999', { cik: '9999999999' }, '2026-09', listings);
     expect(query.others).toEqual([]);
@@ -261,6 +268,8 @@ describe('ETF / investment-trust mismatch guard (#346)', () => {
     readonly description: string;
     readonly formerNames?: readonly string[];
     readonly formerTickers?: readonly FormerTickerRow[];
+    /** Names SEC records for a former holder of the ticker. */
+    readonly holderNames?: readonly CikMatch[];
     readonly month: string;
     readonly name?: string;
     readonly settled: string;
@@ -275,6 +284,7 @@ describe('ETF / investment-trust mismatch guard (#346)', () => {
     const allEntries: CikMatch[] = [
       ...(c.name ? [match] : []),
       ...(c.formerNames ?? []).map((name) => ({ cik: c.cik, name })),
+      ...(c.holderNames ?? []),
     ];
     const localListings: IssuerListings = {
       allEntries,
@@ -451,6 +461,99 @@ describe('ETF / investment-trust mismatch guard (#346)', () => {
       cusip: '25460E208',
       description: 'DIREXION SHS ETF TR DAILY SILV',
       settled: '2017-06-29',
+    },
+    // Rows that name the vehicle another way, or only the fund's family (#350).
+    {
+      ticker: 'FIG',
+      cik: '0001579878',
+      name: 'Figma, Inc.',
+      formerTickers: [['FIG', '0001380393', '2020-05', 'Fortress Investment Group LLC']],
+      month: '2025-03',
+      cusip: '82889N715',
+      description: 'SIMPLIFY EXCHANGE TRADED FDS S',
+      settled: '2025-03-31',
+    },
+    {
+      ticker: 'IPW',
+      cik: '0001830072',
+      name: 'iPower Inc.',
+      month: '2017-06',
+      cusip: '78463X715',
+      description: 'SPDR S&P INTERNATIONAL ENERGY',
+      settled: '2017-06-27',
+    },
+    {
+      ticker: 'BNJ',
+      cik: '0001001085',
+      name: 'BROOKFIELD Corp /ON/',
+      month: '2017-06',
+      cusip: '09248J101',
+      description: 'BLACKROCK NEW JERSEY MUNICIPAL',
+      settled: '2017-06-30',
+    },
+    {
+      ticker: 'EVO',
+      cik: '0001412558',
+      name: 'Evotec SE',
+      month: '2018-12',
+      cusip: '27826G109',
+      description: 'EATON VANCE OHIO MUNI INC TST',
+      settled: '2018-12-31',
+    },
+    {
+      ticker: 'HAO',
+      cik: '0001954594',
+      name: 'Haoxi Health Technology Ltd',
+      month: '2017-09',
+      cusip: '18383Q853',
+      description: 'CLAYMORE GUGGENHEIM CHINA SMAL',
+      settled: '2017-09-28',
+    },
+    {
+      ticker: 'BSCL',
+      cik: '0001109262',
+      name: 'BILI Social International, Inc.',
+      month: '2017-09',
+      cusip: '18383M266',
+      description: 'GUGGENHEIM BULLETSHARES 2021 C',
+      settled: '2017-09-29',
+    },
+    {
+      ticker: 'RCD',
+      cik: '0001527590',
+      name: 'Ready Capital Corp',
+      month: '2017-09',
+      cusip: '78355W882',
+      description: 'GUGGENHEIM S&P 500 EQU WEIGHT',
+      settled: '2017-09-29',
+    },
+    // A bank may issue what a trust's row describes, but not another family's fund.
+    {
+      ticker: 'GBUG',
+      cik: '0000312070',
+      name: 'BARCLAYS BANK PLC',
+      month: '2026-06',
+      cusip: '85208P865',
+      description: 'SPROTT FDS TR ACTIVE GOLD & SI',
+      settled: '2026-06-24',
+    },
+    {
+      ticker: 'TAPR',
+      cik: '0000312070',
+      name: 'BARCLAYS BANK PLC',
+      month: '2026-10',
+      cusip: '45784N734',
+      description: 'INNOVATOR ETFS TR EQTY DEFINED',
+      settled: '2026-10-30',
+    },
+    {
+      ticker: 'OILD',
+      cik: '0000927971',
+      name: 'BANK OF MONTREAL /CAN/',
+      month: '2017-09',
+      cusip: '74347W213',
+      description: 'PROSHARES TR II ULTRAPRO 3X SH',
+      settled: '2017-09-29',
     },
   ];
 
@@ -662,6 +765,207 @@ describe('ETF / investment-trust mismatch guard (#346)', () => {
       security: { cusip: c.cusip, description: c.description, settled: c.settled },
       ticker: c.ticker,
     });
+  });
+
+  // Descriptions as the files print them, June 2017 to October 2026, under a made-up company.
+  const rowOf = (description: string): Case => ({
+    ticker: 'ZYXR',
+    cik: '0000000009',
+    name: 'Zyx Robotics Inc.',
+    month: '2024-06',
+    cusip: '000000000',
+    description,
+    settled: '2024-06-28',
+  });
+
+  it.each([
+    'AB ACTIVE ETFS INC ULTRA SHORT',
+    'INVESCO EXCHANGE-TRADED SELF-I',
+    'JOHN HANCOCK EXCHANGE TRADED F',
+    'POWERSHARES INDIA EXCHANGE TRA',
+    'JOHN HANCOCK EXCHANGE TRADE FD',
+    'INVESCO ACTVLY MNGD EXCH TRAD',
+    'INVESCO ACT MANAGD EXCH TRADED',
+    'INVESCO ACTIVELY MANG EXC TRD',
+    'SIMPLIFY EXC TR DEVELOPED MKTS',
+    'EXCHG TRADED CONCEPTS REX VOLM',
+    'FIRST TR EXCH-TRDD FD VIII FT',
+    'EXCHANGE TRADED CONCEPTS TR NT',
+    'GLOBAL X FDS GLOBAL X CANNABIS',
+    'GLOBAL X FUNDS GLOBAL X CHINA',
+    'GLOBAL X MSCI NEXT EMERGING &',
+    'ISHARES MSCI FRONTIER AND SELE',
+    'ISHARE MORNINGSTAR MID CAP GRO',
+    'ISHARES TR FLTG RATE NT ETF',
+    'PROSHARES SHORT QQQ',
+    'POWERSHARES NASDAQ INTERNET PO',
+    'FLEXSHARES US QUALITY LOW VOLA',
+    'INVESCO BULLETSHARES 2029 MUNI',
+    'ADVISORSHARES GARTMAN GOLD/YEN',
+    'INVESCO CURRENCYSHARES BRITISH',
+    'KRANESHARES ASIA PACIFIC HIGH',
+    'TRUESHARES ESG ACTIVE OPPORTUN',
+    'VICTORYSHARES US MULTIFACTOR M',
+    'BIOSHARES BIOTECHNOLOGY',
+    'QUANTSHARES US MKT NEUTRAL VAL',
+    'XTRACKERS MSCI EMERGING MARKET',
+    'DEUTSCHE X-TRACKERS MSCI EMERG',
+    'DIREXION DAILY TECHNOLOGY BULL',
+    'VANECK MORNINGSTAR GLOBAL WIDE',
+    'WISDOMTREE NEW ECONOMY REAL ES',
+    'FT CBOE VEST S&P 500 DIVIDEND',
+    'FT VEST GOLD STRATEGY TARGET I',
+    'CLAYMORE EXCHANGE/GUGGENHEIM B',
+    'GABELLI MLTIMEDIA TST INC',
+    'GUGGENHEIM STRATEGIC OPPT FND',
+    'BLACKROCK HEALTH SCIENCES TRUS',
+    'NUVEEN OHIO QUALITY MUN INCOME',
+    'PIONEER MUNICIPAL HIGH INCOME',
+    'FEDERATED HERMES PREMIER MUNIC',
+    'BLACKROCK MUNIYIELD CALIFORNIA',
+  ])('reads "%s" as a fund (#350)', (description) => {
+    expect(runCase(rowOf(description), 'ticker')).toMatchObject({
+      kind: 'unmapped',
+      miss: { reason: 'other_security', security: { description } },
+    });
+  });
+
+  it.each([
+    // Notes a bank issues, whatever they track and however the row words it.
+    'VELOCITYSHARES EXCHANGE TRADED',
+    'GS FIN CORP MTN CLAYMORE CEF I',
+    'IPATH SELECT MLP ETN',
+    'ETRACS 2X LEVERAGED US MIN VOL',
+    // Trust preferreds.
+    'BGE CAPITAL TST II 6.20% TRST',
+    'DILLARDS CAP TST I 7.50%CP SEC',
+    // Companies whose names look like a fund family's.
+    'GORES GUGGENHEIM INC CL A COM',
+    'COINSHARES PLC WT EXP 03/31/31',
+    'TEAMSHARES INC COM',
+    'FIRST FINL BANKSHARES INC',
+    'HUNTINGTON BANCSHARES INC',
+    'NEW MTN FIN CORP COM (DE)',
+    'PRUDENTIAL PLC 6.50 EXCHG PERP',
+  ])('keeps "%s" in cusip mode (#350)', (description) => {
+    expect(runCase(rowOf(description), 'ticker')).toMatchObject({
+      kind: 'mapped',
+      security: { description },
+    });
+  });
+
+  // A fund listed today under a ticker SEC's file once gave an operating company (#350).
+  describe('a fund’s own ticker, once an operating company’s', () => {
+    it.each<[string, string, FormerTickerRow, string, string, string, string, string?]>([
+      [
+        'HARD',
+        '0001810747',
+        ['HARD', '0001873723', '2024-03', 'Harden Technologies Inc.'],
+        '2023-09',
+        '82889N566',
+        'SIMPLIFY EXCHANGE TRADED FDS C',
+        '2023-09-29',
+      ],
+      [
+        'AIQ',
+        '0001432353',
+        ['AIQ', '0000817135', '2020-07', 'Alliance HealthCare Services, Inc'],
+        '2019-09',
+        '37954Y632',
+        'GLOBAL X FDS FUTURE ANALYTICS',
+        '2019-09-27',
+      ],
+      [
+        'WTRE',
+        '0001350487',
+        ['WTRE', '0001601669', '2022-12', 'Watford Holdings Ltd.'],
+        '2022-06',
+        '97717W331',
+        'WISDOMTREE NEW ECONOMY REAL ES',
+        '2022-06-29',
+      ],
+      // The company was a trust once, under a name this fund's row does not give.
+      [
+        'IRET',
+        '0001924868',
+        ['IRET', '0000798359', '2025-04', 'CENTERSPACE'],
+        '2024-03',
+        '88636J584',
+        'TIDAL TR II IREIT - MARKETVECT',
+        '2024-03-28',
+        'investors real estate trust',
+      ],
+    ])(
+      'searches %s by its CUSIP and names no issuer, since the record gives the month to a company',
+      (ticker, cik, former, month, cusip, description, settled, formerName) => {
+        const c = {
+          ticker,
+          cik,
+          formerTickers: [former],
+          month,
+          cusip,
+          description,
+          settled,
+          ...(formerName && { holderNames: [{ cik: former[1], name: formerName }] }),
+        };
+        expect(runCase(c, 'ticker')).toEqual({
+          holder: 'unknown',
+          kind: 'mapped',
+          others: [],
+          security: { cusip, description, settled },
+          ticker,
+        });
+      },
+    );
+
+    it.each<[string, string, FormerTickerRow, string, string, string, string?]>([
+      [
+        'WTRE',
+        '0001350487',
+        ['WTRE', '0001601669', '2022-12', 'Watford Holdings Ltd.'],
+        '2020-06',
+        'G94787101',
+        'WATFORD HLDGS LTD SHS (BMU)',
+      ],
+      [
+        'USLV',
+        '0001424958',
+        ['USLV', '0001053092', '2022-01', 'CREDIT SUISSE AG'],
+        '2020-06',
+        '22542D290',
+        'VELOCITYSHARES EXCHANGE TRADED',
+      ],
+      // The row gives the name Centerspace had until 2020, a trust's.
+      [
+        'IRET',
+        '0001924868',
+        ['IRET', '0000798359', '2025-04', 'CENTERSPACE'],
+        '2020-06',
+        '461730509',
+        'INVESTORS REAL ESTATE TR COM N',
+        'investors real estate trust',
+      ],
+    ])(
+      'credits %s to the company the row names, by any name it had, or whose note it is',
+      (ticker, cik, former, month, cusip, description, formerName) => {
+        const [, holderCik, , title] = former;
+        const c = {
+          ticker,
+          cik,
+          formerTickers: [former],
+          month,
+          cusip,
+          description,
+          settled: `${month}-26`,
+          ...(formerName && { holderNames: [{ cik: holderCik, name: formerName }] }),
+        };
+        expect(runCase(c, 'ticker')).toMatchObject({
+          kind: 'mapped',
+          holder: { cik: holderCik, title },
+          security: { cusip },
+        });
+      },
+    );
   });
 });
 
