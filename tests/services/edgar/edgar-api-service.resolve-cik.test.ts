@@ -38,6 +38,7 @@ const { config, formerTickerRows } = vi.hoisted(() => ({
     ['BBBY-WT', '0001130713', '2026-08', 'BED BATH & BEYOND, INC.'],
     ['BBBYQ', '0000886158', '2023-10', 'BED BATH & BEYOND INC'],
     ['BCR', '0000009892', '2020-10', 'BARD C R INC /NJ/'],
+    ['BIPH', '0001788348', '2024-03', 'Brookfield Infrastructure Corp'],
     ['BK', '0001390777', '2026-04', 'Bank of New York Mellon Corp'],
     ['BLDE', '0001779128', '2025-08', 'Blade Air Mobility, Inc.'],
     ['BRKKD', '0001532926', '2020-10', 'BRK, Inc.'],
@@ -1255,11 +1256,13 @@ describe('EdgarApiService.resolveCik', () => {
     }
   });
 
-  it('keeps every other pass ahead of the former listed names (#352)', async () => {
-    // A current name's exact, prefix, or reordered form, and a former ticker in any case.
-    expect(await resolveCiks('Neighborhood Intelligence')).toEqual(['0001130713']);
-    expect((await resolveOne('Dominion Questar')).cik).toBe('0000751652');
-    expect((await resolveOne('twtr')).reading).toMatch(/^twtr read as a former ticker of/);
+  it('keeps a listed name the query only starts ahead of a former listed name it is whole (#352)', async () => {
+    const query = 'Brookfield Infrastructure';
+    expect(await resolveCiks(query)).toEqual(['0001406234']);
+    // The fallback alone answers another company, so it ran after the prefix tier.
+    expect(await getEdgarApiService().resolveNameFallback(query, scope())).toMatchObject([
+      { cik: '0001788348', listedAs: 'Brookfield Infrastructure Corp' },
+    ]);
   });
 
   it('leaves the name fallback out when asked to, for a caller to run on its own (#352)', async () => {
