@@ -6,6 +6,8 @@
  * @module services/edgar/company-names
  */
 
+import { AND } from './fiscal-periods.js';
+
 /**
  * Terminal corporate-suffix token → the canonical long form it compares as. Four
  * separate buckets, never merged: the registry carries real distinct registrants
@@ -340,9 +342,7 @@ export function matchesByCik<T extends { readonly cik: string }>(entries: readon
 export function namedCompanies(
   companies: ReadonlyArray<{ readonly cik: string; readonly name: string }>,
 ): string {
-  return new Intl.ListFormat('en', { type: 'conjunction' }).format(
-    companies.map(({ cik, name }) => `${name} (CIK ${cik})`),
-  );
+  return AND.format(companies.map(({ cik, name }) => `${name} (CIK ${cik})`));
 }
 
 /** Word-order key → the entries whose `nameOf` meets it, in `entries` order (#236). */
