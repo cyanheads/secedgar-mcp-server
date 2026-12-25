@@ -1131,8 +1131,8 @@ class EdgarApiService {
    *   `BANCFIRST CORP /OK/`)
    * - a name SEC's ticker file used to list, whole or whole but for its tag (`Twitter`, `Aetna`
    *   for `AETNA INC /PA/`), each match carrying `reading`
-   * - a name listed today, its words in another order and its tag dropped (`D.R. Horton` for
-   *   `HORTON D R INC /DE/`)
+   * - a current or former name with a tag, its words in any order once the tag drops
+   *   (`D.R. Horton` for `HORTON D R INC /DE/`)
    * - a name the file used to list, read the same way (`C R Bard` for `BARD C R INC /NJ/`)
    *
    * A caller that asks EDGAR's entity index runs this after it, since the index knows filers the
