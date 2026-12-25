@@ -1,6 +1,6 @@
 # secedgar-mcp-server - Directory Structure
 
-Generated on: 2026-12-23 04:59:20
+Generated on: 2026-12-25 18:49:21
 
 ```text
 secedgar-mcp-server/
@@ -211,6 +211,7 @@ secedgar-mcp-server/
 │   │       ├── form-filter.ts
 │   │       ├── format-usd.ts
 │   │       ├── limit-clamp.ts
+│   │       ├── resolve-filer.ts
 │   │       ├── resolved-as.ts
 │   │       └── sec-upstream-errors.ts
 │   ├── services/
@@ -229,6 +230,7 @@ secedgar-mcp-server/
 │   │       ├── beneficial-ownership-parser.ts
 │   │       ├── body-text-decoder.ts
 │   │       ├── call-scope.ts
+│   │       ├── company-names.ts
 │   │       ├── company-tags.ts
 │   │       ├── concept-map.ts
 │   │       ├── concept-series.ts
@@ -241,6 +243,7 @@ secedgar-mcp-server/
 │   │       ├── filing-to-text.ts
 │   │       ├── fiscal-periods.ts
 │   │       ├── form4-amendments.ts
+│   │       ├── former-listed-names.ts
 │   │       ├── former-tickers.ts
 │   │       ├── issuer-cusip.ts
 │   │       ├── listing-codes.ts
@@ -358,6 +361,7 @@ secedgar-mcp-server/
 │   │       ├── limit-clamp.test.ts
 │   │       ├── markdown-escaping.test.ts
 │   │       ├── rate-limit-contract.test.ts
+│   │       ├── resolve-filer.test.ts
 │   │       └── strict-inputs.test.ts
 │   ├── scripts/
 │   │   └── bundle-entry-patterns.test.ts
@@ -372,6 +376,7 @@ secedgar-mcp-server/
 │   │       │   ├── singleton.test.ts
 │   │       │   └── tickers-sync.test.ts
 │   │       ├── beneficial-ownership-parser.test.ts
+│   │       ├── company-names.test.ts
 │   │       ├── company-tags.test.ts
 │   │       ├── concept-map.test.ts
 │   │       ├── concept-series.test.ts
@@ -397,6 +402,7 @@ secedgar-mcp-server/
 │   │       ├── filing-to-text.test.ts
 │   │       ├── fiscal-periods.test.ts
 │   │       ├── form4-amendments.test.ts
+│   │       ├── former-listed-names.test.ts
 │   │       ├── former-tickers.test.ts
 │   │       ├── issuer-cusip.test.ts
 │   │       ├── listing-codes.test.ts
