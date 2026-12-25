@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.23.5](changelog/0.23.x/0.23.5.md) — 2026-12-25
+
+Delisted and renamed companies are found by the names SEC's ticker file used to list, secedgar_find_holders recognizes more fund rows in SEC's fails-to-deliver data, and form_type is accepted as forms.
+
 ## [0.23.4](changelog/0.23.x/0.23.4.md) — 2026-12-22
 
 Financial revision checks ignore cent and billions rounding, secedgar_compare_companies caveats missing annual years, secedgar_find_holders rejects unrelated ETF CUSIPs and verifies stale former holders, and secedgar_search_filings normalizes spaced NEAR proximity operators.
