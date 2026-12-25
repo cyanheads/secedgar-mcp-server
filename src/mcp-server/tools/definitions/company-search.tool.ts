@@ -451,7 +451,10 @@ export const companySearchTool = tool('secedgar_company_search', {
       } else if (index) {
         const formerlyListed = await api.resolveNameFallback(input.query, scope);
         if (formerlyListed.length > 1) {
-          throw ambiguous(matchesByCik<CikMatch>([...formerlyListed, ...exact]));
+          throw ambiguous(
+            matchesByCik<CikMatch>([...formerlyListed, ...exact]),
+            partialIndexTotal(index),
+          );
         }
         [match] = formerlyListed;
         if (match) {

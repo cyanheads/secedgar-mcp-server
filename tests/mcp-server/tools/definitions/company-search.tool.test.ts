@@ -2547,6 +2547,30 @@ describe('companySearchTool — a name SEC’s ticker file misses (#236)', () =>
       });
     });
 
+    it('counts SEC’s hits past the page it returned when several companies were listed by the name (#230, #352)', async () => {
+      stubSec({
+        index: entityIndex({ value: 18, relation: 'eq' }, [
+          ['890801', 'McAfee, Inc.'],
+          ['1159079', 'MCAFEE DON'],
+          ['1783317', 'McAfee Corp.'],
+          ['1134889', 'MCAFEE ERIC A'],
+          ['1095388', 'MCAFEE COM CORP'],
+          ['1267662', 'MCAFEE DONALD A'],
+          ['2015180', 'McAfee Matthew'],
+          ['1235520', 'MCAFEE WILLIAM F'],
+          ['1341448', 'McAfee Michael S'],
+          ['1916977', 'McAfee Melinda R.'],
+        ]),
+      });
+
+      const error = wireError(await search({ query: 'McAfee' }));
+
+      expect(error.message).toBe(
+        "'McAfee' matches multiple companies: 0001783317 McAfee Corp., 0000890801 McAfee, Inc.. Retry with one of these tickers or 10-digit CIKs. Showing 2 of 18 matches; for one not listed, retry with a fuller name, its ticker, or its CIK.",
+      );
+      expect(error.data).toMatchObject({ reason: 'ambiguous_company', total_matches: 18 });
+    });
+
     it('fails as ambiguous_company listing every company once listed by the name', async () => {
       const sec = stubSec({ index: NO_INDEX_HITS });
 
