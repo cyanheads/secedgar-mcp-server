@@ -308,7 +308,12 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       .min(1)
       .describe('Ticker ("AAPL", preferred: the exact lookup), company name, or CIK.'),
     concept: z
-      .string()
+      .string({
+        error: (issue) =>
+          issue.input === undefined
+            ? 'Required — pass one concept name per call (e.g., "revenue"); secedgar_search_concepts lists the names, or call secedgar_get_snapshot for the latest value of every supported concept for a company'
+            : undefined,
+      })
       .min(1)
       .describe(
         'Friendly name ("revenue", "eps_diluted") or raw XBRL tag ("AccountsPayableCurrent"). Friendly names follow historical tag changes and match in any case or separator form, in lowerCamelCase ("operatingIncome"), or by label ("capital_expenditures" for capex); UpperCamelCase is always a raw tag.',

@@ -7095,3 +7095,113 @@ describe('the filer’s SEC name (#340)', () => {
     expect(result.entityNames).toEqual([null]);
   });
 });
+
+describe('missing concept routing (#363)', () => {
+  const EXPECTED_GUIDANCE =
+    'Required — pass one concept name per call (e.g., "revenue"); secedgar_search_concepts lists the names, or call secedgar_get_snapshot for the latest value of every supported concept for a company';
+
+  it.each([
+    ['clamped (default)', getFinancialsTool],
+    [
+      'bounded (clampOversizedLimits: false)',
+      createGetFinancialsTool({ clampOversizedLimits: false }),
+    ],
+  ])(
+    'points missing concept calls to secedgar_get_snapshot and secedgar_search_concepts (%s)',
+    async (_mode, def) => {
+      const cases: Array<{
+        label: string;
+        input: Record<string, unknown>;
+        hintParts: string[];
+      }> = [
+        {
+          label: 'aliased ticker without concept',
+          input: { ticker: 'AAPL' },
+          hintParts: ['Provide concept.', 'Validated ticker as company.'],
+        },
+        {
+          label: 'canonical company without concept',
+          input: { company: 'AAPL' },
+          hintParts: ['Provide concept.'],
+        },
+        {
+          label: 'plural concepts key without concept',
+          input: { company: 'AAPL', concepts: ['revenue', 'net_income'] },
+          hintParts: ['Provide concept.', 'Unknown key concepts.'],
+        },
+        {
+          label: 'empty object missing company and concept',
+          input: {},
+          hintParts: ['Provide company and concept.'],
+        },
+      ];
+
+      for (const { input, hintParts } of cases) {
+        const result = await runToolContract(def, input as never);
+        expect(result.isError).toBe(true);
+        const err = wireError(result);
+        expect(err.code).toBe(JsonRpcErrorCode.InvalidParams);
+        expect(err.data?.reason).toBe('invalid_arguments');
+        expect(err.message).toContain(EXPECTED_GUIDANCE);
+        expect(err.message).not.toContain('company., ');
+
+        const issues = err.data?.issues as
+          | Array<{ path?: unknown[]; message?: string }>
+          | undefined;
+        const conceptIssue = issues?.find((i) => i.path?.[0] === 'concept');
+        expect(conceptIssue?.message).toBe(EXPECTED_GUIDANCE);
+
+        const text = blockText(result.content);
+        expect(text).toContain(EXPECTED_GUIDANCE);
+
+        const hint = bag(err.data.recovery).hint;
+        expect(typeof hint).toBe('string');
+        for (const part of hintParts) expect(hint).toContain(part);
+      }
+
+      expect(mockApi.resolveCik).not.toHaveBeenCalled();
+      expect(mockApi.tryGetCompanyConcept).not.toHaveBeenCalled();
+      expect(mockApi.tryGetCompanyFacts).not.toHaveBeenCalled();
+    },
+  );
+
+  it('preserves existing errors for empty string, non-string types, and coerced integer concept', async () => {
+    const empty = await runToolContract(getFinancialsTool, { company: 'AAPL', concept: '' });
+    expect(empty.isError).toBe(true);
+    const emptyErr = wireError(empty);
+    expect(emptyErr.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(emptyErr.message).toContain('>=1 characters');
+    expect(emptyErr.message).not.toContain('secedgar_get_snapshot');
+
+    for (const [bad, typeLabel, expectedHint] of [
+      [true, 'boolean', 'Send concept as a string, not a boolean.'],
+      [null, 'null', 'Send concept as a string, not null.'],
+      [['revenue'], 'array', 'Send concept as a string, not an array.'],
+      [1.5, 'number', 'Send concept as a string, not a number.'],
+    ] as const) {
+      const res = await runToolContract(getFinancialsTool, {
+        company: 'AAPL',
+        concept: bad as never,
+      });
+      expect(res.isError).toBe(true);
+      const err = wireError(res);
+      expect(err.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(err.message).toContain(`expected string, received ${typeLabel}`);
+      expect(err.message).not.toContain('secedgar_get_snapshot');
+      expect(bag(err.data.recovery).hint).toContain(expectedHint);
+    }
+
+    const integer = await runToolContract(getFinancialsTool, {
+      company: 'AAPL',
+      concept: 123 as never,
+    });
+    expect(integer.isError).toBe(true);
+    const intErr = wireError(integer);
+    expect(intErr.code).toBe(JsonRpcErrorCode.NotFound);
+    expect(intErr.data?.reason).toBe('unknown_concept');
+
+    expect(mockApi.resolveCik).not.toHaveBeenCalled();
+    expect(mockApi.tryGetCompanyConcept).not.toHaveBeenCalled();
+    expect(mockApi.tryGetCompanyFacts).not.toHaveBeenCalled();
+  });
+});
