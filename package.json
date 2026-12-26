@@ -1,7 +1,7 @@
 {
   "name": "@cyanheads/secedgar-mcp-server",
   "version": "0.23.5",
-  "description": "Query SEC EDGAR filings, XBRL financials, and company data via MCP. STDIO or Streamable HTTP.",
+  "description": "Search and read SEC EDGAR filings, compare XBRL financials, and look up insider trades, 13F holdings, 5% owners, and fund portfolios via MCP. STDIO or Streamable HTTP.",
   "mcpName": "io.github.cyanheads/secedgar-mcp-server",
   "type": "module",
   "bin": {
@@ -64,10 +64,13 @@
     "xbrl",
     "filings",
     "financial-data",
+    "insider-trading",
+    "13f",
     "typescript",
     "bun",
     "stdio",
-    "streamable-http"
+    "streamable-http",
+    "cyanheads"
   ],
   "repository": {
     "type": "git",
@@ -106,7 +109,7 @@
     "fflate": "^0.8.4",
     "html-to-text": "^10.0.1",
     "htmlparser2": "^12.0.0",
-    "node-cron": "^4.6.1",
+    "node-cron": "^4.6.2",
     "pino-pretty": "^13.2.0",
     "zod": "^4.6.7"
   },
