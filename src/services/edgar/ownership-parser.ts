@@ -292,13 +292,7 @@ function derivativeTerms(el: Element): DerivativeTerms {
 }
 
 function parseTransaction(el: Element, isDerivative: boolean): InsiderTransaction {
-  const code = valueChild(el, 'transactionCode') ?? valueChild(el, 'transactionCoding') ?? '';
-  // transactionCode may be nested: <transactionCoding><transactionCode><value>S</value>...
-  // The valueChild call on 'transactionCoding' finds the text of the whole sub-tree if no <value>
-  // directly under it — we need just the transactionCode value inside transactionCoding.
-  const codingEl = findTag(el.children, 'transactionCoding');
-  const rawCode = codingEl ? (valueChild(codingEl, 'transactionCode') ?? '') : code;
-  const transactionCode = rawCode.toUpperCase();
+  const transactionCode = (valueChild(el, 'transactionCode') ?? '').toUpperCase();
 
   const acqDispCode = valueChild(el, 'transactionAcquiredDisposedCode') ?? 'A';
   const sharesRaw = parseNumber(valueChild(el, 'transactionShares'));

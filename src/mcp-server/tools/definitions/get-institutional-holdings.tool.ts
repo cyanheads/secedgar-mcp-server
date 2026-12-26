@@ -15,6 +15,7 @@ import { ambiguousMatches } from '@/mcp-server/tools/ambiguous-matches.js';
 import {
   latestClosedQuarter,
   parseQuarter,
+  quarterField,
   quarterOf,
 } from '@/mcp-server/tools/calendar-quarter.js';
 import { datasetSchema } from '@/mcp-server/tools/dataset-schema.js';
@@ -24,7 +25,7 @@ import {
   limitClamp,
   withLimitClamps,
 } from '@/mcp-server/tools/limit-clamp.js';
-import { resolveFiler } from '@/mcp-server/tools/resolve-filer.js';
+import { readFilerFeed, resolveFiler } from '@/mcp-server/tools/resolve-filer.js';
 import { resolvedAsField } from '@/mcp-server/tools/resolved-as.js';
 import {
   EFTS_DEGRADED_ERROR,
@@ -40,241 +41,34 @@ import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 import { AND } from '@/services/edgar/fiscal-periods.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
 import {
-  type HoldingRow,
-  parseInfoTableXml,
   parseThirteenFCoverPage,
   type ThirteenFCoverPage,
 } from '@/services/edgar/ownership-parser.js';
 import {
   ARCHIVE_PAGE_SCAN_CAP,
+  type ArchivePageSource,
   SubmissionsArchiveWalk,
 } from '@/services/edgar/submissions-archive.js';
-import type { FilingsRecent } from '@/services/edgar/types.js';
-
-/** One holdings row as returned to the caller (post unit-normalization / consolidation). */
-interface HoldingOut {
-  cusip: string | undefined;
-  investment_discretion: 'SOLE' | 'DFND' | 'OTR' | undefined;
-  issuer_name: string;
-  market_value_usd: number | undefined;
-  put_call: 'Put' | 'Call' | undefined;
-  shares_or_principal_amount: number | undefined;
-  shares_or_principal_type: 'SH' | 'PRN' | undefined;
-  /** Accessions the row came from, in application order — several once consolidated. */
-  source_accession_numbers: string[];
-  title_of_class: string | undefined;
-}
-
-/** Sum two optional numbers; undefined only when both are absent. */
-function addMaybe(a: number | undefined, b: number | undefined): number | undefined {
-  if (a === undefined && b === undefined) return;
-  return (a ?? 0) + (b ?? 0);
-}
-
-/**
- * Collapse info-table sub-lines into distinct positions, keyed by (CUSIP ?? issuer, class,
- * put/call). Sums market value and shares; drops `investment_discretion` — a per-sub-line
- * attribute with no meaning once managers/accounts are rolled up — and unions the source
- * accessions, so a position merged across an original and its amendment names both. Sorted
- * by value descending, so a small `limit` returns the largest distinct holdings.
- */
-function consolidatePositions(rows: HoldingOut[]): HoldingOut[] {
-  const byPosition = new Map<string, HoldingOut>();
-  for (const r of rows) {
-    const key = `${r.cusip ?? r.issuer_name}|${r.title_of_class ?? ''}|${r.put_call ?? ''}`;
-    const existing = byPosition.get(key);
-    if (existing) {
-      existing.market_value_usd = addMaybe(existing.market_value_usd, r.market_value_usd);
-      existing.shares_or_principal_amount = addMaybe(
-        existing.shares_or_principal_amount,
-        r.shares_or_principal_amount,
-      );
-      for (const accession of r.source_accession_numbers) {
-        if (!existing.source_accession_numbers.includes(accession)) {
-          existing.source_accession_numbers.push(accession);
-        }
-      }
-    } else {
-      byPosition.set(key, {
-        ...r,
-        investment_discretion: undefined,
-        source_accession_numbers: [...r.source_accession_numbers],
-      });
-    }
-  }
-  return [...byPosition.values()].sort(
-    (a, b) => (b.market_value_usd ?? 0) - (a.market_value_usd ?? 0),
-  );
-}
-
-/**
- * Locate the information table XML document in a 13F filing. The holdings table is the
- * one XML document that is neither the cover page (`primary_doc.xml`) nor an index file —
- * its name varies (infotable.xml, form13fInfoTable.xml, or a numeric name like 53405.xml),
- * and the index `type` field carries only a display icon, so selection is name-based.
- */
-function findInfoTableDocument(items: Array<{ name: string }>): string | undefined {
-  const candidates = items.filter(
-    (it) =>
-      /\.xml$/i.test(it.name) &&
-      it.name.toLowerCase() !== 'primary_doc.xml' &&
-      !it.name.toLowerCase().includes('index'),
-  );
-  return (
-    candidates.find((it) => /informationtable|infotable|form13f/i.test(it.name))?.name ??
-    candidates[0]?.name
-  );
-}
-
-/** Outcome of reading one filing's information table: the parsed rows, or the step that failed. */
-type InfoTableRead =
-  | { kind: 'ok'; holdings: HoldingRow[] }
-  | { kind: 'no_index' }
-  | { kind: 'no_document'; documents: string[] }
-  | { kind: 'no_table'; document: string }
-  | { kind: 'unparseable' };
-
-/**
- * Read a 13F filing's information table: the index, the table document it names, and the
- * parse. Two requests. SEC failures other than a 404 throw from the service.
- */
-async function readInfoTable(
-  api: ReturnType<typeof getEdgarApiService>,
-  cik: string,
-  accession: string,
-  scope: CallScope,
-): Promise<InfoTableRead> {
-  const index = await api.tryGetFilingIndex(cik, accession, scope);
-  if (!index) return { kind: 'no_index' };
-  const document = findInfoTableDocument(index.directory.item);
-  if (!document) return { kind: 'no_document', documents: index.directory.item.map((i) => i.name) };
-  const xml = await api.tryGetFilingDocument(cik, accession, document, scope);
-  if (!xml) return { kind: 'no_table', document };
-  try {
-    return { kind: 'ok', holdings: parseInfoTableXml(xml).holdings };
-  } catch {
-    return { kind: 'unparseable' };
-  }
-}
-
-/**
- * Normalize one accession's parsed rows to whole USD and tag them with their source. SEC's
- * 2022 Form 13F amendments (effective 2023-01-03) switched Information Table Column 4 from
- * thousands of dollars to whole dollars, and an amendment filed after that date reports whole
- * dollars even for a pre-2023 quarter, so the unit follows each accession's own filing date —
- * the literal compliance boundary, and always present (unlike the cover-page period).
- */
-function toHoldingRows(
-  holdings: HoldingRow[],
-  accession: string,
-  filingDate: string,
-): HoldingOut[] {
-  const scale = filingDate < '2023-01-03' ? 1000 : 1;
-  return holdings.map((h) => ({
-    issuer_name: h.issuer_name,
-    title_of_class: h.title_of_class,
-    cusip: h.cusip,
-    market_value_usd: h.value_reported === undefined ? undefined : h.value_reported * scale,
-    shares_or_principal_amount: h.shares_or_principal_amount,
-    shares_or_principal_type: h.shares_or_principal_type,
-    put_call: h.put_call,
-    investment_discretion: h.investment_discretion,
-    source_accession_numbers: [accession],
-  }));
-}
-
-/**
- * Identity of a raw row for the NEW HOLDINGS containment test. Value is left out: its unit
- * changed at 2023-01-03, so a resubmitted row filed across that date differs only in scale.
- */
-const rowIdentity = (r: HoldingOut) =>
-  `${r.cusip ?? r.issuer_name}|${r.title_of_class ?? ''}|${r.put_call ?? ''}|${r.investment_discretion ?? ''}|${r.shares_or_principal_amount ?? ''}|${r.shares_or_principal_type ?? ''}`;
-
-/**
- * True when `table` repeats every row of `composed`, counting duplicates. A NEW HOLDINGS
- * amendment should list only the added securities, but some filers resubmit the whole table
- * under that type (First Eagle's 2026-Q2 amendment repeats all 614 original rows plus 2);
- * appending it would double the portfolio, so it is applied as the restatement it is.
- */
-function repeatsEveryRow(table: HoldingOut[], composed: HoldingOut[]): boolean {
-  if (composed.length === 0) return false;
-  const counts = new Map<string, number>();
-  for (const r of table) counts.set(rowIdentity(r), (counts.get(rowIdentity(r)) ?? 0) + 1);
-  for (const r of composed) {
-    const left = counts.get(rowIdentity(r)) ?? 0;
-    if (left === 0) return false;
-    counts.set(rowIdentity(r), left - 1);
-  }
-  return true;
-}
-
-/** How a same-period amendment entered the composed holdings. */
-type AppliedAs = z.infer<typeof amendmentIdentity>['applied_as'];
-
-/** One filing in composition order: the original 13F-HR, or a same-period 13F-HR/A. */
-interface CompositionStep {
-  accession: string;
-  /** `undefined` when the amendment's cover-page type could not be read. */
-  kind: 'original' | 'RESTATEMENT' | 'NEW HOLDINGS' | undefined;
-  row: ThirteenFRow;
-  status: AppliedAs;
-}
-
-/**
- * Compose a quarter's holdings from its original 13F-HR and same-period amendments, in
- * acceptance order. A RESTATEMENT replaces everything composed before it (earlier NEW
- * HOLDINGS included), and the original counts as one: the base is the last restatement whose
- * table reads, walking back to the original, and nothing before it is read (`superseded`).
- * Each NEW HOLDINGS after the base is read and appended — or applied as a restatement when
- * its table repeats every composed row. An amendment whose type or table cannot be read is
- * `not_applied`; `readTable` returns undefined for it.
- */
-async function composeHoldings(
-  steps: CompositionStep[],
-  originalRows: HoldingOut[],
-  readTable: (step: CompositionStep) => Promise<HoldingOut[] | undefined>,
-): Promise<{ accessions: string[]; rows: HoldingOut[] }> {
-  let base = 0;
-  let rows = originalRows;
-  for (let i = steps.length - 1; i >= 0; i--) {
-    const step = steps[i] as CompositionStep;
-    if (step.kind === 'original') {
-      base = i;
-      break;
-    }
-    if (step.kind !== 'RESTATEMENT') continue;
-    const table = await readTable(step);
-    if (table) {
-      base = i;
-      rows = table;
-      step.status = 'restatement';
-      break;
-    }
-    step.status = 'not_applied';
-  }
-  for (const step of steps.slice(0, base)) if (!step.kind) step.status = 'not_applied';
-  let applied = [steps[base] as CompositionStep];
-  for (const step of steps.slice(base + 1)) {
-    // A restatement past the base was tried in the backward pass and did not read.
-    if (step.kind !== 'NEW HOLDINGS') {
-      step.status = 'not_applied';
-      continue;
-    }
-    const table = await readTable(step);
-    if (!table) step.status = 'not_applied';
-    else if (repeatsEveryRow(table, rows)) {
-      for (const earlier of applied) if (earlier.kind !== 'original') earlier.status = 'superseded';
-      applied = [step];
-      rows = table;
-      step.status = 'restatement';
-    } else {
-      applied.push(step);
-      rows = [...rows, ...table];
-      step.status = 'new_holdings';
-    }
-  }
-  return { accessions: applied.map((s) => s.accession), rows };
-}
+import {
+  type ComparedHoldingOut,
+  type CompositionStep,
+  comparePositions,
+  composeHoldings,
+  compositionOrder,
+  consolidatePositions,
+  forPeriod,
+  type HoldingOut,
+  isNotice,
+  isReport,
+  latestPeriod,
+  positionKey,
+  readInfoTable,
+  type ThirteenFRow,
+  thirteenFRows,
+  toHoldingRows,
+  totalValue,
+} from '@/services/edgar/thirteen-f.js';
+import type { FilingsRecent, SubmissionsResponse } from '@/services/edgar/types.js';
 
 /**
  * Periodic-report forms that mark an operating company (not an institutional manager).
@@ -282,86 +76,6 @@ async function composeHoldings(
  * secedgar_get_financials / secedgar_search_filings, not a 13F (#86).
  */
 const OPERATING_COMPANY_FORMS = ['10-K', '10-K/A', '10-Q', '10-Q/A', '8-K', '8-K/A'];
-
-/** The holdings report, and the notice a manager files instead when others report its holdings. */
-const HOLDINGS_REPORT_FORM = '13F-HR';
-const NOTICE_FORMS = new Set(['13F-NT', '13F-NT/A']);
-
-/** One 13F-HR, 13F-HR/A or 13F-NT notice row from a submissions block. */
-interface ThirteenFRow {
-  /** EDGAR acceptance timestamp; empty when the block omits it. Orders same-day amendments. */
-  acceptanceDateTime: string;
-  accessionNumber: string;
-  filingDate: string;
-  form: string;
-  reportDate: string;
-}
-
-const isReport = (row: ThirteenFRow) => row.form === HOLDINGS_REPORT_FORM;
-const isNotice = (row: ThirteenFRow) => NOTICE_FORMS.has(row.form);
-
-/**
- * Composition order: acceptance time, which separates two amendments filed the same day
- * (Advisors Asset Management's 2020-Q2 restatement and new-holdings amendment, 2026-08-27,
- * a minute apart), then filing date when a block lacks it, then accession. `amendmentNo`
- * is not a key — filers skip numbers.
- */
-function compositionOrder(a: ThirteenFRow, b: ThirteenFRow): number {
-  return (
-    (a.acceptanceDateTime || a.filingDate).localeCompare(b.acceptanceDateTime || b.filingDate) ||
-    a.filingDate.localeCompare(b.filingDate) ||
-    a.accessionNumber.localeCompare(b.accessionNumber)
-  );
-}
-
-/**
- * Zip a submissions block (the recent window or an archive page) into its 13F-HR,
- * 13F-HR/A and 13F-NT notice rows, newest filed first. Read off the submissions fetch the
- * tool already holds, which also feeds the 404 handling (#76) and the operating-company
- * classification (#86).
- */
-function thirteenFRows(block: FilingsRecent): ThirteenFRow[] {
-  const out: ThirteenFRow[] = [];
-  for (let i = 0; i < block.form.length; i++) {
-    const form = block.form[i] ?? '';
-    if (form !== HOLDINGS_REPORT_FORM && form !== '13F-HR/A' && !NOTICE_FORMS.has(form)) continue;
-    out.push({
-      acceptanceDateTime: block.acceptanceDateTime?.[i] ?? '',
-      accessionNumber: block.accessionNumber[i] ?? '',
-      filingDate: block.filingDate[i] ?? '',
-      form,
-      reportDate: block.reportDate[i] ?? '',
-    });
-  }
-  return out;
-}
-
-/** The newest-filed 13F-HR and 13F-NT for one period among `rows`. */
-function forPeriod(rows: ThirteenFRow[], periodEnd: string) {
-  const inPeriod = rows.filter((r) => r.reportDate === periodEnd);
-  return {
-    report: inPeriod.find(isReport),
-    notice: inPeriod.find(isNotice),
-  };
-}
-
-/**
- * The row for the latest period, the latest filed on a tie. Filing order alone is no guide: a
- * manager can file years of old quarters in one day, after its current report (#330). A row
- * whose period SEC lists as blank ranks below every dated one.
- */
-function latestPeriod(rows: ThirteenFRow[]): ThirteenFRow | undefined {
-  let latest: ThirteenFRow | undefined;
-  for (const row of rows) {
-    if (
-      !latest ||
-      (row.reportDate.localeCompare(latest.reportDate) || compositionOrder(row, latest)) > 0
-    ) {
-      latest = row;
-    }
-  }
-  return latest;
-}
 
 /**
  * The newest original 13F-HR among `rows` that closes a calendar quarter, which is the filing
@@ -459,17 +173,510 @@ function omissionNotice(omitting: string[], added: string[]): string | undefined
   }`;
 }
 
+/**
+ * What a put or call row's value is, for composed rows that hold any. Form 13F has a manager
+ * enter an option in terms of the securities underlying it, so Scion's 2025-Q3 table lists
+ * $912.1M of Palantir puts, the market value of 5,000,000 shares and not what the puts cost.
+ */
+function optionNotice(rows: HoldingOut[]): string | undefined {
+  const options = rows.filter((r) => r.put_call);
+  if (options.length === 0) return;
+  const value = totalValue(options);
+  const amount = value === undefined ? '' : `, ${formatUsd(value)} of total_market_value_usd`;
+  return `${options.length} of the ${rows.length} composed rows ${options.length === 1 ? 'is a put or call' : 'are puts or calls'}${amount}. Form 13F values an option at its underlying shares, so that is not what the manager paid or could lose.`;
+}
+
+const OPTIONAL_LOOKUP_FAILURE_CODES = new Set<JsonRpcErrorCode>([
+  JsonRpcErrorCode.ServiceUnavailable,
+  JsonRpcErrorCode.Timeout,
+  JsonRpcErrorCode.Forbidden,
+  JsonRpcErrorCode.RateLimited,
+  JsonRpcErrorCode.NotFound,
+]);
+
 /** SEC lookup failures that can leave optional disclosure unavailable. */
 function optionalLookupFailure(err: unknown): err is McpError {
-  return (
-    err instanceof McpError &&
-    [
-      JsonRpcErrorCode.ServiceUnavailable,
-      JsonRpcErrorCode.Timeout,
-      JsonRpcErrorCode.Forbidden,
-      JsonRpcErrorCode.RateLimited,
-      JsonRpcErrorCode.NotFound,
-    ].includes(err.code)
+  return err instanceof McpError && OPTIONAL_LOOKUP_FAILURE_CODES.has(err.code);
+}
+
+/** Human-readable cause for a degraded optional comparison lookup, without internal text. */
+function describeComparisonFailure(err: McpError, scope: CallScope): string {
+  switch (err.code) {
+    case JsonRpcErrorCode.RateLimited:
+      return 'SEC EDGAR rate-limited requests';
+    case JsonRpcErrorCode.Timeout:
+      return 'the SEC EDGAR request timed out';
+    case JsonRpcErrorCode.Forbidden:
+      return 'SEC EDGAR returned HTTP 403';
+    case JsonRpcErrorCode.NotFound:
+      return 'SEC EDGAR returned HTTP 404';
+    default:
+      return scope.remainingMs === 0
+        ? "this call's SEC failure budget was spent"
+        : 'SEC EDGAR was unavailable';
+  }
+}
+
+/** One composed quarter's amendments, covers, and rows. */
+interface ComposedQuarter {
+  amendmentSearchComplete: boolean;
+  amendments: Array<z.infer<typeof amendmentSchema>>;
+  baseCover: ThirteenFCoverPage | undefined;
+  blocked: boolean;
+  composed: { accessions: string[]; rows: HoldingOut[] };
+  composedCovers: Array<{ accession: string; cover: ThirteenFCoverPage | undefined }>;
+  omitting: Array<{ accession: string; cover: ThirteenFCoverPage | undefined }>;
+}
+
+/**
+ * Discover same-period 13F-HR/A amendments, read their cover pages, and compose them onto
+ * `originalRows` under `scope`. Operational SEC failures degrade cleanly while caller
+ * cancellation on `cancelSignal` always rethrows.
+ */
+async function composeQuarterAmendments(opts: {
+  api: ReturnType<typeof getEdgarApiService>;
+  archiveSource: ArchivePageSource;
+  cancelSignal: AbortSignal;
+  cik: string;
+  discoveredRows: ThirteenFRow[];
+  filingMeta: ThirteenFRow;
+  initialBlocked?: boolean;
+  originalCover: ThirteenFCoverPage | undefined;
+  originalRows: HoldingOut[];
+  period: string | undefined;
+  scope: CallScope;
+  submissions: SubmissionsResponse;
+  walk: SubmissionsArchiveWalk | undefined;
+}): Promise<ComposedQuarter> {
+  const {
+    api,
+    archiveSource,
+    cancelSignal,
+    cik,
+    discoveredRows,
+    filingMeta,
+    originalCover,
+    originalRows,
+    period,
+    scope,
+    submissions,
+  } = opts;
+  let { walk } = opts;
+  let amendmentSearchComplete = Boolean(period);
+  let blocked = opts.initialBlocked ?? false;
+
+  if (period) {
+    walk ??= new SubmissionsArchiveWalk(
+      archiveSource,
+      submissions,
+      { filedAfter: period, order: 'oldest-first' },
+      scope,
+    );
+    if (blocked) {
+      amendmentSearchComplete = false;
+    } else {
+      try {
+        for await (const { block } of walk) discoveredRows.push(...thirteenFRows(block));
+        amendmentSearchComplete = !walk.truncated;
+      } catch (err) {
+        cancelSignal.throwIfAborted();
+        if (!optionalLookupFailure(err)) throw err;
+        amendmentSearchComplete = false;
+        blocked = err.code === JsonRpcErrorCode.RateLimited || scope.remainingMs === 0;
+      }
+    }
+  }
+
+  const samePeriod = [
+    ...new Map(
+      discoveredRows
+        .filter((r) => r.form === '13F-HR/A' && period && r.reportDate === period)
+        .map((r) => [r.accessionNumber, r]),
+    ).values(),
+  ].sort((a, b) => b.filingDate.localeCompare(a.filingDate));
+
+  const entries: Array<{
+    cover: ThirteenFCoverPage | undefined;
+    step: CompositionStep;
+    unavailableReason: UnavailableReason;
+  }> = [];
+  for (const amendment of samePeriod) {
+    let cover: ThirteenFCoverPage | undefined;
+    let unavailableReason: UnavailableReason = 'lookup_stopped';
+    if (!blocked) {
+      try {
+        const header = await api.tryGetFilingDocument(
+          cik,
+          amendment.accessionNumber,
+          'primary_doc.xml',
+          scope,
+        );
+        if (header) cover = parseThirteenFCoverPage(header);
+        unavailableReason = header ? 'unreadable_header' : 'missing_header';
+      } catch (err) {
+        cancelSignal.throwIfAborted();
+        if (!optionalLookupFailure(err)) throw err;
+        unavailableReason = 'lookup_failed';
+        blocked = err.code === JsonRpcErrorCode.RateLimited || scope.remainingMs === 0;
+      }
+    }
+    entries.push({
+      cover,
+      step: {
+        accession: amendment.accessionNumber,
+        kind: cover?.amendmentType,
+        row: amendment,
+        status: 'superseded',
+      },
+      unavailableReason,
+    });
+  }
+
+  const original: CompositionStep = {
+    accession: filingMeta.accessionNumber,
+    kind: 'original',
+    row: filingMeta,
+    status: 'superseded',
+  };
+  const steps = [original, ...entries.map((e) => e.step)].sort((a, b) =>
+    compositionOrder(a.row, b.row),
+  );
+  const composed = await composeHoldings(steps, originalRows, async (step) => {
+    if (blocked) return;
+    try {
+      const read = await readInfoTable(api, cik, step.accession, scope);
+      // An amendment exists to change rows: an empty table is unreadable, never a
+      // restatement that blanks the quarter.
+      if (read.kind !== 'ok' || read.holdings.length === 0) return;
+      return toHoldingRows(read.holdings, step.accession, step.row.filingDate);
+    } catch (err) {
+      cancelSignal.throwIfAborted();
+      if (!optionalLookupFailure(err)) throw err;
+      blocked = err.code === JsonRpcErrorCode.RateLimited || scope.remainingMs === 0;
+      return;
+    }
+  });
+  const amendments: Array<z.infer<typeof amendmentSchema>> = entries.map((e) => ({
+    accession_number: e.step.accession,
+    filing_date: e.step.row.filingDate,
+    applied_as: e.step.status,
+    ...(e.cover?.amendmentType
+      ? { amendment_type: e.cover.amendmentType }
+      : { amendment_type: 'UNAVAILABLE' as const, unavailable_reason: e.unavailableReason }),
+  }));
+
+  const covers = new Map([
+    [filingMeta.accessionNumber, originalCover],
+    ...entries.map((e) => [e.step.accession, e.cover] as const),
+  ]);
+  const composedCovers = composed.accessions.map((accession) => ({
+    accession,
+    cover: covers.get(accession),
+  }));
+  const baseCover = composedCovers[0]?.cover;
+  const omitting = composedCovers.filter((c) => c.cover?.confidentialOmitted);
+
+  return {
+    amendments,
+    amendmentSearchComplete,
+    baseCover,
+    blocked,
+    composed,
+    composedCovers,
+    omitting,
+  };
+}
+
+/** Result of comparing the primary quarter's consolidated positions against `compare_to`. */
+interface ComparisonState {
+  accessions: string[];
+  exited: HoldingOut[];
+  holdings: ComparedHoldingOut[];
+  matchedKeys: ReadonlySet<string>;
+  quarter: string;
+  reportingPeriod: string | undefined;
+  totalMarketValueUsd: number | undefined;
+  totalPositions: number;
+}
+
+/**
+ * Read, compose, and compare an optional `compare_to` quarter (#360). Reuses submissions,
+ * memoized archive pages, and the primary call's cancellation/failure budget, yielding pacer
+ * slots to primary reads via `sideRead`. Operational SEC failures degrade cleanly to notices
+ * while caller cancellation always rethrows.
+ */
+async function readQuarterComparison(opts: {
+  api: ReturnType<typeof getEdgarApiService>;
+  archiveSource: ArchivePageSource;
+  callScope: CallScope;
+  cik: string;
+  compareQuarterEnd: string;
+  comparedQuarterLabel: string;
+  discoveredRows: readonly ThirteenFRow[];
+  disclosureBlocked: boolean;
+  mainPeriodEnd: string | undefined;
+  positions: readonly HoldingOut[];
+  submissions: SubmissionsResponse;
+}): Promise<{ comparison?: ComparisonState; notices: string[] }> {
+  const {
+    api,
+    archiveSource,
+    callScope,
+    cik,
+    compareQuarterEnd,
+    comparedQuarterLabel,
+    discoveredRows,
+    disclosureBlocked,
+    mainPeriodEnd,
+    positions,
+    submissions,
+  } = opts;
+  const cantCompare = (reason: string) => ({
+    notices: [`Could not compare against ${comparedQuarterLabel}: ${reason}.`],
+  });
+
+  if (compareQuarterEnd === mainPeriodEnd) {
+    return {
+      notices: [
+        `Comparison skipped: compare_to "${comparedQuarterLabel}" is the same quarter as this report (${mainPeriodEnd}).`,
+      ],
+    };
+  }
+  if (disclosureBlocked || callScope.remainingMs === 0) {
+    return cantCompare(
+      "SEC EDGAR rate-limited or spent this call's failure budget before the comparison could be read",
+    );
+  }
+
+  const compareScope = new CallScope(callScope.signal, { sideRead: true, singleAttempt: true });
+  compareScope.charge(callScope.spentMs);
+
+  const compareDiscoveredRows = [...discoveredRows];
+  const knownForCompare = [
+    ...new Map(compareDiscoveredRows.map((r) => [r.accessionNumber, r])).values(),
+  ].sort((a, b) => compositionOrder(b, a));
+  let { report: compareMeta, notice: compareNotice } = forPeriod(
+    knownForCompare,
+    compareQuarterEnd,
+  );
+  let compareWalk: SubmissionsArchiveWalk | undefined;
+
+  if (!compareMeta && !compareNotice) {
+    compareWalk = new SubmissionsArchiveWalk(
+      archiveSource,
+      submissions,
+      { filedAfter: compareQuarterEnd, order: 'oldest-first' },
+      compareScope,
+    );
+    try {
+      for await (const { block } of compareWalk) {
+        const rows = thirteenFRows(block);
+        compareDiscoveredRows.push(...rows);
+        ({ report: compareMeta, notice: compareNotice } = forPeriod(rows, compareQuarterEnd));
+        if (compareMeta || compareNotice) break;
+      }
+    } catch (err) {
+      callScope.signal.throwIfAborted();
+      if (!optionalLookupFailure(err)) throw err;
+      return cantCompare(describeComparisonFailure(err, compareScope));
+    }
+  }
+
+  if (!compareMeta) {
+    if (compareNotice) {
+      return cantCompare(
+        `the manager filed a ${compareNotice.form} notice (accession ${compareNotice.accessionNumber}, filed ${compareNotice.filingDate}) instead of a 13F-HR, so other managers reported its holdings for that quarter`,
+      );
+    }
+    if (compareWalk?.truncated) {
+      return cantCompare(
+        `no 13F-HR was found in the recent submissions window or the ${compareWalk.pagesRead} archive pages read before the ${ARCHIVE_PAGE_SCAN_CAP}-page cap stopped the search`,
+      );
+    }
+    return cantCompare('no 13F-HR is on file for that quarter');
+  }
+
+  let compareTable: Awaited<ReturnType<typeof readInfoTable>>;
+  try {
+    compareTable = await readInfoTable(api, cik, compareMeta.accessionNumber, compareScope);
+  } catch (err) {
+    callScope.signal.throwIfAborted();
+    if (!optionalLookupFailure(err)) throw err;
+    return cantCompare(describeComparisonFailure(err, compareScope));
+  }
+
+  if (compareTable.kind !== 'ok') {
+    switch (compareTable.kind) {
+      case 'no_index':
+        return cantCompare(`filing ${compareMeta.accessionNumber} index could not be fetched`);
+      case 'no_document':
+        return cantCompare(`filing ${compareMeta.accessionNumber} has no XML information table`);
+      case 'no_table':
+        return cantCompare(
+          `information table '${compareTable.document}' in ${compareMeta.accessionNumber} could not be fetched`,
+        );
+      case 'unparseable':
+        return cantCompare(
+          `information table XML in ${compareMeta.accessionNumber} could not be parsed`,
+        );
+    }
+  }
+
+  let compareCover: ThirteenFCoverPage | undefined;
+  let compareCoverBlocked = false;
+  try {
+    const comparePrimaryXml = await api.tryGetFilingDocument(
+      cik,
+      compareMeta.accessionNumber,
+      'primary_doc.xml',
+      compareScope,
+    );
+    if (comparePrimaryXml) compareCover = parseThirteenFCoverPage(comparePrimaryXml);
+  } catch (err) {
+    callScope.signal.throwIfAborted();
+    if (!optionalLookupFailure(err)) throw err;
+    compareCoverBlocked =
+      err.code === JsonRpcErrorCode.RateLimited || compareScope.remainingMs === 0;
+  }
+
+  const compareOriginalRows = toHoldingRows(
+    compareTable.holdings,
+    compareMeta.accessionNumber,
+    compareMeta.filingDate,
+  );
+  const compareComposed = await composeQuarterAmendments({
+    api,
+    archiveSource,
+    cancelSignal: callScope.signal,
+    cik,
+    discoveredRows: compareDiscoveredRows,
+    filingMeta: compareMeta,
+    initialBlocked: compareCoverBlocked,
+    originalCover: compareCover,
+    originalRows: compareOriginalRows,
+    period: compareMeta.reportDate || compareCover?.reportingPeriod,
+    scope: compareScope,
+    submissions,
+    walk: compareWalk,
+  });
+
+  const comparePositionsList = consolidatePositions(compareComposed.composed.rows);
+  const compared = comparePositions(positions, comparePositionsList);
+  const notices: string[] = [];
+
+  if (compareComposed.baseCover?.reportType === '13F COMBINATION REPORT') {
+    notices.push(
+      `Comparison quarter ${comparedQuarterLabel} (${compareComposed.composed.accessions[0]}) is a 13F COMBINATION REPORT, so other managers report part of its holdings and apparent additions may reflect partial coverage.`,
+    );
+  }
+  if (compareComposed.omitting.length > 0) {
+    notices.push(
+      `Comparison quarter ${comparedQuarterLabel} (${compareComposed.omitting.map((c) => c.accession).join(', ')}) omits positions under a confidential treatment request, so apparent new positions may have been held then.`,
+    );
+  }
+  const compareNotApplied = compareComposed.amendments.filter(
+    (a) => a.applied_as === 'not_applied',
+  );
+  if (compareNotApplied.length > 0) {
+    notices.push(
+      `Comparison quarter ${comparedQuarterLabel} had same-period amendments not applied (${compareNotApplied.map((a) => a.accession_number).join(', ')}); inspect with secedgar_get_filing.`,
+    );
+  }
+  if (!compareComposed.amendmentSearchComplete) {
+    notices.push(
+      `Amendment discovery for comparison quarter ${comparedQuarterLabel} is incomplete (archive search bounded at ${ARCHIVE_PAGE_SCAN_CAP} pages or unavailable), so additional amendments may exist.`,
+    );
+  }
+
+  return {
+    comparison: {
+      accessions: compareComposed.composed.accessions,
+      exited: compared.exited,
+      holdings: compared.holdings,
+      matchedKeys: compared.matchedKeys,
+      quarter: comparedQuarterLabel,
+      reportingPeriod: compareCover?.reportingPeriod ?? (compareMeta.reportDate || undefined),
+      totalMarketValueUsd: totalValue(compareComposed.composed.rows),
+      totalPositions: comparePositionsList.length,
+    },
+    notices,
+  };
+}
+
+/** Shared base row schema reused by `holdings[]` and `exited_positions[]`. */
+const baseHoldingSchema = z
+  .object({
+    issuer_name: z.string().describe('Name of the issuer whose securities are held.'),
+    title_of_class: z
+      .string()
+      .optional()
+      .describe('Security class (COM, CL A, ETF). Absent if unreported.'),
+    cusip: z.string().optional().describe('CUSIP. Absent if unreported.'),
+    market_value_usd: z
+      .number()
+      .optional()
+      .describe(
+        'Whole USD at report date; values filed before 2023-01-03 scaled from thousands. On a put or call, the value of the underlying shares. Absent if unreported.',
+      ),
+    shares_or_principal_amount: z
+      .number()
+      .optional()
+      .describe('Shares or debt principal. Absent if unreported.'),
+    shares_or_principal_type: z
+      .enum(['SH', 'PRN'])
+      .optional()
+      .describe('SH shares; PRN debt principal. Absent if unreported.'),
+    put_call: z
+      .enum(['Put', 'Call'])
+      .optional()
+      .describe('Present only on a put or call option position.'),
+    investment_discretion: z
+      .enum(['SOLE', 'DFND', 'OTR'])
+      .optional()
+      .describe('SOLE sole, DFND shared/advised, OTR other. Absent if unreported or consolidated.'),
+    source_accession_numbers: z
+      .array(z.string())
+      .describe('Accessions the row came from, in application order.'),
+  })
+  .describe('One row from the 13F information table.');
+
+const comparedHoldingSchema = baseHoldingSchema
+  .extend({
+    compared_shares_or_principal_amount: z
+      .number()
+      .optional()
+      .describe(
+        'Prior shares or principal in compare_to. Absent if uncompared, new, or unreported; splits, CUSIP changes, and class-title renames look like trades.',
+      ),
+    compared_market_value_usd: z
+      .number()
+      .optional()
+      .describe(
+        'Prior whole-USD market value in compare_to. Absent if uncompared, new, or unreported.',
+      ),
+  })
+  .describe('One holding row; carries compared_* fields when compare_to matches.');
+
+/** Format a whole-USD amount with both compact and exact forms for `content[]`. */
+const formatUsdWithExact = (usd: number) => `${formatUsd(usd)} (${formatUsd(usd, 'exact')})`;
+
+/** Format one holding or exited-position entry into CommonMark-safe lines. */
+function formatHoldingLines(h: z.infer<typeof baseHoldingSchema>, lines: string[]): void {
+  lines.push('');
+  const valueStr =
+    h.market_value_usd !== undefined ? formatUsdWithExact(h.market_value_usd) : 'value N/A';
+  const sharesStr =
+    h.shares_or_principal_amount !== undefined
+      ? `${groupedDigits(h.shares_or_principal_amount)} ${h.shares_or_principal_type ?? 'shares'}`
+      : 'shares N/A';
+  const putCallStr = h.put_call ? ` [${h.put_call}]` : '';
+  const cusipStr = h.cusip ? ` CUSIP ${h.cusip}` : '';
+  const classStr = h.title_of_class ? ` (${escapeMarkdownInline(h.title_of_class)})` : '';
+  const discStr = h.investment_discretion ? ` | discretion: ${h.investment_discretion}` : '';
+
+  lines.push(`**${escapeMarkdownInline(h.issuer_name)}**${classStr}${cusipStr}${putCallStr}`);
+  lines.push(
+    `${sharesStr} | ${valueStr}${discStr} | source: ${h.source_accession_numbers.join(', ')}`,
   );
 }
 
@@ -515,16 +722,24 @@ const holdingsLimit = limitClamp({
 export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_holdings', {
   title: 'Get Institutional Holdings',
   description:
-    'Read an institutional manager\'s 13F-HR information table for a quarter. company is the filer: a 10-digit CIK, ticker, or name; names outside the ticker file use EDGAR entity search, and ambiguous names return candidates. For managers holding an issuer, use secedgar_find_holders and pass its filer_cik here. Positions carry issuer, CUSIP, shares, whole-USD market value, option designation, and the accessions they came from. Same-period 13F-HR/A amendments are composed in acceptance order: a RESTATEMENT replaces the rows, a NEW HOLDINGS amendment adds its rows, and each amendment reports how it was applied. By default, sub-lines consolidate into positions sorted by value; consolidate=false preserves raw filing order, each filing\'s rows after the last. Page with limit, offset and returned next_offset. When canvas is available, the full composed positions are staged as df_<id>: inspect with secedgar_dataframe_describe, then aggregate or join on cusip + reporting_period with secedgar_dataframe_query. Managers below $100M in 13(f) securities may not file. Use secedgar_search_filings with forms=["13F-HR"] for broader search.',
+    'Read an institutional manager\'s 13F-HR information table for a quarter. company is the filer: a 10-digit CIK, ticker, or name; names outside the ticker file use EDGAR entity search, and ambiguous names return candidates. For managers holding an issuer, use secedgar_find_holders and pass its filer_cik here. Positions carry issuer, CUSIP, shares, whole-USD market value, option designation, and the accessions they came from. Same-period 13F-HR/A amendments are composed in acceptance order: a RESTATEMENT replaces the rows, a NEW HOLDINGS amendment adds its rows, and each amendment reports how it was applied. By default, sub-lines consolidate into positions sorted by value; consolidate=false preserves raw filing order, each filing\'s rows after the last. Pass compare_to ("YYYY-QN", requires consolidate=true) to show prior shares/value on matched rows and exited_positions. Page with limit, offset and returned next_offset. When canvas is available, the full composed positions are staged as df_<id>: inspect with secedgar_dataframe_describe, then aggregate or join on cusip + reporting_period with secedgar_dataframe_query. Managers below $100M in 13(f) securities may not file. Use secedgar_search_filings with forms=["13F-HR"] for broader search.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   errors: [
     {
       reason: 'invalid_quarter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The quarter input is not "YYYY-QN" with N from 1 to 4',
+      when: 'The quarter or compare_to input is not "YYYY-QN" with N from 1 to 4',
       recovery:
-        'Pass quarter as "YYYY-QN" with N from 1 to 4 (e.g. "2025-Q4"), or omit it for the newest 13F-HR.',
+        'Pass quarter and compare_to as "YYYY-QN" with N from 1 to 4 (e.g. "2025-Q4"), or omit them.',
+      retryable: false,
+    },
+    {
+      reason: 'compare_requires_consolidate',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'compare_to is set while consolidate is false',
+      recovery:
+        'Set consolidate to true (the default) when passing compare_to, or omit compare_to for raw sub-lines.',
       retryable: false,
     },
     {
@@ -564,12 +779,12 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
       .describe(
         'The 13F filer, never the portfolio company: a 10-digit CIK (most reliable; "0000315066" is FMR LLC), ticker, or name. A name shared by several filers returns the candidates. An operating company files no 13F: secedgar_find_holders lists who holds one.',
       ),
-    quarter: z
-      .string()
-      .optional()
-      .describe(
-        'Quarter, "YYYY-QN" (e.g. "2025-Q4"), matched against each 13F-HR\'s period of report; Q4 2025 is filed about Jan–Mar 2026. Omit for the latest in the recent submissions window, flagged when out of date; older ones are read from the archive. A quarter covered by a 13F-NT notice fails, naming it.',
-      ),
+    quarter: quarterField(
+      'Quarter, "YYYY-QN" (e.g. "2025-Q4"), matched against each 13F-HR\'s period of report; Q4 2025 is filed about Jan–Mar 2026. Omit for the latest in the recent submissions window, flagged when out of date; older ones are read from the archive. A quarter covered by a 13F-NT notice fails, naming it.',
+    ),
+    compare_to: quarterField(
+      'Quarter ("YYYY-QN") to compare against; requires consolidate=true. Adds compared shares/value on matched rows (absent when new) and exited_positions. Splits, CUSIP changes, and class-title renames look like trades.',
+    ),
     limit: holdingsLimit.schema(true),
     offset: z
       .number()
@@ -641,53 +856,57 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
       .number()
       .optional()
       .describe('Distinct positions before paging. Only with consolidate=true.'),
+    total_market_value_usd: z
+      .number()
+      .optional()
+      .describe(
+        'market_value_usd summed over every composed row, not this page. Absent if none has a value.',
+      ),
     offset: z.number().describe('Row the returned page starts at, 0-based.'),
     next_offset: z
       .number()
       .optional()
       .describe('Offset for the next page. Absent on the last page.'),
     holdings: z
-      .array(
-        z
-          .object({
-            issuer_name: z.string().describe('Name of the issuer whose securities are held.'),
-            title_of_class: z
-              .string()
-              .optional()
-              .describe('Security class (COM, CL A, ETF). Absent if unreported.'),
-            cusip: z.string().optional().describe('CUSIP. Absent if unreported.'),
-            market_value_usd: z
-              .number()
-              .optional()
-              .describe(
-                'Whole USD at report date; values filed before 2023-01-03 scaled from thousands. Absent if unreported.',
-              ),
-            shares_or_principal_amount: z
-              .number()
-              .optional()
-              .describe('Shares or debt principal. Absent if unreported.'),
-            shares_or_principal_type: z
-              .enum(['SH', 'PRN'])
-              .optional()
-              .describe('SH shares; PRN debt principal. Absent if unreported.'),
-            put_call: z
-              .enum(['Put', 'Call'])
-              .optional()
-              .describe('Present only on a put or call option position.'),
-            investment_discretion: z
-              .enum(['SOLE', 'DFND', 'OTR'])
-              .optional()
-              .describe(
-                'SOLE sole, DFND shared/advised, OTR other. Absent if unreported or consolidated.',
-              ),
-            source_accession_numbers: z
-              .array(z.string())
-              .describe('Accessions the row came from, in application order.'),
-          })
-          .describe('One row from the 13F information table.'),
-      )
+      .array(comparedHoldingSchema)
       .describe(
         '`limit` rows from `offset`: positions by value when consolidate=true, else raw rows in application order.',
+      ),
+    compared_quarter: z
+      .string()
+      .optional()
+      .describe('Normalized compare_to quarter (YYYY-QN). Absent if uncompared.'),
+    compared_reporting_period: z
+      .string()
+      .optional()
+      .describe('Comparison quarter end (YYYY-MM-DD). Absent if uncompared.'),
+    compared_accessions: z
+      .array(z.string())
+      .optional()
+      .describe('Accessions composed for compare_to, in application order. Absent if uncompared.'),
+    compared_total_positions: z
+      .number()
+      .optional()
+      .describe(
+        'Distinct consolidated positions in compare_to before paging. Absent if uncompared.',
+      ),
+    compared_total_market_value_usd: z
+      .number()
+      .optional()
+      .describe(
+        'market_value_usd summed over every composed compare_to row. Absent if uncompared or unreported.',
+      ),
+    exited_positions_total: z
+      .number()
+      .optional()
+      .describe(
+        'Positions held in compare_to and absent in the primary quarter. Absent if uncompared.',
+      ),
+    exited_positions: z
+      .array(baseHoldingSchema)
+      .optional()
+      .describe(
+        'Page of compare_to positions absent now, by value descending. Splits, CUSIP changes, and class-title renames look like exits.',
       ),
     dataset: datasetSchema
       .optional()
@@ -701,7 +920,7 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
       .string()
       .optional()
       .describe(
-        'Report currency and completeness, amendment composition, discovery, paging, and dataframe guidance.',
+        'Report currency, completeness, comparison caveats, amendment composition, discovery, paging, and dataframe guidance.',
       ),
     truncated: z
       .boolean()
@@ -730,7 +949,21 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
         `Invalid quarter "${input.quarter}" — use "YYYY-QN" format, e.g. "2025-Q4".`,
       );
     }
+    const compareQuarter = input.compare_to ? parseQuarter(input.compare_to) : undefined;
+    if (input.compare_to && !compareQuarter) {
+      throw ctx.fail(
+        'invalid_quarter',
+        `Invalid compare_to "${input.compare_to}" — use "YYYY-QN" format, e.g. "2025-Q4".`,
+      );
+    }
+    if (compareQuarter && !input.consolidate) {
+      throw ctx.fail(
+        'compare_requires_consolidate',
+        `compare_to ("${input.compare_to}") requires consolidate=true so positions match one-to-one across quarters.`,
+      );
+    }
     const periodEnd = quarter?.end;
+    const comparedQuarterLabel = compareQuarter ? quarterOf(compareQuarter.end) : undefined;
 
     // Several filers match this name: list them for disambiguation by CIK, never auto-resolve
     // to the top hit (#73).
@@ -754,28 +987,26 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
     }
     if (match.reading) ctx.enrich({ resolvedAs: match.reading });
 
-    // Bare-CIK fallback: a numeric CIK absent from the ticker cache resolves to { cik }
-    // with no name/ticker. getSubmissions 404s for a CIK with no submissions feed — a
-    // filer/transmitter CIK (e.g. an accession-number prefix), not a registrant.
-    const isBareCikFallback = !match.name && !match.ticker;
-
-    // One submissions read feeds both the bare-CIK 404 recovery (#76) and
-    // operating-company classification (#86).
-    let submissions: Awaited<ReturnType<typeof api.getSubmissions>>;
-    try {
-      submissions = await api.getSubmissions(match.cik, callScope);
-    } catch (err) {
-      if (isBareCikFallback && err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
-        ctx.log.debug('CIK has no submissions feed', { cik: match.cik });
-        throw ctx.fail(
-          'company_not_found',
-          `No 13F filer found for CIK ${match.cik}. If this looks like an accession-number prefix, it's the filer/agent, not the issuer — use secedgar_company_search to find the institution.`,
-        );
-      }
-      // A cache-hit or name-resolved match that 404s signals an EDGAR-side problem, not
-      // a bad query — propagate unchanged, same reasoning as #55.
-      throw err;
+    const submissions = await readFilerFeed(api, match, callScope);
+    if (!submissions) {
+      throw ctx.fail(
+        'company_not_found',
+        `No 13F filer found for CIK ${match.cik}. If this looks like an accession-number prefix, it's the filer/agent, not the issuer — use secedgar_company_search to find the institution.`,
+      );
     }
+
+    // Memoize archive pages within one tool call so the primary walk and an optional
+    // compare_to walk never fetch the same archive page twice.
+    const archiveBlocks = new Map<string, FilingsRecent>();
+    const archiveSource: ArchivePageSource = {
+      async fetchArchivePage(name, scope) {
+        const cached = archiveBlocks.get(name);
+        if (cached) return cached;
+        const block = await api.fetchArchivePage(name, scope);
+        archiveBlocks.set(name, block);
+        return block;
+      },
+    };
 
     // Each 13F-HR carries a reportDate (the period-end), so a requested quarter is
     // matched exactly. No quarter → the latest period; with a quarter, a miss is reported,
@@ -802,7 +1033,7 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
       // A quarter ending on or after the window's oldest filing selects no page.
       if (!filingMeta && !notice) {
         walk = new SubmissionsArchiveWalk(
-          api,
+          archiveSource,
           submissions,
           { filedAfter: periodEnd, order: 'oldest-first' },
           callScope,
@@ -980,125 +1211,52 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
      * Every request shares the primary operation's failure budget and cancellation.
      */
     const amendmentPeriod = filingMeta.reportDate || reportingPeriod;
-    let amendmentSearchComplete = Boolean(amendmentPeriod);
-    let disclosureBlocked = false;
-    if (amendmentPeriod) {
-      walk ??= new SubmissionsArchiveWalk(
-        api,
-        submissions,
-        { filedAfter: amendmentPeriod, order: 'oldest-first' },
-        callScope,
-      );
-      try {
-        for await (const { block } of walk) discoveredRows.push(...thirteenFRows(block));
-        amendmentSearchComplete = !walk.truncated;
-      } catch (err) {
-        callScope.signal.throwIfAborted();
-        if (!optionalLookupFailure(err)) throw err;
-        amendmentSearchComplete = false;
-        disclosureBlocked =
-          err.code === JsonRpcErrorCode.RateLimited || callScope.remainingMs === 0;
-      }
-    }
-    const samePeriod = [
-      ...new Map(
-        discoveredRows
-          .filter(
-            (r) => r.form === '13F-HR/A' && amendmentPeriod && r.reportDate === amendmentPeriod,
-          )
-          .map((r) => [r.accessionNumber, r]),
-      ).values(),
-    ].sort((a, b) => b.filingDate.localeCompare(a.filingDate));
-    const entries: Array<{
-      cover: ThirteenFCoverPage | undefined;
-      step: CompositionStep;
-      unavailableReason: UnavailableReason;
-    }> = [];
-    for (const amendment of samePeriod) {
-      let cover: ThirteenFCoverPage | undefined;
-      let unavailableReason: UnavailableReason = 'lookup_stopped';
-      if (!disclosureBlocked) {
-        try {
-          const header = await api.tryGetFilingDocument(
-            match.cik,
-            amendment.accessionNumber,
-            'primary_doc.xml',
-            callScope,
-          );
-          if (header) cover = parseThirteenFCoverPage(header);
-          unavailableReason = header ? 'unreadable_header' : 'missing_header';
-        } catch (err) {
-          callScope.signal.throwIfAborted();
-          if (!optionalLookupFailure(err)) throw err;
-          unavailableReason = 'lookup_failed';
-          disclosureBlocked =
-            err.code === JsonRpcErrorCode.RateLimited || callScope.remainingMs === 0;
-        }
-      }
-      entries.push({
-        cover,
-        step: {
-          accession: amendment.accessionNumber,
-          kind: cover?.amendmentType,
-          row: amendment,
-          status: 'superseded',
-        },
-        unavailableReason,
-      });
-    }
-
-    // Compose the quarter. Each amendment table read is two more requests (index and
-    // table) on the same CallScope; a 429 or a spent failure budget stops further reads,
-    // as it stops the cover reads above, and a caller cancel still fails the call.
-    const original: CompositionStep = {
-      accession: filingMeta.accessionNumber,
-      kind: 'original',
-      row: filingMeta,
-      status: 'superseded',
-    };
-    const steps = [original, ...entries.map((e) => e.step)].sort((a, b) =>
-      compositionOrder(a.row, b.row),
-    );
-    const composed = await composeHoldings(steps, originalRows, async (step) => {
-      if (disclosureBlocked) return;
-      try {
-        const read = await readInfoTable(api, match.cik, step.accession, callScope);
-        // An amendment exists to change rows: an empty table is unreadable, never a
-        // restatement that blanks the quarter.
-        if (read.kind !== 'ok' || read.holdings.length === 0) return;
-        return toHoldingRows(read.holdings, step.accession, step.row.filingDate);
-      } catch (err) {
-        callScope.signal.throwIfAborted();
-        if (!optionalLookupFailure(err)) throw err;
-        disclosureBlocked =
-          err.code === JsonRpcErrorCode.RateLimited || callScope.remainingMs === 0;
-        return;
-      }
+    const mainQuarter = await composeQuarterAmendments({
+      api,
+      archiveSource,
+      cancelSignal: callScope.signal,
+      cik: match.cik,
+      discoveredRows,
+      filingMeta,
+      originalCover,
+      originalRows,
+      period: amendmentPeriod,
+      scope: callScope,
+      submissions,
+      walk,
     });
-    const amendments: Array<z.infer<typeof amendmentSchema>> = entries.map((e) => ({
-      accession_number: e.step.accession,
-      filing_date: e.step.row.filingDate,
-      applied_as: e.step.status,
-      ...(e.cover?.amendmentType
-        ? { amendment_type: e.cover.amendmentType }
-        : { amendment_type: 'UNAVAILABLE' as const, unavailable_reason: e.unavailableReason }),
-    }));
+    const {
+      amendments,
+      amendmentSearchComplete,
+      baseCover,
+      blocked: disclosureBlocked,
+      composed,
+      composedCovers,
+      omitting,
+    } = mainQuarter;
 
-    // What the composed filings say the table leaves out (#336). The first one is the base, the
-    // original or the last applied restatement, and it answers for the report; an omission in
-    // any of them leaves the composed holdings short.
-    const covers = new Map([
-      [filingMeta.accessionNumber, originalCover],
-      ...entries.map((e) => [e.step.accession, e.cover] as const),
-    ]);
-    const composedCovers = composed.accessions.map((accession) => ({
-      accession,
-      cover: covers.get(accession),
-    }));
-    const baseCover = composedCovers[0]?.cover;
-    const omitting = composedCovers.filter((c) => c.cover?.confidentialOmitted);
     const positions = input.consolidate ? consolidatePositions(composed.rows) : composed.rows;
     const notApplied = amendments.filter((a) => a.applied_as === 'not_applied');
+
+    // Optional cross-quarter comparison (#360).
+    const { comparison, notices: comparisonNotices } =
+      compareQuarter && comparedQuarterLabel
+        ? await readQuarterComparison({
+            api,
+            archiveSource,
+            callScope,
+            cik: match.cik,
+            compareQuarterEnd: compareQuarter.end,
+            comparedQuarterLabel,
+            discoveredRows,
+            disclosureBlocked,
+            mainPeriodEnd: periodEnd ?? amendmentPeriod,
+            positions,
+            submissions,
+          })
+        : { comparison: undefined, notices: [] };
+
+    const allHoldings: ComparedHoldingOut[] = comparison ? comparison.holdings : positions;
 
     const amendmentNotice = [
       ...(amendments.length > 0
@@ -1125,30 +1283,68 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
     // leaves the inline response intact.
     let dataset: { name: string; row_count: number; expires_at: string } | undefined;
     const bridge = getCanvasBridge();
-    if (bridge && positions.length > 0) {
+    const hasStageableRows =
+      allHoldings.length > 0 || (comparison !== undefined && comparison.exited.length > 0);
+    if (bridge && hasStageableRows) {
+      const baseMeta = {
+        filer_cik: match.cik,
+        filer_name: filerName ?? match.name ?? null,
+        reporting_period: reportingPeriod ?? null,
+        filing_date: filingMeta.filingDate,
+        accession_number: filingMeta.accessionNumber,
+      };
+      const toStagedRow = (p: HoldingOut) => ({
+        ...baseMeta,
+        issuer_name: p.issuer_name,
+        cusip: p.cusip ?? null,
+        title_of_class: p.title_of_class ?? null,
+        shares_or_principal_amount: p.shares_or_principal_amount ?? null,
+        shares_or_principal_type: p.shares_or_principal_type ?? null,
+        market_value_usd: p.market_value_usd ?? null,
+        put_call: p.put_call ?? null,
+        investment_discretion: p.investment_discretion ?? null,
+        source_accession_numbers: p.source_accession_numbers,
+      });
+      const stagedRows = comparison
+        ? [
+            ...allHoldings.map((p) => ({
+              ...toStagedRow(p),
+              compared_reporting_period: comparison.reportingPeriod ?? null,
+              compared_shares_or_principal_amount: p.compared_shares_or_principal_amount ?? null,
+              compared_market_value_usd: p.compared_market_value_usd ?? null,
+              status: comparison.matchedKeys.has(positionKey(p)) ? 'held' : 'new',
+            })),
+            ...comparison.exited.map((p) => ({
+              ...toStagedRow(p),
+              shares_or_principal_amount: null,
+              market_value_usd: null,
+              compared_reporting_period: comparison.reportingPeriod ?? null,
+              compared_shares_or_principal_amount: p.shares_or_principal_amount ?? null,
+              compared_market_value_usd: p.market_value_usd ?? null,
+              status: 'exited',
+            })),
+          ]
+        : positions.map(toStagedRow);
+
       const registered = await bridge.registerDataframe(ctx, {
-        rows: positions.map((p) => ({
-          filer_cik: match.cik,
-          filer_name: filerName ?? match.name ?? null,
-          reporting_period: reportingPeriod ?? null,
-          filing_date: filingMeta.filingDate,
-          accession_number: filingMeta.accessionNumber,
-          issuer_name: p.issuer_name,
-          cusip: p.cusip ?? null,
-          title_of_class: p.title_of_class ?? null,
-          shares_or_principal_amount: p.shares_or_principal_amount ?? null,
-          shares_or_principal_type: p.shares_or_principal_type ?? null,
-          market_value_usd: p.market_value_usd ?? null,
-          put_call: p.put_call ?? null,
-          investment_discretion: p.investment_discretion ?? null,
-          source_accession_numbers: p.source_accession_numbers,
-        })),
-        typeWhenAllNull: { shares_or_principal_amount: 'BIGINT', market_value_usd: 'BIGINT' },
+        rows: stagedRows,
+        typeWhenAllNull: {
+          shares_or_principal_amount: 'BIGINT',
+          market_value_usd: 'BIGINT',
+          ...(comparison && {
+            compared_shares_or_principal_amount: 'BIGINT',
+            compared_market_value_usd: 'BIGINT',
+          }),
+        },
         sourceTool: 'secedgar_get_institutional_holdings',
         queryParams: {
           company: input.company,
           cik: match.cik,
           quarter: input.quarter,
+          ...(comparison && {
+            compare_to: comparison.quarter,
+            compared_accessions: comparison.accessions,
+          }),
           consolidate: input.consolidate,
           accession_number: filingMeta.accessionNumber,
           composed_accessions: composed.accessions,
@@ -1161,8 +1357,13 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
     // rows past `limit` when no canvas is available to hold the full set (#94). The
     // information table is parsed whole, so slicing it is contiguous and stable.
     const pageEnd = input.offset + limit;
-    const holdings = positions.slice(input.offset, pageEnd);
-    const nextOffset = pageEnd < positions.length ? pageEnd : undefined;
+    const holdings = allHoldings.slice(input.offset, pageEnd);
+    const exitedPage = comparison ? comparison.exited.slice(input.offset, pageEnd) : undefined;
+    const maxPagedRows = comparison
+      ? Math.max(allHoldings.length, comparison.exited.length)
+      : allHoldings.length;
+    const nextOffset = pageEnd < maxPagedRows ? pageEnd : undefined;
+    const pageHasRows = holdings.length > 0 || (exitedPage?.length ?? 0) > 0;
 
     // One chain, because `notice` is last-wins across notice/truncated: each arm
     // composes the staged-dataframe pointer into its own string rather than
@@ -1181,24 +1382,29 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
           .filter((c) => c.cover?.amendmentType === 'NEW HOLDINGS')
           .map((c) => c.accession),
       ),
+      optionNotice(composed.rows),
       amendmentNotice || undefined,
+      ...comparisonNotices,
     ].filter((n) => n !== undefined);
-    if (holdings.length === 0 && input.offset > 0) {
+    if (!pageHasRows && input.offset > 0) {
       notices.push(
-        `Offset (${input.offset}) is at or past the ${positions.length} positions in this filing. ` +
-          `Lower the offset to page back into the holdings.` +
-          (dataset ? ` ${dataframeGuidance(dataset)}` : ''),
+        `Offset (${input.offset}) is at or past the ${maxPagedRows} ${comparison ? 'positions and exited positions' : 'positions in this filing'}. Lower the offset to page back into the holdings.${dataset ? ` ${dataframeGuidance(dataset)}` : ''}`,
       );
-    } else if (holdings.length === 0) {
+    } else if (!pageHasRows) {
       notices.push(
-        `The information table for this filing contained no holdings rows. ` +
-          `This may be a 13F-NT (notice-only) filing or an amendment. ` +
-          `Use secedgar_search_filings with forms=["13F-HR"] to find the correct filing.`,
+        'The information table for this filing contained no holdings rows. This may be a 13F-NT (notice-only) filing or an amendment. Use secedgar_search_filings with forms=["13F-HR"] to find the correct filing.',
       );
     } else if (dataset) {
       notices.push(dataframeGuidance(dataset));
+    } else if (nextOffset !== undefined) {
+      const unit = input.consolidate ? 'positions' : 'rows';
+      notices.push(
+        comparison && exitedPage && exitedPage.length > 0
+          ? `Showing ${holdings.length} of ${allHoldings.length} ${unit} and ${exitedPage.length} of ${comparison.exited.length} exited_positions; pass offset: ${nextOffset} to read the next page.`
+          : `Showing ${holdings.length} of ${allHoldings.length} ${unit}; pass offset: ${nextOffset} to read the next page.`,
+      );
     }
-    if (holdings.length > 0 && nextOffset !== undefined) {
+    if (pageHasRows && nextOffset !== undefined) {
       ctx.enrich.truncated({
         shown: holdings.length,
         cap: limit,
@@ -1214,6 +1420,11 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
       composedAccessions: composed.accessions.length,
       totalPositions: positions.length,
       returned: holdings.length,
+      ...(comparison && {
+        comparedQuarter: comparison.quarter,
+        comparedPositions: comparison.totalPositions,
+        exitedPositions: comparison.exited.length,
+      }),
       datasetName: dataset?.name,
     });
 
@@ -1232,9 +1443,19 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
       total_holdings_in_filing: originalRows.length,
       total_holdings_composed: composed.rows.length,
       total_positions: input.consolidate ? positions.length : undefined,
+      total_market_value_usd: totalValue(composed.rows),
       offset: input.offset,
       next_offset: nextOffset,
       holdings,
+      ...(comparison && {
+        compared_quarter: comparison.quarter,
+        compared_reporting_period: comparison.reportingPeriod,
+        compared_accessions: comparison.accessions,
+        compared_total_positions: comparison.totalPositions,
+        compared_total_market_value_usd: comparison.totalMarketValueUsd,
+        exited_positions_total: comparison.exited.length,
+        exited_positions: exitedPage,
+      }),
       dataset,
     };
   },
@@ -1253,6 +1474,32 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
       countLine,
       `Composed from: ${result.composed_accessions.join(', ')} (${result.total_holdings_composed} rows; original 13F-HR: ${result.total_holdings_in_filing})`,
     ];
+    if (result.total_market_value_usd !== undefined) {
+      lines.push(
+        `Total market value, all rows: ${formatUsdWithExact(result.total_market_value_usd)}`,
+      );
+    }
+    if (result.compared_quarter !== undefined) {
+      const cmpPeriod = result.compared_reporting_period
+        ? ` (period: ${result.compared_reporting_period})`
+        : '';
+      lines.push(`Compared to: ${result.compared_quarter}${cmpPeriod}`);
+      if (result.compared_accessions) {
+        lines.push(`Compared accessions: ${result.compared_accessions.join(', ')}`);
+      }
+      if (result.compared_total_positions !== undefined) {
+        const cmpVal =
+          result.compared_total_market_value_usd !== undefined
+            ? ` | total market value: ${formatUsdWithExact(result.compared_total_market_value_usd)}`
+            : '';
+        lines.push(`Compared positions: ${result.compared_total_positions}${cmpVal}`);
+      }
+      if (result.exited_positions_total !== undefined) {
+        lines.push(
+          `Exited positions: showing ${result.exited_positions?.length ?? 0} of ${result.exited_positions_total}`,
+        );
+      }
+    }
     if (result.report_type) lines.push(`Report type: ${escapeMarkdownInline(result.report_type)}`);
     if (result.other_managers_reporting) {
       const managers = result.other_managers_reporting.map((m) => {
@@ -1265,7 +1512,12 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
     if (result.confidential_omitted !== undefined) {
       lines.push(`Positions confidentially omitted: ${result.confidential_omitted ? 'yes' : 'no'}`);
     }
-    lines.push(`Page offset: ${result.offset} (${result.holdings.length} shown)`);
+    const exitedShown = result.exited_positions?.length ?? 0;
+    lines.push(
+      exitedShown > 0
+        ? `Page offset: ${result.offset} (${result.holdings.length} holdings, ${exitedShown} exited shown)`
+        : `Page offset: ${result.offset} (${result.holdings.length} shown)`,
+    );
     for (const amendment of result.amendments ?? []) {
       lines.push(
         `Amendment: ${amendment.accession_number}, filed ${amendment.filing_date}, ${amendment.amendment_type}${amendment.amendment_type === 'UNAVAILABLE' ? ` (${amendment.unavailable_reason})` : ''} — applied as ${amendment.applied_as}${amendment.applied_as === 'not_applied' ? '; inspect with secedgar_get_filing' : ''}.`,
@@ -1282,30 +1534,40 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
     }
 
     for (const h of result.holdings) {
-      lines.push('');
-      const valueStr =
-        h.market_value_usd !== undefined
-          ? `${formatUsd(h.market_value_usd)} (${formatUsd(h.market_value_usd, 'exact')})`
-          : 'value N/A';
-      const sharesStr =
-        h.shares_or_principal_amount !== undefined
-          ? `${groupedDigits(h.shares_or_principal_amount)} ${h.shares_or_principal_type ?? 'shares'}`
-          : 'shares N/A';
-      const putCallStr = h.put_call ? ` [${h.put_call}]` : '';
-      const cusipStr = h.cusip ? ` CUSIP ${h.cusip}` : '';
-      const classStr = h.title_of_class ? ` (${escapeMarkdownInline(h.title_of_class)})` : '';
-      const discStr = h.investment_discretion ? ` | discretion: ${h.investment_discretion}` : '';
+      formatHoldingLines(h, lines);
+      if (result.compared_quarter !== undefined) {
+        const cmpParts: string[] = [];
+        if (h.compared_shares_or_principal_amount !== undefined) {
+          cmpParts.push(
+            `${groupedDigits(h.compared_shares_or_principal_amount)} ${h.shares_or_principal_type ?? 'shares'}`,
+          );
+        }
+        if (h.compared_market_value_usd !== undefined) {
+          cmpParts.push(formatUsdWithExact(h.compared_market_value_usd));
+        }
+        lines.push(
+          cmpParts.length > 0
+            ? `Compared (${result.compared_quarter}): ${cmpParts.join(' | ')}`
+            : `Compared (${result.compared_quarter}): no prior figures (new or unreported)`,
+        );
+      }
+    }
 
-      lines.push(`**${escapeMarkdownInline(h.issuer_name)}**${classStr}${cusipStr}${putCallStr}`);
+    if (result.exited_positions && result.exited_positions.length > 0) {
+      lines.push('');
       lines.push(
-        `${sharesStr} | ${valueStr}${discStr} | source: ${h.source_accession_numbers.join(', ')}`,
+        `**Exited Positions** (held in ${result.compared_quarter ?? 'compared quarter'}, absent in primary quarter)`,
       );
+      for (const exited of result.exited_positions) {
+        formatHoldingLines(exited, lines);
+      }
     }
 
     if (result.dataset) {
+      const shownCount = result.holdings.length + (result.exited_positions?.length ?? 0);
       const note =
-        result.dataset.row_count > result.holdings.length
-          ? ` — showing ${result.holdings.length} of ${result.dataset.row_count} positions inline; full set on the dataframe`
+        result.dataset.row_count > shownCount
+          ? ` — showing ${shownCount} of ${result.dataset.row_count} positions inline; full set on the dataframe`
           : '';
       lines.push(
         `\nDataset: ${result.dataset.name} (${result.dataset.row_count} rows, expires ${result.dataset.expires_at})${note} — query with secedgar_dataframe_query.`,

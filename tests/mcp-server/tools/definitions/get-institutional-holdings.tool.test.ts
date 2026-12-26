@@ -13,6 +13,11 @@ import {
   getInstitutionalHoldingsTool,
 } from '@/mcp-server/tools/definitions/get-institutional-holdings.tool.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
+import {
+  comparePositions,
+  hasCompleteInfoTable,
+  positionKey,
+} from '@/services/edgar/thirteen-f.js';
 import type { FilingIndex, FilingsRecent, SubmissionsResponse } from '@/services/edgar/types.js';
 
 // The index-listing wiring case runs the real service's index.json read over a
@@ -62,6 +67,7 @@ import {
   wireError,
 } from '../../../support/assertions.js';
 import { readCommonMark } from '../../../support/commonmark.js';
+import { expectLinearTime } from '../../../support/linear-time.js';
 
 /** A canvas bridge stub whose registerDataframe echoes the row count it received. */
 function stubBridge() {
@@ -890,6 +896,18 @@ describe('getInstitutionalHoldingsTool', () => {
     });
   });
 
+  it('throws no_info_table for an XML document that is no information table, rather than report no holdings', async () => {
+    mockApi.tryGetFilingDocument.mockImplementation(
+      async (_cik: string, _accn: string, docName: string) =>
+        docName === 'primary_doc.xml' ? PRIMARY_DOC_XML : '<exhibit><title>Notes</title></exhibit>',
+    );
+
+    const result = await runToolContract(getInstitutionalHoldingsTool, { company: '0000102909' });
+
+    expect(wireError(result).data.reason).toBe('no_info_table');
+    expect(blockText(result.content)).toContain('Failed to parse information table XML');
+  });
+
   it('enrichment notice set when holdings table is empty', async () => {
     mockApi.tryGetFilingDocument.mockImplementation(
       async (_cik: string, _accn: string, docName: string) => {
@@ -1187,6 +1205,57 @@ describe('quarter parameter handling', () => {
       expect(mockApi.resolveEntityByName).not.toHaveBeenCalled();
     },
   );
+
+  it('characterizes uncompared output keys and staged dataframe columns when compare_to is omitted', async () => {
+    const bridge = stubBridge();
+    vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+
+    const result = await runToolContract(getInstitutionalHoldingsTool, {
+      company: '0000102909',
+      quarter: '2024-Q4',
+    });
+
+    expect(result.isError).toBeFalsy();
+    const out = bag(result.structuredContent);
+    const presentKeys = Object.entries(out)
+      .filter(([, v]) => v !== undefined)
+      .map(([k]) => k)
+      .sort();
+    expect(presentKeys).toEqual([
+      'accession_number',
+      'amendment_search_complete',
+      'composed_accessions',
+      'dataset',
+      'filer_cik',
+      'filer_name',
+      'filing_date',
+      'holdings',
+      'notice',
+      'offset',
+      'reporting_period',
+      'total_holdings_composed',
+      'total_holdings_in_filing',
+      'total_market_value_usd',
+      'total_positions',
+    ]);
+    const rows = records(bridge.registerDataframe.mock.calls[0]?.[1].rows);
+    expect(Object.keys(at(rows, 0)).sort()).toEqual([
+      'accession_number',
+      'cusip',
+      'filer_cik',
+      'filer_name',
+      'filing_date',
+      'investment_discretion',
+      'issuer_name',
+      'market_value_usd',
+      'put_call',
+      'reporting_period',
+      'shares_or_principal_amount',
+      'shares_or_principal_type',
+      'source_accession_numbers',
+      'title_of_class',
+    ]);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -2627,7 +2696,13 @@ describe('getInstitutionalHoldingsTool — the quarter miss names the filer and 
       },
       cik: '0001135730',
       name: 'COATUE MANAGEMENT LLC',
-      requests: { resolveCik: 1, resolveEntityByName: 1, getSubmissions: 1 },
+      // The name fallback reads the ticker index alone, for a company once listed by the name.
+      requests: {
+        resolveCik: 1,
+        resolveEntityByName: 1,
+        resolveNameFallback: 1,
+        getSubmissions: 1,
+      },
     },
     {
       path: 'a CIK absent from the ticker file',
@@ -3576,6 +3651,10 @@ describe('getInstitutionalHoldingsTool — amendment composition (#198)', () => 
   const holdingsOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
     (result.structuredContent as { holdings: Holding[] }).holdings;
 
+  /** The notice, or the guidance a truncated page carries in its place. */
+  const noticeText = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+    String(bag(result.structuredContent).notice ?? '');
+
   const BRK_ORIGINAL = '0000950123-25-005701';
   const BRK_NEW = '0000950123-25-008361';
 
@@ -3675,6 +3754,45 @@ describe('getInstitutionalHoldingsTool — amendment composition (#198)', () => 
       ['526057302', [BRK_NEW]],
       ['670346105', [BRK_NEW]],
     ]);
+  });
+
+  it('totals the composed rows, whatever the page, as the cover pages do', async () => {
+    serveBerkshire();
+    const result = await runToolContract(getInstitutionalHoldingsTool, {
+      company: '0001067983',
+      quarter: '2025-Q1',
+      limit: 1,
+    });
+    // tableValueTotal on the two summary pages: 258,701,144,516 and 1,106,550,356.
+    expect(result.structuredContent).toMatchObject({ total_market_value_usd: 259_807_694_872 });
+    expect(contentOf(result)).toContain(
+      'Total market value, all rows: $259.81B ($259,807,694,872)',
+    );
+    expect(noticeText(result)).not.toContain('puts');
+  });
+
+  it('says a put or call is valued at its underlying shares (Scion 2025-Q3)', async () => {
+    const accession = '0001649339-25-000007';
+    submissionsOf([hr(accession, '2025-11-03', '2025-09-30')]);
+    serve({
+      [accession]: {
+        cover: cover(undefined, '09-30-2025'),
+        table: table([
+          { cusip: '406216101', shares: 2_500_000, value: 61_500_000, putCall: 'Call' },
+          { cusip: '60855R100', shares: 125_000, value: 23_920_000 },
+          { cusip: '69608A108', shares: 5_000_000, value: 912_100_000, putCall: 'Put' },
+        ]),
+      },
+    });
+    const result = await runToolContract(getInstitutionalHoldingsTool, {
+      company: '0001649339',
+      quarter: '2025-Q3',
+      limit: 1,
+    });
+    expect(result.structuredContent).toMatchObject({ total_market_value_usd: 997_520_000 });
+    expect(noticeText(result)).toContain(
+      '2 of the 3 composed rows are puts or calls, $973.60M of total_market_value_usd. Form 13F values an option at its underlying shares, so that is not what the manager paid or could lose.',
+    );
   });
 
   it('pages and stages the composed set, keeping the original on the accession column', async () => {
@@ -4463,5 +4581,1309 @@ describe('getInstitutionalHoldingsTool — limit above the 500 cap (#197)', () =
     const rejected = await runToolContract(off, { ...args, limit: 501 });
     expect(rejected.isError).toBe(true);
     expect(wireError(rejected).code).toBe(JsonRpcErrorCode.InvalidParams);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// cross-quarter comparison (#360)
+// ---------------------------------------------------------------------------
+
+describe('getInstitutionalHoldingsTool — cross-quarter comparison (#360)', () => {
+  interface TestRow {
+    cusip?: string;
+    discretion?: 'SOLE' | 'DFND' | 'OTR';
+    issuer: string;
+    putCall?: 'Put' | 'Call';
+    shares?: number;
+    shareType?: 'SH' | 'PRN';
+    title?: string;
+    value?: number;
+  }
+
+  const xmlTable = (rows: TestRow[]) =>
+    `<?xml version="1.0"?><informationTable xmlns="http://www.sec.gov/edgar/document/thirteenf/informationtable">${rows
+      .map(
+        (r) =>
+          `<infoTable><nameOfIssuer>${r.issuer}</nameOfIssuer>${r.title ? `<titleOfClass>${r.title}</titleOfClass>` : ''}${r.cusip ? `<cusip>${r.cusip}</cusip>` : ''}${r.value !== undefined ? `<value>${r.value}</value>` : ''}${r.shares !== undefined ? `<shrsOrPrnAmt><sshPrnamt>${r.shares}</sshPrnamt><sshPrnamtType>${r.shareType ?? 'SH'}</sshPrnamtType></shrsOrPrnAmt>` : ''}${r.putCall ? `<putCall>${r.putCall}</putCall>` : ''}<investmentDiscretion>${r.discretion ?? 'SOLE'}</investmentDiscretion></infoTable>`,
+      )
+      .join('')}</informationTable>`;
+
+  const xmlCover = (
+    opts: {
+      amendmentType?: 'RESTATEMENT' | 'NEW HOLDINGS';
+      managers?: string[];
+      omitted?: boolean;
+      period?: string;
+      reportType?: string;
+    } = {},
+  ) =>
+    `<edgarSubmission><formData><coverPage><filingManager><name>Berkshire Hathaway Inc</name></filingManager><reportCalendarOrQuarter>${opts.period ?? '09-30-2026'}</reportCalendarOrQuarter>${opts.amendmentType ? `<amendmentInfo><amendmentType>${opts.amendmentType}</amendmentType></amendmentInfo>` : ''}${opts.reportType ? `<reportType>${opts.reportType}</reportType>` : ''}${opts.managers?.length ? `<otherManagersInfo>${opts.managers.map((m) => `<otherManager><name>${m}</name></otherManager>`).join('')}</otherManagersInfo>` : ''}</coverPage>${opts.omitted !== undefined ? `<summaryPage><isConfidentialOmitted>${opts.omitted}</isConfidentialOmitted></summaryPage>` : ''}</formData></edgarSubmission>`;
+
+  const Q3_ACC = '0001193125-26-463399';
+  const Q2_ACC = '0001193125-26-352200';
+  const Q1_ACC = '0001193125-26-226661';
+
+  const setupTwoQuarters = (opts?: {
+    extraFilings?: FilingSpec[];
+    files?: SubmissionsResponse['filings']['files'];
+    q2Cover?: string | null;
+    q2Rows?: TestRow[];
+    q3Cover?: string | null;
+    q3Rows?: TestRow[];
+  }) => {
+    const q3Rows: TestRow[] = opts?.q3Rows ?? [
+      // Increased across sub-lines
+      {
+        issuer: 'LENNAR CORP',
+        title: 'CL A',
+        cusip: '526057104',
+        value: 1_500_000,
+        shares: 18_000_000,
+        discretion: 'SOLE',
+      },
+      {
+        issuer: 'LENNAR CORP',
+        title: 'CL A',
+        cusip: '526057104',
+        value: 624_149_633,
+        shares: 8_034_436,
+        discretion: 'DFND',
+      },
+      // Decreased
+      {
+        issuer: 'BANK OF AMER CORP',
+        title: 'COM',
+        cusip: '060505104',
+        value: 24_812_509_222,
+        shares: 455_860_908,
+      },
+      // Unchanged
+      {
+        issuer: 'COCA COLA CO',
+        title: 'COM',
+        cusip: '191216100',
+        value: 34_432_000_000,
+        shares: 400_000_000,
+      },
+      // New position
+      {
+        issuer: 'BENDING SPOONS SPA',
+        title: 'COM',
+        cusip: '08180D100',
+        value: 689_379_305,
+        shares: 20_689_655,
+      },
+      // Put option on same CUSIP as COCA COLA — distinct positionKey
+      {
+        issuer: 'COCA COLA CO',
+        title: 'COM',
+        cusip: '191216100',
+        value: 50_000_000,
+        shares: 500_000,
+        putCall: 'Put',
+      },
+    ];
+    const q2Rows: TestRow[] = opts?.q2Rows ?? [
+      {
+        issuer: 'LENNAR CORP',
+        title: 'CL A',
+        cusip: '526057104',
+        value: 1_186_481_443,
+        shares: 13_111_741,
+      },
+      {
+        issuer: 'BANK OF AMER CORP',
+        title: 'COM',
+        cusip: '060505104',
+        value: 27_543_790_975,
+        shares: 483_394_015,
+      },
+      {
+        issuer: 'COCA COLA CO',
+        title: 'COM',
+        cusip: '191216100',
+        value: 32_508_000_000,
+        shares: 400_000_000,
+      },
+      // Exited positions (unsorted in Q2 XML to verify value-desc sort on exited_positions)
+      {
+        issuer: 'SMALL EXIT CO',
+        title: 'COM',
+        cusip: '111111111',
+        value: 12_000_000,
+        shares: 100_000,
+      },
+      {
+        issuer: 'CONSTELLATION BRANDS INC',
+        title: 'CL A',
+        cusip: '21036P108',
+        value: 94_933_500,
+        shares: 632_890,
+      },
+    ];
+
+    mockApi.getSubmissions.mockResolvedValue(
+      buildSubmissions({
+        name: 'BERKSHIRE HATHAWAY INC',
+        filings: [
+          {
+            form: '13F-HR',
+            accessionNumber: Q3_ACC,
+            filingDate: '2026-11-16',
+            reportDate: '2026-09-30',
+          },
+          {
+            form: '13F-HR',
+            accessionNumber: Q2_ACC,
+            filingDate: '2026-08-14',
+            reportDate: '2026-06-30',
+          },
+          ...(opts?.extraFilings ?? []),
+        ],
+        files: opts?.files ?? [],
+      }),
+    );
+
+    const docs = new Map<string, { cover: string | null; table: string | null }>([
+      [
+        Q3_ACC,
+        {
+          cover: opts?.q3Cover !== undefined ? opts.q3Cover : xmlCover({ period: '09-30-2026' }),
+          table: xmlTable(q3Rows),
+        },
+      ],
+      [
+        Q2_ACC,
+        {
+          cover: opts?.q2Cover !== undefined ? opts.q2Cover : xmlCover({ period: '06-30-2026' }),
+          table: xmlTable(q2Rows),
+        },
+      ],
+    ]);
+
+    mockApi.tryGetFilingDocument.mockImplementation(
+      async (_cik: string, accn: string, doc: string) => {
+        const entry = docs.get(accn);
+        if (!entry) return null;
+        return doc === 'primary_doc.xml' ? entry.cover : entry.table;
+      },
+    );
+
+    return { docs };
+  };
+
+  describe('pre-SEC validation', () => {
+    it.each(['2026Q2', 'Q2 2026', '2026-Q5', '2026-q0', ' 2026-Q2', 'badformat'])(
+      'rejects malformed compare_to %j as invalid_quarter before any SEC call',
+      async (compare_to) => {
+        const result = await runToolContract(getInstitutionalHoldingsTool, {
+          company: 'Some Asset Management',
+          compare_to,
+        });
+        const error = wireError(result);
+        expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+        expect(error.data).toMatchObject({ reason: 'invalid_quarter', retryable: false });
+        expect(error.message).toContain(`Invalid compare_to "${compare_to}"`);
+        expect(mockApi.resolveCik).not.toHaveBeenCalled();
+        expect(mockApi.resolveEntityByName).not.toHaveBeenCalled();
+        expect(mockApi.getSubmissions).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['2026-Q2', '2026-q2'])(
+      'rejects compare_to %j with consolidate=false as compare_requires_consolidate before any SEC call',
+      async (compare_to) => {
+        const result = await runToolContract(getInstitutionalHoldingsTool, {
+          company: '0000102909',
+          compare_to,
+          consolidate: false,
+        });
+        const error = wireError(result);
+        expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+        expect(error.data).toMatchObject({
+          reason: 'compare_requires_consolidate',
+          retryable: false,
+        });
+        expect(String(bag(error.data.recovery).hint).split(/\s+/).length).toBeGreaterThanOrEqual(5);
+        expect(blockText(result.content)).toContain('consolidate=true');
+        expect(mockApi.resolveCik).not.toHaveBeenCalled();
+        expect(mockApi.getSubmissions).not.toHaveBeenCalled();
+      },
+    );
+
+    it('keeps { compare_to: "", consolidate: false } valid and identical to omitting compare_to', async () => {
+      const withBlank = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0000102909',
+        compare_to: '',
+        consolidate: false,
+      });
+      const omitted = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0000102909',
+        consolidate: false,
+      });
+      expect(withBlank.isError).toBeFalsy();
+      expect(withBlank).toEqual(omitted);
+    });
+
+    it('keeps { compare_to: "" } with consolidate=true identical to omitting compare_to', async () => {
+      const withBlank = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0000102909',
+        compare_to: '',
+      });
+      const omitted = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0000102909',
+      });
+      expect(withBlank.isError).toBeFalsy();
+      expect(withBlank).toEqual(omitted);
+    });
+  });
+
+  describe('matching, exited positions, and content[] mirroring', () => {
+    it('compares two quarters in one submissions read, returning matched, new, and value-sorted exited positions on both surfaces', async () => {
+      setupTwoQuarters();
+      const result = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0001067983',
+        quarter: '2026-Q3',
+        compare_to: '2026-q2',
+        limit: 50,
+      });
+
+      expect(result.isError).toBeFalsy();
+      // Single submissions read reused across both quarters.
+      expect(mockApi.getSubmissions).toHaveBeenCalledTimes(1);
+      expect(mockApi.tryGetFilingIndex).toHaveBeenCalledTimes(2);
+      expect(mockApi.tryGetFilingDocument).toHaveBeenCalledTimes(4);
+
+      const out = bag(result.structuredContent);
+      expect(out).toMatchObject({
+        reporting_period: '2026-09-30',
+        total_positions: 5,
+        compared_quarter: '2026-Q2',
+        compared_reporting_period: '2026-06-30',
+        compared_accessions: [Q2_ACC],
+        compared_total_positions: 5,
+        compared_total_market_value_usd: 61_345_205_918,
+        exited_positions_total: 2,
+      });
+
+      const holdings = records(out.holdings);
+      const lennar = holdings.find((h) => h.cusip === '526057104');
+      expect(lennar).toMatchObject({
+        shares_or_principal_amount: 26_034_436,
+        market_value_usd: 625_649_633,
+        compared_shares_or_principal_amount: 13_111_741,
+        compared_market_value_usd: 1_186_481_443,
+      });
+
+      const boa = holdings.find((h) => h.cusip === '060505104');
+      expect(boa).toMatchObject({
+        shares_or_principal_amount: 455_860_908,
+        compared_shares_or_principal_amount: 483_394_015,
+        compared_market_value_usd: 27_543_790_975,
+      });
+
+      const bending = holdings.find((h) => h.cusip === '08180D100');
+      expect(bending?.compared_shares_or_principal_amount).toBeUndefined();
+      expect(bending?.compared_market_value_usd).toBeUndefined();
+
+      // Put option on COCA COLA has a distinct positionKey from stock — treated as new.
+      const koPut = holdings.find((h) => h.cusip === '191216100' && h.put_call === 'Put');
+      expect(koPut?.compared_shares_or_principal_amount).toBeUndefined();
+
+      const exited = records(out.exited_positions);
+      expect(exited.map((e) => [e.cusip, e.market_value_usd])).toEqual([
+        ['21036P108', 94_933_500],
+        ['111111111', 12_000_000],
+      ]);
+
+      // Full CommonMark mirroring on content[].
+      const text = readCommonMark(allText(result));
+      expect(text).toContain('Compared to: 2026-Q2 (period: 2026-06-30)');
+      expect(text).toContain(`Compared accessions: ${Q2_ACC}`);
+      expect(text).toContain('Compared positions: 5');
+      expect(text).toContain('Exited positions: showing 2 of 2');
+      expect(text).toContain('Compared (2026-Q2): 13,111,741 SH | $1.19B ($1,186,481,443)');
+      expect(text).toContain('Compared (2026-Q2): no prior figures (new or unreported)');
+      expect(text).toContain(
+        '⟨strong⟩Exited Positions⟨/strong⟩ (held in 2026-Q2, absent in primary quarter)',
+      );
+      expect(text).toContain('CONSTELLATION BRANDS INC');
+      expect(text).toContain('632,890 SH | $94.93M ($94,933,500)');
+    });
+
+    it('does not mislabel a matched holding as new position when compare_to omitted both shares and value', async () => {
+      setupTwoQuarters({
+        q3Rows: [
+          { issuer: 'APPLE INC', title: 'COM', cusip: '037833100', value: 5000, shares: 50 },
+        ],
+        q2Rows: [{ issuer: 'APPLE INC', title: 'COM', cusip: '037833100' }],
+      });
+      const bridge = stubBridge();
+      vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+
+      const result = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0001067983',
+        quarter: '2026-Q3',
+        compare_to: '2026-Q2',
+      });
+      expect(result.isError).toBeFalsy();
+      const out = bag(result.structuredContent);
+      expect(out.exited_positions_total).toBe(0);
+      expect(at(records(out.holdings), 0).compared_shares_or_principal_amount).toBeUndefined();
+      expect(at(records(out.holdings), 0).compared_market_value_usd).toBeUndefined();
+
+      const staged = bridge.registerDataframe.mock.calls[0]?.[1] as {
+        rows: Array<Record<string, unknown>>;
+      };
+      expect(at(staged.rows, 0)).toMatchObject({
+        cusip: '037833100',
+        status: 'held',
+        compared_shares_or_principal_amount: null,
+        compared_market_value_usd: null,
+      });
+
+      const text = readCommonMark(allText(result));
+      expect(text).not.toContain('Compared (2026-Q2): new position');
+      expect(text).toContain('Compared (2026-Q2): no prior figures (new or unreported)');
+    });
+
+    it('escapes Markdown metacharacters in exited issuer names and class titles for CommonMark round-trip', async () => {
+      const trickyName = 'Smith *Growth* [II] & <Co>_LP_';
+      const trickyClass = 'CL_A [New]';
+      setupTwoQuarters({
+        q3Rows: [
+          { issuer: 'APPLE INC', title: 'COM', cusip: '037833100', value: 1000, shares: 10 },
+        ],
+        q2Rows: [
+          {
+            issuer: trickyName.replaceAll('&', '&amp;').replaceAll('<', '&lt;'),
+            title: trickyClass,
+            cusip: '999999999',
+            value: 500,
+            shares: 5,
+          },
+        ],
+      });
+      const result = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0001067983',
+        quarter: '2026-Q3',
+        compare_to: '2026-Q2',
+      });
+      const text = readCommonMark(allText(result));
+      expect(text).toContain(`⟨strong⟩${trickyName}⟨/strong⟩ (${trickyClass}) CUSIP 999999999`);
+    });
+
+    it('treats CUSIP changes and class-title renames as exit + new position', async () => {
+      setupTwoQuarters({
+        q3Rows: [
+          { issuer: 'ACME CORP', title: 'CL B', cusip: '123456789', value: 2000, shares: 20 },
+        ],
+        q2Rows: [
+          { issuer: 'ACME CORP', title: 'CL A', cusip: '123456789', value: 1500, shares: 20 },
+        ],
+      });
+      const result = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0001067983',
+        quarter: '2026-Q3',
+        compare_to: '2026-Q2',
+      });
+      const out = bag(result.structuredContent);
+      expect(at(records(out.holdings), 0).compared_shares_or_principal_amount).toBeUndefined();
+      expect(out.exited_positions_total).toBe(1);
+      expect(at(records(out.exited_positions), 0).title_of_class).toBe('CL A');
+    });
+  });
+
+  describe('same-quarter short-circuit (0 extra SEC requests)', () => {
+    it('short-circuits when compare_to equals explicit quarter (case-insensitive)', async () => {
+      setupTwoQuarters();
+      const result = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0001067983',
+        quarter: '2026-Q3',
+        compare_to: '2026-q3',
+      });
+      expect(result.isError).toBeFalsy();
+      expect(mockApi.tryGetFilingIndex).toHaveBeenCalledTimes(1);
+      expect(mockApi.tryGetFilingDocument).toHaveBeenCalledTimes(2);
+      const out = bag(result.structuredContent);
+      expect(out.compared_quarter).toBeUndefined();
+      expect(out.exited_positions).toBeUndefined();
+      expect(String(out.notice)).toContain('Comparison skipped');
+      expect(String(out.notice)).toContain('2026-Q3');
+    });
+
+    it('short-circuits when quarter is omitted and compare_to matches the defaulted newest quarter', async () => {
+      setupTwoQuarters();
+      const result = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0001067983',
+        compare_to: '2026-Q3',
+      });
+      expect(result.isError).toBeFalsy();
+      expect(mockApi.tryGetFilingIndex).toHaveBeenCalledTimes(1);
+      expect(mockApi.tryGetFilingDocument).toHaveBeenCalledTimes(2);
+      const out = bag(result.structuredContent);
+      expect(out.compared_quarter).toBeUndefined();
+      expect(String(out.notice)).toContain('Comparison skipped');
+    });
+  });
+
+  describe('upstream 13F forms on compare_to', () => {
+    it('composes 13F-HR/A amendments on compare_to in acceptance order', async () => {
+      const Q2_RESTATE = '0001193125-26-360001';
+      const Q2_NEW = '0001193125-26-370002';
+      const { docs } = setupTwoQuarters({
+        extraFilings: [
+          {
+            form: '13F-HR/A',
+            accessionNumber: Q2_NEW,
+            filingDate: '2026-09-10',
+            reportDate: '2026-06-30',
+            acceptanceDateTime: '2026-09-10T16:00:00.000Z',
+          },
+          {
+            form: '13F-HR/A',
+            accessionNumber: Q2_RESTATE,
+            filingDate: '2026-09-01',
+            reportDate: '2026-06-30',
+            acceptanceDateTime: '2026-09-01T16:00:00.000Z',
+          },
+        ],
+        q3Rows: [
+          { issuer: 'RESTATED CO', title: 'COM', cusip: 'RRRRRRRR1', value: 5000, shares: 50 },
+        ],
+        q2Rows: [{ issuer: 'OLD CO', title: 'COM', cusip: 'OOOOOOOO1', value: 1000, shares: 10 }],
+      });
+      docs.set(Q2_RESTATE, {
+        cover: xmlCover({ amendmentType: 'RESTATEMENT', period: '06-30-2026' }),
+        table: xmlTable([
+          { issuer: 'RESTATED CO', title: 'COM', cusip: 'RRRRRRRR1', value: 4000, shares: 40 },
+        ]),
+      });
+      docs.set(Q2_NEW, {
+        cover: xmlCover({ amendmentType: 'NEW HOLDINGS', period: '06-30-2026' }),
+        table: xmlTable([
+          {
+            issuer: 'ADDED THEN EXITED',
+            title: 'COM',
+            cusip: 'AAAAAAAA1',
+            value: 3000,
+            shares: 30,
+          },
+        ]),
+      });
+
+      const result = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0001067983',
+        quarter: '2026-Q3',
+        compare_to: '2026-Q2',
+      });
+      const out = bag(result.structuredContent);
+      expect(out).toMatchObject({
+        compared_quarter: '2026-Q2',
+        compared_accessions: [Q2_RESTATE, Q2_NEW],
+        compared_total_positions: 2,
+        compared_total_market_value_usd: 7000,
+        exited_positions_total: 1,
+      });
+      expect(at(records(out.holdings), 0)).toMatchObject({
+        cusip: 'RRRRRRRR1',
+        compared_shares_or_principal_amount: 40,
+        compared_market_value_usd: 4000,
+      });
+      expect(at(records(out.exited_positions), 0)).toMatchObject({
+        cusip: 'AAAAAAAA1',
+        market_value_usd: 3000,
+        source_accession_numbers: [Q2_NEW],
+      });
+    });
+
+    it('scales pre-2023 compare_to values from thousands to whole USD', async () => {
+      const PRE_2023_ACC = '0001193125-22-999999';
+      const { docs } = setupTwoQuarters({
+        extraFilings: [
+          {
+            form: '13F-HR',
+            accessionNumber: PRE_2023_ACC,
+            filingDate: '2022-11-14',
+            reportDate: '2022-09-30',
+          },
+        ],
+        q3Rows: [
+          {
+            issuer: 'APPLE INC',
+            title: 'COM',
+            cusip: '037833100',
+            value: 5_000_000,
+            shares: 25_000,
+          },
+        ],
+      });
+      docs.set(PRE_2023_ACC, {
+        cover: xmlCover({ period: '09-30-2022' }),
+        // Pre-2023 raw XML values are in thousands: 4000 → $4,000,000; 2500 → $2,500,000.
+        table: xmlTable([
+          { issuer: 'APPLE INC', title: 'COM', cusip: '037833100', value: 4000, shares: 20_000 },
+          { issuer: 'OLD HOLD', title: 'COM', cusip: '777777777', value: 2500, shares: 10_000 },
+        ]),
+      });
+
+      const result = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0001067983',
+        quarter: '2026-Q3',
+        compare_to: '2022-Q3',
+      });
+      const out = bag(result.structuredContent);
+      expect(out.compared_total_market_value_usd).toBe(6_500_000);
+      expect(at(records(out.holdings), 0).compared_market_value_usd).toBe(4_000_000);
+      expect(at(records(out.exited_positions), 0).market_value_usd).toBe(2_500_000);
+    });
+
+    it('finds compare_to in archive pages without re-fetching pages already read by the primary walk', async () => {
+      const OLD_Q4 = '0001193125-25-000001';
+      const OLD_Q3 = '0001193125-24-000001';
+      mockApi.getSubmissions.mockResolvedValue(
+        buildSubmissions({
+          name: 'BERKSHIRE HATHAWAY INC',
+          filings: [{ form: '8-K', accessionNumber: 'recent-8k', filingDate: '2026-01-15' }],
+          files: [
+            { name: 'page-2024', filingCount: 1, filingFrom: '2024-09-30', filingTo: '2024-12-20' },
+            { name: 'page-2025', filingCount: 1, filingFrom: '2025-01-01', filingTo: '2025-12-31' },
+          ],
+        }),
+      );
+      mockApi.fetchArchivePage.mockImplementation(async (name: string) =>
+        filingsBlock(
+          name === 'page-2025'
+            ? [
+                {
+                  form: '13F-HR',
+                  accessionNumber: OLD_Q4,
+                  filingDate: '2025-02-14',
+                  reportDate: '2024-12-31',
+                },
+              ]
+            : [
+                {
+                  form: '13F-HR',
+                  accessionNumber: OLD_Q3,
+                  filingDate: '2024-11-14',
+                  reportDate: '2024-09-30',
+                },
+              ],
+        ),
+      );
+      mockApi.tryGetFilingDocument.mockImplementation(
+        async (_cik: string, accn: string, doc: string) => {
+          if (doc === 'primary_doc.xml') {
+            return xmlCover({ period: accn === OLD_Q4 ? '12-31-2024' : '09-30-2024' });
+          }
+          return xmlTable([
+            {
+              issuer: 'APPLE INC',
+              title: 'COM',
+              cusip: '037833100',
+              value: accn === OLD_Q4 ? 2000 : 1000,
+              shares: accn === OLD_Q4 ? 20 : 10,
+            },
+          ]);
+        },
+      );
+
+      const result = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0001067983',
+        quarter: '2024-Q4',
+        compare_to: '2024-Q3',
+      });
+      expect(result.isError).toBeFalsy();
+      expect(bag(result.structuredContent)).toMatchObject({
+        accession_number: OLD_Q4,
+        compared_quarter: '2024-Q3',
+        compared_accessions: [OLD_Q3],
+      });
+      // Each archive page is fetched once across both quarters (no duplicate page-2025 read).
+      expect(mockApi.fetchArchivePage.mock.calls.map((c) => c[0])).toEqual([
+        'page-2025',
+        'page-2024',
+      ]);
+    });
+
+    it('flags combination report, confidential omissions, and unapplied amendments on compare_to in notice', async () => {
+      const Q2_BAD_AMEND = '0001193125-26-399999';
+      const { docs } = setupTwoQuarters({
+        extraFilings: [
+          {
+            form: '13F-HR/A',
+            accessionNumber: Q2_BAD_AMEND,
+            filingDate: '2026-09-15',
+            reportDate: '2026-06-30',
+          },
+        ],
+        q2Cover: xmlCover({
+          period: '06-30-2026',
+          reportType: '13F COMBINATION REPORT',
+          managers: ['OTHER MGR LLC'],
+          omitted: true,
+        }),
+      });
+      docs.set(Q2_BAD_AMEND, { cover: null, table: null });
+
+      const result = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0001067983',
+        quarter: '2026-Q3',
+        compare_to: '2026-Q2',
+      });
+      expect(result.isError).toBeFalsy();
+      const notice = String(bag(result.structuredContent).notice);
+      expect(notice).toContain('Comparison quarter 2026-Q2');
+      expect(notice).toContain('13F COMBINATION REPORT');
+      expect(notice).toContain('confidential treatment request');
+      expect(notice).toContain(Q2_BAD_AMEND);
+    });
+
+    it('handles an empty compare_to information table cleanly', async () => {
+      setupTwoQuarters({ q2Rows: [] });
+      const result = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0001067983',
+        quarter: '2026-Q3',
+        compare_to: '2026-Q2',
+      });
+      const out = bag(result.structuredContent);
+      expect(out).toMatchObject({
+        compared_quarter: '2026-Q2',
+        compared_total_positions: 0,
+        exited_positions_total: 0,
+        exited_positions: [],
+      });
+      expect(out.compared_total_market_value_usd).toBeUndefined();
+      for (const h of records(out.holdings)) {
+        expect(h.compared_shares_or_principal_amount).toBeUndefined();
+      }
+    });
+  });
+
+  describe('degradation on compare_to failures and caller cancel propagation', () => {
+    it('degrades to uncompared with a notice when compare_to is a 13F-NT notice', async () => {
+      setupTwoQuarters({
+        extraFilings: [
+          {
+            form: '13F-NT',
+            accessionNumber: Q1_ACC,
+            filingDate: '2026-05-15',
+            reportDate: '2026-03-31',
+          },
+        ],
+      });
+      const result = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0001067983',
+        quarter: '2026-Q3',
+        compare_to: '2026-Q1',
+      });
+      expect(result.isError).toBeFalsy();
+      // Only the primary quarter's table was read.
+      expect(mockApi.tryGetFilingIndex).toHaveBeenCalledTimes(1);
+      const out = bag(result.structuredContent);
+      expect(out.compared_quarter).toBeUndefined();
+      expect(String(out.notice)).toContain('Could not compare against 2026-Q1');
+      expect(String(out.notice)).toContain('13F-NT');
+      expect(String(out.notice)).toContain(Q1_ACC);
+    });
+
+    it('degrades to uncompared with a notice when compare_to has no 13F-HR on file', async () => {
+      setupTwoQuarters();
+      const result = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0001067983',
+        quarter: '2026-Q3',
+        compare_to: '2025-Q1',
+      });
+      expect(result.isError).toBeFalsy();
+      const out = bag(result.structuredContent);
+      expect(out.compared_quarter).toBeUndefined();
+      expect(String(out.notice)).toContain('Could not compare against 2025-Q1');
+      expect(String(out.notice)).toContain('no 13F-HR is on file');
+    });
+
+    it('degrades to uncompared naming the archive cap when compare_to is not found within 10 archive pages', async () => {
+      setupTwoQuarters({
+        files: Array.from({ length: 12 }, (_, i) => {
+          const year = i < 9 ? 2020 : 2021;
+          const month = i < 9 ? i + 4 : i - 8;
+          const mm = String(month).padStart(2, '0');
+          return {
+            name: `old-${i}`,
+            filingCount: 1,
+            filingFrom: `${year}-${mm}-01`,
+            filingTo: `${year}-${mm}-28`,
+          };
+        }),
+      });
+      mockApi.fetchArchivePage.mockResolvedValue(filingsBlock([]));
+
+      const result = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0001067983',
+        quarter: '2026-Q3',
+        compare_to: '2020-Q1',
+      });
+      expect(result.isError).toBeFalsy();
+      expect(mockApi.fetchArchivePage).toHaveBeenCalledTimes(10);
+      const out = bag(result.structuredContent);
+      expect(out.compared_quarter).toBeUndefined();
+      expect(String(out.notice)).toContain('Could not compare against 2020-Q1');
+      expect(String(out.notice)).toContain('10-page cap');
+    });
+
+    it.each<[string, () => void, string]>([
+      [
+        'no_index',
+        () =>
+          mockApi.tryGetFilingIndex.mockImplementation(async (_cik: string, accn: string) =>
+            accn === Q2_ACC ? null : mockFilingIndex,
+          ),
+        'index could not be fetched',
+      ],
+      [
+        'no_document',
+        () =>
+          mockApi.tryGetFilingIndex.mockImplementation(async (_cik: string, accn: string) =>
+            accn === Q2_ACC
+              ? {
+                  directory: {
+                    name: Q2_ACC,
+                    item: [{ name: 'primary_doc.xml', type: '', size: '1', 'last-modified': '' }],
+                  },
+                }
+              : mockFilingIndex,
+          ),
+        'has no XML information table',
+      ],
+      [
+        'unparseable',
+        () => {
+          const orig = mockApi.tryGetFilingDocument.getMockImplementation();
+          mockApi.tryGetFilingDocument.mockImplementation(
+            async (cik: string, accn: string, doc: string, scope: CallScope) =>
+              accn === Q2_ACC && doc !== 'primary_doc.xml'
+                ? '<html>not xml</html>'
+                : orig?.(cik, accn, doc, scope),
+          );
+        },
+        'could not be parsed',
+      ],
+      [
+        'truncated XML without closing </informationTable>',
+        () => {
+          const orig = mockApi.tryGetFilingDocument.getMockImplementation();
+          mockApi.tryGetFilingDocument.mockImplementation(
+            async (cik: string, accn: string, doc: string, scope: CallScope) =>
+              accn === Q2_ACC && doc !== 'primary_doc.xml'
+                ? '<?xml version="1.0"?><informationTable xmlns="http://www.sec.gov/edgar/document/thirteenf/informationtable"><infoTable><nameOfIssuer>APPLE INC</nameOfIssuer><cusip>037833100</cusip><value>5000</value></infoTable><infoTable><nameOfIssuer>CUT OFF'
+                : orig?.(cik, accn, doc, scope),
+          );
+        },
+        'could not be parsed',
+      ],
+    ])(
+      'degrades cleanly when compare_to readInfoTable returns %s',
+      async (_kind, arrange, expected) => {
+        setupTwoQuarters();
+        arrange();
+        const result = await runToolContract(getInstitutionalHoldingsTool, {
+          company: '0001067983',
+          quarter: '2026-Q3',
+          compare_to: '2026-Q2',
+        });
+        expect(result.isError).toBeFalsy();
+        const out = bag(result.structuredContent);
+        expect(out.compared_quarter).toBeUndefined();
+        expect(String(out.notice)).toContain('Could not compare against 2026-Q2');
+        expect(String(out.notice)).toContain(expected);
+      },
+    );
+
+    it('rejects a primary 13F infotable.xml truncated before closing </informationTable>', async () => {
+      setupTwoQuarters();
+      const orig = mockApi.tryGetFilingDocument.getMockImplementation();
+      mockApi.tryGetFilingDocument.mockImplementation(
+        async (cik: string, accn: string, doc: string, scope: CallScope) =>
+          accn === Q3_ACC && doc !== 'primary_doc.xml'
+            ? '<?xml version="1.0"?><informationTable xmlns="http://www.sec.gov/edgar/document/thirteenf/informationtable"><infoTable><nameOfIssuer>APPLE INC</nameOfIssuer><cusip>037833100</cusip><value>5000</value></infoTable><infoTable><nameOfIssuer>TRUNCATED'
+            : orig?.(cik, accn, doc, scope),
+      );
+
+      const error = wireError(
+        await runToolContract(getInstitutionalHoldingsTool, {
+          company: '0001067983',
+          quarter: '2026-Q3',
+        }),
+      );
+      expect(error.data.reason).toBe('no_info_table');
+      expect(error.message).toContain('Failed to parse information table XML');
+    });
+
+    it.each<[string, JsonRpcErrorCode, string]>([
+      ['429 RateLimited', JsonRpcErrorCode.RateLimited, 'rate-limited'],
+      ['503 ServiceUnavailable', JsonRpcErrorCode.ServiceUnavailable, 'unavailable'],
+      ['Timeout', JsonRpcErrorCode.Timeout, 'timed out'],
+      ['403 Forbidden', JsonRpcErrorCode.Forbidden, 'HTTP 403'],
+    ])(
+      'degrades cleanly on optional SEC %s during compare_to read and uses sideRead + singleAttempt scope',
+      async (_label, code, expectedText) => {
+        setupTwoQuarters();
+        let capturedCompareScope: CallScope | undefined;
+        mockApi.tryGetFilingIndex.mockImplementation(
+          async (_cik: string, accn: string, scope: CallScope) => {
+            if (accn === Q2_ACC) {
+              capturedCompareScope = scope;
+              throw new McpError(code, 'upstream failure');
+            }
+            return mockFilingIndex;
+          },
+        );
+
+        const result = await runToolContract(getInstitutionalHoldingsTool, {
+          company: '0001067983',
+          quarter: '2026-Q3',
+          compare_to: '2026-Q2',
+        });
+        expect(result.isError).toBeFalsy();
+        expect(capturedCompareScope).toBeInstanceOf(CallScope);
+        expect(capturedCompareScope?.sideRead).toBe(true);
+        expect(capturedCompareScope?.singleAttempt).toBe(true);
+        const out = bag(result.structuredContent);
+        expect(out.compared_quarter).toBeUndefined();
+        expect(out.total_positions).toBe(5);
+        expect(String(out.notice)).toContain('Could not compare against 2026-Q2');
+        expect(String(out.notice)).toContain(expectedText);
+      },
+    );
+
+    it('skips compare_to with 0 extra requests when primary amendment discovery hit a 429', async () => {
+      const Q3_AMEND = '0001193125-26-499999';
+      setupTwoQuarters({
+        extraFilings: [
+          {
+            form: '13F-HR/A',
+            accessionNumber: Q3_AMEND,
+            filingDate: '2026-12-01',
+            reportDate: '2026-09-30',
+          },
+        ],
+      });
+      const orig = mockApi.tryGetFilingDocument.getMockImplementation();
+      mockApi.tryGetFilingDocument.mockImplementation(
+        async (cik: string, accn: string, doc: string, scope: CallScope) => {
+          if (accn === Q3_AMEND) throw new McpError(JsonRpcErrorCode.RateLimited, '429');
+          return orig?.(cik, accn, doc, scope);
+        },
+      );
+
+      const result = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0001067983',
+        quarter: '2026-Q3',
+        compare_to: '2026-Q2',
+      });
+      expect(result.isError).toBeFalsy();
+      expect(mockApi.tryGetFilingIndex).toHaveBeenCalledTimes(1);
+      const out = bag(result.structuredContent);
+      expect(out.compared_quarter).toBeUndefined();
+      expect(String(out.notice)).toContain('Could not compare against 2026-Q2');
+      expect(String(out.notice)).toContain('rate-limited or spent');
+    });
+
+    it('rethrows caller cancellation during compare_to read rather than degrading', async () => {
+      setupTwoQuarters();
+      const controller = new AbortController();
+      mockApi.tryGetFilingIndex.mockImplementation(async (_cik: string, accn: string) => {
+        if (accn === Q2_ACC) {
+          controller.abort(new Error('cancel comparison'));
+          throw controller.signal.reason;
+        }
+        return mockFilingIndex;
+      });
+
+      const result = await runToolContract(
+        getInstitutionalHoldingsTool,
+        { company: '0001067983', quarter: '2026-Q3', compare_to: '2026-Q2' },
+        { context: { signal: controller.signal } },
+      );
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.RequestCancelled },
+      });
+      expect(blockText(result.content)).toContain('cancel comparison');
+    });
+  });
+
+  describe('pagination boundaries with exited_positions', () => {
+    it('pages past holdings into exited_positions and sets next_offset over max(holdings, exited)', async () => {
+      setupTwoQuarters({
+        q3Rows: [
+          { issuer: 'ONLY CURRENT', title: 'COM', cusip: '000000001', value: 5000, shares: 50 },
+        ],
+        q2Rows: [
+          { issuer: 'EXIT 1', title: 'COM', cusip: '111111111', value: 4000, shares: 40 },
+          { issuer: 'EXIT 2', title: 'COM', cusip: '222222222', value: 3000, shares: 30 },
+          { issuer: 'EXIT 3', title: 'COM', cusip: '333333333', value: 2000, shares: 20 },
+        ],
+      });
+
+      // Page 1: 1 holding + 2 exited; next_offset = 2 because exited has 3 rows.
+      const p1 = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0001067983',
+        quarter: '2026-Q3',
+        compare_to: '2026-Q2',
+        limit: 2,
+        offset: 0,
+      });
+      const s1 = bag(p1.structuredContent);
+      expect(records(s1.holdings)).toHaveLength(1);
+      expect(records(s1.exited_positions)).toHaveLength(2);
+      expect(s1.next_offset).toBe(2);
+      expect(s1.truncated).toBe(true);
+      expect(String(s1.notice)).toContain('offset: 2');
+      expect(String(s1.notice)).toContain('exited_positions');
+      expect(String(s1.notice)).not.toContain('Results capped at');
+      expect(allText(p1)).toContain('Page offset: 0 (1 holdings, 2 exited shown)');
+
+      // Page 2: offset past holdings (0 holdings) but inside exited (1 exited row).
+      const p2 = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0001067983',
+        quarter: '2026-Q3',
+        compare_to: '2026-Q2',
+        limit: 2,
+        offset: 2,
+      });
+      const s2 = bag(p2.structuredContent);
+      expect(records(s2.holdings)).toHaveLength(0);
+      expect(records(s2.exited_positions)).toHaveLength(1);
+      expect(at(records(s2.exited_positions), 0).cusip).toBe('333333333');
+      expect(s2.next_offset).toBeUndefined();
+      expect(String(s2.notice ?? '')).not.toContain('at or past');
+      expect(allText(p2)).toContain('Page offset: 2 (0 holdings, 1 exited shown)');
+
+      // Page 3: offset past both holdings and exited.
+      const p3 = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0001067983',
+        quarter: '2026-Q3',
+        compare_to: '2026-Q2',
+        limit: 2,
+        offset: 3,
+      });
+      const s3 = bag(p3.structuredContent);
+      expect(records(s3.holdings)).toHaveLength(0);
+      expect(records(s3.exited_positions)).toHaveLength(0);
+      expect(s3.next_offset).toBeUndefined();
+      expect(String(s3.notice)).toContain('at or past');
+    });
+
+    it('returns empty exited_positions array when offset is past exited_positions but inside holdings', async () => {
+      setupTwoQuarters({
+        q3Rows: [
+          { issuer: 'CUR 1', title: 'COM', cusip: '000000001', value: 5000, shares: 50 },
+          { issuer: 'CUR 2', title: 'COM', cusip: '000000002', value: 4000, shares: 40 },
+          { issuer: 'CUR 3', title: 'COM', cusip: '000000003', value: 3000, shares: 30 },
+        ],
+        q2Rows: [{ issuer: 'EXIT 1', title: 'COM', cusip: '111111111', value: 1000, shares: 10 }],
+      });
+
+      const page = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0001067983',
+        quarter: '2026-Q3',
+        compare_to: '2026-Q2',
+        limit: 2,
+        offset: 2,
+      });
+      const out = bag(page.structuredContent);
+      expect(records(out.holdings)).toHaveLength(1);
+      expect(records(out.exited_positions)).toEqual([]);
+      expect(out.exited_positions_total).toBe(1);
+      expect(out.next_offset).toBeUndefined();
+    });
+  });
+
+  describe('canvas dataframe staging with comparison', () => {
+    it('stages held, new, and exited rows with typed comparison columns', async () => {
+      setupTwoQuarters();
+      const bridge = stubBridge();
+      vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+
+      const result = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0001067983',
+        quarter: '2026-Q3',
+        compare_to: '2026-Q2',
+        limit: 2,
+      });
+
+      expect(bridge.registerDataframe).toHaveBeenCalledTimes(1);
+      const staged = bridge.registerDataframe.mock.calls[0]?.[1] as {
+        rows: Array<Record<string, unknown>>;
+        typeWhenAllNull?: Record<string, string>;
+      };
+      // 5 current positions + 2 exited positions = 7 rows staged.
+      expect(staged.rows).toHaveLength(7);
+      expect(untypedWhenAllNull(staged)).toEqual([]);
+      expect(staged.typeWhenAllNull).toMatchObject({
+        shares_or_principal_amount: 'BIGINT',
+        market_value_usd: 'BIGINT',
+        compared_shares_or_principal_amount: 'BIGINT',
+        compared_market_value_usd: 'BIGINT',
+      });
+
+      const heldRow = staged.rows.find((r) => r.cusip === '526057104');
+      expect(heldRow).toMatchObject({
+        status: 'held',
+        compared_reporting_period: '2026-06-30',
+        shares_or_principal_amount: 26_034_436,
+        compared_shares_or_principal_amount: 13_111_741,
+      });
+
+      const newRow = staged.rows.find((r) => r.cusip === '08180D100');
+      expect(newRow).toMatchObject({
+        status: 'new',
+        compared_shares_or_principal_amount: null,
+        compared_market_value_usd: null,
+      });
+
+      const exitedRow = staged.rows.find((r) => r.cusip === '21036P108');
+      expect(exitedRow).toMatchObject({
+        status: 'exited',
+        shares_or_principal_amount: null,
+        market_value_usd: null,
+        compared_shares_or_principal_amount: 632_890,
+        compared_market_value_usd: 94_933_500,
+      });
+
+      expect(bag(result.structuredContent).dataset).toMatchObject({ row_count: 7 });
+    });
+
+    it('keeps BIGINT typeWhenAllNull for compared_* on an all-new portfolio', async () => {
+      setupTwoQuarters({
+        q3Rows: [{ issuer: 'NEW A', title: 'COM', cusip: 'AAAAAAAA1', value: 1000, shares: 10 }],
+        q2Rows: [],
+      });
+      const bridge = stubBridge();
+      vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+
+      await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0001067983',
+        quarter: '2026-Q3',
+        compare_to: '2026-Q2',
+      });
+
+      const staged = bridge.registerDataframe.mock.calls[0]?.[1] as {
+        rows: Array<Record<string, unknown>>;
+        typeWhenAllNull?: Record<string, string>;
+      };
+      expect(staged.rows).toHaveLength(1);
+      expect(at(staged.rows, 0)).toMatchObject({
+        status: 'new',
+        compared_shares_or_principal_amount: null,
+        compared_market_value_usd: null,
+      });
+      expect(staged.typeWhenAllNull).toEqual({
+        shares_or_principal_amount: 'BIGINT',
+        market_value_usd: 'BIGINT',
+        compared_shares_or_principal_amount: 'BIGINT',
+        compared_market_value_usd: 'BIGINT',
+      });
+    });
+
+    it('stages exited rows when primary table is empty but compare_to had holdings', async () => {
+      setupTwoQuarters({
+        q3Rows: [],
+        q2Rows: [
+          { issuer: 'EXITED ALL', title: 'COM', cusip: '999999991', value: 1000, shares: 10 },
+        ],
+      });
+      const bridge = stubBridge();
+      vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+
+      const result = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0001067983',
+        quarter: '2026-Q3',
+        compare_to: '2026-Q2',
+      });
+      expect(bridge.registerDataframe).toHaveBeenCalledTimes(1);
+      const out = bag(result.structuredContent);
+      expect(out.exited_positions_total).toBe(1);
+      expect(out.dataset).toMatchObject({ row_count: 1 });
+    });
+
+    it('leaves staged columns unchanged when compare_to degrades to uncompared', async () => {
+      setupTwoQuarters();
+      const bridge = stubBridge();
+      vi.mocked(getCanvasBridge).mockReturnValue(bridge as never);
+
+      await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0001067983',
+        quarter: '2026-Q3',
+        compare_to: '2025-Q1',
+      });
+
+      const staged = bridge.registerDataframe.mock.calls[0]?.[1] as {
+        rows: Array<Record<string, unknown>>;
+      };
+      expect(at(staged.rows, 0)).not.toHaveProperty('status');
+      expect(at(staged.rows, 0)).not.toHaveProperty('compared_shares_or_principal_amount');
+    });
+  });
+
+  describe('positionKey and comparePositions unit checks', () => {
+    it('falls back to issuer_name when cusip is absent and preserves zero prior shares', () => {
+      const a = {
+        issuer_name: 'NO CUSIP CO',
+        title_of_class: 'COM',
+        cusip: undefined,
+        market_value_usd: 100,
+        shares_or_principal_amount: 10,
+        shares_or_principal_type: 'SH' as const,
+        put_call: undefined,
+        investment_discretion: undefined,
+        source_accession_numbers: ['a1'],
+      };
+      const prior = {
+        ...a,
+        shares_or_principal_amount: 0,
+        market_value_usd: 0,
+        source_accession_numbers: ['a0'],
+      };
+      expect(positionKey(a)).toBe('NO CUSIP CO|COM|');
+      const cmp = comparePositions([a], [prior]);
+      expect(cmp.exited).toEqual([]);
+      expect(at(cmp.holdings, 0)).toMatchObject({
+        compared_shares_or_principal_amount: 0,
+        compared_market_value_usd: 0,
+      });
+    });
+
+    it.each([
+      ['<informationTable><infoTable/></informationTable>', true],
+      [
+        '<ns1:informationTable xmlns:ns1="http://example.com"><ns1:infoTable/></ns1:informationTable>',
+        true,
+      ],
+      ['<informationTable/>', true],
+      ['<ns1:informationTable xmlns:ns1="http://example.com" />', true],
+      ['<informationTable></informationTable >', true],
+      ['<informationTable><infoTable><nameOfIssuer>CUT', false],
+      ['<informationTable xmlns="http://example.com', false],
+      ['<informationTable xmlns="http://example.com" <infoTable/>', false],
+      ['<ns1:informationTable></informationTable>', false],
+      ['<html>not xml</html>', false],
+    ])('hasCompleteInfoTable(%s) === %s', (xml, expected) => {
+      expect(hasCompleteInfoTable(xml)).toBe(expected);
+    });
+
+    it('checks complete informationTable tags in linear time on adversarial inputs', () => {
+      expectLinearTime(
+        hasCompleteInfoTable,
+        (n) => `<informationTable>${'</'.repeat(Math.floor(n / 2))}`,
+        200,
+      );
+      expectLinearTime(
+        hasCompleteInfoTable,
+        (n) => `<informationTable>${'</informationTable   '.repeat(Math.floor(n / 21))}`,
+        200,
+      );
+      expectLinearTime(
+        hasCompleteInfoTable,
+        (n) => '<informationTable '.repeat(Math.floor(n / 18)),
+        200,
+      );
+    }, 0);
+  });
+
+  describe('real EdgarApiService / SecClient seam for compare_to', () => {
+    let dispose: () => void = () => {};
+
+    beforeEach(async () => {
+      vi.useFakeTimers();
+      const actual = await vi.importActual<typeof import('@/services/edgar/edgar-api-service.js')>(
+        '@/services/edgar/edgar-api-service.js',
+      );
+      actual.initEdgarApiService();
+      const real = actual.getEdgarApiService();
+      dispose = () => real.dispose();
+      vi.mocked(getEdgarApiService).mockReturnValue(real);
+    });
+
+    afterEach(() => {
+      dispose();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    });
+
+    it('gives a failing compare_to read only one attempt (singleAttempt) and preserves primary holdings', async () => {
+      let q2IndexAttempts = 0;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: string) => {
+          const url = new URL(input);
+          if (url.pathname === '/files/company_tickers.json') {
+            return Response.json({
+              0: { cik_str: 1067983, ticker: 'BRK-B', title: 'BERKSHIRE HATHAWAY INC' },
+            });
+          }
+          if (url.pathname === '/files/company_tickers_mf.json') return Response.json({ data: [] });
+          if (url.pathname === '/submissions/CIK0001067983.json') {
+            return Response.json(
+              buildSubmissions({
+                name: 'BERKSHIRE HATHAWAY INC',
+                filings: [
+                  {
+                    form: '13F-HR',
+                    accessionNumber: Q3_ACC,
+                    filingDate: '2026-11-16',
+                    reportDate: '2026-09-30',
+                  },
+                  {
+                    form: '13F-HR',
+                    accessionNumber: Q2_ACC,
+                    filingDate: '2026-08-14',
+                    reportDate: '2026-06-30',
+                  },
+                ],
+              }),
+            );
+          }
+          if (url.pathname.includes(Q2_ACC.replaceAll('-', ''))) {
+            q2IndexAttempts++;
+            return new Response('Service Unavailable', { status: 503 });
+          }
+          if (url.pathname.endsWith('/index.json')) {
+            return Response.json({
+              directory: { item: [{ name: 'primary_doc.xml' }, { name: 'infotable.xml' }] },
+            });
+          }
+          if (url.pathname.endsWith('/primary_doc.xml')) {
+            return new Response(xmlCover({ period: '09-30-2026' }));
+          }
+          if (url.pathname.endsWith('/infotable.xml')) {
+            return new Response(
+              xmlTable([
+                { issuer: 'APPLE INC', title: 'COM', cusip: '037833100', value: 5000, shares: 50 },
+              ]),
+            );
+          }
+          throw new Error(`unrouted fetch: ${input}`);
+        }),
+      );
+
+      const pending = runToolContract(getInstitutionalHoldingsTool, {
+        company: '0001067983',
+        quarter: '2026-Q3',
+        compare_to: '2026-Q2',
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      const result = await pending;
+
+      expect(result.isError).toBeFalsy();
+      // singleAttempt: true prevents 3x retry amplification on optional comparison reads.
+      expect(q2IndexAttempts).toBe(1);
+      const out = bag(result.structuredContent);
+      expect(out.total_positions).toBe(1);
+      expect(out.compared_quarter).toBeUndefined();
+      expect(String(out.notice)).toContain('Could not compare against 2026-Q2');
+      expect(String(out.notice)).toContain('unavailable');
+    });
   });
 });
