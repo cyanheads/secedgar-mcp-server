@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.23.8](changelog/0.23.x/0.23.8.md) — 2026-12-26
+
+secedgar_get_financials now points missing-concept calls to secedgar_get_snapshot and secedgar_search_concepts, while secedgar_find_holders fixes later-listing failure notices, stops overruling 13D/13G filings on currently listed issuers, and isolates side-read fails-to-deliver loads.
+
 ## [0.23.7](changelog/0.23.x/0.23.7.md) — 2026-12-26
 
 secedgar_find_holders finds holders again for a foreign issuer's CIK or name when SEC describes its CUSIP under another name, and credits a ticker search to that company instead of an older registrant or nobody.
