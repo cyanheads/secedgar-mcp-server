@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.23.7](changelog/0.23.x/0.23.7.md) — 2026-12-26
+
+secedgar_find_holders finds holders again for a foreign issuer's CIK or name when SEC describes its CUSIP under another name, and credits a ticker search to that company instead of an older registrant or nobody.
+
 ## [0.23.6](changelog/0.23.x/0.23.6.md) — 2026-12-25
 
 Adds compare_to cross-quarter 13F diffs, derives unframed quarters (including fiscal Q4) with derived_from attribution, and fixes historical-ticker CUSIP attribution, delisted company matching, and new-registrant caveats.
