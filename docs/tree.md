@@ -1,6 +1,6 @@
 # secedgar-mcp-server - Directory Structure
 
-Generated on: 2026-12-25 18:49:21
+Generated on: 2026-12-25 23:38:03
 
 ```text
 secedgar-mcp-server/
@@ -203,16 +203,23 @@ secedgar-mcp-server/
 │   │       ├── annual-report-reads.ts
 │   │       ├── blockquote.ts
 │   │       ├── calendar-quarter.ts
+│   │       ├── company-in-text.ts
 │   │       ├── dataset-schema.ts
+│   │       ├── derived-from.ts
 │   │       ├── entity-token.ts
 │   │       ├── filing-dates.ts
 │   │       ├── filing-query.ts
+│   │       ├── filing-read-failure.ts
+│   │       ├── filing-result.ts
 │   │       ├── fixed-point.ts
 │   │       ├── form-filter.ts
 │   │       ├── format-usd.ts
 │   │       ├── limit-clamp.ts
 │   │       ├── resolve-filer.ts
 │   │       ├── resolved-as.ts
+│   │       ├── search-archive.ts
+│   │       ├── search-full-text.ts
+│   │       ├── search-rows.ts
 │   │       └── sec-upstream-errors.ts
 │   ├── services/
 │   │   ├── canvas-bridge/
@@ -227,6 +234,7 @@ secedgar-mcp-server/
 │   │       │   ├── index.ts
 │   │       │   ├── tickers-sync.ts
 │   │       │   └── types.ts
+│   │       ├── abort-waits.ts
 │   │       ├── beneficial-ownership-parser.ts
 │   │       ├── body-text-decoder.ts
 │   │       ├── call-scope.ts
@@ -234,27 +242,51 @@ secedgar-mcp-server/
 │   │       ├── company-tags.ts
 │   │       ├── concept-map.ts
 │   │       ├── concept-series.ts
+│   │       ├── cusip-issuer.ts
 │   │       ├── edgar-api-service.ts
+│   │       ├── efts-errors.ts
 │   │       ├── eight-k-items.ts
 │   │       ├── fact-periods.ts
 │   │       ├── fails-to-deliver.ts
 │   │       ├── filer-name.ts
+│   │       ├── filing-archive.ts
+│   │       ├── filing-documents.ts
 │   │       ├── filing-headers.ts
+│   │       ├── filing-headings.ts
+│   │       ├── filing-outline.ts
 │   │       ├── filing-to-text.ts
+│   │       ├── find-phrase.ts
 │   │       ├── fiscal-periods.ts
 │   │       ├── form4-amendments.ts
 │   │       ├── former-listed-names.ts
 │   │       ├── former-tickers.ts
 │   │       ├── issuer-cusip.ts
+│   │       ├── later-filings.ts
+│   │       ├── link-markers.ts
 │   │       ├── listing-codes.ts
 │   │       ├── nport-parser.ts
+│   │       ├── open-market-trades.ts
 │   │       ├── ownership-parser.ts
+│   │       ├── proxy-held-frames.ts
+│   │       ├── response-body.ts
 │   │       ├── same-cik.ts
+│   │       ├── sec-attempt.ts
+│   │       ├── sec-client.ts
+│   │       ├── section-landing.ts
+│   │       ├── section-lines.ts
 │   │       ├── series-holes.ts
 │   │       ├── series-revisions.ts
+│   │       ├── sgml-submission.ts
+│   │       ├── side-read-tier.ts
+│   │       ├── statement-titles.ts
 │   │       ├── submissions-archive.ts
+│   │       ├── table-rows.ts
+│   │       ├── text-page.ts
+│   │       ├── thirteen-f.ts
+│   │       ├── toc-rows.ts
 │   │       ├── trigram-similarity.ts
 │   │       ├── types.ts
+│   │       ├── unframed-quarters.ts
 │   │       └── xml-nodes.ts
 │   └── index.ts
 ├── tests/
@@ -275,24 +307,31 @@ secedgar-mcp-server/
 │   │   │   ├── series/
 │   │   │   │   ├── C.json
 │   │   │   │   ├── CAT.json
+│   │   │   │   ├── COST.json
 │   │   │   │   ├── GE.json
 │   │   │   │   ├── HD.json
+│   │   │   │   ├── HON.json
 │   │   │   │   ├── HPE.json
 │   │   │   │   ├── INTC.json
+│   │   │   │   ├── MMM.json
 │   │   │   │   ├── MOS.json
+│   │   │   │   ├── MSFT.json
 │   │   │   │   ├── PG.json
 │   │   │   │   ├── RTX.json
 │   │   │   │   ├── SPCE.json
 │   │   │   │   ├── STX.json
 │   │   │   │   ├── TSLA.json
 │   │   │   │   ├── WDC.json
-│   │   │   │   └── WMT.json
+│   │   │   │   ├── WMT.json
+│   │   │   │   └── XOM.json
 │   │   │   ├── CIK0000320193.json
 │   │   │   └── CIK0001827635.json
 │   │   ├── fails-to-deliver/
 │   │   │   ├── cnsfails202609a.txt
 │   │   │   ├── cnsfails202609b.txt
 │   │   │   └── company_tickers.json
+│   │   ├── frames/
+│   │   │   └── net-income-cy2024.json
 │   │   ├── get-filing/
 │   │   │   ├── maplebear-13da-primary_doc.xml
 │   │   │   └── maplebear-13da-rendering.html
@@ -300,7 +339,8 @@ secedgar-mcp-server/
 │   │   │   └── tools-list.json
 │   │   ├── raw-fetch/
 │   │   │   └── form144-0002152878-26-000010-rendering.html
-│   │   └── edgar-form-names.txt
+│   │   ├── edgar-form-names.txt
+│   │   └── ownership-schedules.json
 │   ├── mcp-server/
 │   │   ├── prompts/
 │   │   │   └── definitions/
@@ -347,6 +387,7 @@ secedgar-mcp-server/
 │   │       ├── amendment-disclosure.test.ts
 │   │       ├── annual-report-reads.test.ts
 │   │       ├── calendar-quarter.test.ts
+│   │       ├── company-in-text.test.ts
 │   │       ├── dataframe-pointers.test.ts
 │   │       ├── entity-index-names.test.ts
 │   │       ├── filing-dates.test.ts
@@ -380,6 +421,7 @@ secedgar-mcp-server/
 │   │       ├── company-tags.test.ts
 │   │       ├── concept-map.test.ts
 │   │       ├── concept-series.test.ts
+│   │       ├── cusip-issuer.test.ts
 │   │       ├── edgar-api-service.archive-urls.test.ts
 │   │       ├── edgar-api-service.caches.test.ts
 │   │       ├── edgar-api-service.efts.test.ts
@@ -388,14 +430,13 @@ secedgar-mcp-server/
 │   │       ├── edgar-api-service.full-index.test.ts
 │   │       ├── edgar-api-service.fund-tickers.test.ts
 │   │       ├── edgar-api-service.mirror.test.ts
-│   │       ├── edgar-api-service.rate-limit-block.test.ts
-│   │       ├── edgar-api-service.raw-fetch.test.ts
 │   │       ├── edgar-api-service.resolve-cik.test.ts
 │   │       ├── edgar-api-service.test.ts
 │   │       ├── edgar-api-service.xbrl-units.test.ts
 │   │       ├── eight-k-items.test.ts
 │   │       ├── fails-to-deliver.test.ts
 │   │       ├── filer-name.test.ts
+│   │       ├── filing-documents.test.ts
 │   │       ├── filing-headers.test.ts
 │   │       ├── filing-to-text.find.test.ts
 │   │       ├── filing-to-text.links.test.ts
@@ -407,12 +448,18 @@ secedgar-mcp-server/
 │   │       ├── issuer-cusip.test.ts
 │   │       ├── listing-codes.test.ts
 │   │       ├── nport-parser.test.ts
+│   │       ├── open-market-trades.test.ts
 │   │       ├── ownership-parser.test.ts
+│   │       ├── proxy-held-frames.test.ts
 │   │       ├── same-cik.test.ts
+│   │       ├── sec-client.rate-limit-block.test.ts
+│   │       ├── sec-client.test.ts
+│   │       ├── section-landing.test.ts
 │   │       ├── series-holes.test.ts
 │   │       ├── series-revisions.test.ts
 │   │       ├── submissions-archive.test.ts
 │   │       ├── trigram-similarity.test.ts
+│   │       ├── unframed-quarters.test.ts
 │   │       └── xml-nodes.test.ts
 │   ├── support/
 │   │   ├── assertions.ts

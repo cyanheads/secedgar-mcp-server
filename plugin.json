@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "secedgar-mcp-server",
   "version": "0.23.5",
-  "description": "Query SEC EDGAR filings, XBRL financials, and company data via MCP. STDIO or Streamable HTTP.",
+  "description": "Search and read SEC EDGAR filings, compare XBRL financials, and look up insider trades, 13F holdings, 5% owners, and fund portfolios via MCP. STDIO or Streamable HTTP.",
   "author": {
     "name": "Casey Hand",
     "email": "casey@caseyjhand.com",
@@ -21,9 +21,12 @@
     "xbrl",
     "filings",
     "financial-data",
+    "insider-trading",
+    "13f",
     "typescript",
     "bun",
     "stdio",
-    "streamable-http"
+    "streamable-http",
+    "cyanheads"
   ]
 }

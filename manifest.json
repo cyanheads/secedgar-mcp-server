@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "secedgar-mcp-server",
   "version": "0.23.5",
-  "description": "Query SEC EDGAR filings, XBRL financials, and company data via MCP. STDIO or Streamable HTTP.",
+  "description": "Search and read SEC EDGAR filings, compare XBRL financials, and look up insider trades, 13F holdings, 5% owners, and fund portfolios via MCP. STDIO or Streamable HTTP.",
   "author": {
     "name": "cyanheads"
   },
