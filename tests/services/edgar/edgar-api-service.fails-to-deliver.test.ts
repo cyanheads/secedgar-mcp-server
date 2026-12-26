@@ -2,8 +2,9 @@
  * @fileoverview `EdgarApiService.findCusip`'s read of a month's fails-to-deliver files (#329):
  * one attempt a file, shared by the calls that ask meanwhile, waited on for 10 seconds by each,
  * outside their failure budgets, and cached for the ticker TTL, or for 60 seconds with a file
- * unread. The config and mirror modules are mocked, `globalThis.fetch` is stubbed and the clock
- * is faked; the observables are the requests sent and what each call is answered.
+ * unread; and `getFailsMonthAfter`'s search for the newest files since a month (#362). The config
+ * and mirror modules are mocked, `globalThis.fetch` is stubbed and the clock is faked; the
+ * observables are the requests sent and what each call is answered.
  * @module tests/services/edgar/edgar-api-service.fails-to-deliver
  */
 
@@ -329,5 +330,88 @@ describe('findCusip — SEC’s rate-limit block', () => {
     await vi.advanceTimersByTimeAsync(61_000);
     expect(await outcomeOf()).toBe('unread');
     expect(requested).toEqual([]);
+  });
+});
+
+describe('getFailsMonthAfter — the newest files since a month (#362)', () => {
+  /** The PG CUSIP in the month found, `none` with no month, and the files asked for on the way. */
+  async function newestAfter(month: string, caller = scope()) {
+    const found = getEdgarApiService().getFailsMonthAfter(
+      month,
+      ({ securities }) => securities.has('PG'),
+      caller,
+    );
+    await vi.advanceTimersByTimeAsync(100);
+    const fails = await found;
+    return { files: fails?.files, pg: fails?.securities.get('PG')?.cusip };
+  }
+  const NOVEMBER = zipped('20261130|742718999|PG|1|PROCTER & GAMBLE;COM NPV|140.00');
+
+  it('starts at the last whole month', async () => {
+    answers['202611a'] = [bytes(NOVEMBER)];
+    answers['202611b'] = [bytes(WITHOUT_PG)];
+    expect(await newestAfter('2026-06')).toEqual({ files: ['read', 'read'], pg: '742718999' });
+    expect(requested).toEqual(['202611a', '202611b']);
+  });
+
+  it('takes a month of which only the first half is out', async () => {
+    answers['202611a'] = [bytes(NOVEMBER)];
+    expect(await newestAfter('2026-06')).toEqual({ files: ['read', 'absent'], pg: '742718999' });
+  });
+
+  it('steps back over months that are not out, across a year’s end', async () => {
+    vi.setSystemTime(new Date('2027-01-02T12:00:00.000Z'));
+    answers['202611a'] = [bytes(NOVEMBER)];
+    expect((await newestAfter('2026-09')).pg).toBe('742718999');
+    expect(requested).toEqual(['202612a', '202612b', '202611a', '202611b']);
+  });
+
+  it('steps back from a month whose files do not settle it', async () => {
+    answers = {
+      '202611a': [bytes(WITHOUT_PG)],
+      '202610a': [bytes(WITHOUT_PG)],
+      '202610b': [bytes(NOVEMBER)],
+    };
+    expect(await newestAfter('2026-06')).toEqual({ files: ['read', 'read'], pg: '742718999' });
+    expect(requested).toEqual(['202611a', '202611b', '202610a', '202610b']);
+  });
+
+  it('gives the newest month out when none settles it, stopping at the month asked about', async () => {
+    answers = {
+      '202611a': [bytes(WITHOUT_PG)],
+      '202610a': [bytes(WITHOUT_PG)],
+      '202610b': [bytes(WITHOUT_PG)],
+      '202609a': [bytes(NOVEMBER)],
+    };
+    expect(await newestAfter('2026-09')).toEqual({ files: ['read', 'absent'], pg: undefined });
+    expect(requested).toEqual(['202611a', '202611b', '202610a', '202610b']);
+  });
+
+  it('stops at a month that failed, which may be the newest', async () => {
+    answers = { '202611a': [status(503)], '202611b': [status(503)], '202610b': [bytes(NOVEMBER)] };
+    expect(await newestAfter('2026-09')).toEqual({ files: ['unread', 'unread'], pg: undefined });
+    expect(requested).toEqual(['202611a', '202611b']);
+  });
+
+  it('finds none past three months not out', async () => {
+    answers = { '202608b': [bytes(NOVEMBER)] };
+    expect(await newestAfter('2026-03')).toEqual({ files: undefined, pg: undefined });
+    expect(requested).toEqual(['202611a', '202611b', '202610a', '202610b', '202609a', '202609b']);
+  });
+
+  it.each(['2026-11', '2026-12'])(
+    'asks for nothing after %s, with no later month whole',
+    async (month) => {
+      answers['202611a'] = [bytes(NOVEMBER)];
+      expect(await newestAfter(month)).toEqual({ files: undefined, pg: undefined });
+      expect(requested).toEqual([]);
+    },
+  );
+
+  it('shares the month with the lookups that read it', async () => {
+    answers['202611b'] = [bytes(NOVEMBER)];
+    expect(await outcomeOf(100, '2026-11')).toBe('742718999');
+    expect((await newestAfter('2026-09')).pg).toBe('742718999');
+    expect(requested).toEqual(['202611a', '202611b']);
   });
 });

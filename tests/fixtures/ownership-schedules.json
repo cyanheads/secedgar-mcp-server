@@ -545,5 +545,251 @@
         "WisdomTree Trust  (CIK 0001350487)"
       ]
     ]
+  ],
+  "059460303": [
+    [
+      "0001085146-13-002048",
+      "2013-11-27",
+      "SC 13G",
+      ["0001035683", "0001080434"],
+      [
+        "BANCO BRADESCO SA /ADR/  (CIK 0001035683)",
+        "ABERDEEN ASSET MANAGEMENT PLC/UK  (CIK 0001080434)"
+      ]
+    ],
+    [
+      "0001085146-14-000155",
+      "2014-01-24",
+      "SC 13G/A",
+      ["0001035683", "0001080434"],
+      [
+        "BANCO BRADESCO SA /ADR/  (CIK 0001035683)",
+        "ABERDEEN ASSET MANAGEMENT PLC/UK  (CIK 0001080434)"
+      ]
+    ],
+    [
+      "0001085146-15-000013",
+      "2015-01-06",
+      "SC 13G/A",
+      ["0001035683", "0001080434"],
+      [
+        "BANCO BRADESCO SA /ADR/  (CIK 0001035683)",
+        "ABERDEEN ASSET MANAGEMENT PLC/UK  (CIK 0001080434)"
+      ]
+    ]
+  ],
+  "344419106": [
+    [
+      "0000914208-20-000204",
+      "2020-02-13",
+      "SC 13G",
+      ["0000894529", "0000914208"],
+      [
+        "FOMENTO ECONOMICO MEXICANO S A DE C V  (CIK 0000894529)",
+        "Invesco Ltd.  (IVZ)  (CIK 0000914208)"
+      ]
+    ],
+    [
+      "0000914208-22-000157",
+      "2022-02-10",
+      "SC 13G/A",
+      ["0000894529", "0000914208"],
+      [
+        "FOMENTO ECONOMICO MEXICANO S A DE C V  (CIK 0000894529)",
+        "Invesco Ltd.  (IVZ)  (CIK 0000914208)"
+      ]
+    ],
+    [
+      "0001306550-23-006477",
+      "2023-02-01",
+      "SC 13G",
+      ["0000894529", "0001364742"],
+      [
+        "FOMENTO ECONOMICO MEXICANO S A DE C V  (CIK 0000894529)",
+        "BlackRock Inc.  (BLK)  (CIK 0001364742)"
+      ]
+    ],
+    [
+      "0001325447-24-000008",
+      "2024-02-08",
+      "SC 13G/A",
+      ["0001061736", "0001325447"],
+      [
+        "MEXICAN ECONOMIC DEVELOPMENT INC  (FMX)  (CIK 0001061736)",
+        "First Eagle Investment Management, LLC  (CIK 0001325447)"
+      ]
+    ]
+  ],
+  "833635105": [
+    [
+      "0001172661-17-000997",
+      "2017-05-10",
+      "SC 13G/A",
+      ["0000909037", "0001608904"],
+      [
+        "CHEMICAL & MINING CO OF CHILE INC  (SQM)  (CIK 0000909037)",
+        "SailingStone Capital Partners LLC  (CIK 0001608904)"
+      ]
+    ],
+    [
+      "0001172661-18-000285",
+      "2018-02-06",
+      "SC 13G/A",
+      ["0000909037", "0001608904"],
+      [
+        "CHEMICAL & MINING CO OF CHILE INC  (SQM)  (CIK 0000909037)",
+        "SailingStone Capital Partners LLC  (CIK 0001608904)"
+      ]
+    ],
+    [
+      "0000947871-18-000395",
+      "2018-05-09",
+      "SC 13D/A",
+      ["0000865477", "0001218770"],
+      [
+        "SOCIEDAD QUIMICA Y MINERA DE CHILE S A /FI  (CIK 0000865477)",
+        "SOCIEDAD DE INVERSIONES PAMPA CALICHERA SA  (CIK 0001218770)"
+      ]
+    ],
+    [
+      "0001193125-18-166744",
+      "2018-05-18",
+      "SC 13D/A",
+      ["0000865477", "0001725964"],
+      [
+        "SOCIEDAD QUIMICA Y MINERA DE CHILE S A /FI  (CIK 0000865477)",
+        "Nutrien Ltd.  (NTR)  (CIK 0001725964)"
+      ]
+    ],
+    [
+      "0000947871-21-000298",
+      "2021-03-04",
+      "SC 13D/A",
+      ["0000865477", "0001218770"],
+      [
+        "SOCIEDAD QUIMICA Y MINERA DE CHILE S A /FI  (CIK 0000865477)",
+        "SOCIEDAD DE INVERSIONES PAMPA CALICHERA SA  (CIK 0001218770)"
+      ]
+    ],
+    [
+      "0001088875-25-000043",
+      "2025-04-30",
+      "SCHEDULE 13G",
+      ["0000865477", "0001088875"],
+      [
+        "SOCIEDAD QUIMICA Y MINERA DE CHILE S A /FI  (CIK 0000865477)",
+        "BAILLIE GIFFORD & CO  (CIK 0001088875)"
+      ]
+    ]
+  ],
+  "Y62132108": [
+    [
+      "0001387131-20-011819",
+      "2020-12-28",
+      "SC 13D",
+      ["0001581804", "0001649312"],
+      ["Navigator Holdings Ltd.  (NVGS)  (CIK 0001581804)", "BW Group Ltd  (CIK 0001649312)"]
+    ],
+    [
+      "0001104659-21-105921",
+      "2021-08-16",
+      "SC 13D",
+      ["0001581804", "0001876618"],
+      [
+        "Navigator Holdings Ltd.  (NVGS)  (CIK 0001581804)",
+        "Naviera Ultranav Limitada  (CIK 0001876618)"
+      ]
+    ],
+    [
+      "0001213900-26-109418",
+      "2026-10-14",
+      "SCHEDULE 13D/A",
+      ["0001581804", "0001649312"],
+      ["Navigator Holdings Ltd.  (NVGS)  (CIK 0001581804)", "BW Group Ltd  (CIK 0001649312)"]
+    ]
+  ],
+  "71654V408": [
+    [
+      "0000017283-03-000196",
+      "2003-02-13",
+      "SC 13G",
+      ["0001025682", "0000017283"],
+      [
+        "PETROLEO BRASILEIRO SA PETROBRAS \\ADR\\  (CIK 0001025682)",
+        "CAPITAL RESEARCH & MANAGEMENT CO  (CIK 0000017283)"
+      ]
+    ],
+    [
+      "0000017283-04-000495",
+      "2004-02-13",
+      "SC 13G/A",
+      ["0001025682", "0000017283"],
+      [
+        "PETROLEO BRASILEIRO SA PETROBRAS \\ADR\\  (CIK 0001025682)",
+        "CAPITAL RESEARCH & MANAGEMENT CO  (CIK 0000017283)"
+      ]
+    ],
+    [
+      "0001104659-19-021381",
+      "2019-04-15",
+      "SC 13D",
+      ["0001119639", "0001715696"],
+      [
+        "PETROBRAS - PETROLEO BRASILEIRO SA  (PBR, PBR-A)  (CIK 0001119639)",
+        "BNDES Participacoes S.A.  (CIK 0001715696)"
+      ]
+    ],
+    [
+      "0001104659-20-035489",
+      "2020-03-19",
+      "SC 13D/A",
+      ["0001119639", "0001715696"],
+      [
+        "PETROBRAS - PETROLEO BRASILEIRO SA  (PBR, PBR-A)  (CIK 0001119639)",
+        "BNDES Participacoes S.A.  (CIK 0001715696)"
+      ]
+    ],
+    [
+      "0001062993-24-002846",
+      "2024-02-12",
+      "SC 13G/A",
+      ["0001119639", "0001697233"],
+      [
+        "PETROBRAS - PETROLEO BRASILEIRO SA  (PBR, PBR-A)  (CIK 0001119639)",
+        "GQG Partners LLC  (CIK 0001697233)"
+      ]
+    ]
+  ],
+  "714236106": [
+    [
+      "0001387131-22-001938",
+      "2022-02-14",
+      "SC 13G",
+      ["0000319654", "0001803391"],
+      [
+        "PERMIAN BASIN ROYALTY TRUST  (PBT)  (CIK 0000319654)",
+        "SoftVest Advisors, LLC  (CIK 0001803391)"
+      ]
+    ],
+    [
+      "0001056823-23-000013",
+      "2023-04-06",
+      "SC 13G",
+      ["0000319654", "0001056823"],
+      [
+        "PERMIAN BASIN ROYALTY TRUST  (PBT)  (CIK 0000319654)",
+        "HORIZON KINETICS ASSET MANAGEMENT LLC  (CIK 0001056823)"
+      ]
+    ],
+    [
+      "0001999371-24-002241",
+      "2024-02-14",
+      "SC 13G/A",
+      ["0000319654", "0001803391"],
+      [
+        "PERMIAN BASIN ROYALTY TRUST  (PBT)  (CIK 0000319654)",
+        "SoftVest Advisors, LLC  (CIK 0001803391)"
+      ]
+    ]
   ]
 }

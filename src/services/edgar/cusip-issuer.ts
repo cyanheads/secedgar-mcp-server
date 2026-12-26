@@ -2,30 +2,47 @@
  * @fileoverview Which company a CUSIP read from SEC's fails-to-deliver files is (#354, #356,
  * #357). A SCHEDULE 13D or 13G states the CUSIP on its cover and is filed about the security's
  * issuer, so the filings EDGAR full-text search finds for the CUSIP name the company. Where they
- * don't settle it (few funds, notes, and small banks have any), SEC's description does, and what
- * it doesn't name stays unnamed.
+ * don't settle it (few funds, notes, and small banks have any), SEC's description does. EDGAR's
+ * name for a foreign company is often a translation, and its schedules can be filed under an older
+ * registrant of it, so the company's listing since then is read where both miss it (#362). What
+ * none of them names stays unnamed.
  * @module services/edgar/cusip-issuer
  */
 
 import { cleanDisplayName } from './edgar-api-service.js';
-import type { FailsSecurity } from './fails-to-deliver.js';
+import { type FailsMonth, type FailsSecurity, failsSymbol } from './fails-to-deliver.js';
 import {
   describesOnly,
+  isAnothersFund,
   isDescribed,
+  isOpenedByAnother,
   type ListedCusips,
   type ListedTicker,
   type NamedCompany,
   type NoRow,
   type OtherSecurity,
+  sameIssuerNumber,
   type TickerHolder,
 } from './issuer-cusip.js';
-import type { EftsHit } from './types.js';
+import type { CikMatch, EftsHit } from './types.js';
 
 /** The forms searched: EDGAR renamed the schedules in December 2024, and files amendments under each. */
 export const OWNERSHIP_SCHEDULES = ['SC 13D', 'SC 13G', 'SCHEDULE 13D', 'SCHEDULE 13G'];
 
-/** The schedules on a CUSIP, or `undefined` when the search failed. */
-export type ReadSchedules = (cusip: string) => Promise<readonly EftsHit[] | undefined>;
+/** What SEC is asked about a CUSIP and its company. A read is `undefined` when it got no answer. */
+export interface IssuerReads {
+  /**
+   * The newest fails-to-deliver files for a later month than the one looked up that `settles`
+   * accepts, else the newest of any.
+   */
+  laterFails(settles: (fails: FailsMonth) => boolean): Promise<FailsMonth | undefined>;
+  /** Every company SEC's ticker file lists. */
+  registrants(): Promise<readonly CikMatch[]>;
+  /** Whether a company had registered a security or filed a periodic report by the quarter's end. */
+  reported(cik: string): Promise<boolean | undefined>;
+  /** The schedules on a CUSIP. */
+  schedules(cusip: string): Promise<readonly EftsHit[] | undefined>;
+}
 
 /** A company as the schedules on a CUSIP name it. */
 export interface CusipIssuer {
@@ -45,7 +62,8 @@ export type CusipMiss =
   /** The ticker the issuer had then has a CUSIP, but no schedule on it names the issuer. */
   | ({ readonly reason: 'unconfirmed' } & Row);
 
-interface Row {
+/** A ticker and its security in the month. */
+export interface Row {
   readonly security: FailsSecurity;
   readonly ticker: string;
 }
@@ -67,6 +85,8 @@ export type CusipLookup = {
   readonly others: readonly OtherSecurity[];
   /** Whether a search for the schedules failed, leaving the ticker file and description to decide. */
   readonly unchecked: boolean;
+  /** The row the company's listing since might have settled, had it been read. */
+  readonly uncompared?: Row;
 } & (
   | ({
       readonly kind: 'mapped';
@@ -83,18 +103,21 @@ export type CusipLookup = {
  * - a typed ticker's row is searched whoever issued it
  * - any other input means one company, so a row of another's is a miss; the ticker the company
  *   had then is tried after its own (#356)
+ * - a row neither the schedules nor SEC's description gives the company is still its own when it
+ *   has the listing to this day (#362)
  */
 export async function findIssuerCusip(
-  { company, earlier, others, own, typed }: ListedCusips,
+  { company, current, earlier, others, own, typed }: ListedCusips,
   filedTo: string,
-  read: ReadSchedules,
+  read: IssuerReads,
 ): Promise<CusipLookup> {
   let unchecked = false;
+  let uncompared: Row | undefined;
   const hitsByCusip = new Map<string, Promise<readonly EftsHit[] | undefined>>();
   const readCusip = (cusip: string): Promise<readonly EftsHit[] | undefined> => {
     let pending = hitsByCusip.get(cusip);
     if (!pending) {
-      pending = read(cusip);
+      pending = read.schedules(cusip);
       hitsByCusip.set(cusip, pending);
     }
     return pending;
@@ -104,11 +127,68 @@ export async function findIssuerCusip(
     if (hits === undefined) unchecked = true;
     return toSchedules(hits ?? [], security.description);
   };
+  /**
+   * Whether the company has `row`'s listing still: a ticker of its own has the same issuer number
+   * in a later month, and it was a registrant already, which a successor that takes the listing
+   * over is not until then (Navigator Gas and `NVGS`). The schedules' word is then for an older
+   * registrant of the company's. Never asked where another company is on record for the ticker or
+   * named by SEC's description, or of a fund's registrant, since funds move between trusts.
+   */
+  const hasListingStill = async ({ holders, security, ticker }: ListedTicker): Promise<boolean> => {
+    if (holders.length > 0 || company.names.length === 0 || current.length === 0) return false;
+    if (isAnothersFund(company, security)) return false;
+    if (isOpenedByAnother(company, security, await read.registrants())) return false;
+    const isListed = ({ securities }: FailsMonth) =>
+      current.some((symbol) => {
+        const now = securities.get(symbol);
+        return now !== undefined && sameIssuerNumber(now, security);
+      });
+    // Without its own row in a month, the ticker had no fails or its half is not out: that says
+    // nothing. A former ticker has none, so any the company has now speaks for it.
+    const itsSymbol = failsSymbol(ticker);
+    const speaking = itsSymbol !== undefined && current.includes(itsSymbol) ? [itsSymbol] : current;
+    const settles = (fails: FailsMonth) =>
+      isListed(fails) || speaking.some((symbol) => fails.securities.has(symbol));
+    const later = await read.laterFails(settles);
+    const listed = later !== undefined && isListed(later);
+    // Its row under another number says the listing is gone. So does no row in any month, once the
+    // newest is out whole.
+    if (!listed && later && (settles(later) || later.files.every((state) => state === 'read'))) {
+      return false;
+    }
+    const settled = listed ? await read.reported(company.cik) : undefined;
+    if (settled === undefined) uncompared = { security, ticker };
+    // The schedules could not have overruled it.
+    if (settled) unchecked = false;
+    return settled ?? false;
+  };
+  /** The issuer's other securities: those described as its own, or numbered as `confirmed` is. */
+  const othersBeside = (confirmed?: FailsSecurity): OtherSecurity[] =>
+    others
+      .filter(
+        (row) =>
+          describesOnly(company, row) ||
+          (confirmed !== undefined && sameIssuerNumber(row.security, confirmed)),
+      )
+      .map(({ security, ticker }) => ({ cusip: security.cusip, ticker }));
 
   if (typed) {
     const { security, ticker } = typed;
-    const holder = holderOf(company, typed, await schedulesOn(typed), filedTo);
-    return { kind: 'mapped', earlier: false, holder, others, security, ticker, unchecked };
+    const schedules = await schedulesOn(typed);
+    let holder = holderOf(company, typed, schedules, filedTo);
+    if (holder.kind !== 'company' && (await hasListingStill(typed))) {
+      holder = companyHolder(company, schedules);
+    }
+    return {
+      kind: 'mapped',
+      earlier: false,
+      holder,
+      others: othersBeside(),
+      security,
+      ticker,
+      unchecked,
+      ...(uncompared && { uncompared }),
+    };
   }
 
   let miss: CusipMiss;
@@ -116,10 +196,17 @@ export async function findIssuerCusip(
   else {
     const schedules = await schedulesOn(own);
     const rejected = rejectionOf(company, own, schedules, filedTo);
-    if (!rejected) {
+    if (!rejected || (await hasListingStill(own))) {
       const { security, ticker } = own;
-      const holder = companyHolder(company, schedules);
-      return { kind: 'mapped', earlier: false, holder, others, security, ticker, unchecked };
+      return {
+        kind: 'mapped',
+        earlier: false,
+        holder: companyHolder(company, schedules),
+        others: othersBeside(security),
+        security,
+        ticker,
+        unchecked,
+      };
     }
     miss = rejected;
   }
@@ -137,8 +224,16 @@ export async function findIssuerCusip(
     );
   if (confirmed) {
     const { security, ticker } = confirmed.row;
-    const holder = companyHolder(company, confirmed.schedules);
-    return { kind: 'mapped', earlier: true, holder, others, security, ticker, unchecked };
+    return {
+      kind: 'mapped',
+      earlier: true,
+      holder: companyHolder(company, confirmed.schedules),
+      others: othersBeside(security),
+      security,
+      ticker,
+      unchecked,
+      ...(uncompared && { uncompared }),
+    };
   }
   // Only report an earlier ticker as unconfirmed when neither schedules nor description identify
   // another company on it, preserving `own`'s miss when the ticker belonged to someone else (#356).
@@ -152,7 +247,13 @@ export async function findIssuerCusip(
     const { security, ticker } = unconfirmed.row;
     miss = { reason: 'unconfirmed', security, ticker };
   }
-  return { kind: 'unmapped', miss, others, unchecked };
+  return {
+    kind: 'unmapped',
+    miss,
+    others: othersBeside(),
+    unchecked,
+    ...(uncompared && { uncompared }),
+  };
 }
 
 /** One 13D or 13G on a CUSIP. */

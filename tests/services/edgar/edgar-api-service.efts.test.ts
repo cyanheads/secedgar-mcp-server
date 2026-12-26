@@ -12,7 +12,8 @@
  * in `q` and `keysTyped` alike (#205). An entity lookup returns SEC's `hits.total` beside
  * its hits (#230), each listed entity's name without SEC's ticker list and with its first
  * ticker (#236). A subsidiary search names the filers of the 10-K subsidiaries exhibits
- * (EX-21) holding a quoted name, and no other filer (#236).
+ * (EX-21) holding a quoted name, and no other filer (#236). Whether a company had registered or
+ * reported by a date is one search over its own filings (#362).
  * @module tests/services/edgar/edgar-api-service.efts
  */
 
@@ -1279,5 +1280,55 @@ describe('EdgarApiService.findSubsidiaryParents — 10-K subsidiaries exhibits n
 
     expect(parents).toEqual([]);
     expect(sec.searches[0]?.searchParams.get('q')).toBe('"Acme Widget Works"');
+  });
+});
+
+describe('EdgarApiService.hasReportedBy — whether a company was a registrant by a date (#362)', () => {
+  let sent: URL[];
+  const answerWith = (body: unknown) => {
+    sent = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => {
+        sent.push(new URL(input));
+        return jsonResponse(body);
+      }),
+    );
+    initEdgarApiService();
+    return getEdgarApiService().hasReportedBy('0001160330', '2026-09-30', scope());
+  };
+  const found = (value: number) => ({ hits: { hits: [], total: { value, relation: 'eq' } } });
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('is one search of the company’s filings since 2001, with no text', async () => {
+    expect(await answerWith(found(3))).toBe(true);
+    expect(sent).toHaveLength(1);
+    const params = Object.fromEntries((sent[0] as URL).searchParams);
+    expect(params).toMatchObject({
+      ciks: '0001160330',
+      dateRange: 'custom',
+      startdt: '2001-01-01',
+      enddt: '2026-09-30',
+    });
+    expect(params).not.toHaveProperty('q');
+  });
+
+  it('counts periodic reports and registrations of a class, never an offering or a merger’s papers', async () => {
+    await answerWith(found(3));
+    const forms = (sent[0] as URL).searchParams.get('forms')?.split(',');
+    expect(forms).toEqual(
+      expect.arrayContaining(['10-K', '10-Q', '20-F', '40-F', '6-K', 'N-CSR', '8-A12B', '20FR12B']),
+    );
+    for (const form of ['F-4', 'S-4', 'F-1', 'S-1', '425', '8-K', 'SC 13D', 'SC 13G', '3', '4']) {
+      expect(forms).not.toContain(form);
+    }
+  });
+
+  it('is false with none on file, and fails when the search does', async () => {
+    expect(await answerWith(found(0))).toBe(false);
+    await expect(answerWith({ error: 'x', hits: { hits: [] } })).rejects.toMatchObject({
+      data: { reason: 'efts_degraded_response' },
+    });
   });
 });

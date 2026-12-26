@@ -43,6 +43,7 @@ import {
   type CusipMiss,
   findIssuerCusip,
   OWNERSHIP_SCHEDULES,
+  type Row,
 } from '@/services/edgar/cusip-issuer.js';
 import {
   cleanDisplayName,
@@ -79,9 +80,9 @@ const INLINE_HOLDER_CAP = 100;
 const FILING_DEADLINE_DAYS = 45;
 
 /**
- * Time a call gives the searches for the 13D and 13G filings on its CUSIPs, single attempt each.
- * The holder search has the call's whole failure budget after it, and the two stay under the MCP
- * SDK client's 60 s default timeout.
+ * Time a call gives everything it reads to settle whose its CUSIPs are, retries included: the 13D
+ * and 13G filings on them, and the company's listing and filings. The holder search has the call's
+ * whole failure budget after it, and the two stay under the MCP SDK client's 60 s default timeout.
  */
 const ISSUER_CHECK_MS = 15_000;
 
@@ -172,6 +173,11 @@ function unknownIssuerText(
 const UNCHECKED_ISSUER =
   "The search for the SCHEDULE 13D and 13G filings that name a CUSIP's issuer failed, so the issuer was not checked against them: this answer rests on SEC's ticker file and fails-to-deliver descriptions. Retry to have it checked.";
 
+/** The notice for a CUSIP the company's listing since might have settled, had SEC served it (#362). */
+function uncomparedText({ security, ticker }: Row, month: string, company: string): string {
+  return `Whether CUSIP ${security.cusip}, which ${ticker} had in ${month}, is ${escapeMarkdownInline(company)}'s could not be checked against the company's listing since: SEC's fails-to-deliver files for a later month, or the company's filings, could not be read or are not out yet. Retry to have it checked; files that are not out yet take SEC a few weeks.`;
+}
+
 /** Why an issuer has no CUSIP for the quarter's last `month` (YYYY-MM), as a clause (#329). */
 function cusipMissText(miss: CusipMiss, month: string): string {
   switch (miss.reason) {
@@ -259,7 +265,7 @@ const holdersLimit = limitClamp({
 export const findHoldersTool = tool('secedgar_find_holders', {
   title: 'Find Holders',
   description:
-    'Find which institutional managers reported holding an issuer, by searching 13F-HR information tables for one reporting quarter. This is the reverse direction of secedgar_get_institutional_holdings: that tool takes a manager and returns its portfolio, this one takes an issuer and returns its managers — pass a returned filer_cik plus the same quarter to read the actual position. Information tables identify a security by CUSIP: without cusip, the ticker the issuer had then is looked up in the SEC fails-to-deliver files for the last month of the quarter, and SCHEDULE 13D and 13G filings on that CUSIP settle whose it was. When they give the issuer no CUSIP, its name is matched as a phrase against the filing text, which both over-matches (unrelated issuers sharing a word) and under-matches (managers writing the name differently). The returned list is unranked: the search index scores by text relevance, which carries no signal about position size, and no ordering by shares or market value is available without opening each filing. Managers holding under $100M in 13(f) securities are exempt from filing at all. When more managers match than fit inline, the full fetched set is staged as df_<id> — inspect it with secedgar_dataframe_describe, then analyze it with secedgar_dataframe_query.',
+    'Find which institutional managers reported holding an issuer, by searching 13F-HR information tables for one reporting quarter. This is the reverse of secedgar_get_institutional_holdings: that tool takes a manager and returns its portfolio, this one takes an issuer and returns its managers — pass a returned filer_cik plus the same quarter to read the actual position. Information tables identify a security by CUSIP: without cusip, the ticker the issuer had then is looked up in SEC fails-to-deliver files for the last month of the quarter, and SCHEDULE 13D and 13G filings on that CUSIP, or its later listing, settle whose it was. When they give the issuer no CUSIP, its name is matched as a phrase against the filing text, which over-matches (unrelated issuers sharing a word) and under-matches (managers writing the name differently). The list is unranked: the search index scores by text relevance, which carries no signal about position size, and no ordering by shares or market value is available without opening each filing. Managers holding under $100M in 13(f) securities are exempt from filing at all. When more managers match than fit inline, the full fetched set is staged as df_<id> — inspect it with secedgar_dataframe_describe, then analyze it with secedgar_dataframe_query.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   errors: [
@@ -446,6 +452,7 @@ export const findHoldersTool = tool('secedgar_find_holders', {
     let phrase: string | undefined;
     let lookup: CusipLookup | undefined;
     let unknownIssuer: string | undefined;
+    let uncompared: string | undefined;
     if (!callerCusip) {
       const resolved = await api.resolveCik(input.issuer, scope);
       const candidates = Array.isArray(resolved) ? resolved : [resolved];
@@ -470,25 +477,49 @@ export const findHoldersTool = tool('secedgar_find_holders', {
       // the quarter's last month, never the newest one (#329).
       const month = quarterEnd.slice(0, 7);
       const listed = await api.findCusip(input.issuer, match, month, scope);
-      const checkScope = new CallScope(
-        AbortSignal.any([ctx.signal, AbortSignal.timeout(ISSUER_CHECK_MS)]),
-        { sideRead: true, singleAttempt: true },
-      );
-      lookup = await findIssuerCusip(listed, filedTo, async (cusip) => {
+      const checkSignal = AbortSignal.any([ctx.signal, AbortSignal.timeout(ISSUER_CHECK_MS)]);
+      const checkScope = new CallScope(checkSignal, { sideRead: true, singleAttempt: true });
+      // Retried, because the company's own CUSIP turns on it and SEC fails one in fifty (#362).
+      const reportScope = new CallScope(checkSignal, { sideRead: true });
+      /** A read the call answers without: `undefined` when it fails, never for a cancelled call. */
+      const optional = async <T>(
+        failure: string,
+        about: Record<string, string>,
+        read: () => Promise<T>,
+      ): Promise<T | undefined> => {
         try {
-          const schedules = await api.searchFilings(
-            { query: cusip, forms: OWNERSHIP_SCHEDULES, size: EFTS_PAGE_SIZE },
-            checkScope,
-          );
-          return schedules.hits.hits;
+          return await read();
         } catch (error) {
           ctx.signal.throwIfAborted();
-          ctx.log.warning('The 13D and 13G filings on a CUSIP could not be searched', {
-            cusip,
+          ctx.log.warning(failure, {
+            ...about,
             error: error instanceof Error ? error.message : String(error),
           });
           return;
         }
+      };
+      lookup = await findIssuerCusip(listed, filedTo, {
+        laterFails: (settles) =>
+          optional('The newest fails-to-deliver files could not be read', { after: month }, () =>
+            api.getFailsMonthAfter(month, settles, checkScope),
+          ),
+        registrants: () => api.getAllEntries(scope),
+        reported: (cik) =>
+          optional("A company's filings could not be searched", { cik }, () =>
+            api.hasReportedBy(cik, quarterEnd, reportScope),
+          ),
+        schedules: (cusip) =>
+          optional(
+            'The 13D and 13G filings on a CUSIP could not be searched',
+            { cusip },
+            async () => {
+              const schedules = await api.searchFilings(
+                { query: cusip, forms: OWNERSHIP_SCHEDULES, size: EFTS_PAGE_SIZE },
+                checkScope,
+              );
+              return schedules.hits.hits;
+            },
+          ),
       });
       const renamed = await currentListing(match, scope);
       // A CIK listed no more resolves bare; its last listed name is what an ambiguity prints (#352).
@@ -497,6 +528,9 @@ export const findHoldersTool = tool('secedgar_find_holders', {
           ? api.lastListedName(match.cik)
           : undefined;
       const name = renamed?.name ?? match.name ?? delisted;
+      if (lookup.uncompared) {
+        uncompared = uncomparedText(lookup.uncompared, month, companyText(match.cik, name));
+      }
       const readings = [
         renamed
           ? `${input.issuer} read as a former name of ${renamed.name} (${renamed.ticker})`
@@ -696,6 +730,7 @@ export const findHoldersTool = tool('secedgar_find_holders', {
     }
     if (unknownIssuer) notices.push(unknownIssuer);
     if (lookup?.unchecked) notices.push(UNCHECKED_ISSUER);
+    if (uncompared) notices.push(uncompared);
     if (lookup && lookup.others.length > 0) notices.push(otherSecuritiesText(lookup.others));
     if (truncated) {
       const reachable = Math.min(total, 10_000);

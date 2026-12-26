@@ -205,6 +205,20 @@ describe('cusipQuery — a name or CIK', () => {
   });
 });
 
+describe('cusipQuery — the tickers a company has now (#362)', () => {
+  it.each<[string, CikMatch, string, string[]]>([
+    ['CFG', CFG, '2026-09', ['CFG', 'CFGPRH']],
+    ['0000759944', CFG, '2026-09', ['CFG', 'CFGPRH']],
+    // A former ticker typed: the company's own of now, whichever it had then.
+    ['AMRK', { ...GOLD_COM, reading: 'AMRK read as …' }, '2025-09', ['GOLD']],
+    // The files' spelling of a unit is not known here.
+    ['Ares Acquisition Corp III', AAC_UN, '2026-09', []],
+    ['TWTR', TWITTER, '2022-06', []],
+  ])('%s, as the files spell them: %4$j', (input, match, month, symbols) => {
+    expect(queryOf(input, match, month).current).toEqual(symbols);
+  });
+});
+
 describe('cusipQuery — the tickers a company had then (#356)', () => {
   it.each<[string, CikMatch, string, string[]]>([
     // OSTKO and BBBYW add letters to another ticker; OSTBP was gone by June.
@@ -262,6 +276,7 @@ describe('lookUpCusip', () => {
   const company = { cik: '0000080424', names: ['PROCTER & GAMBLE Co'] };
   const query = (own: CusipQuery['own'], rest: Partial<CusipQuery> = {}): CusipQuery => ({
     company,
+    current: [],
     earlier: [],
     others: [],
     own,
@@ -292,11 +307,13 @@ describe('lookUpCusip', () => {
     expect(lookUpCusip(delisted, monthOf(files)).own).toEqual(miss);
   });
 
-  it('names the others SEC describes as the company’s, for a miss too', () => {
+  it('gives the rows of the others the files list, whoever they describe, for a miss too', () => {
     const others = ['PG', 'PGX', 'FND'].map(wanted);
-    const month = monthOf(['read', 'read'], { PG, FND: row('25459Y116', 'DIREXION SHS ETF TR') });
+    const FND = row('25459Y116', 'DIREXION SHS ETF TR');
+    const month = monthOf(['read', 'read'], { PG, FND });
     expect(lookUpCusip(query({ reason: 'no_ticker' }, { others }), month).others).toEqual([
-      { cusip: '742718109', ticker: 'PG' },
+      { holders: [], security: PG, ticker: 'PG' },
+      { holders: [], security: FND, ticker: 'FND' },
     ]);
   });
 

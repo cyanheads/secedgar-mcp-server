@@ -8,7 +8,8 @@
 
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
-import { findIssuerCusip } from '@/services/edgar/cusip-issuer.js';
+import { findIssuerCusip as decide, type IssuerReads } from '@/services/edgar/cusip-issuer.js';
+import type { FailsMonth } from '@/services/edgar/fails-to-deliver.js';
 import type { ListedCusips, ListedTicker, TickerHolder } from '@/services/edgar/issuer-cusip.js';
 import type { EftsHit } from '@/services/edgar/types.js';
 
@@ -41,8 +42,20 @@ const listed = (
   holders: readonly TickerHolder[] = [],
 ): ListedTicker => ({ holders, security: { cusip, description, settled }, ticker });
 
+/** A query's rows without the company's tickers of now. */
+type Rows = Omit<ListedCusips, 'current'>;
+
+/** The decision over the schedules alone: the company's own listing since settles nothing. */
+const findIssuerCusip = (listed: Rows, filedTo: string, schedules: IssuerReads['schedules']) =>
+  decide({ ...listed, current: [] }, filedTo, {
+    laterFails: () => Promise.reject(new Error('no ticker of the company now')),
+    registrants: () => Promise.reject(new Error('no ticker of the company now')),
+    reported: () => Promise.reject(new Error('no ticker of the company now')),
+    schedules,
+  });
+
 /** A typed ticker's row, for the company it resolved to. */
-const typed = (company: ListedCusips['company'], row: ListedTicker): ListedCusips => ({
+const typed = (company: ListedCusips['company'], row: ListedTicker): Rows => ({
   company,
   earlier: [],
   others: [],
@@ -51,7 +64,7 @@ const typed = (company: ListedCusips['company'], row: ListedTicker): ListedCusip
 });
 
 /** The same row, for a name or CIK. */
-const own = (company: ListedCusips['company'], row: ListedTicker): ListedCusips => ({
+const own = (company: ListedCusips['company'], row: ListedTicker): Rows => ({
   company,
   earlier: [],
   others: [],
@@ -344,5 +357,281 @@ describe('findIssuerCusip — a failed search', () => {
       throw new DOMException('cancelled', 'AbortError');
     });
     await expect(cancelled).rejects.toThrow('cancelled');
+  });
+});
+
+/**
+ * Banco Bradesco: EDGAR lists it under a translation, and its CUSIP's filings under an older
+ * registrant of it. Rows are SEC's own; a case that changes one says how.
+ */
+describe('findIssuerCusip — the listing a company still has (#362)', () => {
+  const BRADESCO = { cik: '0001160330', names: ['BANK BRADESCO'] };
+  const OLDER = { cik: '0001035683', name: 'BANCO BRADESCO SA /ADR/' };
+  const BBD = listed('BBD', '059460303', 'BANCO BRADESCO ADS REP ONE PFD', '2026-09-29');
+  const BBDO = listed('BBDO', '059460402', 'BANCO BRADESCO SA', '2026-09-29');
+  const FND = listed('FND', '25459Y116', 'DIREXION SHS ETF TR DAILY CSI', '2026-09-29');
+  const later = (
+    symbols: Record<string, string>,
+    files: FailsMonth['files'] = ['read', 'read'],
+  ): FailsMonth => ({
+    files,
+    securities: new Map(
+      Object.entries(symbols).map(([symbol, cusip]) => [
+        symbol,
+        { cusip, description: 'ANY', settled: '2026-11-30' },
+      ]),
+    ),
+  });
+  const readsOf = (reads: Partial<IssuerReads> = {}) => ({
+    laterFails: vi.fn(reads.laterFails ?? (async () => later({ BBD: '059460303' }))),
+    registrants: vi.fn(reads.registrants ?? (async () => [])),
+    reported: vi.fn(reads.reported ?? (async () => true)),
+    schedules: vi.fn(reads.schedules ?? recorded),
+  });
+  const lookUp = (query: Rows, reads = readsOf(), current = ['BBD']) =>
+    decide({ ...query, current }, '2026-12-31', reads);
+
+  it('outranks filings that name an older registrant, for a ticker and for the company', async () => {
+    expect(await lookUp(typed(BRADESCO, BBD))).toEqual({
+      kind: 'mapped',
+      earlier: false,
+      holder: { kind: 'company' },
+      others: [],
+      security: BBD.security,
+      ticker: 'BBD',
+      unchecked: false,
+    });
+    expect(await lookUp(own(BRADESCO, BBD))).toMatchObject({
+      kind: 'mapped',
+      holder: { kind: 'company' },
+    });
+  });
+
+  it('counts any ticker the company has now, by the issuer’s six characters', async () => {
+    const reads = readsOf({ laterFails: async () => later({ BBDO: '059460402' }) });
+    expect(await lookUp(typed(BRADESCO, BBD), reads, ['BBD', 'BBDO'])).toMatchObject({
+      holder: { kind: 'company' },
+    });
+  });
+
+  it.each<[string, Partial<IssuerReads>]>([
+    ['another issuer number', { laterFails: async () => later({ BBD: '059461303' }) }],
+    ['no row for its ticker', { laterFails: async () => later({ ZZZ: '059460303' }) }],
+    ['the number, for a company not a registrant by then', { reported: async () => false }],
+  ])('leaves the filings’ answer when a later month has %s', async (_label, over) => {
+    const byTicker = await lookUp(typed(BRADESCO, BBD), readsOf(over));
+    expect(byTicker).toMatchObject({ holder: { kind: 'filed', issuer: OLDER } });
+    expect(byTicker).not.toHaveProperty('uncompared');
+    const byCompany = await lookUp(own(BRADESCO, BBD), readsOf(over));
+    expect(byCompany).toMatchObject({ miss: { reason: 'other_issuer', issuer: OLDER } });
+    expect(byCompany).not.toHaveProperty('uncompared');
+  });
+
+  it.each<[string, Partial<IssuerReads>]>([
+    ['no later month', { laterFails: async () => undefined }],
+    [
+      'a file that was not read',
+      { laterFails: async () => later({ ZZZ: '1' }, ['read', 'unread']) },
+    ],
+    ['no answer on the company’s filings', { reported: async () => undefined }],
+  ])('names the row it could not compare, given %s', async (_label, over) => {
+    const uncompared = { security: BBD.security, ticker: 'BBD' };
+    expect(await lookUp(typed(BRADESCO, BBD), readsOf(over))).toMatchObject({
+      holder: { kind: 'filed' },
+      uncompared,
+    });
+    expect(await lookUp(own(BRADESCO, BBD), readsOf(over))).toMatchObject({
+      kind: 'unmapped',
+      uncompared,
+    });
+  });
+
+  it('answers from the half of a later month that was read', async () => {
+    const reads = readsOf({
+      laterFails: async () => later({ BBD: '059460303' }, ['read', 'unread']),
+    });
+    const lookup = await lookUp(typed(BRADESCO, BBD), reads);
+    expect(lookup).toMatchObject({ holder: { kind: 'company' } });
+    expect(lookup).not.toHaveProperty('uncompared');
+  });
+
+  it.each<[string, FailsMonth, string[], object]>([
+    [
+      'lists none of its tickers',
+      later({ ZZZ: '059460303' }, ['read', 'absent']),
+      ['BBD'],
+      { uncompared: { security: BBD.security, ticker: 'BBD' } },
+    ],
+    [
+      'lists only another ticker of its own, numbered otherwise',
+      later({ BBDN: '05946K101' }, ['read', 'absent']),
+      ['BBD', 'BBDN'],
+      { uncompared: { security: BBD.security, ticker: 'BBD' } },
+    ],
+    [
+      'lists the ticker under another number',
+      later({ BBD: '05946K101' }, ['read', 'absent']),
+      ['BBD'],
+      {},
+    ],
+  ])(
+    'given a month half posted that %s, says so only when the row is still open',
+    async (_label, month, current, rest) => {
+      const reads = readsOf({ laterFails: async () => month });
+      expect(await lookUp(typed(BRADESCO, BBD), reads, current)).toEqual({
+        kind: 'mapped',
+        earlier: false,
+        holder: { kind: 'filed', issuer: OLDER },
+        others: [],
+        security: BBD.security,
+        ticker: 'BBD',
+        unchecked: false,
+        ...rest,
+      });
+      expect(reads.reported).not.toHaveBeenCalled();
+    },
+  );
+
+  it('asks for a later month that lists the ticker, or the number under any of its own', async () => {
+    const reads = readsOf();
+    await lookUp(typed(BRADESCO, BBD), reads, ['BBD', 'BBDO', 'BBDN']);
+    const [settles] = reads.laterFails.mock.calls[0] as Parameters<IssuerReads['laterFails']>;
+    expect(settles(later({ BBD: '05946K101' }))).toBe(true);
+    expect(settles(later({ BBDO: '059460402' }))).toBe(true);
+    expect(settles(later({ BBDN: '05946K101' }))).toBe(false);
+    expect(settles(later({ ZZZ: '059460303' }))).toBe(false);
+  });
+
+  it('asks the same of a former ticker by the tickers the company has now', async () => {
+    const reads = readsOf({ laterFails: async () => later({ BBDA: '059460303' }) });
+    await lookUp(typed(BRADESCO, BBD), reads, ['BBDA']);
+    const [settles] = reads.laterFails.mock.calls[0] as Parameters<IssuerReads['laterFails']>;
+    expect(settles(later({ BBD: '059460303' }))).toBe(false);
+    expect(settles(later({ BBDA: '05946K101' }))).toBe(true);
+  });
+
+  /** UBS AG took these notes over from Credit Suisse AG, which SEC's ticker file lists them for. */
+  describe('a description that opens with another listed company’s name', () => {
+    const CREDIT_SUISSE = { cik: '0001053092', names: ['CREDIT SUISSE AG'] };
+    const GLDI = listed('GLDI', '22542D233', 'UBS AG ETRACS GOLD SHS CVD CAL', '2026-09-01');
+    const UBS = { cik: '0001114446', name: 'UBS AG', ticker: 'AMUB' };
+    const readsWith = (...registrants: { cik: string; name: string; ticker: string }[]) =>
+      readsOf({
+        laterFails: async () => later({ GLDI: '22542D233' }),
+        registrants: async () => registrants,
+        schedules: async () => [],
+      });
+
+    it('leaves the security unidentified, reading nothing more', async () => {
+      const reads = readsWith(UBS);
+      expect(await lookUp(typed(CREDIT_SUISSE, GLDI), reads, ['GLDI'])).toMatchObject({
+        holder: { kind: 'unknown' },
+      });
+      expect(await lookUp(own(CREDIT_SUISSE, GLDI), reads, ['GLDI'])).toMatchObject({
+        miss: { reason: 'other_security' },
+      });
+      expect(reads.laterFails).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['its first word alone', { ...UBS, name: 'UBS' }],
+      ['a longer name than the description opens with', { ...UBS, name: 'UBS AG London' }],
+      ['the company itself', { ...UBS, cik: CREDIT_SUISSE.cik }],
+    ])('does not count %s', async (_label, registrant) => {
+      const reads = readsWith(registrant);
+      expect(await lookUp(typed(CREDIT_SUISSE, GLDI), reads, ['GLDI'])).toMatchObject({
+        holder: { kind: 'company' },
+      });
+    });
+  });
+
+  const NAMED = { cik: '0000000009', names: ['BANCO BRADESCO'] };
+  it.each<[string, Rows, string[]]>([
+    [
+      'another company is on record for the ticker',
+      typed(BRADESCO, { ...BBD, holders: [holder(OLDER.cik, '2026-10', OLDER.name)] }),
+      ['BBD'],
+    ],
+    ['the input is a fund’s registrant', typed({ cik: '0000000008', names: [] }, BBD), ['BBD']],
+    ['SEC describes a fund, and the company is none', typed(BRADESCO, FND), ['FND']],
+    ['the company has no ticker now', typed(BRADESCO, BBD), []],
+  ])('is never read when %s', async (_label, query, current) => {
+    const reads = readsOf({
+      laterFails: async () => later({ BBD: '059460303', FND: '25459Y116' }),
+    });
+    await lookUp(query, reads, current);
+    expect(reads.laterFails).not.toHaveBeenCalled();
+    expect(reads.reported).not.toHaveBeenCalled();
+  });
+
+  it('is never read when the filings or the description settle it', async () => {
+    const reads = readsOf({ schedules: async () => [] });
+    expect(await lookUp(own(NAMED, BBD), reads)).toMatchObject({ kind: 'mapped' });
+    expect(reads.laterFails).not.toHaveBeenCalled();
+  });
+
+  it('reads a fund’s description as the company’s when its own name is a fund’s', async () => {
+    const TRUST = { cik: '0000000007', names: ['Zcash ETF'] };
+    const reads = readsOf({
+      laterFails: async () => later({ FND: '25459Y116' }),
+      schedules: async () => [],
+    });
+    expect(await lookUp(typed(TRUST, FND), reads, ['FND'])).toMatchObject({
+      holder: { kind: 'company' },
+    });
+  });
+
+  it('settles it when the search for the filings failed, leaving nothing unchecked', async () => {
+    const reads = readsOf({ schedules: async () => undefined });
+    expect(await lookUp(typed(BRADESCO, BBD), reads)).toMatchObject({
+      holder: { kind: 'company' },
+      unchecked: false,
+    });
+  });
+
+  it('comes before the ticker the company had then', async () => {
+    const earlier = [listed('OSTK', '690370101', 'OVERSTOCK COM INC DEL', '2022-06-28')];
+    const reads = readsOf();
+    expect(await lookUp({ ...own(BRADESCO, BBD), earlier }, reads)).toMatchObject({
+      earlier: false,
+      ticker: 'BBD',
+    });
+    expect(reads.schedules.mock.calls).toEqual([['059460303']]);
+  });
+
+  it('names the row it could not compare beside the ticker the company had then', async () => {
+    const OVERSTOCK = { cik: '0001130713', names: ['OVERSTOCK.COM, INC'] };
+    const OSTK = listed('OSTK', '690370101', 'OVERSTOCK COM INC DEL', '2022-06-28');
+    const reads = readsOf({ laterFails: async () => undefined });
+    expect(await lookUp({ ...own(OVERSTOCK, BBD), earlier: [OSTK] }, reads)).toMatchObject({
+      earlier: true,
+      ticker: 'OSTK',
+      uncompared: { security: BBD.security, ticker: 'BBD' },
+    });
+  });
+
+  it('passes the caller’s cancel on from either read', async () => {
+    const cancel = async () => {
+      throw new DOMException('cancelled', 'AbortError');
+    };
+    for (const over of [{ laterFails: cancel }, { reported: cancel }]) {
+      await expect(lookUp(typed(BRADESCO, BBD), readsOf(over))).rejects.toThrow('cancelled');
+    }
+  });
+
+  describe('the issuer’s other securities', () => {
+    const others = [BBDO, FND];
+
+    it('are those numbered as its confirmed CUSIP is, though described as nobody’s', async () => {
+      const lookup = await lookUp({ ...own(BRADESCO, BBD), others });
+      expect(lookup.others).toEqual([{ cusip: '059460402', ticker: 'BBDO' }]);
+    });
+
+    it('are only those described as its own while no CUSIP is confirmed', async () => {
+      const reads = readsOf({ reported: async () => false });
+      expect((await lookUp({ ...own(BRADESCO, BBD), others }, reads)).others).toEqual([]);
+      const named = { ...own(NAMED, FND), others };
+      expect((await lookUp(named, reads)).others).toEqual([{ cusip: '059460402', ticker: 'BBDO' }]);
+    });
   });
 });

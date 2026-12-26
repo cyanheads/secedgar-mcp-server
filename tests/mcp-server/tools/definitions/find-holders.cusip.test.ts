@@ -15,7 +15,7 @@ import { readFileSync } from 'node:fs';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { strToU8, zipSync } from 'fflate';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 const { config } = vi.hoisted(() => ({
   config: {
@@ -123,6 +123,10 @@ let files: Record<string, FileAnswer>;
 let totals: Record<string, number>;
 /** What a search for the 13D and 13G filings on a CUSIP answers: those recorded, or a failure. */
 let schedules: 'recorded' | 'silent' | number;
+/** CIK → the date of its first registration or periodic report, or how the search for one fails. */
+let reports: Record<string, string> | 'silent' | number;
+/** How many searches for a first report answer 500 before `reports` answers. */
+let reportFailures: number;
 
 function answerFile(answer: FileAnswer, signal?: AbortSignal | null): Response | Promise<Response> {
   if (answer === 'silent') {
@@ -177,6 +181,15 @@ function scheduleAnswer(url: URL): Response {
   return Response.json({ hits: { hits, total: { value: hits.length, relation: 'eq' } } });
 }
 
+/** Whether a full-text search is for a company's registrations and periodic reports. */
+const isReportSearch = (url: URL) => url.searchParams.get('forms')?.includes('10-K') ?? false;
+
+function reportAnswer(url: URL, first: Record<string, string>): Response {
+  const filed = first[url.searchParams.get('ciks') ?? ''];
+  const value = filed !== undefined && filed <= (url.searchParams.get('enddt') ?? '') ? 1 : 0;
+  return Response.json({ hits: { hits: [], total: { value, relation: 'eq' } } });
+}
+
 beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date('2026-12-21T12:00:00.000Z'));
@@ -188,6 +201,8 @@ beforeEach(() => {
   ];
   totals = {};
   schedules = 'recorded';
+  reports = {};
+  reportFailures = 0;
   files = { '202609a': FIRST_HALF, '202609b': SECOND_HALF };
   vi.mocked(getCanvasBridge).mockReturnValue(undefined);
   vi.stubGlobal(
@@ -206,6 +221,15 @@ beforeEach(() => {
       if (half) return answerFile(files[half] ?? 404, init?.signal);
       if (url.hostname === 'efts.sec.gov' && isScheduleSearch(url)) {
         return schedules === 'recorded' ? scheduleAnswer(url) : answerFile(schedules, init?.signal);
+      }
+      if (url.hostname === 'efts.sec.gov' && isReportSearch(url)) {
+        if (reportFailures > 0) {
+          reportFailures--;
+          return answerFile(500);
+        }
+        return typeof reports === 'object'
+          ? reportAnswer(url, reports)
+          : answerFile(reports, init?.signal);
       }
       if (url.hostname === 'efts.sec.gov') return searchAnswer(url);
       throw new Error(`unrouted fetch: ${input}`);
@@ -231,17 +255,23 @@ async function holders(args: Args, ms = 200, signal?: AbortSignal) {
 
 /** The fails-to-deliver requests sent, as their month and half. */
 const filesRead = () => requested.flatMap((url) => /cnsfails(\w+)\.zip$/.exec(url)?.[1] ?? []);
-const fullTextQueries = (schedule: boolean) =>
-  requested.flatMap((input) => {
-    const url = new URL(input);
-    return url.hostname === 'efts.sec.gov' && isScheduleSearch(url) === schedule
-      ? (url.searchParams.get('q') ?? '')
-      : [];
-  });
+const fullTextSearches = (sentFor: (url: URL) => boolean) =>
+  requested
+    .map((input) => new URL(input))
+    .filter((url) => url.hostname === 'efts.sec.gov' && sentFor(url));
 /** The full-text queries sent for holders. */
-const searched = () => fullTextQueries(false);
+const searched = () =>
+  fullTextSearches((url) => !isScheduleSearch(url) && !isReportSearch(url)).map(
+    (url) => url.searchParams.get('q') ?? '',
+  );
 /** The CUSIPs whose 13D and 13G filings were searched for. */
-const checked = () => fullTextQueries(true);
+const checked = () => fullTextSearches(isScheduleSearch).map((url) => url.searchParams.get('q'));
+/** The companies whose registrations and periodic reports were searched for, and by what date. */
+const reportsRead = () =>
+  fullTextSearches(isReportSearch).map(({ searchParams }) => [
+    searchParams.get('ciks'),
+    searchParams.get('enddt'),
+  ]);
 
 const NAME_MATCH =
   "Holders were matched by name instead, which misses managers that write the name differently, so this count is not the holder count; pass cusip for an exact match (secedgar_get_beneficial_owners can return the issuer's in cusips).";
@@ -666,6 +696,16 @@ describe('findHoldersTool — the 13D and 13G filings on a CUSIP name its issuer
       '20240626|81947T110|SHPWW|100|SHAPEWAYS HLDGS INC WT EXP 09/|10.00',
     ],
     '202603b': ['20260331|77926X494|GLDW|100|ROUNDHILL ETF TR GOLD WEEKLYPA|10.00'],
+    // The newest file: what the companies' tickers of now are.
+    '202611b': [
+      '20261123|00503R508|ASNS|100|ACTELIS NETWORKS INC COM PAR $|10.00',
+      '20261130|950915108|WRD|100|WERIDE INC ADS (CYM)|10.00',
+      '20261118|76135L887|REVB|100|REVELATION BIOSCIENCES INC COM|10.00',
+      '20261130|254687106|DIS|100|WALT DISNEY CO-DISNEY COMMON|10.00',
+      '20261130|30303M102|META|100|META PLATFORMS, INC. CLASS A C|10.00',
+      '20261124|05577W200|DOO|100|BRP INC COM SHS SUB VTG (CDA)|10.00',
+      '20261127|690370101|NXH|100|NEIGHBORHOOD INTELLIGENCE, INC|10.00',
+    ],
   };
   const LISTED: [number, string, string][] = [
     [1141284, 'ASNS', 'ACTELIS NETWORKS INC'],
@@ -941,6 +981,357 @@ describe('findHoldersTool — the 13D and 13G filings on a CUSIP name its issuer
       const call = holders({ issuer: 'TWTR', quarter: '2022-Q1' }, 200, caller.signal);
       await vi.advanceTimersByTimeAsync(500);
       expect(checked()).toEqual(['90184L102']);
+      caller.abort('client cancelled');
+
+      expect((await call).structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.RequestCancelled },
+      });
+      expect(searched()).toEqual([]);
+    });
+  });
+});
+
+/**
+ * Companies SEC's description and the filings on a CUSIP both miss: EDGAR translates their names,
+ * and files the schedules under an older registrant of theirs or none (#362). Rows, filings, and
+ * the dates of first reports are SEC's own.
+ */
+describe('findHoldersTool — a listing the company still has settles its CUSIP (#362)', () => {
+  const BBD = '059460303|BBD|100|BANCO BRADESCO ADS REP ONE PFD|10.00';
+  const BBDO = '059460402|BBDO|100|BANCO BRADESCO SA|10.00';
+  const SQM = '833635105|SQM|100|SOCIEDAD QUIMICA Y M CHILE ADS|10.00';
+  const FMX = '344419106|FMX|100|FOMENTO ECONOMICO|10.00';
+  const BCH = '059520106|BCH|100|BANCO DE CHILE ADS (REP 200 SH|10.00';
+  const NVGS = 'Y62132108|NVGS|100|NAVIGATOR HOLDINGS LTD. ORDINA|10.00';
+  const PBR = '71654V408|PBR|100|PETRO BRAS SA PETROBAS ADS (EA|10.00';
+  const PBT = '714236106|PBT|100|PERMIAN BASIN RTY TR UNIT BEN|10.00';
+  const BTA = '664925765|BTA|100|NORTHERN LTS FD TR II BEACON T|10.00';
+  const file = (settled: string, ...rows: string[]) =>
+    zipped([FTD_HEADER, ...rows.map((row) => `${settled}|${row}`)].join('\n'));
+  /** The newest files SEC serves, two months after the default quarter's last. */
+  const NEWEST = file(
+    '20261125',
+    ...[BBD, BBDO, SQM, FMX, BCH, NVGS, PBR, PBT, BTA],
+    '20441B704|ELPC|100|COMPANHIA PARANAENSE DE ENERGI|10.00',
+    '30303M102|META|100|META PLATFORMS, INC. CLASS A C|10.00',
+    '76135L887|REVB|100|REVELATION BIOSCIENCES INC COM|10.00',
+    '254687106|DIS|100|WALT DISNEY CO-DISNEY COMMON|10.00',
+  );
+  const COMPANIES: [number, string, string][] = [
+    [1160330, 'BBD', 'BANK BRADESCO'],
+    [1160330, 'BBDO', 'BANK BRADESCO'],
+    [909037, 'SQM', 'CHEMICAL & MINING CO OF CHILE INC'],
+    [1061736, 'FMX', 'MEXICAN ECONOMIC DEVELOPMENT INC'],
+    [1161125, 'BCH', 'BANK OF CHILE'],
+    [1041792, 'ELPC', 'ENERGY CO OF PARANA'],
+    [2152859, 'NVGS', 'Navigator Gas plc'],
+    [1119639, 'PBR', 'PETROBRAS - PETROLEO BRASILEIRO SA'],
+    [2142855, 'PBT', 'PBT Land & Minerals, Inc.'],
+    [1343793, 'BTA', 'BlackRock Long-Term Municipal Advantage Trust'],
+    [1326801, 'META', 'Meta Platforms, Inc.'],
+    [1810560, 'REVB', 'REVELATION BIOSCIENCES, INC.'],
+    [1744489, 'DIS', 'Walt Disney Co'],
+  ];
+  const UNCOMPARED = (cusip: string, ticker: string, month: string, company: string) =>
+    `Whether CUSIP ${cusip}, which ${ticker} had in ${month}, is ${company}'s could not be checked against the company's listing since: SEC's fails-to-deliver files for a later month, or the company's filings, could not be read or are not out yet. Retry to have it checked; files that are not out yet take SEC a few weeks.`;
+
+  beforeEach(() => {
+    tickerFile = JSON.stringify(
+      Object.fromEntries(
+        COMPANIES.map(([cik_str, ticker, title], i) => [i, { cik_str, ticker, title }]),
+      ),
+    );
+    funds = [];
+    files = {
+      '201812b': file('20181231', PBR, '254687106|DIS|100|WALT DISNEY CO-DISNEY COMMON|10.00'),
+      '201909a': file('20190913', '761402106|REVB|100|REVERE BK LAUREL MD COM|10.00'),
+      '202112b': file('20211231', '53656F417|META|100|LISTED FDS TR ROUNDHILL BALL M|10.00'),
+      '202206b': file('20220630', '20441B605|ELP|100|COMPANHIA PARANAENSE DE ENERGI|10.00'),
+      '202403b': file('20240328', PBT),
+      '202609b': file('20260929', BBD, BBDO, SQM, FMX, BCH, NVGS, BTA),
+      '202611b': NEWEST,
+    };
+    reports = {
+      '0001160330': '2002-01-18',
+      '0000909037': '2002-03-21',
+      '0001061736': '2002-02-20',
+      '0001161125': '2002-02-14',
+      '0001041792': '2002-02-04',
+      '0002152859': '2026-12-02',
+      '0001119639': '2001-03-27',
+      '0002142855': '2026-11-20',
+      '0001343793': '2006-05-30',
+      '0001326801': '2012-05-14',
+      '0001810560': '2020-10-07',
+      '0001744489': '2019-03-20',
+    };
+  });
+
+  it.each([
+    ['BBD', '0001160330', 'BANK BRADESCO', '059460303'],
+    ['SQM', '0000909037', 'CHEMICAL & MINING CO OF CHILE INC', '833635105'],
+    ['FMX', '0001061736', 'MEXICAN ECONOMIC DEVELOPMENT INC', '344419106'],
+    ['BCH', '0001161125', 'BANK OF CHILE', '059520106'],
+  ])(
+    'searches %s and %s, %s, by CUSIP %s and credits the company',
+    async (ticker, cik, name, cusip) => {
+      for (const issuer of [ticker, cik, name]) {
+        requested = [];
+        const result = await holders({ issuer, quarter: '2026-Q3' });
+
+        expect(result.isError).toBeFalsy();
+        expect(searched()).toEqual([cusip]);
+        const structured = bag(result.structuredContent);
+        expect(structured).toMatchObject({
+          resolved_issuer_name: name,
+          resolved_issuer_cik: cik,
+          search_mode: 'cusip',
+          search_key: cusip,
+        });
+        expect(String(structured.resolvedAs)).not.toMatch(/not identified|name its issuer as/);
+        expect(String(structured.notice)).not.toMatch(/another company's holders|by name instead/);
+        expect(readCommonMark(allText(result))).toContain(`Resolved issuer: ${name} (CIK ${cik})`);
+        expect(reportsRead()).toEqual([[cik, '2026-09-30']]);
+      }
+      // Each month's two files are read once for the three calls.
+      const reads = vi.mocked(fetch).mock.calls.filter(([url]) => /cnsfails/.test(String(url)));
+      expect(reads).toHaveLength(4);
+    },
+  );
+
+  /** FMX has no row in SEC's own first half of November 2026, and one in the second. */
+  describe('while only the first half of the newest month is out', () => {
+    it.each(['FMX', '0001061736'])('compares %s with the month before it', async (issuer) => {
+      files = {
+        '202609b': file('20260929', FMX),
+        '202610b': file('20261030', FMX),
+        '202611a': file('20261113', BBD),
+      };
+      const result = await holders({ issuer, quarter: '2026-Q3' });
+
+      expect(result.structuredContent).toMatchObject({
+        resolved_issuer_cik: '0001061736',
+        search_mode: 'cusip',
+        search_key: '344419106',
+      });
+      expect(result.structuredContent).not.toHaveProperty('notice');
+      expect(readCommonMark(allText(result))).toContain('(CIK 0001061736)');
+    });
+
+    it('says the listing was not compared when no month since has a row', async () => {
+      files = { '202609b': file('20260929', FMX), '202611a': file('20261113', BBD) };
+      const result = await holders({ issuer: 'FMX', quarter: '2026-Q3' });
+
+      const notice = UNCOMPARED(
+        '344419106',
+        'FMX',
+        '2026-09',
+        'MEXICAN ECONOMIC DEVELOPMENT INC (CIK 0001061736)',
+      );
+      expect(bag(result.structuredContent).resolved_issuer_cik).not.toBe('0001061736');
+      expect(String(bag(result.structuredContent).notice)).toContain(notice);
+      expect(readCommonMark(allText(result))).toContain(notice);
+      expect(reportsRead()).toEqual([]);
+    });
+
+    it('takes the ticker’s row under another number as an answer', async () => {
+      files = {
+        '202609b': file('20260929', FMX),
+        '202610b': file('20261030', FMX),
+        '202611a': file('20261113', '34441X100|FMX|100|SOMEONE ELSE INC|10.00'),
+      };
+      const result = await holders({ issuer: 'FMX', quarter: '2026-Q3' });
+
+      expect(bag(result.structuredContent).resolved_issuer_cik).not.toBe('0001061736');
+      expect(String(bag(result.structuredContent).notice)).not.toContain('could not be checked');
+      expect(reportsRead()).toEqual([]);
+    });
+  });
+
+  it('gives no issuer for a note SEC describes by another listed company’s name', async () => {
+    const GLDI = '22542D233|GLDI|100|UBS AG ETRACS GOLD SHS CVD CAL|10.00';
+    tickerFile = JSON.stringify({
+      0: { cik_str: 1053092, ticker: 'GLDI', title: 'CREDIT SUISSE AG' },
+      1: { cik_str: 1114446, ticker: 'AMUB', title: 'UBS AG' },
+    });
+    files = { '202609b': file('20260901', GLDI), '202611b': file('20261125', GLDI) };
+    reports = { '0001053092': '2002-01-02' };
+    const result = await holders({ issuer: 'GLDI', quarter: '2026-Q3' });
+
+    expect(bag(result.structuredContent)).toMatchObject({ search_key: '22542D233' });
+    expect(bag(result.structuredContent).resolved_issuer_cik).toBeUndefined();
+    const why = 'as UBS AG ETRACS GOLD SHS CVD CAL. That does not name CREDIT SUISSE AG';
+    expect(bag(result.structuredContent).notice).toContain(why);
+    expect(readCommonMark(allText(result))).toContain(why);
+  });
+
+  it('names the issuer’s other securities by their shared issuer number', async () => {
+    const result = await holders({ issuer: '0001160330', quarter: '2026-Q3' });
+
+    const others =
+      "The issuer's other securities in SEC's data, by CUSIP: BBDO (059460402). Pass one as issuer or cusip to search it.";
+    expect(bag(result.structuredContent).notice).toBe(others);
+    expect(readCommonMark(allText(result))).toContain(others);
+  });
+
+  it.each([
+    // ELP, a former ticker, has the issuer number ELPC has now.
+    ['ELP', '2022-Q2', '20441B605', 'ENERGY CO OF PARANA', '0001041792'],
+    // The filings made by then name Petrobras' older registrant.
+    ['PBR', '2018-Q4', '71654V408', 'PETROBRAS - PETROLEO BRASILEIRO SA', '0001119639'],
+  ])(
+    'credits %s in %s, typed, to the company that still has it',
+    async (issuer, quarter, cusip, name, cik) => {
+      const result = await holders({ issuer, quarter });
+
+      expect(result.structuredContent).toMatchObject({
+        resolved_issuer_name: name,
+        resolved_issuer_cik: cik,
+        search_key: cusip,
+      });
+      expect(result.structuredContent).not.toHaveProperty('notice');
+    },
+  );
+
+  it.each([
+    // It had filed merger papers by September, and took the ticker over in December.
+    ['NVGS', '2026-Q3', 'Y62132108', 'Navigator Holdings Ltd.', '0001581804'],
+    ['PBT', '2024-Q1', '714236106', 'PERMIAN BASIN ROYALTY TRUST', '0000319654'],
+    // The ticker file lists the older registrant for the ticker, so it is on record for it.
+    ['DIS', '2018-Q4', '254687106', 'WALT DISNEY CO/', '0001001039'],
+  ])(
+    'keeps %s in %s with the registrant it had then',
+    async (issuer, quarter, cusip, name, cik) => {
+      const result = await holders({ issuer, quarter });
+
+      expect(result.structuredContent).toMatchObject({
+        resolved_issuer_name: name,
+        resolved_issuer_cik: cik,
+        search_key: cusip,
+      });
+      expect(result.structuredContent).not.toHaveProperty('notice');
+    },
+  );
+
+  it.each([
+    ['REVB', '2019-Q3', '761402106'],
+    ['META', '2021-Q4', '53656F417'],
+    // SEC's ticker file still lists the BlackRock trust for a ticker another sponsor's fund has.
+    ['BTA', '2026-Q3', '664925765'],
+  ])('still names no issuer for %s in %s', async (issuer, quarter, cusip) => {
+    const result = await holders({ issuer, quarter });
+
+    const structured = bag(result.structuredContent);
+    expect(structured).toMatchObject({ search_mode: 'cusip', search_key: cusip });
+    expect(structured.resolved_issuer_cik).toBeUndefined();
+    expect(String(structured.notice)).toContain('so no issuer is given.');
+    expect(String(structured.notice)).not.toContain('could not be checked');
+    expect(reportsRead()).toEqual([]);
+  });
+
+  it('never searches for a successor the CUSIP its predecessor had', async () => {
+    const result = await holders({ issuer: '0002152859', quarter: '2026-Q3' });
+
+    expect(searched()).toEqual(['"Navigator Gas plc"']);
+    expect(String(bag(result.structuredContent).notice)).toContain(
+      'SCHEDULE 13D and 13G filings name Navigator Holdings Ltd. (CIK 0001581804) as the issuer',
+    );
+    expect(reportsRead()).toEqual([['0002152859', '2026-09-30']]);
+  });
+
+  describe('when the later files or the company’s filings cannot be read', () => {
+    it.each<[string, () => void]>([
+      ['no later month is served', () => delete files['202611b']],
+      ['the later files fail', () => Object.assign(files, { '202611a': 503, '202611b': 503 })],
+      ['the search for its filings fails', () => (reports = 500)],
+    ])('keeps the answer it had and says so: %s', async (_label, fail) => {
+      fail();
+      const typed = bag(
+        (await holders({ issuer: 'BBD', quarter: '2026-Q3' }, 5_000)).structuredContent,
+      );
+      expect(typed).toMatchObject({
+        resolved_issuer_cik: '0001035683',
+        search_key: '059460303',
+        notice: UNCOMPARED('059460303', 'BBD', '2026-09', 'BANK BRADESCO (CIK 0001160330)'),
+      });
+
+      const named = await holders({ issuer: '0001161125', quarter: '2026-Q3' }, 5_000);
+      const notice = UNCOMPARED('059520106', 'BCH', '2026-09', 'BANK OF CHILE (CIK 0001161125)');
+      expect(bag(named.structuredContent)).toMatchObject({ search_mode: 'name' });
+      expect(String(bag(named.structuredContent).notice)).toContain(notice);
+      expect(readCommonMark(allText(named))).toContain(notice);
+    });
+
+    // SEC fails about one of these searches in fifty, and the next attempt gets through.
+    it.each([1, 2])('settles it when the search for its filings fails %i times', async (times) => {
+      reportFailures = times;
+      const result = await holders({ issuer: '0001061736', quarter: '2026-Q3' }, 5_000);
+
+      expect(result.structuredContent).toMatchObject({
+        search_mode: 'cusip',
+        search_key: '344419106',
+      });
+      expect(result.structuredContent).not.toHaveProperty('notice');
+      expect(reportsRead()).toHaveLength(times + 1);
+    });
+
+    it('reads the month before when the newest is not out', async () => {
+      files['202610a'] = NEWEST;
+      delete files['202611b'];
+      const result = await holders({ issuer: 'BBD', quarter: '2026-Q3' });
+
+      expect(result.structuredContent).toMatchObject({ resolved_issuer_cik: '0001160330' });
+      expect(filesRead()).toEqual([
+        '202609a',
+        '202609b',
+        '202611a',
+        '202611b',
+        '202610a',
+        '202610b',
+      ]);
+    });
+
+    it('never compares a quarter with its own last month', async () => {
+      vi.setSystemTime(new Date('2026-10-20T12:00:00.000Z'));
+      const result = await holders({ issuer: 'BBD', quarter: '2026-Q3' });
+
+      expect(result.structuredContent).toMatchObject({ resolved_issuer_cik: '0001035683' });
+      expect(String(bag(result.structuredContent).notice)).toContain('or are not out yet');
+      expect(filesRead()).toEqual(['202609a', '202609b']);
+    });
+
+    it('settles it without the 13D and 13G filings when their search fails', async () => {
+      schedules = 500;
+      const result = await holders({ issuer: 'BBD', quarter: '2026-Q3' });
+
+      expect(result.structuredContent).toMatchObject({ resolved_issuer_cik: '0001160330' });
+      expect(result.structuredContent).not.toHaveProperty('notice');
+    });
+
+    it('gives up at fifteen seconds, retries included, and still returns the holders', async () => {
+      // The platform's timer, put on the fake clock.
+      const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+        const timer = new AbortController();
+        setTimeout(() => timer.abort(new DOMException('timed out', 'TimeoutError')), ms);
+        return timer.signal;
+      });
+      onTestFinished(() => timeout.mockRestore());
+      reportFailures = 1;
+      reports = 'silent';
+      const result = await holders({ issuer: 'BBD', quarter: '2026-Q3' }, 15_300);
+
+      expect(result.structuredContent).toMatchObject({ holders_in_quarter: 1 });
+      expect(String(bag(result.structuredContent).notice)).toContain('could not be checked');
+    });
+
+    it.each<[string, () => void]>([
+      ['the later files', () => Object.assign(files, { '202611a': 'silent', '202611b': 'silent' })],
+      ['the company’s filings', () => (reports = 'silent')],
+    ])('ends the call when the caller cancels while it reads %s', async (_label, stall) => {
+      stall();
+      const caller = new AbortController();
+      const call = holders({ issuer: 'BBD', quarter: '2026-Q3' }, 200, caller.signal);
+      await vi.advanceTimersByTimeAsync(500);
       caller.abort('client cancelled');
 
       expect((await call).structuredContent).toMatchObject({

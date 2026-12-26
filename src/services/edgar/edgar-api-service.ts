@@ -150,6 +150,36 @@ interface FailsFile {
 
 const UNREAD_FAILS_FILE: FailsFile = { securities: new Map(), state: 'unread' };
 
+/** Months a search for the newest fails-to-deliver files tries, from the last whole one back. */
+const NEWEST_FAILS_MONTHS_TRIED = 3;
+
+/**
+ * The forms that show a company registered with the SEC: periodic reports of operating companies
+ * and funds, registrations of a class of securities, and a successor's notice that it took one over.
+ */
+const REGISTRANT_FORMS = [
+  '10-K',
+  '10-KT',
+  '10-Q',
+  '20-F',
+  '40-F',
+  '6-K',
+  'N-CSR',
+  'N-CSRS',
+  'N-Q',
+  'NPORT-P',
+  '8-A12B',
+  '8-A12G',
+  '10-12B',
+  '10-12G',
+  '20FR12B',
+  '20FR12G',
+  '40FR12B',
+  '40FR12G',
+  '8-K12B',
+  '8-K12G3',
+];
+
 /** A month's two files as one. */
 const failsMonthOf = (files: readonly FailsFile[]): FailsMonth => ({
   files: files.map((file) => file.state),
@@ -1092,6 +1122,46 @@ class EdgarApiService {
       query,
       readsFails(query) ? await this.getFailsMonth(month, scope) : failsMonthOf([]),
     );
+  }
+
+  /**
+   * The newest fails-to-deliver files SEC serves for a month after `month` (YYYY-MM) that
+   * `settles` accepts, else the newest of any, or `undefined` while none is out (#362). SEC posts
+   * a month's first half about when it ends and the second about two weeks later, and a ticker
+   * with no fails has no row, so the search starts at the last whole month and steps back over
+   * ones that settle nothing. One that failed ends it.
+   */
+  async getFailsMonthAfter(
+    month: string,
+    settles: (fails: FailsMonth) => boolean,
+    scope: CallScope,
+  ): Promise<FailsMonth | undefined> {
+    const now = new Date();
+    let newest: FailsMonth | undefined;
+    for (let back = 1; back <= NEWEST_FAILS_MONTHS_TRIED; back++) {
+      const candidate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - back, 1))
+        .toISOString()
+        .slice(0, 7);
+      if (candidate <= month) break;
+      const fails = await this.getFailsMonth(candidate, scope);
+      if (settles(fails)) return fails;
+      if (fails.files.some((state) => state !== 'absent')) newest ??= fails;
+      if (fails.files.includes('unread')) break;
+    }
+    return newest;
+  }
+
+  /**
+   * Whether `cik` had registered a security with the SEC, or filed a periodic report, by `date`
+   * (YYYY-MM-DD), as EDGAR full-text search has it from 2001 (#362). The registration statement
+   * of a merger still to close is neither.
+   */
+  async hasReportedBy(cik: string, date: string, scope: CallScope): Promise<boolean> {
+    const found = await this.searchFilings(
+      { query: '', forms: REGISTRANT_FORMS, ciks: [cik], startDate: '2001-01-01', endDate: date },
+      scope,
+    );
+    return found.hits.total.value > 0;
   }
 
   /**
