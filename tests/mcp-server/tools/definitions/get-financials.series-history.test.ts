@@ -150,7 +150,7 @@ describe('getFinancialsTool — restated rows (#337)', () => {
     await read('GE', 'revenue', { period_type: 'annual', limit: 1 });
     const dataframe = at(registerDataframe.mock.calls, 0)[1];
     const { rows } = dataframe;
-    expect(untypedWhenAllNull(dataframe, ['value', 'source_filing_fy'])).toEqual([]);
+    expect(untypedWhenAllNull(dataframe, ['derived', 'value', 'source_filing_fy'])).toEqual([]);
     const staged = (period: string) =>
       rows.find((candidate: { period: string }) => candidate.period === period);
     expect(staged('CY2022')).toMatchObject({

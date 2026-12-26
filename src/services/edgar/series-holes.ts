@@ -17,28 +17,23 @@ import {
   type TagPrioritizedUnit,
 } from './concept-series.js';
 import {
-  DAY_MS,
   dayOfYear,
   daysBetween,
   FISCAL_YEAR_END_TOLERANCE_DAYS,
   isAnnualReportForm,
+  MAX_SEAM_DAYS,
   onFiscalYearEnd,
+  openSpans,
+  type Period,
+  shiftDate,
 } from './fact-periods.js';
 import { AND } from './fiscal-periods.js';
 import { firstReported, indexPeriodFacts } from './series-revisions.js';
 
-/** Days between one annual row's end and the next one's start that are no hole. */
-const MAX_SEAM_DAYS = 30;
 /** A 53-week year runs 371 days; anything past this is a cumulative figure, not a year. */
 const MAX_YEAR_DAYS = 380;
 /** A period shorter than this, its last day counted, is less than a full fiscal year. */
 const MIN_FULL_YEAR_DAYS = 350;
-
-/** A duration, or a date when `start` is absent. */
-interface Period {
-  end: string;
-  start?: string;
-}
 
 /** One annual row of a series; `period` is its aligned column key when it differs from `frame`. */
 export interface AnnualSeriesRow extends FramedUnit {
@@ -74,28 +69,6 @@ export interface AnnualHoleSources {
   unread?: readonly string[];
   /** The filer's fiscal-year ends; a series of balances shows no hole without them. */
   yearEnds?: readonly string[];
-}
-
-function shiftDate(date: string, days: number): string {
-  return new Date(Date.parse(date) + days * DAY_MS).toISOString().slice(0, 10);
-}
-
-/** The runs of dates between `lastEnd` and `nextStart` that no `filled` duration covers. */
-function openSpans(lastEnd: string, nextStart: string, filled: readonly Period[] = []): Period[] {
-  const spans: Period[] = [];
-  let covered = lastEnd;
-  const starts = filled
-    .flatMap(({ end, start }) =>
-      start && start < nextStart && end > lastEnd ? [{ end, start }] : [],
-    )
-    .sort((a, b) => a.start.localeCompare(b.start));
-  for (const { end, start } of [...starts, { end: nextStart, start: nextStart }]) {
-    if (daysBetween(covered, start) > MAX_SEAM_DAYS) {
-      spans.push({ start: shiftDate(covered, 1), end: shiftDate(start, -1) });
-    }
-    if (end > covered) covered = end;
-  }
-  return spans;
 }
 
 /** Whether two dates name one fiscal-year end of a 52/53-week filer. */

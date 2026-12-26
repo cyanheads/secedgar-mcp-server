@@ -12,6 +12,11 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { ambiguousMatches } from '@/mcp-server/tools/ambiguous-matches.js';
 import { AnnualReportReads } from '@/mcp-server/tools/annual-report-reads.js';
+import {
+  derivedFromField,
+  derivedFromOf,
+  derivedFromText,
+} from '@/mcp-server/tools/derived-from.js';
 import { resolvedAsField } from '@/mcp-server/tools/resolved-as.js';
 import { SEC_UPSTREAM_ERRORS } from '@/mcp-server/tools/sec-upstream-errors.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
@@ -32,18 +37,24 @@ import {
   totalPartsFor,
 } from '@/services/edgar/concept-series.js';
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
+import { hasAnnualReport } from '@/services/edgar/fact-periods.js';
 import { filerName } from '@/services/edgar/filer-name.js';
-import { missingQuarterCaveats, type QuarterlyLine } from '@/services/edgar/fiscal-periods.js';
+import { type QuarterGap, quarterGapCaveats } from '@/services/edgar/fiscal-periods.js';
+import { newRegistrantCaveat } from '@/services/edgar/former-tickers.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
 import type { ConceptTaxonomy } from '@/services/edgar/types.js';
+import {
+  companyQuarterlySeries,
+  companyRecastDates,
+  newestValue,
+  type QuarterRow,
+} from '@/services/edgar/unframed-quarters.js';
 
 /** The taxonomies the `taxonomy` input accepts — the only ones a retry may name. */
 const TAXONOMIES = ['us-gaap', 'ifrs-full'] as const satisfies readonly ConceptTaxonomy[];
 
 /** Full-year duration frame — `CY2024`. */
 const ANNUAL = /^CY\d{4}$/;
-/** Single-quarter duration frame — `CY2024Q2`. Excludes instants. */
-const QUARTER = /^CY\d{4}Q[1-4]$/;
 /** Point-in-time frame — `CY2024Q2I`. Balance-sheet and entity-info concepts. */
 const INSTANT = /^CY\d{4}Q[1-4]I$/;
 
@@ -51,32 +62,41 @@ const INSTANT = /^CY\d{4}Q[1-4]I$/;
 const pointSchema = z
   .object({
     period: z.string().describe('Calendar period label, in the form the parent field names.'),
-    value: z.number().describe("Reported value, in the line's unit."),
+    value: z
+      .number()
+      .describe("Reported value, in the line's unit, or a derived one where derived_from is set."),
     period_end: z.string().describe('Period end date (YYYY-MM-DD).'),
     form: z.string().describe('Source filing type (10-K, 10-Q, 20-F).'),
     accession_number: z.string().describe('Accession number for secedgar_get_filing.'),
     tag: z.string().describe("XBRL tag behind this value; can differ from the line's tag."),
+    derived_from: derivedFromField,
   })
   .describe('One reported value with its period, source filing, and source tag.');
 
+type Point = z.infer<typeof pointSchema>;
+
+/** A value as the profile shows it, named by its frame or, for a quarter without one, its period. */
+function pointOf(row: FramedUnit | QuarterRow): Point {
+  return {
+    period: 'period' in row ? row.period : row.frame,
+    value: row.val,
+    period_end: row.end,
+    form: row.form,
+    accession_number: row.accn,
+    tag: row.tag,
+    ...('period' in row ? derivedFromOf(row) : {}),
+  };
+}
+
 /** Most recent value whose frame matches `pattern`, or undefined when none does. */
-function latest(series: readonly FramedUnit[], pattern: RegExp) {
+function latest(series: readonly FramedUnit[], pattern: RegExp): Point | undefined {
   const hit = series.find((u) => pattern.test(u.frame));
-  return hit
-    ? {
-        period: hit.frame,
-        value: hit.val,
-        period_end: hit.end,
-        form: hit.form,
-        accession_number: hit.accn,
-        tag: hit.tag,
-      }
-    : undefined;
+  return hit && pointOf(hit);
 }
 
 export const getSnapshotTool = tool('secedgar_get_snapshot', {
   description:
-    'Build a company financial profile in one call: the latest value of every supported XBRL concept, grouped by statement. Reads the filer\'s complete companyfacts payload once rather than one request per concept, so it replaces a run of secedgar_get_financials calls when the question is "what do this company\'s financials look like right now". Values use the same frame dedup and tag priority as secedgar_get_financials, so the two agree for any concept they both cover. Duration concepts (income statement, cash flow, per-share) report their latest full year and latest single quarter; balance-sheet and entity-info concepts report their latest point-in-time value, since that is the only form they are filed in. A concept the filer does not report is listed under gaps with the XBRL tags that were tried — never zero-filled or interpolated. Use secedgar_get_financials for a full time series of one concept, and secedgar_compare_companies to put several companies side by side.',
+    'Build a company financial profile in one call: the latest value of every supported XBRL concept, grouped by statement. Reads the filer\'s complete companyfacts payload once rather than one request per concept, so it replaces a run of secedgar_get_financials calls when the question is "what do this company\'s financials look like right now". Values use the same frame dedup and tag priority as secedgar_get_financials, so the two agree for any concept they both cover. Duration concepts (income statement, cash flow, per-share) report their latest full year and latest single quarter, which is derived from two reported totals and marked with derived_from when no filing states it; balance-sheet and entity-info concepts report their latest point-in-time value, since that is the only form they are filed in. A concept the filer does not report is listed under gaps with the XBRL tags that were tried — never zero-filled or interpolated. Use secedgar_get_financials for a full time series of one concept, and secedgar_compare_companies to put several companies side by side.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   enrichment: {
@@ -114,7 +134,7 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
     company: z
       .string()
       .min(1)
-      .describe('Ticker symbol (e.g. "AAPL") or CIK number. Ticker is preferred.'),
+      .describe('Ticker ("AAPL", preferred: the exact lookup), company name, or CIK.'),
     taxonomy: z
       .enum(TAXONOMIES)
       .default('us-gaap')
@@ -157,7 +177,11 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
                 'Unit of every point on the line (e.g., "USD"). A concept in several units reads its newest value\'s unit, then the one with more periods; secedgar_get_financials reads the others.',
               ),
             annual: pointSchema.optional().describe('Latest full-year (CY####) value.'),
-            quarterly: pointSchema.optional().describe('Latest single-quarter (CY####Q#) value.'),
+            quarterly: pointSchema
+              .optional()
+              .describe(
+                'Latest single-quarter value: CY####Q#, or start/end when another quarter holds that label.',
+              ),
             instant: pointSchema.optional().describe('Latest point-in-time (CY####Q#I) value.'),
           })
           .describe(
@@ -192,7 +216,7 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
     caveats: z
       .array(z.string())
       .describe(
-        'Warnings, else empty: a newer taxonomy to retry; an annual report missing XBRL statements; quarters missing every recent year (fiscal Q4 is 10-K only); concept-prefixed stale lines, related tags, or ASC 606 revenue below Revenues.',
+        'Warnings, else empty: a newer taxonomy to retry; an annual report missing XBRL statements; a quarter closed since the latest one shown, and why it has no value; concept-prefixed stale lines, related tags, or ASC 606 revenue below Revenues.',
       ),
   }),
 
@@ -217,7 +241,6 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
         data,
       );
     }
-    if (match.reading) ctx.enrich({ resolvedAs: match.reading });
 
     // The filer's newest XBRL annual report is read beside its facts under ifrs-full (#269).
     const factsRead = api.tryGetCompanyFacts(match.cik, scope);
@@ -240,9 +263,9 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
       taxonomy: string;
       tag: string;
       unit: string;
-      annual?: ReturnType<typeof latest>;
-      quarterly?: ReturnType<typeof latest>;
-      instant?: ReturnType<typeof latest>;
+      annual?: Point;
+      quarterly?: Point;
+      instant?: Point;
     }> = [];
     const gaps: Array<{
       concept: string;
@@ -267,7 +290,9 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
         ...(retry ? { retry_taxonomy: retry.input, retry_tag: retry.tag } : {}),
       });
     };
-    const quarterLines: QuarterlyLine[] = [];
+    /** Quarters the filer closed after the latest one shown, per concept. */
+    const quarterGaps: Array<{ concept: string; gaps: QuarterGap[] }> = [];
+    const recasts = wantQuarterly ? companyRecastDates(facts, input.taxonomy) : [];
     /**
      * One entry per concept, held until every concept is read: a resolved line's
      * staleness is measured against the newest period this filer reports
@@ -277,7 +302,7 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
      */
     const checkedLines: Array<{
       concept: string;
-      newest: FramedUnit | undefined;
+      newest: FramedUnit | QuarterRow | undefined;
       related: RelatedTagReading[];
       resolved?: { tag: string; label: string };
       revenueSubset?: string;
@@ -291,10 +316,14 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
         target.tags,
         target.tagSelection,
       );
-      // series[] is sorted newest-first by period end.
+      const quarters =
+        series && wantQuarterly
+          ? companyQuarterlySeries(facts, target, series, recasts)
+          : undefined;
+      const [newestQuarter] = quarters?.rows ?? [];
       const checked = {
         concept: entry.name,
-        newest: series?.series[0],
+        newest: newestValue(series?.series[0], newestQuarter),
         related: relatedTagReadings(facts, relatedTagsFor(entry.name, input.taxonomy)),
       };
 
@@ -305,7 +334,7 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
       }
 
       const annual = wantAnnual ? latest(series.series, ANNUAL) : undefined;
-      const quarterly = wantQuarterly ? latest(series.series, QUARTER) : undefined;
+      const quarterly = newestQuarter && pointOf(newestQuarter);
       const instant = latest(series.series, INSTANT);
       if (!annual && !quarterly && !instant) {
         gap(entry.name, target.label, entry.group, series.tagsTried);
@@ -315,7 +344,7 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
 
       const unit = series.unit || target.unit || '';
       const shownDuration = [annual, quarterly]
-        .filter((p): p is NonNullable<typeof p> => p !== undefined)
+        .filter((p): p is Point => p !== undefined && !p.derived_from)
         .sort((a, b) => b.period_end.localeCompare(a.period_end))
         .map((p) => ({ period: p.period, tag: p.tag, unit, val: p.value }));
       const revenueSubset = revenueSubsetCaveat(entry.name, target.taxonomy, shownDuration, {
@@ -323,26 +352,27 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
         facts,
       });
 
-      if (quarterly) {
-        quarterLines.push({
-          concept: entry.name,
-          tag: series.tag,
-          unit,
-          frames: series.series.map((item) => item.frame),
-        });
+      if (newestQuarter) {
+        const gaps = quarters?.gapsSince(newestQuarter.end) ?? [];
+        quarterGaps.push({ concept: entry.name, gaps });
       }
+      const lineTag = checked.newest?.tag ?? series.tag;
+      const lineLabel =
+        lineTag === series.tag
+          ? series.label
+          : (facts.facts[series.taxonomy]?.[lineTag]?.label ?? '');
       checkedLines.push({
         ...checked,
-        resolved: { tag: series.tag, label: series.label },
+        resolved: { tag: lineTag, label: lineLabel },
         ...(revenueSubset ? { revenueSubset } : {}),
       });
 
       lines.push({
         concept: entry.name,
-        label: series.label || target.label,
+        label: lineLabel || target.label,
         group: entry.group,
         taxonomy: series.taxonomy,
-        tag: series.tag,
+        tag: lineTag,
         unit,
         ...(annual ? { annual } : {}),
         ...(quarterly ? { quarterly } : {}),
@@ -366,6 +396,11 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
     const report = reports.get(match.cik);
     const reportGap = report && annualReportGapCaveat(facts, report, reference);
 
+    const newRegistrant = !hasAnnualReport(facts);
+    if (match.reading && !(newRegistrant && match.reading === match.earlierHolderReading)) {
+      ctx.enrich({ resolvedAs: match.reading });
+    }
+
     const caveats = [
       ...(newer
         ? [
@@ -373,7 +408,15 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
           ]
         : []),
       ...(reportGap ? [reportGap] : []),
-      ...missingQuarterCaveats(quarterLines).map(
+      ...(newRegistrant
+        ? [
+            newRegistrantCaveat(match, {
+              periodType: input.period_type,
+              retryPeriodTypes: ['quarterly', 'both'],
+            }),
+          ]
+        : []),
+      ...quarterGapCaveats(quarterGaps).map(
         ({ caveat, concepts }) => `${concepts.join(', ')}: ${caveat}`,
       ),
       ...checkedLines.flatMap(({ concept, newest, related, resolved, revenueSubset }) =>
@@ -424,8 +467,8 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
     ];
 
     /** A point from the line's own tag carries it in the line header above. */
-    const point = (kind: string, p: NonNullable<ReturnType<typeof latest>>, lineTag: string) =>
-      `  ${kind} ${p.period} = ${p.value} | ends ${p.period_end} | ${p.form} [${p.accession_number}]${
+    const point = (kind: string, p: Point, lineTag: string) =>
+      `  ${kind} ${p.period} = ${p.value}${derivedFromText(p.derived_from)} | ends ${p.period_end} | ${p.form} [${p.accession_number}]${
         p.tag === lineTag ? '' : ` | tag ${p.tag}`
       }`;
 

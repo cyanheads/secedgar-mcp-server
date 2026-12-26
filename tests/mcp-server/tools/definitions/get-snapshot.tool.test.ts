@@ -23,6 +23,7 @@ vi.mock('@/config/server-config.js', async (importOriginal) => ({
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 import { allText, bag, blockText, caught, wireError } from '../../../support/assertions.js';
 import { readCommonMark } from '../../../support/commonmark.js';
+import { recordedFacts } from '../../../support/recorded-series.js';
 import { feed } from '../../../support/submissions-feed.js';
 
 function fact(overrides: Partial<CompanyConceptUnit> & { frame: string }): CompanyConceptUnit {
@@ -52,6 +53,7 @@ const appleFacts: CompanyFactsResponse = {
             fact({ frame: 'CY2024', end: '2024-09-28', val: 391_035_000_000 }),
             fact({
               frame: 'CY2025Q2',
+              start: '2025-03-30',
               end: '2025-06-28',
               val: 94_036_000_000,
               form: '10-Q',
@@ -229,75 +231,266 @@ describe('getSnapshotTool', () => {
     expect(result.lines.find((l) => l.concept === 'assets')?.instant).toBeDefined();
   });
 
-  it('surfaces the off-calendar missing-quarter caveat (#95 mechanism)', async () => {
-    const juneFiscalYearEnd: CompanyFactsResponse = {
-      cik: 789019,
-      entityName: 'MICROSOFT CORP',
-      facts: {
-        'us-gaap': {
-          Revenues: {
-            label: 'Revenues',
-            units: {
-              USD: [2023, 2024, 2025].flatMap((year) =>
-                [1, 3, 4].map((q) =>
-                  fact({ frame: `CY${year}Q${q}`, end: `${year}-0${q}-30`, val: 1000 + q }),
-                ),
-              ),
+  describe('quarters SEC gives no frame (#358)', () => {
+    const snapshotOf = async (facts: CompanyFactsResponse) => {
+      mockApi.tryGetCompanyFacts.mockResolvedValue(facts);
+      const result = await runToolContract(getSnapshotTool, { company: 'MSFT' });
+      return {
+        output: getSnapshotTool.output.parse(result.structuredContent),
+        text: readCommonMark(blockText(result.content)),
+      };
+    };
+    /** Microsoft's facts as they stood when its fiscal 2026 10-K was the newest report. */
+    const throughFiscalYear = (): CompanyFactsResponse => {
+      const { facts, ...rest } = recordedFacts('MSFT');
+      const concepts = Object.entries(facts['us-gaap'] ?? {}).map(([tag, concept]) => [
+        tag,
+        {
+          ...concept,
+          units: Object.fromEntries(
+            Object.entries(concept.units).map(([unit, values]) => [
+              unit,
+              values.filter(({ filed }) => filed < '2026-10-01'),
+            ]),
+          ),
+        },
+      ]);
+      return { ...rest, facts: { 'us-gaap': Object.fromEntries(concepts) } };
+    };
+
+    it('shows a derived quarter as the latest one, marked, on both surfaces', async () => {
+      const { output, text } = await snapshotOf(throughFiscalYear());
+      const line = (concept: string) => output.lines.find((l) => l.concept === concept);
+
+      expect(line('revenue')?.quarterly).toMatchObject({
+        period: 'CY2026Q2',
+        value: 90_007e6,
+        period_end: '2026-06-30',
+        form: '10-K',
+      });
+      expect(line('revenue')?.quarterly?.derived_from?.map((d) => d.value)).toEqual([
+        331_839e6, 241_832e6,
+      ]);
+      expect(text).toContain(
+        'quarterly CY2026Q2 = 90007000000 | derived, not reported: 331839000000 ',
+      );
+    });
+
+    it('names a quarter closed since the latest one shown, and only then', async () => {
+      const { output } = await snapshotOf(throughFiscalYear());
+      expect(output.lines.find((l) => l.concept === 'eps_diluted')?.quarterly?.period).toBe(
+        'CY2026Q1',
+      );
+      expect(output.caveats.filter((c) => c.includes('no quarterly value'))).toEqual([
+        expect.stringMatching(
+          /^eps_diluted: SEC's XBRL data holds no quarterly value for 2026-04-01 to 2026-06-30\. The quarters of eps_diluted do not add up/,
+        ),
+      ]);
+
+      const { output: current } = await snapshotOf(recordedFacts('MSFT'));
+      expect(current.caveats).toEqual([]);
+    });
+
+    it('says once that a new registrant has filed no annual report (#359)', async () => {
+      const { output } = await snapshotOf(recordedFacts('XOM'));
+      expect(output.caveats).toEqual([
+        "This registrant (CIK 0000320193) has no annual report in SEC's XBRL data, so only the periods its quarterly reports cover are here.",
+      ]);
+    });
+
+    it('deduplicates resolvedAs against newRegistrantCaveat on ticker lookups, keeps earlier-holder hint on CIK/name lookups, and preserves distinct readings (#359)', async () => {
+      const earlierHolderReading =
+        "XOM was earlier the ticker of EXXON MOBIL CORP (CIK 0000034088) as late as 2026-04 in SEC's ticker file";
+      mockApi.tryGetCompanyFacts.mockResolvedValue(recordedFacts('XOM'));
+
+      // Ticker lookup: reading === earlierHolderReading → omit resolvedAs, keep caveat once.
+      mockApi.resolveCik.mockResolvedValue({
+        cik: '0002115436',
+        earlierHolderCik: '0000034088',
+        earlierHolderReading,
+        name: 'ExxonMobil Holdings Corp',
+        reading: earlierHolderReading,
+        ticker: 'XOM',
+      });
+      const byTicker = await runToolContract(getSnapshotTool, { company: 'XOM' });
+      const byTickerOut = getSnapshotTool.output.parse(byTicker.structuredContent);
+      expect(bag(byTicker.structuredContent)).not.toHaveProperty('resolvedAs');
+      expect(allText(byTicker)).not.toContain('Resolved as:');
+      expect(byTickerOut.caveats).toEqual([
+        `This registrant (CIK 0002115436) has no annual report in SEC's XBRL data, so only the periods its quarterly reports cover are here. ${earlierHolderReading}. If that is the same company before a reorganization, its earlier periods are under that CIK: retry with company: "0000034088".`,
+      ]);
+
+      // CIK/name lookup: reading absent, earlierHolderCik + earlierHolderReading present.
+      mockApi.resolveCik.mockResolvedValue({
+        cik: '0002115436',
+        earlierHolderCik: '0000034088',
+        earlierHolderReading,
+        name: 'ExxonMobil Holdings Corp',
+        ticker: 'XOM',
+      });
+      const byCik = await runToolContract(getSnapshotTool, { company: '0002115436' });
+      expect(bag(byCik.structuredContent)).not.toHaveProperty('resolvedAs');
+      expect(getSnapshotTool.output.parse(byCik.structuredContent).caveats[0]).toContain(
+        'retry with company: "0000034088"',
+      );
+
+      // Distinct non-earlier-holder reading on a new registrant: keep resolvedAs too.
+      const venueReading = 'XOM.N read as XOM (ExxonMobil Holdings Corp)';
+      mockApi.resolveCik.mockResolvedValue({
+        cik: '0002115436',
+        earlierHolderCik: '0000034088',
+        earlierHolderReading,
+        name: 'ExxonMobil Holdings Corp',
+        reading: venueReading,
+        ticker: 'XOM',
+      });
+      const distinct = await runToolContract(getSnapshotTool, { company: 'XOM.N' });
+      expect(bag(distinct.structuredContent).resolvedAs).toBe(venueReading);
+      expect(getSnapshotTool.output.parse(distinct.structuredContent).caveats[0]).toContain(
+        'retry with company: "0000034088"',
+      );
+
+      // Seasoned filer with an earlier ticker holder: keep resolvedAs, no new-registrant caveat.
+      mockApi.tryGetCompanyFacts.mockResolvedValue(recordedFacts('MSFT'));
+      mockApi.resolveCik.mockResolvedValue({
+        cik: '0000789019',
+        earlierHolderCik: '0000756894',
+        earlierHolderReading:
+          "GOLD was earlier the ticker of BARRICK MINING CORP (B, CIK 0000756894) as late as 2025-04 in SEC's ticker file",
+        name: 'MICROSOFT CORP',
+        reading:
+          "GOLD was earlier the ticker of BARRICK MINING CORP (B, CIK 0000756894) as late as 2025-04 in SEC's ticker file",
+        ticker: 'GOLD',
+      });
+      const seasoned = await runToolContract(getSnapshotTool, { company: 'GOLD' });
+      expect(bag(seasoned.structuredContent).resolvedAs).toContain('BARRICK MINING CORP');
+      expect(
+        getSnapshotTool.output
+          .parse(seasoned.structuredContent)
+          .caveats.some((c) => c.includes('no annual report')),
+      ).toBe(false);
+    });
+
+    it('emits accurate annual-mode caveat with quarterly/both retry hint and deduplicates resolvedAs under period_type annual (#359)', async () => {
+      const earlierHolderReading =
+        "XOM was earlier the ticker of EXXON MOBIL CORP (CIK 0000034088) as late as 2026-04 in SEC's ticker file";
+      mockApi.tryGetCompanyFacts.mockResolvedValue(recordedFacts('XOM'));
+
+      // Ticker lookup with earlier holder under period_type: annual
+      mockApi.resolveCik.mockResolvedValue({
+        cik: '0002115436',
+        earlierHolderCik: '0000034088',
+        earlierHolderReading,
+        name: 'ExxonMobil Holdings Corp',
+        reading: earlierHolderReading,
+        ticker: 'XOM',
+      });
+      const annualTicker = await runToolContract(getSnapshotTool, {
+        company: 'XOM',
+        period_type: 'annual',
+      });
+      const annualOut = getSnapshotTool.output.parse(annualTicker.structuredContent);
+      expect(annualOut.concepts_resolved).toBe(0);
+      expect(annualOut.lines).toEqual([]);
+      expect(bag(annualTicker.structuredContent)).not.toHaveProperty('resolvedAs');
+      expect(allText(annualTicker)).not.toContain('Resolved as:');
+      const expectedAnnualWithHint = `This registrant (CIK 0002115436) has no annual report in SEC's XBRL data, so no annual values are here — retry with period_type: "quarterly" or "both". ${earlierHolderReading}. If that is the same company before a reorganization, its earlier periods are under that CIK: retry with company: "0000034088".`;
+      expect(annualOut.caveats).toEqual([expectedAnnualWithHint]);
+      expect(readCommonMark(blockText(annualTicker.content))).toContain(
+        `Caveat: ${expectedAnnualWithHint}`,
+      );
+
+      // Without earlier holder under period_type: annual
+      mockApi.resolveCik.mockResolvedValue({
+        cik: '0002115436',
+        name: 'Recent IPO Corp',
+        ticker: 'RIPO',
+      });
+      const annualNew = await runToolContract(getSnapshotTool, {
+        company: 'RIPO',
+        period_type: 'annual',
+      });
+      expect(getSnapshotTool.output.parse(annualNew.structuredContent).caveats).toEqual([
+        `This registrant (CIK 0002115436) has no annual report in SEC's XBRL data, so no annual values are here — retry with period_type: "quarterly" or "both".`,
+      ]);
+    });
+
+    it('sets line.tag and line.label from a fallback tag when its newest value is an unframed or derived quarter (#358)', async () => {
+      const migratedFacts: CompanyFactsResponse = {
+        cik: 123456,
+        entityName: 'MIGRATED CO',
+        facts: {
+          'us-gaap': {
+            RevenueFromContractWithCustomerExcludingAssessedTax: {
+              label: 'Revenue from Contract with Customer',
+              units: {
+                USD: [
+                  fact({
+                    frame: 'CY2025',
+                    start: '2025-01-01',
+                    end: '2025-12-31',
+                    filed: '2026-02-15',
+                    form: '10-K',
+                    fp: 'FY',
+                    fy: 2025,
+                    val: 1_000,
+                  }),
+                ],
+              },
+            },
+            Revenues: {
+              label: 'Revenues',
+              units: {
+                USD: [
+                  {
+                    accn: '0000123456-26-000010',
+                    start: '2026-01-01',
+                    end: '2026-03-31',
+                    filed: '2026-05-01',
+                    form: '10-Q',
+                    fp: 'Q1',
+                    fy: 2026,
+                    val: 300,
+                  },
+                  {
+                    accn: '0000123456-26-000020',
+                    start: '2026-01-01',
+                    end: '2026-03-31',
+                    filed: '2026-08-01',
+                    form: '10-Q',
+                    fp: 'Q2',
+                    fy: 2026,
+                    val: 300,
+                  },
+                  {
+                    accn: '0000123456-26-000020',
+                    start: '2026-01-01',
+                    end: '2026-06-30',
+                    filed: '2026-08-01',
+                    form: '10-Q',
+                    fp: 'Q2',
+                    fy: 2026,
+                    val: 650,
+                  },
+                ],
+              },
             },
           },
         },
-      },
-    };
-    mockApi.resolveCik.mockResolvedValue({ cik: '0000789019', name: 'MICROSOFT CORP' });
-    mockApi.tryGetCompanyFacts.mockResolvedValue(juneFiscalYearEnd);
+      };
 
-    const ctx = createMockContext({ errors: getSnapshotTool.errors });
-    const input = getSnapshotTool.input.parse({ company: 'MSFT' });
-    const result = await getSnapshotTool.handler(input, ctx);
-
-    expect(result.caveats[0]).toContain('Calendar Q2');
-  });
-
-  it('reads the missing quarters per concept, one caveat for concepts that share an answer (#332)', async () => {
-    /** Costco's shape: most lines frame two quarters a year, dividends three. */
-    const line = (label: string, unit: string, quarters: number[]) => ({
-      label,
-      units: {
-        [unit]: [2023, 2024, 2025].flatMap((year) =>
-          quarters.map((q) => fact({ frame: `CY${year}Q${q}`, end: `${year}-0${q}-28` })),
-        ),
-      },
+      const { output, text } = await snapshotOf(migratedFacts);
+      const revenue = output.lines.find((l) => l.concept === 'revenue');
+      expect(revenue).toMatchObject({
+        concept: 'revenue',
+        tag: 'Revenues',
+        label: 'Revenues',
+        annual: { period: 'CY2025', tag: 'RevenueFromContractWithCustomerExcludingAssessedTax' },
+        quarterly: { period: 'CY2026Q2', value: 350, tag: 'Revenues' },
+      });
+      expect(text).toContain('Revenues [revenue → us-gaap:Revenues, USD]');
+      expect(text).toContain('tag RevenueFromContractWithCustomerExcludingAssessedTax');
     });
-    mockApi.tryGetCompanyFacts.mockResolvedValue({
-      facts: {
-        'us-gaap': {
-          Revenues: line('Revenues', 'USD', [1, 4]),
-          NetIncomeLoss: line('Net Income', 'USD', [1, 4]),
-          EarningsPerShareDiluted: line('Diluted EPS', 'USD/shares', [1, 4]),
-          CommonStockDividendsPerShareDeclared: line('Dividends', 'USD/shares', [1, 3, 4]),
-          InterestExpense: line('Interest Expense', 'USD', [1, 2, 3, 4]),
-        },
-      },
-    });
-
-    const result = await runToolContract(getSnapshotTool, { company: 'COST' });
-    const { caveats } = getSnapshotTool.output.parse(result.structuredContent);
-
-    const pair =
-      "Calendar Q2 and Q3 carry no frame-tagged value in any of this filer's recent qualifying years. SEC XBRL reports fiscal Q4 as the 10-K residual rather than a discrete quarterly fact, and this filer's remaining fiscal quarters span durations that no standard calendar quarter matches, so both drop out of the quarterly series — the periods were reported, the frame tagging does not expose them.";
-    const quarterCaveats = caveats.filter((c) => c.includes('Calendar Q'));
-    expect(quarterCaveats).toHaveLength(3);
-    expect(quarterCaveats).toEqual(
-      expect.arrayContaining([
-        `net_income, revenue: ${pair} Use period_type='annual' for the full-year figure; the absent quarters can only be derived together, as the annual total minus the reported quarters, never one at a time.`,
-        `eps_diluted: ${pair} Use period_type='annual' for the full-year figure. The missing quarters of eps_diluted cannot be derived by subtraction, because its quarterly values do not sum to the annual one. Read them in the earnings releases (8-K item 2.02, or a 6-K for a foreign private issuer).`,
-        expect.stringMatching(
-          /^dividends_per_share: Calendar Q2 carries .* minus the three reported quarters\.$/,
-        ),
-      ]),
-    );
-    const text = readCommonMark(blockText(result.content));
-    for (const caveat of quarterCaveats) expect(text).toContain(`Caveat: ${caveat}`);
   });
 
   it('names the concept whose line resolved to a retired XBRL tag (#98)', async () => {
@@ -605,7 +798,13 @@ describe('getSnapshotTool', () => {
             label: 'Payments to Acquire PP&E',
             units: {
               USD: [
-                fact({ frame: 'CY2020Q1', end: '2020-04-26', val: 155_000_000, form: '10-Q' }),
+                fact({
+                  frame: 'CY2020Q1',
+                  start: '2020-01-27',
+                  end: '2020-04-26',
+                  val: 155_000_000,
+                  form: '10-Q',
+                }),
                 fact({ frame: 'CY2020', end: '2021-01-31', val: 1_128_000_000 }),
               ],
             },
@@ -615,7 +814,13 @@ describe('getSnapshotTool', () => {
             units: {
               USD: [
                 fact({ frame: 'CY2025', end: '2026-01-25', val: 6_042_000_000 }),
-                fact({ frame: 'CY2026Q1', end: '2026-04-26', val: 1_700_000_000, form: '10-Q' }),
+                fact({
+                  frame: 'CY2026Q1',
+                  start: '2026-01-26',
+                  end: '2026-04-26',
+                  val: 1_700_000_000,
+                  form: '10-Q',
+                }),
               ],
             },
           },

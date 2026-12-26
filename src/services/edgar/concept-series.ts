@@ -276,7 +276,7 @@ export function resolveFrameSeriesByUnit(
  * The values a selection lets contribute, grouped by unit key: every tag under
  * `priority`, only the winner under `coverage` ({@link resolveFrameSeriesByUnit}).
  */
-function unitsByKey(
+export function unitsByKey(
   units: readonly TagPrioritizedUnit[],
   selection: TagSelection,
 ): Map<string, TagPrioritizedUnit[]> {

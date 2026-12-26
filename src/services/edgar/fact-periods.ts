@@ -15,6 +15,45 @@ export function daysBetween(from: string, to: string): number {
   return (Date.parse(to) - Date.parse(from)) / DAY_MS;
 }
 
+/** The date `days` after a YYYY-MM-DD date; before it when negative. */
+export function shiftDate(date: string, days: number): string {
+  return new Date(Date.parse(date) + days * DAY_MS).toISOString().slice(0, 10);
+}
+
+/** A duration, or a date when `start` is absent. */
+export interface Period {
+  end: string;
+  start?: string;
+}
+
+/** A period with a start. */
+export type Duration = Required<Period>;
+
+/** Days between one row's end and the next one's start that are no hole. */
+export const MAX_SEAM_DAYS = 30;
+
+/** The runs of dates between `lastEnd` and `nextStart` that no `filled` duration covers. */
+export function openSpans(
+  lastEnd: string,
+  nextStart: string,
+  filled: readonly Period[] = [],
+): Duration[] {
+  const spans: Duration[] = [];
+  let covered = lastEnd;
+  const starts = filled
+    .flatMap(({ end, start }) =>
+      start && start < nextStart && end > lastEnd ? [{ end, start }] : [],
+    )
+    .sort((a, b) => a.start.localeCompare(b.start));
+  for (const { end, start } of [...starts, { end: nextStart, start: nextStart }]) {
+    if (daysBetween(covered, start) > MAX_SEAM_DAYS) {
+      spans.push({ start: shiftDate(covered, 1), end: shiftDate(start, -1) });
+    }
+    if (end > covered) covered = end;
+  }
+  return spans;
+}
+
 /**
  * Schedule 14A and 14C forms — proxy and information statements in every
  * variant EDGAR names (`DEF 14A`, `PRE 14A`, `DEFA14A`, `DEFM14A`, `PRER14A`,
@@ -52,6 +91,11 @@ export function isQuarterlyForm(form: string): boolean {
  */
 const INTERIM_FORM = /^(10-QT?|6-K)(\/A)?$/;
 
+/** Whether a fact comes from an interim report. */
+export function isInterimForm(form: string): boolean {
+  return INTERIM_FORM.test(form);
+}
+
 /**
  * SEC frames a duration of 91 ± 30 days as a quarter and 365 ± 30 days as a year
  * (its EDGAR API documentation), so a year-to-date duration is one longer than the
@@ -68,7 +112,7 @@ const MIN_YEAR_DAYS = 335;
  * keeps out every unframed copy of a quarter- or year-long fact (#284).
  */
 export function isYearToDate<T extends CompanyConceptUnit>(fact: T): fact is T & { start: string } {
-  if (!fact.start || !INTERIM_FORM.test(fact.form)) return false;
+  if (!fact.start || !isInterimForm(fact.form)) return false;
   const days = daysBetween(fact.start, fact.end);
   return days > MAX_QUARTER_DAYS && days < MIN_YEAR_DAYS;
 }
@@ -100,6 +144,17 @@ const ANNUAL_REPORT_FORM = /^(10-KT?|20-F|40-F)(\/A)?$/;
 /** Whether a fact comes from an annual report, amended or a transition period's included. */
 export function isAnnualReportForm(form: string): boolean {
   return ANNUAL_REPORT_FORM.test(form);
+}
+
+/** Whether any fact of a companyfacts payload comes from an annual report. */
+export function hasAnnualReport({ facts }: CompanyFactsResponse): boolean {
+  return Object.values(facts).some((namespace) =>
+    Object.values(namespace).some(({ units }) =>
+      Object.values(units).some(
+        (values) => Array.isArray(values) && values.some(({ form }) => isAnnualReportForm(form)),
+      ),
+    ),
+  );
 }
 
 /**

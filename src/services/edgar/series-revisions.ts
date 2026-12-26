@@ -68,7 +68,7 @@ const PER_SHARE_ROUNDING_STEPS = [
  * The rounding step a value shows in `unit`: billions, millions, or thousands for
  * scale-reported figures; cents or mills for `/shares` units. Zero carries no step.
  */
-function roundedTo(value: number, unit: string): number {
+export function roundedTo(value: number, unit: string): number {
   if (value === 0) return 0;
   if (unit.endsWith('/shares')) {
     return (
@@ -86,7 +86,7 @@ function roundedTo(value: number, unit: string): number {
  * Citigroup's 2023 assets filed as `2,411,834,000,000` then `2,412,000,000,000`, or HPE's
  * dividend filed as `0.06` then `0.055`.
  */
-function isRounding(a: number, b: number, unit: string): boolean {
+export function isRounding(a: number, b: number, unit: string): boolean {
   const step = Math.max(roundedTo(a, unit), roundedTo(b, unit));
   if (step === 0) return false;
   return Math.abs(a - b) <= step / 2 + (step < 1 ? 1e-9 : 0);

@@ -391,18 +391,20 @@ describe('get_financials period_type "ytd" with the local mirror on (#284)', () 
     expect(fromMirror.companyFactsReads).toBe(0);
   });
 
-  it('puts the same one-quarter-a-year caveat, naming ytd, on a quarterly series in both modes', async () => {
+  it('derives the same quarters, with no caveat, in both modes (#358)', async () => {
     const { live, fromMirror } = await bothModes({ period_type: 'quarterly' });
 
-    const [liveOut, mirrorOut] = [output(live), output(fromMirror)];
-    expect(mirrorOut.caveats).toEqual(liveOut.caveats);
-    expect(mirrorOut.caveats).toEqual([
-      expect.stringContaining('Pass period_type: "ytd" for them'),
+    const rows = output(fromMirror).data;
+    expect(rows.filter((row) => !row.derived_from).map((row) => row.period)).toEqual([
+      'CY2026Q1',
+      'CY2025Q1',
+      'CY2024Q1',
     ]);
-    expect(mirrorOut.data.map((row) => row.period)).toEqual(['CY2026Q1', 'CY2025Q1', 'CY2024Q1']);
+    expect(rows.find((row) => row.period === 'CY2025Q4')).toMatchObject({
+      value: 3_813e6,
+      derived_from: [{ value: 14_747e6 }, { value: 10_934e6 }],
+    });
+    expect(output(fromMirror).caveats).toBeUndefined();
     expect(fromMirror.result.structuredContent).toEqual(live.result.structuredContent);
-    expect(blockText(fromMirror.result.content)).toContain(
-      'Caveat: Only one quarter a year carries',
-    );
   });
 });

@@ -15,6 +15,14 @@ import { ambiguousMatches } from '@/mcp-server/tools/ambiguous-matches.js';
 import { AnnualReportReads } from '@/mcp-server/tools/annual-report-reads.js';
 import { datasetSchema } from '@/mcp-server/tools/dataset-schema.js';
 import {
+  DERIVED_COLUMN_TYPES,
+  type DerivedFromOutput,
+  derivedFromColumns,
+  derivedFromField,
+  derivedFromOf,
+  derivedFromText,
+} from '@/mcp-server/tools/derived-from.js';
+import {
   batchClamp,
   type LimitClampOptions,
   limitClamp,
@@ -48,23 +56,20 @@ import {
   relatedTagReadings,
   relatedTagsAhead,
   relatedTagsFor,
-  resolveYtdSeriesByUnit,
   revenueSubsetCaveat,
   seriesFromCompanyFacts,
   seriesStalenessCaveats,
   taxonomyRetry,
   totalPartsFor,
-  type YtdUnit,
 } from '@/services/edgar/concept-series.js';
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
-import { filerFiscalYearEndsWithComparatives } from '@/services/edgar/fact-periods.js';
-import { filerName } from '@/services/edgar/filer-name.js';
 import {
-  DURATION_QUARTER_FRAME,
-  missingQuarterCaveats,
-  type QuarterlyLine,
-  singleQuarterCaveats,
-} from '@/services/edgar/fiscal-periods.js';
+  filerFiscalYearEndsWithComparatives,
+  hasAnnualReport,
+} from '@/services/edgar/fact-periods.js';
+import { filerName } from '@/services/edgar/filer-name.js';
+import { AND, quarterGapCaveats } from '@/services/edgar/fiscal-periods.js';
+import { newRegistrantCaveat } from '@/services/edgar/former-tickers.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
 import { annualHoleCaveat } from '@/services/edgar/series-holes.js';
 import {
@@ -78,8 +83,14 @@ import type {
   ConceptMapping,
   ConceptTaxonomy,
   RelatedTag,
-  TagSelection,
 } from '@/services/edgar/types.js';
+import {
+  companyQuarterlySeries,
+  companyRecastDates,
+  newestValue,
+  type QuarterlySeries,
+  type QuarterRow,
+} from '@/services/edgar/unframed-quarters.js';
 
 /** The taxonomies the `taxonomy` input accepts — the only ones a retry may name. */
 const TAXONOMIES = ['us-gaap', 'ifrs-full'] as const satisfies readonly ConceptTaxonomy[];
@@ -88,13 +99,6 @@ type Taxonomy = (typeof TAXONOMIES)[number];
 /** The `no_comparable_data` hint for a matrix emptied only by off-year-end snapshots (#171). */
 const QUARTERLY_SNAPSHOT_HINT =
   'Retry with period_type: "quarterly" — it aligns point-in-time snapshots on the calendar quarter they fall in. Omitting period_type does not help: it defaults to annual.';
-
-/** `A`, `A and B`, `A, B, and C`. */
-function listNames(names: readonly string[]): string {
-  return names.length <= 2
-    ? names.join(' and ')
-    : `${names.slice(0, -1).join(', ')}, and ${names.at(-1)}`;
-}
 
 /** Full-year duration frame — `CY2024`. */
 const ANNUAL_FRAME = /^CY(\d{4})$/;
@@ -151,7 +155,7 @@ function readElsewhere(
       ? `${table} — or ${action} to bring them inline`
       : `${action} to bring those values inline`;
   }
-  const inline = `${action} to bring the values of ${listNames(reached)} inline`;
+  const inline = `${action} to bring the values of ${AND.format(reached)} inline`;
   return table
     ? `${table} — or ${inline}`
     : `${inline}; secedgar_get_financials returns the full history of the concept for the rest`;
@@ -173,12 +177,12 @@ const LIST_BOUND = 100;
 const companiesBatch = batchClamp({
   tool: 'secedgar_compare_companies',
   field: 'companies',
-  item: z.string().min(1).describe('Ticker symbol or CIK number.'),
+  item: z.string().min(1).describe('Ticker, company name, or CIK.'),
   min: 2,
   cap: MAX_COMPANIES,
   bound: LIST_BOUND,
   description:
-    'Companies to compare, as ticker symbols (preferred) or CIK numbers. A company that does not resolve is reported in failed_companies and the rest of the comparison still runs.',
+    'Companies to compare, by ticker (preferred), name, or CIK. A company that does not resolve is reported in failed_companies and the rest of the comparison still runs.',
   overCap: `The first ${MAX_COMPANIES} inputs are read; a longer list, up to ${LIST_BOUND}, returns the rest unread in deferred_companies.`,
 });
 
@@ -336,27 +340,14 @@ function periodKey(
   return instant?.[1] && instant[2] ? `CY${instant[1]}${instant[2]}` : undefined;
 }
 
-/**
- * Year-to-date intervals for one concept × one unit key from an already-fetched
- * `companyfacts` payload (zero extra SEC requests), used to drive
- * {@link singleQuarterCaveats} per company × concept under quarterly alignment (#302).
- */
-function ytdSeriesFromCompanyFacts(
-  facts: CompanyFactsResponse,
-  taxonomy: string,
-  tags: readonly string[],
-  tagSelection: TagSelection,
-  unitKey: string,
-): ReadonlyMap<string, YtdUnit> {
-  const units = companyFactsUnits(facts, taxonomy, tags);
-  return resolveYtdSeriesByUnit(units, tagSelection).get(unitKey) ?? new Map();
-}
+/** One value placed in the matrix; `frame` repeats `period` for a quarter SEC gives no frame. */
+type AlignedRow = FramedUnit & SeriesRow & Pick<QuarterRow, 'derivedFrom'>;
 
 /** One company-concept pair as read, held until the caveats about its series can be worded. */
 interface CheckedLine {
   concept: string;
   /** The concept's own newest value; absent for a gap whose tags hold none. */
-  newest: FramedUnit | undefined;
+  newest: FramedUnit | QuarterRow | undefined;
   /** The related tags that are the parts of the concept's total ({@link totalPartsFor}). */
   parts: readonly string[];
   related: RelatedTagReading[];
@@ -385,10 +376,10 @@ interface RelatedLever {
 function relatedLeverSentences(levers: readonly RelatedLever[]): string[] {
   const summed = new Set<string>();
   return levers.map(({ companies, concept, parts, tags }) => {
-    const reporters = `${listNames(companies)} ${companies.length === 1 ? 'reports' : 'report'}`;
+    const reporters = `${AND.format(companies)} ${companies.length === 1 ? 'reports' : 'report'}`;
     const calls = [...Map.groupBy(tags, ({ periodType }) => periodType)].map(
       ([periodType, group]) =>
-        `${listNames(group.map(({ tag }) => `"${tag}"`))} in concepts${periodType ? ` with period_type: "${periodType}"` : ''}`,
+        `${AND.format(group.map(({ tag }) => `"${tag}"`))} in concepts${periodType ? ` with period_type: "${periodType}"` : ''}`,
     );
     const [first] = tags;
     if (tags.length === 1 && first) {
@@ -396,7 +387,7 @@ function relatedLeverSentences(levers: readonly RelatedLever[]): string[] {
     }
     const definitions = relatedTagDefinitions(tags, summed.has(concept) ? [] : parts);
     summed.add(concept);
-    return `${reporters} ${listNames(tags.map(({ tag }) => tag))}. Each has a different definition, and none is substituted for ${concept}. ${definitions} Pass ${calls.join(', and ')}${calls.length > 1 ? ',' : ''} to compare them.`;
+    return `${reporters} ${AND.format(tags.map(({ tag }) => tag))}. Each has a different definition, and none is substituted for ${concept}. ${definitions} Pass ${calls.join(', and ')}${calls.length > 1 ? ',' : ''} to compare them.`;
   });
 }
 
@@ -406,6 +397,7 @@ interface Cell {
   cik: string;
   company: string;
   concept: string;
+  derived_from?: DerivedFromOutput;
   form: string;
   frame: string;
   period: string;
@@ -418,7 +410,7 @@ interface Cell {
 
 export const compareCompaniesTool = tool('secedgar_compare_companies', {
   description:
-    'Compare 2-10 named companies across 1-8 XBRL concepts, aligned on fiscal years (annual) or calendar quarters (quarterly). This is the middle shape between secedgar_get_financials (one company, one concept, full history) and secedgar_fetch_frames (one concept, one period, every reporting company) — reach for it when the question names the companies. One companyfacts read per company, resolved through the same frame dedup and tag priority as secedgar_get_financials so the numbers agree. Balance-sheet and entity-info concepts are filed as point-in-time values: an annual matrix takes each company’s fiscal-year-end snapshot and places it in the period of the fiscal year it closes, beside that year’s income-statement lines (interim and cover-date snapshots stay out), and a quarterly matrix aligns each snapshot on the calendar quarter it falls in. The inline matrix covers the most recent periods up to `periods`, trimmed further when companies x concepts x periods is too large to return in one response; the full aligned series is materialized as df_<id> for growth rates and spreads — inspect it with secedgar_dataframe_describe, then analyze it with secedgar_dataframe_query. A company that fails to resolve is reported in failed_companies and the comparison proceeds with the rest, and a company that does not report a concept is reported in gaps with the tags that were tried — never interpolated or zero-filled. A company named twice (a ticker and its CIK) is read once, under the first input. Where the schema accepts a longer list, companies past the first 10 and concepts past the first 8 distinct are not read; they come back in deferred_companies and deferred_concepts to re-call with. A company that reports a concept only for periods older than the inline window is named in caveats with its newest period. A concept that is neither a friendly name nor an XBRL tag is reported once in unknown_concepts with the closest supported names, and fails the call only when every concept is one. Off-calendar filers and unit mismatches are surfaced in caveats rather than silently mixed.',
+    'Compare 2-10 named companies across 1-8 XBRL concepts, aligned on fiscal years (annual) or calendar quarters (quarterly). Use it when the question names the companies: secedgar_get_financials reads one company and one concept over its full history, and secedgar_fetch_frames ranks every reporting company on one concept and period. Values follow the same tag priority as secedgar_get_financials, so the numbers agree. An annual matrix puts each company’s fiscal-year-end balances beside that year’s income-statement lines; a quarterly one puts each balance in the calendar quarter it falls in, and derives a quarter no filing states, such as the fiscal fourth, from two reported totals (marked derived_from). A company that does not resolve and a concept a company does not report are listed, never interpolated or zero-filled, and the rest is compared. The full aligned series is staged as df_<id> for growth rates and spreads — inspect it with secedgar_dataframe_describe, then analyze it with secedgar_dataframe_query.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   enrichment: {
@@ -476,7 +468,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
       .enum(['annual', 'quarterly'])
       .default('annual')
       .describe(
-        'Align on fiscal years, each under the calendar-year key SEC frames it as (annual), or on calendar quarters (quarterly). Quarterly comparisons of off-calendar filers are missing at least one calendar quarter per year — see caveats.',
+        'Align on fiscal years, each under the calendar-year key SEC frames it as (annual), or on calendar quarters (quarterly). A quarter that has no value is named in caveats.',
       ),
     periods: periodsLimit.schema(true),
   }),
@@ -545,7 +537,9 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
             company: z.string().describe('Company name.'),
             concept: z.string().describe('Concept the value belongs to.'),
             period: z.string().describe('Aligned calendar period key (e.g. "CY2024", "CY2024Q2").'),
-            value: z.number().describe('Reported value.'),
+            value: z
+              .number()
+              .describe('Reported value, or a derived one where derived_from is set.'),
             unit: z.string().describe('Unit of measure for this value.'),
             taxonomy: z.string().describe('Taxonomy the value was read from.'),
             tag: z
@@ -556,7 +550,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
             frame: z
               .string()
               .describe(
-                'Underlying XBRL frame; differs from period for point-in-time concepts (CY2024Q3I under CY2024).',
+                'Underlying XBRL frame; differs from period for point-in-time concepts (CY2024Q3I under CY2024). A quarter SEC gives no frame repeats its period.',
               ),
             period_end: z
               .string()
@@ -567,6 +561,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
             accession_number: z
               .string()
               .describe('Source filing accession number — pass to secedgar_get_filing.'),
+            derived_from: derivedFromField,
           })
           .describe('One company-concept-period value.'),
       )
@@ -631,7 +626,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
     dataset: datasetSchema
       .optional()
       .describe(
-        'Dataframe of the full aligned series, every period, with cells[] columns. Absent when canvas is unavailable.',
+        'Dataframe of the full aligned series, every period, with cells[] columns; derived marks computed values. Absent when canvas is unavailable.',
       ),
   }),
 
@@ -784,8 +779,9 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
       facts: CompanyFactsResponse;
       fiscalYearKey: () => ReadonlyMap<string, string>;
       name: string;
+      quarters: QuarterlySeries | undefined;
       related: RelatedTagReading[];
-      rows: Array<FramedUnit & SeriesRow>;
+      rows: AlignedRow[];
       target: { tags: readonly string[]; taxonomy: string };
     }> = [];
     const gaps: Array<{
@@ -945,8 +941,15 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
         );
       }
 
-      /** Each concept with single-quarter values, under quarterly alignment. */
-      const quarterLines: QuarterlyLine[] = [];
+      if (!hasAnnualReport(facts)) {
+        // The caveat carries the earlier-holder reading, already listed above on its own (#359).
+        if (company.earlierHolderReading) caveatSet.delete(company.earlierHolderReading);
+        caveatSet.add(
+          `${name}: ${newRegistrantCaveat(company, { periodType: input.period_type, retryPeriodTypes: ['quarterly'] })}`,
+        );
+      }
+      const recasts =
+        input.period_type === 'quarterly' ? companyRecastDates(facts, input.taxonomy) : [];
       /** Read once, and only when an annual matrix meets an instant. */
       let yearKeys: Map<string, string> | undefined;
       const fiscalYearKey = () => {
@@ -1009,14 +1012,17 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
           target.tags,
           target.tagSelection,
         );
-        // series[] is sorted newest-first by period end.
+        const quarters =
+          series && input.period_type === 'quarterly'
+            ? companyQuarterlySeries(facts, target, series, recasts)
+            : undefined;
         const checked: CheckedLine = {
           concept,
-          newest: series?.series[0],
+          newest: newestValue(series?.series[0], quarters?.rows[0]),
           related: relatedTagReadings(facts, related),
           parts: totalPartsFor(effectiveConcept, input.taxonomy),
         };
-        if (!series || series.series.length === 0) {
+        if (!series || !checked.newest) {
           gap(checked, effectiveConcept, usedFallback, series?.tagsTried ?? target.tags);
           checkedLines.push(checked);
           continue;
@@ -1026,14 +1032,22 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
          * Series is newest-first, so the first frame mapping to a period key wins
          * and later (older) frames for the same key are skipped. An annual matrix
          * keys only fiscal-year-end instants, one per fiscal year, so no interim
-         * snapshot can take a year's place.
+         * snapshot can take a year's place. A quarter SEC gives no frame joins under the
+         * calendar key it falls in, and has no cell when another quarter holds that key.
          */
         const seen = new Set<string>();
-        const aligned: Array<FramedUnit & SeriesRow> = [];
+        const aligned: AlignedRow[] = [];
         const units = unitsByConcept.get(concept) ?? new Set<string>();
         /** Newest instant an annual matrix left out for not falling on a fiscal-year end. */
         let offYearEnd: FramedUnit | undefined;
-        for (const unit of series.series) {
+        const unframed = (quarters?.rows ?? []).flatMap((row) =>
+          !row.frame && QUARTER_FRAME.test(row.period) ? [{ ...row, frame: row.period }] : [],
+        );
+        const values: Array<FramedUnit & Pick<QuarterRow, 'derivedFrom'>> = [
+          ...series.series,
+          ...unframed,
+        ].sort((a, b) => b.end.localeCompare(a.end));
+        for (const unit of values) {
           const period = periodKey(unit, input.period_type, fiscalYearKey);
           if (!period && input.period_type === 'annual' && INSTANT_FRAME.test(unit.frame)) {
             offYearEnd ??= unit;
@@ -1055,6 +1069,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
             period_end: unit.end,
             form: unit.form,
             accession_number: unit.accn,
+            ...derivedFromOf(unit),
           });
         }
 
@@ -1070,35 +1085,6 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
           checkedLines.push(checked);
           continue;
         }
-        /**
-         * Per-company × concept single-quarter caveat under quarterly alignment
-         * (#289, #302): kept per concept rather than pooled so a 3-quarter revenue
-         * series never masks a 1-quarter cash-flow series.
-         */
-        if (
-          input.period_type === 'quarterly' &&
-          series.series.some((u) => DURATION_QUARTER_FRAME.test(u.frame))
-        ) {
-          const line: QuarterlyLine = {
-            concept,
-            tag: series.tag,
-            unit: series.unit,
-            frames: series.series.map((u) => u.frame),
-          };
-          quarterLines.push(line);
-          const ytdUnits = ytdSeriesFromCompanyFacts(
-            facts,
-            target.taxonomy,
-            target.tags,
-            target.tagSelection,
-            series.unit,
-          );
-          for (const caveat of singleQuarterCaveats(line, series.series, ytdUnits.values(), {
-            target: 'get_financials',
-          })) {
-            caveatSet.add(`${name} / ${concept}: ${caveat}`);
-          }
-        }
         unitsByConcept.set(concept, units);
         alignedLines.push({
           concept,
@@ -1106,6 +1092,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
           facts,
           fiscalYearKey,
           name,
+          quarters,
           related: checked.related,
           rows: aligned,
           target,
@@ -1138,17 +1125,6 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
           caveatSet.add(`${name} / ${concept}: ${caveat}`);
         }
       }
-
-      /**
-       * Prefixed per company: the missing quarter is a property of that filer's
-       * fiscal calendar, not of the comparison as a whole. Annual alignment never
-       * surfaces it — the gap is invisible once quarters roll up to a year. The
-       * prefix names the concepts too unless the caveat covers every one compared (#332).
-       */
-      for (const { caveat, concepts } of missingQuarterCaveats(quarterLines)) {
-        const every = concepts.length === resolvedTargets.length;
-        caveatSet.add(`${name}${every ? '' : ` / ${concepts.join(', ')}`}: ${caveat}`);
-      }
     }
 
     if (cells.length === 0) {
@@ -1171,7 +1147,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
       const levers = [
         ...[...retryCompanies].map(
           ([taxonomy, names]) =>
-            `Retry with taxonomy: "${taxonomy}" — ${listNames(names)} ${names.length === 1 ? 'reports' : 'report'} under ${taxonomy}.`,
+            `Retry with taxonomy: "${taxonomy}" — ${AND.format(names)} ${names.length === 1 ? 'reports' : 'report'} under ${taxonomy}.`,
         ),
         ...relatedLeverSentences([...relatedLevers.values()]),
         ...(offYearEndPairs.length > 0 ? [QUARTERLY_SNAPSHOT_HINT] : []),
@@ -1209,6 +1185,38 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
     const inlinePeriods = allPeriods.slice(0, inlinePeriodCount(cellCounts, periods));
     const inlineSet = new Set(inlinePeriods);
     const inlineCells = cells.filter((c) => inlineSet.has(c.period));
+
+    /**
+     * The quarters each company has no value for inside the window, by date and reason. The
+     * prefix names the concepts too unless the caveat covers every one compared (#332).
+     */
+    for (const lines of Map.groupBy(alignedLines, ({ facts }) => facts).values()) {
+      const name = lines[0]?.name ?? '';
+      const inWindow = lines.flatMap(({ concept, quarters, rows }) => {
+        const oldest = rows.findLast(({ period }) => inlineSet.has(period));
+        return quarters && oldest ? [{ concept, quarters, since: oldest.end }] : [];
+      });
+      const gaps = inWindow.map(({ concept, quarters, since }) => ({
+        concept,
+        gaps: quarters.gapsSince(since),
+      }));
+      for (const { caveat, concepts } of quarterGapCaveats(gaps)) {
+        const every = concepts.length === resolvedTargets.length;
+        caveatSet.add(`${name}${every ? '' : ` / ${concepts.join(', ')}`}: ${caveat}`);
+      }
+      const unaligned = new Set(
+        inWindow.flatMap(({ quarters, since }) =>
+          quarters.rows.flatMap(({ end, period }) =>
+            end >= since && !QUARTER_FRAME.test(period) ? [period.replaceAll('/', ' to ')] : [],
+          ),
+        ),
+      );
+      if (unaligned.size > 0) {
+        caveatSet.add(
+          `${name}: the matrix has no cell for ${AND.format([...unaligned])}, because another of its quarters ends nearer that calendar quarter. secedgar_get_financials with period_type: "quarterly" returns every quarter.`,
+        );
+      }
+    }
 
     // Interior annual holes (#344, over the full aligned series) and restatements separating
     // values shown side by side (#337), per company and concept — both from facts in hand.
@@ -1289,7 +1297,9 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
     for (const { company, facts, name } of companyFacts) {
       if (!facts) continue;
       for (const { concept, effectiveConcept, target } of resolvedTargets) {
-        const newestCell = inlineCells.find((c) => c.cik === company.cik && c.concept === concept);
+        const newestCell = inlineCells.find(
+          (c) => c.cik === company.cik && c.concept === concept && !c.derived_from,
+        );
         if (!newestCell) continue;
         const caveat = revenueSubsetCaveat(
           effectiveConcept,
@@ -1331,7 +1341,11 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
     const bridge = getCanvasBridge();
     if (bridge) {
       const registered = await bridge.registerDataframe(ctx, {
-        rows: cells.map((c) => ({ ...c })),
+        rows: cells.map(({ derived_from, ...cell }) => ({
+          ...cell,
+          ...derivedFromColumns(derived_from),
+        })),
+        typeWhenAllNull: DERIVED_COLUMN_TYPES,
         sourceTool: 'secedgar_compare_companies',
         queryParams: {
           companies: included.map((c) => c.cik),
@@ -1479,7 +1493,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
     out.push('', '### Values');
     for (const cell of ordered) {
       out.push(
-        `- ${cell.concept} | ${escapeMarkdownInline(cell.company)} (CIK ${cell.cik}) | ${cell.period} = ${cell.value} ${cell.unit} | ${cell.taxonomy}:${cell.tag} | frame ${cell.frame} | ends ${cell.period_end} | ${cell.form} [${cell.accession_number}]`,
+        `- ${cell.concept} | ${escapeMarkdownInline(cell.company)} (CIK ${cell.cik}) | ${cell.period} = ${cell.value} ${cell.unit}${derivedFromText(cell.derived_from)} | ${cell.taxonomy}:${cell.tag} | frame ${cell.frame} | ends ${cell.period_end} | ${cell.form} [${cell.accession_number}]`,
       );
     }
 
@@ -1487,7 +1501,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
       out.push('', `### Not reported (${result.gaps.length})`);
       for (const gap of result.gaps) {
         out.push(
-          `- ${escapeMarkdownInline(gap.company)} (CIK ${gap.cik}) reports no ${gap.concept} — tried: ${gap.tags_tried.join(', ')}${
+          `- ${escapeMarkdownInline(gap.company)} (CIK ${gap.cik}) reports no ${result.period_type} ${gap.concept} — tried: ${gap.tags_tried.join(', ')}${
             gap.retry_taxonomy ? ` — resolves under ${gap.retry_taxonomy}` : ''
           }${gap.retry_tag ? ` to ${gap.retry_tag}` : ''}`,
         );
