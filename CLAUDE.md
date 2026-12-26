@@ -145,7 +145,7 @@ An edit can break any of these without a type error. The evidence behind each on
 - Percent of class and voting powers are per reporting person, and joint filers repeat the same shares. Never sum them.
 - 13D and 13G are separate XML schemas, so `beneficial-ownership-parser.ts` keeps separate parsers. Before 2024-12-18 (`STRUCTURED_FROM`) schedules are text and can't be parsed.
 - Order 13F amendments by acceptance time, never `amendmentNo` (`composeHoldings`). A restatement replaces what came before it; new holdings add to it.
-- Look up a CUSIP for the searched quarter's last month (`issuer-cusip.ts`), since a 13F table carries the CUSIP in force at quarter end. The ticker file alone never says whose it was: 13D and 13G filings on the CUSIP do, then SEC's description of the security, then a listing the company still has under the same issuer number (`cusip-issuer.ts`).
+- Look up a CUSIP for the searched quarter's last month (`issuer-cusip.ts`), since a 13F table carries the CUSIP in force at quarter end. The ticker file alone never says whose it was: 13D and 13G filings on the CUSIP do, then SEC's description of the security. When those don't give it to the company, a listing it still has under the same issuer number can, even over filings that name another registrant (`cusip-issuer.ts`).
 - A typed ticker is searched whoever had it that quarter. A name or CIK stays with its company, through the tickers it had. With no evidence for an issuer, return none.
 - 13F values filed before 2023-01-03 are in thousands. Scale each accession by its own filing date.
 - A 13F values a put or call at its underlying shares. Any total over holdings says how much of it is options.
