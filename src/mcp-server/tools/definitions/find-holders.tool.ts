@@ -43,7 +43,7 @@ import {
   type CusipMiss,
   findIssuerCusip,
   OWNERSHIP_SCHEDULES,
-  type Row,
+  type UncomparedRow,
 } from '@/services/edgar/cusip-issuer.js';
 import {
   cleanDisplayName,
@@ -173,9 +173,30 @@ function unknownIssuerText(
 const UNCHECKED_ISSUER =
   "The search for the SCHEDULE 13D and 13G filings that name a CUSIP's issuer failed, so the issuer was not checked against them: this answer rests on SEC's ticker file and fails-to-deliver descriptions. Retry to have it checked.";
 
-/** The notice for a CUSIP the company's listing since might have settled, had SEC served it (#362). */
-function uncomparedText({ security, ticker }: Row, month: string, company: string): string {
-  return `Whether CUSIP ${security.cusip}, which ${ticker} had in ${month}, is ${escapeMarkdownInline(company)}'s could not be checked against the company's listing since: SEC's fails-to-deliver files for a later month, or the company's filings, could not be read or are not out yet. Retry to have it checked; files that are not out yet take SEC a few weeks.`;
+/** The notice for a CUSIP the company's listing since might have settled, and why it stayed open (#362, #365). */
+function uncomparedText(
+  { reason, security, speaking, ticker }: UncomparedRow,
+  month: string,
+  company: string,
+): string {
+  const prefix = `Whether CUSIP ${security.cusip}, which ${escapeMarkdownInline(ticker)} had in ${month}, is ${escapeMarkdownInline(company)}'s could not be checked against the company's listing since:`;
+  const symbols = OR.format(speaking.map(escapeMarkdownInline));
+  switch (reason) {
+    case 'file_failed':
+      return `${prefix} SEC's fails-to-deliver files for a later month could not be read. Retry to have it checked.`;
+    case 'no_later_fails':
+      return `${prefix} SEC's later fails-to-deliver files list no fails for ${symbols}.`;
+    case 'not_out':
+      return `${prefix} SEC's fails-to-deliver files for a later month are not out yet; they take SEC a few weeks.`;
+    case 'half_posted':
+      return `${prefix} SEC's newest fails-to-deliver month is only half posted, and no later file read lists fails for ${symbols}; the second half takes SEC a few weeks.`;
+    case 'reports_unread':
+      return `${prefix} the company's filings could not be searched. Retry to have it checked.`;
+    default: {
+      const unhandled: never = reason;
+      return unhandled;
+    }
+  }
 }
 
 /** Why an issuer has no CUSIP for the quarter's last `month` (YYYY-MM), as a clause (#329). */
@@ -503,6 +524,7 @@ export const findHoldersTool = tool('secedgar_find_holders', {
           optional('The newest fails-to-deliver files could not be read', { after: month }, () =>
             api.getFailsMonthAfter(month, settles, checkScope),
           ),
+        listed: (cik) => api.isListedCik(cik, scope),
         registrants: () => api.getAllEntries(scope),
         reported: (cik) =>
           optional("A company's filings could not be searched", { cik }, () =>

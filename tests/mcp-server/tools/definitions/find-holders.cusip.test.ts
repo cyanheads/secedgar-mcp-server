@@ -108,8 +108,12 @@ const EXTENDED_TICKER_FILE = JSON.stringify({
   ...EXTRA_TICKERS,
 });
 
-/** A file's answer: its bytes, a page, a bare status, or `'silent'` for headers that never come. */
-type FileAnswer = Uint8Array<ArrayBuffer> | string | number;
+/** A file's answer: its bytes, a page, a bare status, `'silent'`, or a custom responder. */
+type FileAnswer =
+  | Uint8Array<ArrayBuffer>
+  | string
+  | number
+  | ((signal?: AbortSignal | null) => Response | Promise<Response>);
 
 /** Every SEC request the stub answered, in order. */
 let requested: string[];
@@ -123,12 +127,15 @@ let files: Record<string, FileAnswer>;
 let totals: Record<string, number>;
 /** What a search for the 13D and 13G filings on a CUSIP answers: those recorded, or a failure. */
 let schedules: 'recorded' | 'silent' | number;
+/** Per-test 13D/13G rows keyed by CUSIP, merged ahead of the recorded fixture. */
+let extraSchedules: Record<string, [string, string, string, string[], string[]][]>;
 /** CIK → the date of its first registration or periodic report, or how the search for one fails. */
 let reports: Record<string, string> | 'silent' | number;
 /** How many searches for a first report answer 500 before `reports` answers. */
 let reportFailures: number;
 
 function answerFile(answer: FileAnswer, signal?: AbortSignal | null): Response | Promise<Response> {
+  if (typeof answer === 'function') return answer(signal);
   if (answer === 'silent') {
     return new Promise((_resolve, reject) => {
       signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
@@ -172,7 +179,8 @@ function searchAnswer(url: URL): Response {
 const isScheduleSearch = (url: URL) => url.searchParams.get('forms')?.includes('13G') ?? false;
 
 function scheduleAnswer(url: URL): Response {
-  const hits = (SCHEDULES.get(url.searchParams.get('q') ?? '') ?? []).map(
+  const cusip = url.searchParams.get('q') ?? '';
+  const hits = (extraSchedules[cusip] ?? SCHEDULES.get(cusip) ?? []).map(
     ([adsh, file_date, form, ciks, display_names]) => ({
       _id: `${adsh}:cover.htm`,
       _source: { adsh, ciks, display_names, file_date, form },
@@ -201,6 +209,7 @@ beforeEach(() => {
   ];
   totals = {};
   schedules = 'recorded';
+  extraSchedules = {};
   reports = {};
   reportFailures = 0;
   files = { '202609a': FIRST_HALF, '202609b': SECOND_HALF };
@@ -1032,8 +1041,18 @@ describe('findHoldersTool — a listing the company still has settles its CUSIP 
     [1810560, 'REVB', 'REVELATION BIOSCIENCES, INC.'],
     [1744489, 'DIS', 'Walt Disney Co'],
   ];
-  const UNCOMPARED = (cusip: string, ticker: string, month: string, company: string) =>
-    `Whether CUSIP ${cusip}, which ${ticker} had in ${month}, is ${company}'s could not be checked against the company's listing since: SEC's fails-to-deliver files for a later month, or the company's filings, could not be read or are not out yet. Retry to have it checked; files that are not out yet take SEC a few weeks.`;
+  const UNCOMPARED = (cusip: string, ticker: string, month: string, company: string, why: string) =>
+    `Whether CUSIP ${cusip}, which ${ticker} had in ${month}, is ${company}'s could not be checked against the company's listing since: ${why}`;
+  const UNCOMPARED_FILE_FAILED =
+    "SEC's fails-to-deliver files for a later month could not be read. Retry to have it checked.";
+  const UNCOMPARED_NOT_OUT =
+    "SEC's fails-to-deliver files for a later month are not out yet; they take SEC a few weeks.";
+  const UNCOMPARED_REPORTS =
+    "the company's filings could not be searched. Retry to have it checked.";
+  const UNCOMPARED_NO_FAILS = (symbols: string) =>
+    `SEC's later fails-to-deliver files list no fails for ${symbols}.`;
+  const UNCOMPARED_HALF_POSTED = (symbols: string) =>
+    `SEC's newest fails-to-deliver month is only half posted, and no later file read lists fails for ${symbols}; the second half takes SEC a few weeks.`;
 
   beforeEach(() => {
     tickerFile = JSON.stringify(
@@ -1127,9 +1146,11 @@ describe('findHoldersTool — a listing the company still has settles its CUSIP 
         'FMX',
         '2026-09',
         'MEXICAN ECONOMIC DEVELOPMENT INC (CIK 0001061736)',
+        UNCOMPARED_HALF_POSTED('FMX'),
       );
       expect(bag(result.structuredContent).resolved_issuer_cik).not.toBe('0001061736');
       expect(String(bag(result.structuredContent).notice)).toContain(notice);
+      expect(String(bag(result.structuredContent).notice)).not.toContain('Retry');
       expect(readCommonMark(allText(result))).toContain(notice);
       expect(reportsRead()).toEqual([]);
     });
@@ -1240,11 +1261,15 @@ describe('findHoldersTool — a listing the company still has settles its CUSIP 
   });
 
   describe('when the later files or the company’s filings cannot be read', () => {
-    it.each<[string, () => void]>([
-      ['no later month is served', () => delete files['202611b']],
-      ['the later files fail', () => Object.assign(files, { '202611a': 503, '202611b': 503 })],
-      ['the search for its filings fails', () => (reports = 500)],
-    ])('keeps the answer it had and says so: %s', async (_label, fail) => {
+    it.each<[string, () => void, string]>([
+      ['no later month is served', () => delete files['202611b'], UNCOMPARED_NOT_OUT],
+      [
+        'the later files fail',
+        () => Object.assign(files, { '202611a': 503, '202611b': 503 }),
+        UNCOMPARED_FILE_FAILED,
+      ],
+      ['the search for its filings fails', () => (reports = 500), UNCOMPARED_REPORTS],
+    ])('keeps the answer it had and says so: %s', async (_label, fail, why) => {
       fail();
       const typed = bag(
         (await holders({ issuer: 'BBD', quarter: '2026-Q3' }, 5_000)).structuredContent,
@@ -1252,14 +1277,169 @@ describe('findHoldersTool — a listing the company still has settles its CUSIP 
       expect(typed).toMatchObject({
         resolved_issuer_cik: '0001035683',
         search_key: '059460303',
-        notice: UNCOMPARED('059460303', 'BBD', '2026-09', 'BANK BRADESCO (CIK 0001160330)'),
+        notice: UNCOMPARED('059460303', 'BBD', '2026-09', 'BANK BRADESCO (CIK 0001160330)', why),
       });
 
       const named = await holders({ issuer: '0001161125', quarter: '2026-Q3' }, 5_000);
-      const notice = UNCOMPARED('059520106', 'BCH', '2026-09', 'BANK OF CHILE (CIK 0001161125)');
+      const notice = UNCOMPARED(
+        '059520106',
+        'BCH',
+        '2026-09',
+        'BANK OF CHILE (CIK 0001161125)',
+        why,
+      );
       expect(bag(named.structuredContent)).toMatchObject({ search_mode: 'name' });
       expect(String(bag(named.structuredContent).notice)).toContain(notice);
       expect(readCommonMark(allText(named))).toContain(notice);
+    });
+
+    it('reports Case A when an older later month fails after a newer whole month has no row (#365)', async () => {
+      vi.setSystemTime(new Date('2026-12-26T12:00:00.000Z'));
+      const withoutBch = file('20261125', BBD);
+      files = {
+        '202609b': file('20260929', BCH),
+        '202611a': withoutBch,
+        '202611b': withoutBch,
+        '202610a': withoutBch,
+        '202610b': 503,
+      };
+      const expected = UNCOMPARED(
+        '059520106',
+        'BCH',
+        '2026-09',
+        'BANK OF CHILE (CIK 0001161125)',
+        UNCOMPARED_FILE_FAILED,
+      );
+
+      const byTicker = await holders({ issuer: 'BCH', quarter: '2026-Q3' });
+      expect(bag(byTicker.structuredContent).resolved_issuer_cik).toBeUndefined();
+      expect(String(bag(byTicker.structuredContent).notice)).toContain(expected);
+      expect(readCommonMark(allText(byTicker))).toContain(expected);
+
+      const byCik = await holders({ issuer: '0001161125', quarter: '2026-Q3' });
+      expect(bag(byCik.structuredContent)).toMatchObject({ search_mode: 'name' });
+      expect(String(bag(byCik.structuredContent).notice)).toContain(expected);
+      expect(readCommonMark(allText(byCik))).toContain(expected);
+
+      // Control: once 202610b succeeds with BCH (uncached because sideRead unread is not cached),
+      // the check settles to BANK OF CHILE with no notice.
+      files['202610b'] = file('20261030', BCH);
+      const settled = await holders({ issuer: 'BCH', quarter: '2026-Q3' });
+      expect(settled.structuredContent).toMatchObject({
+        resolved_issuer_cik: '0001161125',
+        resolved_issuer_name: 'BANK OF CHILE',
+        search_key: '059520106',
+      });
+      expect(settled.structuredContent).not.toHaveProperty('notice');
+    });
+
+    it('reports Case B when the only later month posted is whole with no row for the ticker (#365)', async () => {
+      vi.setSystemTime(new Date('2026-11-20T12:00:00.000Z'));
+      const withoutBch = file('20261030', BBD);
+      files = {
+        '202609b': file('20260929', BCH),
+        '202610a': withoutBch,
+        '202610b': withoutBch,
+      };
+      const expected = UNCOMPARED(
+        '059520106',
+        'BCH',
+        '2026-09',
+        'BANK OF CHILE (CIK 0001161125)',
+        UNCOMPARED_NO_FAILS('BCH'),
+      );
+
+      const byCik = await holders({ issuer: '0001161125', quarter: '2026-Q3' });
+      expect(bag(byCik.structuredContent)).toMatchObject({ search_mode: 'name' });
+      expect(String(bag(byCik.structuredContent).notice)).toContain(expected);
+      expect(String(bag(byCik.structuredContent).notice)).not.toContain('Retry');
+      expect(readCommonMark(allText(byCik))).toContain(expected);
+
+      const byTicker = await holders({ issuer: 'BCH', quarter: '2026-Q3' });
+      expect(bag(byTicker.structuredContent).resolved_issuer_cik).toBeUndefined();
+      expect(String(bag(byTicker.structuredContent).notice)).toContain(expected);
+      expect(readCommonMark(allText(byTicker))).toContain(expected);
+    });
+
+    it('reports Case C when every later month is whole without the ticker (#365)', async () => {
+      vi.setSystemTime(new Date('2026-12-26T12:00:00.000Z'));
+      const withoutBch = file('20261125', BBD);
+      files = {
+        '202609b': file('20260929', BCH),
+        '202611a': withoutBch,
+        '202611b': withoutBch,
+        '202610a': withoutBch,
+        '202610b': withoutBch,
+      };
+      const expected = UNCOMPARED(
+        '059520106',
+        'BCH',
+        '2026-09',
+        'BANK OF CHILE (CIK 0001161125)',
+        UNCOMPARED_NO_FAILS('BCH'),
+      );
+
+      const byTicker = await holders({ issuer: 'BCH', quarter: '2026-Q3' });
+      expect(bag(byTicker.structuredContent).resolved_issuer_cik).toBeUndefined();
+      expect(String(bag(byTicker.structuredContent).notice)).toContain(expected);
+      expect(String(bag(byTicker.structuredContent).notice)).not.toContain('Retry');
+      expect(readCommonMark(allText(byTicker))).toContain(expected);
+
+      const byCik = await holders({ issuer: '0001161125', quarter: '2026-Q3' });
+      expect(bag(byCik.structuredContent)).toMatchObject({ search_mode: 'name' });
+      expect(String(bag(byCik.structuredContent).notice)).toContain(expected);
+      expect(readCommonMark(allText(byCik))).toContain(expected);
+    });
+
+    it('names the speaking current ticker in the no-later-fails notice for a former ticker (#365)', async () => {
+      vi.setSystemTime(new Date('2026-12-26T12:00:00.000Z'));
+      const withoutElpc = file('20261125', BBD);
+      files = {
+        '202206b': file('20220630', '20441B605|ELP|100|COMPANHIA PARANAENSE DE ENERGI|10.00'),
+        '202611a': withoutElpc,
+        '202611b': withoutElpc,
+        '202610a': withoutElpc,
+        '202610b': withoutElpc,
+        '202609a': withoutElpc,
+        '202609b': withoutElpc,
+      };
+      const result = await holders({ issuer: 'ELP', quarter: '2022-Q2' });
+      const expected = UNCOMPARED(
+        '20441B605',
+        'ELP',
+        '2022-06',
+        'ENERGY CO OF PARANA (CIK 0001041792)',
+        UNCOMPARED_NO_FAILS('ELPC'),
+      );
+      expect(bag(result.structuredContent).resolved_issuer_cik).toBeUndefined();
+      expect(String(bag(result.structuredContent).notice)).toContain(expected);
+      expect(readCommonMark(allText(result))).toContain(expected);
+    });
+
+    it('reports file_failed rather than not_out when laterFails hits the 15 s check timeout (#365)', async () => {
+      const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+        const timer = new AbortController();
+        setTimeout(() => timer.abort(new DOMException('timed out', 'TimeoutError')), ms);
+        return timer.signal;
+      });
+      onTestFinished(() => timeout.mockRestore());
+      // 202611 finishes at 8 s (under FAILS_WAIT_MS = 10 s, without BCH), then 202610 stalls so the
+      // 15 s checkSignal aborts getFailsMonthAfter before 202610's own 10 s wait expires.
+      const withoutBch = file('20261125', BBD);
+      const delayedWithoutBch: FileAnswer = () =>
+        new Promise((resolve) => setTimeout(() => resolve(new Response(withoutBch)), 8_000));
+      files = {
+        '202609b': file('20260929', BCH),
+        '202611a': withoutBch,
+        '202611b': delayedWithoutBch,
+        '202610a': 'silent',
+        '202610b': 'silent',
+      };
+      const result = await holders({ issuer: 'BCH', quarter: '2026-Q3' }, 15_300);
+      const notice = String(bag(result.structuredContent).notice);
+      expect(notice).toContain(UNCOMPARED_FILE_FAILED);
+      expect(notice).not.toContain('not out yet');
+      expect(readCommonMark(allText(result))).toContain(UNCOMPARED_FILE_FAILED);
     });
 
     // SEC fails about one of these searches in fifty, and the next attempt gets through.
@@ -1296,7 +1476,8 @@ describe('findHoldersTool — a listing the company still has settles its CUSIP 
       const result = await holders({ issuer: 'BBD', quarter: '2026-Q3' });
 
       expect(result.structuredContent).toMatchObject({ resolved_issuer_cik: '0001035683' });
-      expect(String(bag(result.structuredContent).notice)).toContain('or are not out yet');
+      expect(String(bag(result.structuredContent).notice)).toContain(UNCOMPARED_NOT_OUT);
+      expect(String(bag(result.structuredContent).notice)).not.toContain('Retry');
       expect(filesRead()).toEqual(['202609a', '202609b']);
     });
 
@@ -1338,6 +1519,144 @@ describe('findHoldersTool — a listing the company still has settles its CUSIP 
         error: { code: JsonRpcErrorCode.RequestCancelled },
       });
       expect(searched()).toEqual([]);
+    });
+  });
+
+  describe('when 13D and 13G filings name another currently listed company (#366)', () => {
+    const ZZQ = '123456107|ZZQ|100|NORDIC MARINE HLDGS INC COM|10.00';
+    const ZZQW = '123456115|ZZQW|100|NORDIC MARINE HLDGS INC WT|2.00';
+    const NORDIC_SCHEDULES: [string, string, string, string[], string[]][] = [
+      [
+        '0000900002-26-000001',
+        '2026-05-14',
+        'SCHEDULE 13G',
+        ['0000900002', '0000900101'],
+        ['Nordic Marine Holdings  (CIK 0000900002)', 'FILER ONE  (CIK 0000900101)'],
+      ],
+      [
+        '0000900002-26-000002',
+        '2026-06-14',
+        'SCHEDULE 13G',
+        ['0000900002', '0000900102'],
+        ['Nordic Marine Holdings  (CIK 0000900002)', 'FILER TWO  (CIK 0000900102)'],
+      ],
+    ];
+
+    beforeEach(() => {
+      tickerFile = JSON.stringify({
+        0: { cik_str: 900001, ticker: 'ZZQ', title: 'Alder Creek Therapeutics, Inc.' },
+        1: { cik_str: 900001, ticker: 'ZZQW', title: 'Alder Creek Therapeutics, Inc.' },
+        2: { cik_str: 900002, ticker: 'NMHWW', title: 'Nordic Marine Holdings' },
+      });
+      funds = [];
+      files = {
+        '202609b': file('20260929', ZZQ, ZZQW),
+        '202611b': file('20261125', ZZQ, ZZQW),
+      };
+      extraSchedules = { '123456107': NORDIC_SCHEDULES };
+      reports = { '0000900001': '2020-01-15' };
+    });
+
+    it('keeps the 13D/13G issuer for a typed ticker and skips laterFails and hasReportedBy', async () => {
+      const result = await holders({ issuer: 'ZZQ', quarter: '2026-Q3' });
+
+      expect(result.structuredContent).toMatchObject({
+        resolved_issuer_cik: '0000900002',
+        resolved_issuer_name: 'Nordic Marine Holdings',
+        search_mode: 'cusip',
+        search_key: '123456107',
+      });
+      expect(result.structuredContent).not.toHaveProperty('notice');
+      expect(String(bag(result.structuredContent).resolvedAs)).toContain(
+        'SCHEDULE 13D and 13G filings on that CUSIP name its issuer as Nordic Marine Holdings (CIK 0000900002), not Alder Creek Therapeutics, Inc. (CIK 0000900001)',
+      );
+      expect(readCommonMark(allText(result))).toContain(
+        'Resolved issuer: Nordic Marine Holdings (CIK 0000900002)',
+      );
+      expect(filesRead()).toEqual(['202609a', '202609b']);
+      expect(reportsRead()).toEqual([]);
+    });
+
+    it.each(['0000900001', 'Alder Creek Therapeutics, Inc.'])(
+      'rejects the CUSIP on %s, keeps others clean of shared prefix, and skips laterFails',
+      async (issuer) => {
+        const result = await holders({ issuer, quarter: '2026-Q3' });
+
+        expect(result.structuredContent).toMatchObject({
+          resolved_issuer_cik: '0000900001',
+          resolved_issuer_name: 'Alder Creek Therapeutics, Inc.',
+          search_mode: 'name',
+          search_key: '"Alder Creek Therapeutics, Inc."',
+        });
+        const notice = String(bag(result.structuredContent).notice);
+        expect(notice).toContain(
+          'SCHEDULE 13D and 13G filings name Nordic Marine Holdings (CIK 0000900002) as the issuer of CUSIP 123456107',
+        );
+        expect(notice).not.toContain('could not be checked');
+        expect(notice).not.toContain('123456115');
+        expect(readCommonMark(allText(result))).toContain(notice);
+        expect(filesRead()).toEqual(['202609a', '202609b']);
+        expect(reportsRead()).toEqual([]);
+      },
+    );
+
+    it('also skips hasListingStill when the 13D/13G issuer is listed only in company_tickers_mf.json', async () => {
+      tickerFile = JSON.stringify({
+        0: { cik_str: 900001, ticker: 'ZZQ', title: 'Alder Creek Therapeutics, Inc.' },
+      });
+      funds = [[900002, 'S000090001', 'C000090001', 'NMHF']];
+
+      const result = await holders({ issuer: 'ZZQ', quarter: '2026-Q3' });
+
+      expect(result.structuredContent).toMatchObject({
+        resolved_issuer_cik: '0000900002',
+        resolved_issuer_name: 'Nordic Marine Holdings',
+        search_key: '123456107',
+      });
+      expect(result.structuredContent).not.toHaveProperty('notice');
+      expect(filesRead()).toEqual(['202609a', '202609b']);
+      expect(reportsRead()).toEqual([]);
+    });
+
+    it('does not skip hasListingStill when the 13D/13G issuer appears only in data/former-names.json', async () => {
+      // 0001618756 is in data/former-names.json with no current ticker.
+      tickerFile = JSON.stringify({
+        0: { cik_str: 900001, ticker: 'ZZQ', title: 'Alder Creek Therapeutics, Inc.' },
+      });
+      extraSchedules = {
+        '123456107': [
+          [
+            '0001618756-26-000001',
+            '2026-05-14',
+            'SCHEDULE 13G',
+            ['0001618756', '0000900101'],
+            [
+              '1011773 B.C. UNLIMITED LIABILITY CO  (CIK 0001618756)',
+              'FILER ONE  (CIK 0000900101)',
+            ],
+          ],
+          [
+            '0001618756-26-000002',
+            '2026-06-14',
+            'SCHEDULE 13G',
+            ['0001618756', '0000900102'],
+            [
+              '1011773 B.C. UNLIMITED LIABILITY CO  (CIK 0001618756)',
+              'FILER TWO  (CIK 0000900102)',
+            ],
+          ],
+        ],
+      };
+
+      const result = await holders({ issuer: 'ZZQ', quarter: '2026-Q3' });
+
+      expect(result.structuredContent).toMatchObject({
+        resolved_issuer_cik: '0000900001',
+        resolved_issuer_name: 'Alder Creek Therapeutics, Inc.',
+        search_key: '123456107',
+      });
+      expect(filesRead()).toEqual(['202609a', '202609b', '202611a', '202611b']);
+      expect(reportsRead()).toEqual([['0000900001', '2026-09-30']]);
     });
   });
 });

@@ -33,6 +33,7 @@ import {
   getEdgarApiService,
   initEdgarApiService,
 } from '@/services/edgar/edgar-api-service.js';
+import { SecClient } from '@/services/edgar/sec-client.js';
 
 const PG = { cik: '0000080424', name: 'PROCTER & GAMBLE Co', ticker: 'PG' };
 const HEADER = 'SETTLEMENT DATE|CUSIP|SYMBOL|QUANTITY (FAILS)|DESCRIPTION|PRICE';
@@ -82,21 +83,28 @@ const trickle: Answer = () => {
 let answers: Record<string, Answer[]>;
 /** The files requested, in order. */
 let requested: string[];
+/** Rows served by `company_tickers_mf.json`. */
+let mfTickers: [number, string, string, string][];
+/** Total `fetch` calls made. */
+let fetchCount: number;
 
 beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date('2026-12-21T12:00:00.000Z'));
   vi.spyOn(logger, 'warning').mockImplementation(() => {});
   requested = [];
+  mfTickers = [];
+  fetchCount = 0;
   answers = { '202609a': [bytes(WITHOUT_PG)], '202609b': [bytes(WITH_PG)] };
   vi.stubGlobal(
     'fetch',
     vi.fn(async (url: string, init: RequestInit) => {
+      fetchCount++;
       if (url.endsWith('/company_tickers.json')) {
         return Response.json({ '0': { cik_str: 80424, ticker: 'PG', title: PG.name } });
       }
       if (url.endsWith('/company_tickers_mf.json')) {
-        return Response.json({ fields: ['cik', 'seriesId', 'classId', 'symbol'], data: [] });
+        return Response.json({ fields: ['cik', 'seriesId', 'classId', 'symbol'], data: mfTickers });
       }
       const half = /cnsfails(\w+)\.zip$/.exec(url)?.[1];
       if (half === undefined) throw new Error(`unrouted fetch: ${url}`);
@@ -413,5 +421,203 @@ describe('getFailsMonthAfter — the newest files since a month (#362)', () => {
     expect(await outcomeOf(100, '2026-11')).toBe('742718999');
     expect((await newestAfter('2026-09')).pg).toBe('742718999');
     expect(requested).toEqual(['202611a', '202611b']);
+  });
+
+  it('returns an older unread month instead of a newer whole month that did not settle (#365)', async () => {
+    answers = {
+      '202611a': [bytes(WITHOUT_PG)],
+      '202611b': [bytes(WITHOUT_PG)],
+      '202610a': [bytes(WITHOUT_PG)],
+      '202610b': [status(503)],
+    };
+    expect(await newestAfter('2026-09')).toEqual({ files: ['read', 'unread'], pg: undefined });
+    expect(requested).toEqual(['202611a', '202611b', '202610a', '202610b']);
+  });
+
+  it('returns an older unread month after a newer half-posted month that did not settle (#365)', async () => {
+    answers = {
+      '202611a': [bytes(WITHOUT_PG)],
+      '202610a': [bytes(WITHOUT_PG)],
+      '202610b': [status(503)],
+    };
+    expect(await newestAfter('2026-09')).toEqual({ files: ['read', 'unread'], pg: undefined });
+    expect(requested).toEqual(['202611a', '202611b', '202610a', '202610b']);
+  });
+
+  it('still returns immediately when a month with an unread half settles the check (#365)', async () => {
+    answers = {
+      '202611a': [bytes(NOVEMBER)],
+      '202611b': [status(503)],
+      '202610b': [bytes(WITHOUT_PG)],
+    };
+    expect(await newestAfter('2026-09')).toEqual({ files: ['read', 'unread'], pg: '742718999' });
+    expect(requested).toEqual(['202611a', '202611b']);
+  });
+
+  it('returns null when no later month is posted yet (#365)', async () => {
+    answers = {};
+    const all404 = getEdgarApiService().getFailsMonthAfter(
+      '2026-09',
+      ({ securities }) => securities.has('PG'),
+      scope(),
+    );
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await all404).toBeNull();
+
+    const noLaterMonth = getEdgarApiService().getFailsMonthAfter(
+      '2026-11',
+      ({ securities }) => securities.has('PG'),
+      scope(),
+    );
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await noLaterMonth).toBeNull();
+  });
+});
+
+describe('loadFailsMonth — sideRead isolation', () => {
+  const sideScope = (signal = new AbortController().signal) =>
+    new CallScope(signal, { sideRead: true, singleAttempt: true });
+
+  it('forwards sideRead: true to SecClient for side-read loads and sideRead: false for primary loads', async () => {
+    const seen: Array<{ sideRead: boolean; singleAttempt: boolean; url: string }> = [];
+    const orig = SecClient.prototype.tryFetchBytes;
+    vi.spyOn(SecClient.prototype, 'tryFetchBytes').mockImplementation(function (
+      this: SecClient,
+      url,
+      callScope,
+    ) {
+      seen.push({
+        sideRead: callScope.sideRead,
+        singleAttempt: callScope.singleAttempt,
+        url,
+      });
+      return orig.call(this, url, callScope);
+    });
+
+    answers['202611a'] = [bytes(WITHOUT_PG)];
+    answers['202611b'] = [bytes(WITH_PG)];
+    const side = getEdgarApiService().getFailsMonthAfter(
+      '2026-09',
+      ({ securities }) => securities.has('PG'),
+      sideScope(),
+    );
+    await vi.advanceTimersByTimeAsync(100);
+    await side;
+
+    expect(seen).toHaveLength(2);
+    expect(seen.every((s) => s.sideRead && s.singleAttempt)).toBe(true);
+
+    seen.length = 0;
+    expect(await outcomeOf(100, '2026-09')).toBe('742718109');
+    expect(seen).toHaveLength(2);
+    expect(seen.every((s) => !s.sideRead && s.singleAttempt)).toBe(true);
+  });
+
+  it('never lets a primary findCusip join an in-flight side-read load, while a later side read joins the primary', async () => {
+    // Warm the ticker index so findCusip goes straight to getFailsMonth.
+    await outcomeOf(100, '2026-06');
+    requested = [];
+
+    answers['202611a'] = [bytes(WITHOUT_PG), bytes(WITHOUT_PG)];
+    answers['202611b'] = [delayed(5_000, WITHOUT_PG), bytes(WITH_PG)];
+
+    const side1 = getEdgarApiService().getFailsMonthAfter(
+      '2026-09',
+      ({ securities }) => securities.has('PG'),
+      sideScope(),
+    );
+    await vi.advanceTimersByTimeAsync(50);
+    expect(requested).toEqual(['202611a', '202611b']);
+
+    // Primary findCusip starts its own primary load instead of waiting 5 s on the side read.
+    const primary = lookUp('2026-11');
+    // Let findCusip resolve its cached ticker index and enter getFailsMonth before side2 joins.
+    await Promise.resolve();
+    // A second side read joins the now-active primary load rather than launching a 3rd download.
+    const side2 = getEdgarApiService().getFailsMonthAfter(
+      '2026-09',
+      ({ securities }) => securities.has('PG'),
+      sideScope(),
+    );
+    await vi.advanceTimersByTimeAsync(100);
+
+    expect(primary.state.outcome).toBe('742718109');
+    expect((await side2)?.securities.get('PG')?.cusip).toBe('742718109');
+    expect(requested).toEqual(['202611a', '202611b', '202611a', '202611b']);
+
+    // When the slower side read finishes later, it must not overwrite the primary's clean cache entry.
+    await vi.advanceTimersByTimeAsync(5_500);
+    await vi.advanceTimersByTimeAsync(100);
+    await side1;
+    expect(await outcomeOf(100, '2026-11')).toBe('742718109');
+    expect(requested.filter((half) => half.startsWith('202611'))).toEqual([
+      '202611a',
+      '202611b',
+      '202611a',
+      '202611b',
+    ]);
+  });
+
+  it('does not cache an unread side-read failure so a subsequent primary findCusip retries immediately', async () => {
+    await outcomeOf(100, '2026-06');
+    requested = [];
+
+    answers['202611a'] = [bytes(WITHOUT_PG), bytes(WITHOUT_PG)];
+    answers['202611b'] = [status(503), bytes(WITH_PG)];
+
+    const side = getEdgarApiService().getFailsMonthAfter(
+      '2026-09',
+      ({ securities }) => securities.has('PG'),
+      sideScope(),
+    );
+    await vi.advanceTimersByTimeAsync(100);
+    expect((await side)?.files).toEqual(['read', 'unread']);
+    expect(requested).toEqual(['202611a', '202611b']);
+
+    // Immediately (0 s elapsed, well inside FAILS_RETRY_MS) a primary lookup retries and succeeds.
+    expect(await outcomeOf(100, '2026-11')).toBe('742718109');
+    expect(requested).toEqual(['202611a', '202611b', '202611a', '202611b']);
+  });
+
+  it('still caches a clean side-read month for later primary and side reads', async () => {
+    await outcomeOf(100, '2026-06');
+    requested = [];
+
+    answers['202611a'] = [bytes(WITHOUT_PG)];
+    answers['202611b'] = [bytes(WITH_PG)];
+
+    const side = getEdgarApiService().getFailsMonthAfter(
+      '2026-09',
+      ({ securities }) => securities.has('PG'),
+      sideScope(),
+    );
+    await vi.advanceTimersByTimeAsync(100);
+    expect((await side)?.securities.get('PG')?.cusip).toBe('742718109');
+    expect(requested).toEqual(['202611a', '202611b']);
+
+    expect(await outcomeOf(100, '2026-11')).toBe('742718109');
+    expect(requested).toEqual(['202611a', '202611b']);
+  });
+});
+
+describe('isListedCik (#366)', () => {
+  it('matches current equity and fund-trust CIKs with zero extra fetches and excludes former-name-only CIKs', async () => {
+    mfTickers = [[36405, 'S000002839', 'C000092055', 'VOO']];
+    const api = getEdgarApiService();
+    const call = scope();
+
+    const entriesPromise = api.getAllEntries(call);
+    await vi.advanceTimersByTimeAsync(100);
+    const entries = await entriesPromise;
+    const fetchesAfterWarm = fetchCount;
+    // Real delisted entry in data/former-names.json: present in allEntries with no ticker.
+    expect(entries.some((e) => e.cik === '0001618756' && e.ticker === undefined)).toBe(true);
+
+    expect(await api.isListedCik('0000080424', call)).toBe(true);
+    expect(await api.isListedCik('80424', call)).toBe(true);
+    expect(await api.isListedCik('0000036405', call)).toBe(true);
+    expect(await api.isListedCik('0001618756', call)).toBe(false);
+    expect(await api.isListedCik('0009999999', call)).toBe(false);
+    expect(fetchCount).toBe(fetchesAfterWarm);
   });
 });

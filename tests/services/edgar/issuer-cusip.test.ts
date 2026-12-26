@@ -15,6 +15,7 @@ import {
   cusipQuery,
   type IssuerListings,
   isDescribed,
+  isOpenedByAnother,
   lookUpCusip,
   readsFails,
 } from '@/services/edgar/issuer-cusip.js';
@@ -407,5 +408,39 @@ describe('isDescribed', () => {
       true,
     );
     expect(isDescribed([], 'IPASS INC')).toBe(false);
+  });
+});
+
+describe('isOpenedByAnother', () => {
+  const security = (description: string) => ({
+    cusip: '000000100',
+    description,
+    settled: '2026-09-30',
+  });
+
+  it('returns false immediately when the description already names the company', () => {
+    const company = { cik: '0000000001', names: ['ACME CORP'] };
+    const other = { cik: '0000000002', name: 'ACME CORP HOLDINGS', ticker: 'ACMH' };
+    expect(isOpenedByAnother(company, security('ACME CORP HOLDINGS COM'), [other])).toBe(false);
+  });
+
+  it('returns true when the description opens with another listed registrant’s multi-word name', () => {
+    const creditSuisse = { cik: '0001053092', names: ['CREDIT SUISSE AG'] };
+    const ubs = { cik: '0001114446', name: 'UBS AG', ticker: 'AMUB' };
+    expect(isOpenedByAnother(creditSuisse, security('UBS AG ETRACS GOLD SHS CVD CAL'), [ubs])).toBe(
+      true,
+    );
+  });
+
+  it.each<[string, CikMatch]>([
+    ['a single-word registrant name', { cik: '0001114446', name: 'UBS', ticker: 'UBS' }],
+    ['a longer registrant name', { cik: '0001114446', name: 'UBS AG London', ticker: 'AMUB' }],
+    ['the company itself', { cik: '0001053092', name: 'UBS AG', ticker: 'GLDI' }],
+    ['a registrant with no name', { cik: '0001114446', ticker: 'AMUB' }],
+  ])('returns false for %s', (_label, registrant) => {
+    const creditSuisse = { cik: '0001053092', names: ['CREDIT SUISSE AG'] };
+    expect(
+      isOpenedByAnother(creditSuisse, security('UBS AG ETRACS GOLD SHS CVD CAL'), [registrant]),
+    ).toBe(false);
   });
 });

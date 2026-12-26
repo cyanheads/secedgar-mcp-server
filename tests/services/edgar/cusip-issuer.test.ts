@@ -49,6 +49,7 @@ type Rows = Omit<ListedCusips, 'current'>;
 const findIssuerCusip = (listed: Rows, filedTo: string, schedules: IssuerReads['schedules']) =>
   decide({ ...listed, current: [] }, filedTo, {
     laterFails: () => Promise.reject(new Error('no ticker of the company now')),
+    listed: () => Promise.resolve(false),
     registrants: () => Promise.reject(new Error('no ticker of the company now')),
     reported: () => Promise.reject(new Error('no ticker of the company now')),
     schedules,
@@ -384,6 +385,7 @@ describe('findIssuerCusip — the listing a company still has (#362)', () => {
   });
   const readsOf = (reads: Partial<IssuerReads> = {}) => ({
     laterFails: vi.fn(reads.laterFails ?? (async () => later({ BBD: '059460303' }))),
+    listed: vi.fn(reads.listed ?? (async () => false)),
     registrants: vi.fn(reads.registrants ?? (async () => [])),
     reported: vi.fn(reads.reported ?? (async () => true)),
     schedules: vi.fn(reads.schedules ?? recorded),
@@ -416,7 +418,6 @@ describe('findIssuerCusip — the listing a company still has (#362)', () => {
 
   it.each<[string, Partial<IssuerReads>]>([
     ['another issuer number', { laterFails: async () => later({ BBD: '059461303' }) }],
-    ['no row for its ticker', { laterFails: async () => later({ ZZZ: '059460303' }) }],
     ['the number, for a company not a registrant by then', { reported: async () => false }],
   ])('leaves the filings’ answer when a later month has %s', async (_label, over) => {
     const byTicker = await lookUp(typed(BRADESCO, BBD), readsOf(over));
@@ -427,15 +428,22 @@ describe('findIssuerCusip — the listing a company still has (#362)', () => {
     expect(byCompany).not.toHaveProperty('uncompared');
   });
 
-  it.each<[string, Partial<IssuerReads>]>([
-    ['no later month', { laterFails: async () => undefined }],
+  it.each<[string, Partial<IssuerReads>, string]>([
+    ['no later month out yet', { laterFails: async () => null }, 'not_out'],
+    ['later files read failed', { laterFails: async () => undefined }, 'file_failed'],
     [
       'a file that was not read',
       { laterFails: async () => later({ ZZZ: '1' }, ['read', 'unread']) },
+      'file_failed',
     ],
-    ['no answer on the company’s filings', { reported: async () => undefined }],
-  ])('names the row it could not compare, given %s', async (_label, over) => {
-    const uncompared = { security: BBD.security, ticker: 'BBD' };
+    [
+      'no row for its ticker in whole later files (#365)',
+      { laterFails: async () => later({ ZZZ: '059460303' }) },
+      'no_later_fails',
+    ],
+    ['no answer on the company’s filings', { reported: async () => undefined }, 'reports_unread'],
+  ])('names the row it could not compare, given %s', async (_label, over, reason) => {
+    const uncompared = { reason, security: BBD.security, speaking: ['BBD'], ticker: 'BBD' };
     expect(await lookUp(typed(BRADESCO, BBD), readsOf(over))).toMatchObject({
       holder: { kind: 'filed' },
       uncompared,
@@ -443,6 +451,42 @@ describe('findIssuerCusip — the listing a company still has (#362)', () => {
     expect(await lookUp(own(BRADESCO, BBD), readsOf(over))).toMatchObject({
       kind: 'unmapped',
       uncompared,
+    });
+  });
+
+  it('names speaking tickers on uncompared for former-ticker and multi-ticker lookups (#365)', async () => {
+    const ELP = listed('ELP', '20441B605', 'COMPANHIA PARANAENSE DE ENERGI', '2022-06-30');
+    const COPEL = { cik: '0001041792', names: ['ENERGY CO OF PARANA'] };
+    const reads = readsOf({
+      laterFails: async () => later({ ZZZ: '999999999' }),
+      schedules: async () => [],
+    });
+    expect(await lookUp(typed(COPEL, ELP), reads, ['ELPC'])).toMatchObject({
+      holder: { kind: 'unknown' },
+      uncompared: {
+        reason: 'no_later_fails',
+        security: ELP.security,
+        speaking: ['ELPC'],
+        ticker: 'ELP',
+      },
+    });
+    expect(await lookUp(typed(COPEL, ELP), reads, ['ELPC', 'ELP2'])).toMatchObject({
+      uncompared: {
+        reason: 'no_later_fails',
+        speaking: ['ELPC', 'ELP2'],
+        ticker: 'ELP',
+      },
+    });
+    // Whole later month lists only another ticker of the company under a different issuer number.
+    const multiReads = readsOf({
+      laterFails: async () => later({ BBDN: '05946K101' }),
+    });
+    expect(await lookUp(typed(BRADESCO, BBD), multiReads, ['BBD', 'BBDN'])).toMatchObject({
+      uncompared: {
+        reason: 'no_later_fails',
+        speaking: ['BBD'],
+        ticker: 'BBD',
+      },
     });
   });
 
@@ -460,13 +504,27 @@ describe('findIssuerCusip — the listing a company still has (#362)', () => {
       'lists none of its tickers',
       later({ ZZZ: '059460303' }, ['read', 'absent']),
       ['BBD'],
-      { uncompared: { security: BBD.security, ticker: 'BBD' } },
+      {
+        uncompared: {
+          reason: 'half_posted',
+          security: BBD.security,
+          speaking: ['BBD'],
+          ticker: 'BBD',
+        },
+      },
     ],
     [
       'lists only another ticker of its own, numbered otherwise',
       later({ BBDN: '05946K101' }, ['read', 'absent']),
       ['BBD', 'BBDN'],
-      { uncompared: { security: BBD.security, ticker: 'BBD' } },
+      {
+        uncompared: {
+          reason: 'half_posted',
+          security: BBD.security,
+          speaking: ['BBD'],
+          ticker: 'BBD',
+        },
+      },
     ],
     [
       'lists the ticker under another number',
@@ -602,11 +660,100 @@ describe('findIssuerCusip — the listing a company still has (#362)', () => {
   it('names the row it could not compare beside the ticker the company had then', async () => {
     const OVERSTOCK = { cik: '0001130713', names: ['OVERSTOCK.COM, INC'] };
     const OSTK = listed('OSTK', '690370101', 'OVERSTOCK COM INC DEL', '2022-06-28');
-    const reads = readsOf({ laterFails: async () => undefined });
+    const reads = readsOf({ laterFails: async () => null });
     expect(await lookUp({ ...own(OVERSTOCK, BBD), earlier: [OSTK] }, reads)).toMatchObject({
       earlier: true,
       ticker: 'OSTK',
-      uncompared: { security: BBD.security, ticker: 'BBD' },
+      uncompared: { reason: 'not_out', security: BBD.security, speaking: ['BBD'], ticker: 'BBD' },
+    });
+  });
+
+  describe('when 13D and 13G filings name another currently listed company (#366)', () => {
+    const ALDER = { cik: '0000900001', names: ['Alder Creek Therapeutics, Inc.'] };
+    const NORDIC = { cik: '0000900002', name: 'Nordic Marine Holdings' };
+    const ZZQ = listed('ZZQ', '123456107', 'NORDIC MARINE HLDGS INC COM', '2026-09-29');
+    const ZZQW = listed('ZZQW', '123456115', 'NORDIC MARINE HLDGS INC WT', '2026-09-29');
+    const nordicSchedules = async () => hitsOf(filings([NORDIC.cik, NORDIC.name], 2));
+
+    it('keeps the 13D/13G issuer on typed ticker and skips laterFails and reported', async () => {
+      const reads = readsOf({
+        laterFails: async () => later({ ZZQ: '123456107' }),
+        listed: async (cik) => cik === NORDIC.cik,
+        schedules: nordicSchedules,
+      });
+      const lookup = await lookUp(typed(ALDER, ZZQ), reads, ['ZZQ']);
+      expect(lookup).toEqual({
+        kind: 'mapped',
+        earlier: false,
+        holder: { kind: 'filed', issuer: NORDIC },
+        others: [],
+        security: ZZQ.security,
+        ticker: 'ZZQ',
+        unchecked: false,
+      });
+      expect(reads.listed).toHaveBeenCalledWith(NORDIC.cik);
+      expect(reads.laterFails).not.toHaveBeenCalled();
+      expect(reads.reported).not.toHaveBeenCalled();
+    });
+
+    it('rejects as other_issuer on CIK/name, keeps others clean, and skips laterFails and reported', async () => {
+      const reads = readsOf({
+        laterFails: async () => later({ ZZQ: '123456107' }),
+        listed: async (cik) => cik === NORDIC.cik,
+        schedules: nordicSchedules,
+      });
+      const lookup = await lookUp({ ...own(ALDER, ZZQ), others: [ZZQW] }, reads, ['ZZQ']);
+      expect(lookup).toEqual({
+        kind: 'unmapped',
+        miss: { reason: 'other_issuer', issuer: NORDIC, security: ZZQ.security, ticker: 'ZZQ' },
+        others: [],
+        unchecked: false,
+      });
+      expect(reads.laterFails).not.toHaveBeenCalled();
+      expect(reads.reported).not.toHaveBeenCalled();
+    });
+
+    it('omits uncompared even when later files would have failed or listed no fails (#365 + #366)', async () => {
+      const reads = readsOf({
+        laterFails: async () => undefined,
+        listed: async (cik) => cik === NORDIC.cik,
+        schedules: nordicSchedules,
+      });
+      const lookup = await lookUp(typed(ALDER, ZZQ), reads, ['ZZQ']);
+      expect(lookup).toMatchObject({ holder: { kind: 'filed', issuer: NORDIC } });
+      expect(lookup).not.toHaveProperty('uncompared');
+      expect(reads.laterFails).not.toHaveBeenCalled();
+    });
+
+    it('falls through to a confirmed earlier ticker on CIK/name with no uncompared (#366)', async () => {
+      const OVERSTOCK = { cik: '0001130713', names: ['OVERSTOCK.COM, INC'] };
+      const OSTK = listed('OSTK', '690370101', 'OVERSTOCK COM INC DEL', '2022-06-28');
+      const reads = readsOf({
+        laterFails: async () => later({ ZZQ: '123456107' }),
+        listed: async (cik) => cik === NORDIC.cik,
+        schedules: async (cusip) => (cusip === '123456107' ? nordicSchedules() : recorded(cusip)),
+      });
+      const lookup = await lookUp({ ...own(OVERSTOCK, ZZQ), earlier: [OSTK] }, reads, ['ZZQ']);
+      expect(lookup).toMatchObject({
+        kind: 'mapped',
+        earlier: true,
+        ticker: 'OSTK',
+        security: OSTK.security,
+      });
+      expect(lookup).not.toHaveProperty('uncompared');
+      expect(reads.laterFails).not.toHaveBeenCalled();
+    });
+
+    it('still runs hasListingStill when the 13D/13G issuer is not currently listed', async () => {
+      const reads = readsOf({
+        laterFails: async () => later({ ZZQ: '123456107' }),
+        listed: async () => false,
+        schedules: nordicSchedules,
+      });
+      expect(await lookUp(typed(ALDER, ZZQ), reads, ['ZZQ'])).toMatchObject({
+        holder: { kind: 'company' },
+      });
+      expect(reads.laterFails).toHaveBeenCalledTimes(1);
     });
   });
 

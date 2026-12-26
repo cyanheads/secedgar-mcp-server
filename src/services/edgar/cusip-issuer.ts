@@ -33,9 +33,12 @@ export const OWNERSHIP_SCHEDULES = ['SC 13D', 'SC 13G', 'SCHEDULE 13D', 'SCHEDUL
 export interface IssuerReads {
   /**
    * The newest fails-to-deliver files for a later month than the one looked up that `settles`
-   * accepts, else the newest of any.
+   * accepts, else a failing month, else the newest of any; `null` when no later month is out yet;
+   * `undefined` when the read failed or timed out.
    */
-  laterFails(settles: (fails: FailsMonth) => boolean): Promise<FailsMonth | undefined>;
+  laterFails(settles: (fails: FailsMonth) => boolean): Promise<FailsMonth | null | undefined>;
+  /** Whether SEC's current ticker files list `cik` (#366). */
+  listed(cik: string): Promise<boolean>;
   /** Every company SEC's ticker file lists. */
   registrants(): Promise<readonly CikMatch[]>;
   /** Whether a company had registered a security or filed a periodic report by the quarter's end. */
@@ -68,6 +71,26 @@ export interface Row {
   readonly ticker: string;
 }
 
+/** Why the company's listing since could not confirm or rule out a CUSIP (#365). */
+export type UncomparedReason =
+  /** A later fails-to-deliver file could not be read or timed out. */
+  | 'file_failed'
+  /** Every later fails-to-deliver file read was whole and listed no fails for the ticker(s). */
+  | 'no_later_fails'
+  /** SEC has not posted fails-to-deliver files for any month after the quarter yet. */
+  | 'not_out'
+  /** The newest later month is only half posted and no later file read lists the ticker(s). */
+  | 'half_posted'
+  /** The search for the company's registrations and periodic reports failed. */
+  | 'reports_unread';
+
+/** A row the company's listing since might have settled, and why the check left it open (#365). */
+export interface UncomparedRow extends Row {
+  readonly reason: UncomparedReason;
+  /** The company's current fails-to-deliver symbol(s) checked in later months. */
+  readonly speaking: readonly string[];
+}
+
 /** Whose security a typed ticker's CUSIP is. */
 export type CusipHolder =
   /** The company the input resolved to. `filedAs` is the name the schedules on the CUSIP give it. */
@@ -85,8 +108,8 @@ export type CusipLookup = {
   readonly others: readonly OtherSecurity[];
   /** Whether a search for the schedules failed, leaving the ticker file and description to decide. */
   readonly unchecked: boolean;
-  /** The row the company's listing since might have settled, had it been read. */
-  readonly uncompared?: Row;
+  /** The row the company's listing since might have settled, and why it stayed open (#365). */
+  readonly uncompared?: UncomparedRow;
 } & (
   | ({
       readonly kind: 'mapped';
@@ -112,7 +135,7 @@ export async function findIssuerCusip(
   read: IssuerReads,
 ): Promise<CusipLookup> {
   let unchecked = false;
-  let uncompared: Row | undefined;
+  let uncompared: UncomparedRow | undefined;
   const hitsByCusip = new Map<string, Promise<readonly EftsHit[] | undefined>>();
   const readCusip = (cusip: string): Promise<readonly EftsHit[] | undefined> => {
     let pending = hitsByCusip.get(cusip);
@@ -150,14 +173,16 @@ export async function findIssuerCusip(
     const settles = (fails: FailsMonth) =>
       isListed(fails) || speaking.some((symbol) => fails.securities.has(symbol));
     const later = await read.laterFails(settles);
-    const listed = later !== undefined && isListed(later);
-    // Its row under another number says the listing is gone. So does no row in any month, once the
-    // newest is out whole.
-    if (!listed && later && (settles(later) || later.files.every((state) => state === 'read'))) {
+    const listed = later != null && isListed(later);
+    // Only a row for the speaking ticker(s) under another issuer number proves the listing moved;
+    // absence from whole fails-to-deliver files means zero fails were reported, not delisting (#365).
+    if (!listed && later != null && settles(later)) {
       return false;
     }
     const settled = listed ? await read.reported(company.cik) : undefined;
-    if (settled === undefined) uncompared = { security, ticker };
+    if (settled === undefined) {
+      uncompared = { reason: uncomparedReason(listed, later), security, speaking, ticker };
+    }
     // The schedules could not have overruled it.
     if (settled) unchecked = false;
     return settled ?? false;
@@ -176,7 +201,13 @@ export async function findIssuerCusip(
     const { security, ticker } = typed;
     const schedules = await schedulesOn(typed);
     let holder = holderOf(company, typed, schedules, filedTo);
-    if (holder.kind !== 'company' && (await hasListingStill(typed))) {
+    // A later listing only overrules schedules on an older unlisted registrant, never another
+    // company that is itself currently listed in SEC's ticker files (#366).
+    if (
+      holder.kind !== 'company' &&
+      !(holder.kind === 'filed' && (await read.listed(holder.issuer.cik))) &&
+      (await hasListingStill(typed))
+    ) {
       holder = companyHolder(company, schedules);
     }
     return {
@@ -196,7 +227,11 @@ export async function findIssuerCusip(
   else {
     const schedules = await schedulesOn(own);
     const rejected = rejectionOf(company, own, schedules, filedTo);
-    if (!rejected || (await hasListingStill(own))) {
+    if (
+      !rejected ||
+      (!(rejected.reason === 'other_issuer' && (await read.listed(rejected.issuer.cik))) &&
+        (await hasListingStill(own)))
+    ) {
       const { security, ticker } = own;
       return {
         kind: 'mapped',
@@ -424,4 +459,14 @@ function rejectionOf(
   return holder
     ? { reason: 'other_holder', holder, ticker }
     : { reason: 'other_security', security, ticker };
+}
+
+/** Why a later-listing check left the CUSIP open (#365). */
+function uncomparedReason(listed: boolean, later: FailsMonth | null | undefined): UncomparedReason {
+  if (listed) return 'reports_unread';
+  if (later === undefined) return 'file_failed';
+  if (later === null) return 'not_out';
+  if (later.files.includes('unread')) return 'file_failed';
+  if (!later.files.includes('read')) return 'not_out';
+  return later.files.includes('absent') ? 'half_posted' : 'no_later_fails';
 }

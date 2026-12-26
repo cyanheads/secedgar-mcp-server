@@ -189,6 +189,7 @@ const failsMonthOf = (files: readonly FailsFile[]): FailsMonth => ({
 /** A fails-to-deliver month being loaded. */
 interface FailsLoad {
   readonly month: Promise<FailsMonth>;
+  readonly sideRead: boolean;
   /** The month as it stands, a file still on its way counting as `unread`. */
   readonly soFar: () => FailsMonth;
 }
@@ -362,6 +363,8 @@ interface TickerCache {
   formerTickers: FormerTickerIndex;
   /** Set while the live fund slice is missing after a failed load: when a resolution may refetch it (#119). */
   fundRetryAt: number | undefined;
+  /** Zero-padded CIKs currently listed in company_tickers.json or company_tickers_mf.json (#366). */
+  listedCiks: ReadonlySet<string>;
   /** When `baseRows` loaded. The index expires a TTL after it; a fund-slice retry leaves it alone. */
   loadedAt: number;
 }
@@ -1033,6 +1036,16 @@ class EdgarApiService {
     return cache.allEntries;
   }
 
+  /**
+   * Whether SEC's current ticker files (`company_tickers.json` or `company_tickers_mf.json`)
+   * list any ticker for `cik` (#366). Former-name-only rows from `data/former-names.json` are
+   * excluded.
+   */
+  async isListedCik(cik: string, scope: CallScope): Promise<boolean> {
+    const cache = await this.getTickerCache(scope);
+    return cache.listedCiks.has(cik.padStart(10, '0'));
+  }
+
   // --- SEC API Methods ---
 
   /**
@@ -1126,18 +1139,18 @@ class EdgarApiService {
 
   /**
    * The newest fails-to-deliver files SEC serves for a month after `month` (YYYY-MM) that
-   * `settles` accepts, else the newest of any, or `undefined` while none is out (#362). SEC posts
-   * a month's first half about when it ends and the second about two weeks later, and a ticker
-   * with no fails has no row, so the search starts at the last whole month and steps back over
-   * ones that settle nothing. One that failed ends it.
+   * `settles` accepts, else the failing month when an unread file ends the walk (#365), else the
+   * newest of any, or `null` while none is out (#362). SEC posts a month's first half about when
+   * it ends and the second about two weeks later, and a ticker with no fails has no row, so the
+   * search starts at the last whole month and steps back over ones that settle nothing.
    */
   async getFailsMonthAfter(
     month: string,
     settles: (fails: FailsMonth) => boolean,
     scope: CallScope,
-  ): Promise<FailsMonth | undefined> {
+  ): Promise<FailsMonth | null> {
     const now = new Date();
-    let newest: FailsMonth | undefined;
+    let newest: FailsMonth | null = null;
     for (let back = 1; back <= NEWEST_FAILS_MONTHS_TRIED; back++) {
       const candidate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - back, 1))
         .toISOString()
@@ -1145,8 +1158,8 @@ class EdgarApiService {
       if (candidate <= month) break;
       const fails = await this.getFailsMonth(candidate, scope);
       if (settles(fails)) return fails;
+      if (fails.files.includes('unread')) return fails;
       if (fails.files.some((state) => state !== 'absent')) newest ??= fails;
-      if (fails.files.includes('unread')) break;
     }
     return newest;
   }
@@ -1168,7 +1181,9 @@ class EdgarApiService {
    * A month's fails-to-deliver files, from the cache or a load every call asking meanwhile
    * shares. The load belongs to no caller, so a call that is cancelled, or waits out
    * {@link FAILS_WAIT_MS} and reads what has come, ends only its own wait. The load's failures
-   * are not charged to the callers.
+   * are not charged to the callers. A primary read never joins an in-flight side-read load — it
+   * starts a primary load and replaces the shared slot, while side reads may still join a primary
+   * load (matching `#288`).
    */
   private async getFailsMonth(month: string, waiter: CallScope): Promise<FailsMonth> {
     waiter.signal.throwIfAborted();
@@ -1176,13 +1191,18 @@ class EdgarApiService {
     if (cached !== undefined && Date.now() < cached.until) return cached.data;
 
     let load = this.failsLoads.get(month);
-    if (load === undefined) {
+    if (load === undefined || (load.sideRead && !waiter.sideRead)) {
       const files = [UNREAD_FAILS_FILE, UNREAD_FAILS_FILE];
-      load = {
-        month: this.loadFailsMonth(month, files).finally(() => this.failsLoads.delete(month)),
+      const sideRead = waiter.sideRead;
+      const entry: FailsLoad = {
+        month: this.loadFailsMonth(month, files, sideRead).finally(() => {
+          if (this.failsLoads.get(month) === entry) this.failsLoads.delete(month);
+        }),
+        sideRead,
         soFar: () => failsMonthOf(files),
       };
-      this.failsLoads.set(month, load);
+      this.failsLoads.set(month, entry);
+      load = entry;
     }
     const { month: loaded, soFar } = load;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1198,15 +1218,21 @@ class EdgarApiService {
 
   /**
    * Read both halves of a month into `files` as they come, one attempt each, and cache the
-   * month. Never rejects.
+   * month. Never rejects. A side-read load forwards `sideRead` to {@link SecClient} and never
+   * caches an `'unread'` outcome, so a {@link SideReadTier} timeout cannot suppress a subsequent
+   * primary lookup (matching `#288`).
    */
-  private async loadFailsMonth(month: string, files: FailsFile[]): Promise<FailsMonth> {
+  private async loadFailsMonth(
+    month: string,
+    files: FailsFile[],
+    sideRead: boolean,
+  ): Promise<FailsMonth> {
     const limit = new AbortController();
     const timer = setTimeout(
       () => limit.abort(new DOMException('The load ran out of time.', 'TimeoutError')),
       FAILS_LOAD_LIMIT_MS,
     );
-    const scope = new CallScope(limit.signal, { singleAttempt: true });
+    const scope = new CallScope(limit.signal, { singleAttempt: true, sideRead });
     await Promise.all(
       ['a', 'b'].map(async (half, i) => {
         files[i] = await this.readFailsFile(`${month.replace('-', '')}${half}`, scope);
@@ -1215,12 +1241,17 @@ class EdgarApiService {
     clearTimeout(timer);
 
     const data = failsMonthOf(files);
-    const standsMs = data.files.includes('unread')
-      ? FAILS_RETRY_MS
-      : getServerConfig().tickerCacheTtl * 1000;
+    const unread = data.files.includes('unread');
+    if (unread && sideRead) return data;
+    const now = Date.now();
+    const existing = this.failsCache.get(month);
+    const hasCleanFresh =
+      existing !== undefined && now < existing.until && !existing.data.files.includes('unread');
+    if (hasCleanFresh && (unread || sideRead)) return data;
+    const standsMs = unread ? FAILS_RETRY_MS : getServerConfig().tickerCacheTtl * 1000;
     this.failsCache.set(
       month,
-      { data, until: Date.now() + standsMs },
+      { data, until: now + standsMs },
       data.securities.size * FAILS_SECURITY_BYTES,
     );
     return data;
@@ -1889,6 +1920,7 @@ class EdgarApiService {
     const byTicker = new Map<string, CikMatch>();
     const byCik = new Map<string, CikMatch>();
     const bySeriesId = new Map<string, CikMatch>();
+    const listedCiks = new Set<string>();
     const allEntries: CikMatch[] = [];
     const mirrorFunds: FundRow[] = [];
 
@@ -1903,6 +1935,7 @@ class EdgarApiService {
         ...(row.name ? { name: row.name } : {}),
       };
       byTicker.set(row.ticker.toUpperCase(), match);
+      listedCiks.add(match.cik);
       const existing = byCik.get(match.cik);
       byCik.set(match.cik, existing ? pickPreferredTicker(existing, match) : match);
       if (match.name) allEntries.push(match);
@@ -1915,6 +1948,7 @@ class EdgarApiService {
         ...(row.seriesId ? { seriesId: row.seriesId } : {}),
         ...(row.classId ? { classId: row.classId } : {}),
       };
+      listedCiks.add(match.cik);
       const tickerKey = row.ticker.toUpperCase();
       if (!byTicker.has(tickerKey)) byTicker.set(tickerKey, match);
 
@@ -1936,6 +1970,7 @@ class EdgarApiService {
       byTicker,
       formerTickers: buildFormerTickerIndex(formerTickerRows),
       fundRetryAt: funds.retryAt,
+      listedCiks,
       loadedAt,
     };
     return this.tickerCache;
