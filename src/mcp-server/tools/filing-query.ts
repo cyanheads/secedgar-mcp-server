@@ -360,6 +360,20 @@ export function parseFilingQuery(typed: string): FilingQuery {
   return { typed, root, respelled, tooDeep: false };
 }
 
+/**
+ * The words and phrases of a query that only requires them, in order, or `undefined` for one that
+ * excludes, joins with OR, or holds a `NEAR()`, a wildcard, or nothing.
+ */
+export function plainTerms({ root }: FilingQuery): string[] | undefined {
+  if (!root) return;
+  const terms: string[] = [];
+  for (const node of root.kind === 'all' && !root.negated ? root.nodes : [root]) {
+    if (isGroup(node) || node.kind === 'near' || node.negated || node.text.includes('*')) return;
+    terms.push(node.text);
+  }
+  return terms;
+}
+
 /** `nodes` as one node: the single node itself, or a group of them. */
 function grouped(kind: Group['kind'], nodes: QueryNode[]): QueryNode {
   const [only] = nodes;

@@ -22,9 +22,13 @@ import { buildToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
  * for that mode's `dataset` (#321), `related_tags` naming the parts of a total (#319), and
  * the fund `available_report_periods` saying it is partial (#320), then for the insider
  * `equity_swap` flag (#331) and derivative terms (#339), the 13F cover-page fields (#336),
- * the fund debt and derivative terms (#338), and `first_reported` (#337).
+ * the fund debt and derivative terms (#338), and `first_reported` (#337), then for
+ * `derived_from` on a computed quarter, `frame_value`, `open_market_by_month` and its totals,
+ * the 13F `total_market_value_usd`, and the notices of `secedgar_dataframe_describe`
+ * and `secedgar_get_filing`, then for the 13F cross-quarter comparison fields
+ * (`compared_*`, `exited_positions*`, #360).
  */
-const TOTAL_BYTE_BUDGET = 45_421;
+const TOTAL_BYTE_BUDGET = 49_874;
 /**
  * Combined UTF-8 bytes, across every definition, of the tool description plus the
  * serialized `z.toJSONSchema` of its input schema (as clients see it, `io: 'input'`)
@@ -36,11 +40,14 @@ const TOTAL_BYTE_BUDGET = 45_421;
  * limit clamp, 8-K item `6.10`, and updated input/output descriptions, then for the
  * `secedgar_search_concepts` `dataset` and the sentence naming it in its description (#321),
  * and the `related_tags` (#319) and `available_report_periods` (#320) wording, then for the
- * fields of #331, #336, #337, #338, and #339 and the `search_filings` `query` syntax (#333).
+ * fields of #331, #336, #337, #338, and #339 and the `search_filings` `query` syntax (#333),
+ * then for the output fields `TOTAL_BYTE_BUDGET` last names and the `get_filing` `document`
+ * and `section` wordings, then for `get_institutional_holdings` `compare_to` and its
+ * comparison output fields (#360).
  * A change that adds bytes pays for itself in the same change: trim elsewhere, or raise this
  * constant deliberately.
  */
-const SURFACE_BYTE_BUDGET = 136_261;
+const SURFACE_BYTE_BUDGET = 143_754;
 /** UTF-8 bytes any one description may take, input and output alike. */
 const DESCRIPTION_BYTE_LIMIT = 300;
 /** Sentences at least this long may appear in only one description string per tool. */

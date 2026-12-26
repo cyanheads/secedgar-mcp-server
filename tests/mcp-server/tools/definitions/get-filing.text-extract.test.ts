@@ -20,7 +20,7 @@ vi.mock('@/services/edgar/edgar-api-service.js', async (importOriginal) => ({
 }));
 
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
-import { clearExtractCache } from '@/services/edgar/filing-to-text.js';
+import { clearFilingCache } from '@/services/edgar/filing-archive.js';
 import { allText, bag, records, wireError } from '../../../support/assertions.js';
 import { readCommonMark } from '../../../support/commonmark.js';
 
@@ -186,7 +186,7 @@ const hintOf = (result: Parameters<typeof wireError>[0]) =>
 
 beforeEach(() => {
   vi.clearAllMocks();
-  clearExtractCache();
+  clearFilingCache();
   vi.mocked(getEdgarApiService).mockReturnValue(mockApi as never);
   mockApi.findFilingCiks.mockResolvedValue([CIK]);
   mockApi.tryGetFilingPartyCiks.mockResolvedValue(null);
@@ -246,7 +246,7 @@ describe('the default call on a PDF letter with a text extract', () => {
 
   it('answers the same outside the recent window', async () => {
     const inside = await call();
-    clearExtractCache();
+    clearFilingCache();
     serve([PDF, EXTRACT], { recent: false });
     const outside = await call();
 
@@ -395,7 +395,7 @@ describe('a filing that holds no readable text', () => {
     expect(allText(result)).toContain(hint);
     expect(allText(result)).not.toContain('begin 644');
     // The file it proved to be encoded is not offered as readable either.
-    expect(readCommonMark(allText(result))).toContain(`${OLD_ACCN}.txt [unknown, binary]`);
+    expect(readCommonMark(allText(result))).toContain(`${OLD_ACCN}.txt [FULL-SUBMISSION, binary]`);
   });
 
   it('fails the full submission by name too when every document in it is encoded', async () => {

@@ -606,6 +606,42 @@ describe('searchConcepts — taxonomy filtering', () => {
   });
 });
 
+describe('searchConcepts — by words when no spelling holds the query whole', () => {
+  it.each([
+    ['diluted eps', ['eps_diluted']],
+    ['net sales', ['revenue']],
+    ['operating profit', ['operating_income']],
+    ['net cash', ['financing_cash_flow', 'investing_cash_flow', 'operating_cash_flow']],
+    ['stock comp', ['stock_based_compensation']],
+    ['cost of revenue', ['cogs']],
+    ['R&D', ['rd_expense']],
+    ['SG&A', ['sga_expense']],
+    ['PP&E', ['ppe_net']],
+  ])('finds %s', (query, names) => {
+    expect(searchConcepts(query).map((entry) => entry.name)).toEqual(names);
+  });
+
+  it.each([
+    'interest income',
+    'minority interest',
+    'M&A',
+    'deferred revenue',
+    'total debt',
+    'free cash flow',
+  ])('finds nothing for %s, which no concept is', (query) => {
+    expect(searchConcepts(query)).toEqual([]);
+  });
+
+  it('leaves a query some spelling holds whole to that match alone', () => {
+    expect(searchConcepts('income tax').map((entry) => entry.name)).toEqual(['tax_expense']);
+    expect(searchConcepts('dividends paid').map((entry) => entry.name)).toEqual(['dividends_paid']);
+  });
+
+  it('puts the concept holding every word ahead of one that only looks alike', () => {
+    expect(findUnknownConcept('net sales')?.suggestions).toEqual(['revenue', 'net_income']);
+  });
+});
+
 describe('getAllConcepts', () => {
   it('returns all concept mappings', () => {
     const concepts = getAllConcepts();

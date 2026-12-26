@@ -25,7 +25,11 @@ import {
 } from '@/services/canvas-bridge/canvas-bridge.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
 import { CALLABLE_TAXONOMIES, searchCompanyTags } from '@/services/edgar/company-tags.js';
-import { searchConcepts } from '@/services/edgar/concept-map.js';
+import {
+  findUnknownConcept,
+  searchConcepts,
+  unknownConceptLead,
+} from '@/services/edgar/concept-map.js';
 import { relatedTagsFor } from '@/services/edgar/concept-series.js';
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 import { filerName } from '@/services/edgar/filer-name.js';
@@ -93,7 +97,7 @@ export const searchConceptsTool = tool('secedgar_search_concepts', {
         .string()
         .optional()
         .describe(
-          'Keyword or raw XBRL tag. Without company, substring-matches friendly names, aliases, labels, and tags (e.g., "cash", "NetIncomeLoss"). With company, matches the filer\'s reported tag names and SEC labels (camelCase- and word-tokenized). Omit to list all.',
+          'Keywords or a raw XBRL tag. Without company, matches friendly names, aliases, labels, and tags (e.g., "cash", "diluted eps", "NetIncomeLoss"). With company, matches the filer\'s reported tag names and SEC labels (camelCase- and word-tokenized). Omit to list all.',
         ),
       group: z
         .enum(GROUP_VALUES)
@@ -240,7 +244,9 @@ export const searchConceptsTool = tool('secedgar_search_concepts', {
           .describe('One XBRL tag reported by the company with its metadata.'),
       )
       .optional()
-      .describe('Matching tags reported by the company, ranked by match tier then tag name.'),
+      .describe(
+        'Matching tags reported by the company, ranked by match tier, then latest period, then fact count.',
+      ),
     dataset: datasetSchema
       .optional()
       .describe(
@@ -384,13 +390,23 @@ export const searchConceptsTool = tool('secedgar_search_concepts', {
     });
 
     if (results.length === 0) {
-      const filters: string[] = [];
-      if (input.group) filters.push(`group=${input.group}`);
-      if (input.taxonomy) filters.push(`taxonomy=${input.taxonomy}`);
-      const filterSuffix = filters.length ? ` with filters (${filters.join(', ')})` : '';
+      const search = input.search?.trim() ?? '';
+      const filters = [
+        ...(input.group ? [`group=${input.group}`] : []),
+        ...(input.taxonomy ? [`taxonomy=${input.taxonomy}`] : []),
+      ];
+      const outside = search && filters.length ? searchConcepts(search) : [];
+      const unknown = search && outside.length === 0 ? findUnknownConcept(search) : undefined;
       // The notice is authored Markdown, so the caller's search text is escaped.
       ctx.enrich.notice(
-        `No concepts matched "${input.search === undefined ? '(all)' : escapeMarkdownInline(input.search)}"${filterSuffix}. Try a broader search term, a different group, or call with no filters to see the full catalog.`,
+        [
+          `No concepts matched${search ? ` "${escapeMarkdownInline(search)}"` : ''}${filters.length ? ` with filters (${filters.join(', ')})` : ''}.`,
+          outside.length ? `Without them it matches ${outside.map((c) => c.name).join(', ')}.` : '',
+          (unknown && unknownConceptLead(unknown)) ?? '',
+          'Omit every input to list the full catalog, or pass company to search all the XBRL tags one filer reports.',
+        ]
+          .filter(Boolean)
+          .join(' '),
       );
     }
 

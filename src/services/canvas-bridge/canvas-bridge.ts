@@ -226,8 +226,6 @@ export class CanvasBridge {
       await this.sweepExpired(ctx);
       const instance = await this.canvasFor(ctx, true);
       const tableName = this.mintTableName();
-      // inferSchemaFromRows always emits nullable: true since mcp-ts-core 0.10.4,
-      // so the explicit force-nullable pass is no longer needed.
       const schema = inferSchemaFromRows(options.rows).map((column) => {
         const declared = options.typeWhenAllNull?.[column.name];
         return declared && options.rows.every((row) => row[column.name] == null)
@@ -328,26 +326,6 @@ export class CanvasBridge {
     const instance = await this.canvasFor(ctx, true);
 
     const registerAs = options.registerAs;
-    // (#60) Reject a clashing register_as target against tracked dataframes before
-    // the provider runs: the framework's own clash rejection is reclassified to a
-    // bare databaseError in DuckdbProvider's catch (classifyDuckdbError has no
-    // McpError rethrow guard), stripping reason/recovery before it reaches the
-    // rewrap below. The rewrap stays as the fallback for untracked tables once the
-    // framework-side fix lands. sweepExpired above already cleared expired metas,
-    // so an expired name never false-clashes.
-    if (registerAs) {
-      const clash = await ctx.state.get<DataframeMeta>(`${META_PREFIX}${registerAs}`);
-      if (clash) {
-        throw validationError(
-          `Canvas table "${registerAs}" already exists — register_as requires an unused name.`,
-          {
-            reason: 'register_as_clash',
-            tableName: registerAs,
-            recovery: { hint: REGISTER_AS_CLASH_HINT },
-          },
-        );
-      }
-    }
     const ttlMs = getServerConfig().datasetTtlSeconds * 1000;
     let result: QueryResult;
     try {

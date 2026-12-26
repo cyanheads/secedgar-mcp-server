@@ -3,7 +3,7 @@
  * @module tests/mcp-server/tools/definitions/fetch-frames.tool
  */
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from '@cyanheads/mcp-ts-core';
@@ -19,7 +19,7 @@ import {
 import { buildToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
 import { resolveConceptTarget } from '@/services/edgar/concept-map.js';
-import type { FramesResponse } from '@/services/edgar/types.js';
+import type { CompanyConceptUnit, FramesResponse } from '@/services/edgar/types.js';
 
 vi.mock('@/services/edgar/edgar-api-service.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/services/edgar/edgar-api-service.js')>()),
@@ -77,6 +77,7 @@ const mockFramesResponse: FramesResponse = {
 };
 
 const mockApi = {
+  tryGetCompanyConcept: vi.fn(),
   tryGetFrames: vi.fn(),
   cikToTicker: vi.fn(),
 };
@@ -138,6 +139,35 @@ describe('fetchFramesTool', () => {
       'CY2023Q4I',
       expect.any(CallScope),
     );
+  });
+
+  it.each([
+    ['assets', 'Assets', 'CY2024', 'CY2024Q4I', 'calendar year'],
+    ['equity', 'StockholdersEquity', 'CY2024Q2', 'CY2024Q2I', 'calendar quarter'],
+    ['Assets', 'Assets', 'CY2024', 'CY2024Q4I', 'calendar year'],
+  ])(
+    'reads %s, a balance-sheet concept (%s), for %s as the instant frame %s and says so',
+    async (concept, tag, period, read, span) => {
+      const result = await runToolContract(fetchFramesTool, { concept, period });
+      expect(mockApi.tryGetFrames.mock.calls.map(([, , , asked]) => asked)).toEqual([read]);
+      const output = result.structuredContent as { caveats?: string[]; period: string };
+      expect(output.period).toBe(read);
+      expect(output.caveats?.[0]).toContain(`so ${period} was read as ${read}`);
+      expect(output.caveats?.[0]).toContain(`the end of that ${span}`);
+      expect(output.caveats?.[0]).toContain(tag);
+    },
+  );
+
+  it('leaves a duration period of an income concept and an instant one as given', async () => {
+    for (const input of [
+      { concept: 'revenue', period: 'CY2024' },
+      { concept: 'assets', period: 'CY2024Q4I' },
+    ]) {
+      const result = await runToolContract(fetchFramesTool, input);
+      const output = result.structuredContent as { caveats?: string[]; period: string };
+      expect(output.period).toBe(input.period);
+      expect(output.caveats?.join(' ') ?? '').not.toContain('was read as');
+    }
   });
 
   // Characterization: the catalog name reached the dei frames before `taxonomy` existed.
@@ -768,9 +798,107 @@ describe('fetchFramesTool', () => {
       const proxy = output.caveats.filter((c) => c.includes('DEF 14A'));
       expect(proxy).toHaveLength(1);
       expect(proxy[0]).toContain('pay-versus-performance');
-      expect(proxy[0]).toContain('secedgar_get_financials');
+      expect(proxy[0]).toContain('Ranks 1 to 3 were checked');
       expect(blockText(result.content)).toContain('Caveat: ');
       expect(blockText(result.content)).toContain('pay-versus-performance');
+    });
+
+    describe('answering proxy-held rows from the annual report', () => {
+      const cy2024 = JSON.parse(
+        readFileSync(
+          new URL('../../../fixtures/frames/net-income-cy2024.json', import.meta.url),
+          'utf8',
+        ),
+      ) as {
+        facts: Record<string, CompanyConceptUnit[]>;
+        frame: FramesResponse;
+        operatingCashFlow: FramesResponse;
+      };
+
+      beforeEach(() => {
+        mockApi.tryGetFrames.mockImplementation(async (_taxonomy, tag) =>
+          tag === 'NetIncomeLoss' ? cy2024.frame : cy2024.operatingCashFlow,
+        );
+        mockApi.tryGetCompanyConcept.mockImplementation(async (cik: string) => ({
+          units: { USD: cy2024.facts[cik] },
+        }));
+      });
+
+      const top = { concept: 'net_income', period: 'CY2024', limit: 6 };
+
+      it('ranks what companies reported and shows SEC’s value beside it, on both surfaces', async () => {
+        const result = await runToolContract(fetchFramesTool, top);
+        const output = fetchFramesTool.output.parse(result.structuredContent);
+        const text = blockText(result.content);
+
+        expect(output.data.map((d) => [d.rank, d.company_name, d.value, d.frame_value])).toEqual([
+          [1, 'Alphabet Inc.', 100_118_000_000, undefined],
+          [2, 'Apple Inc.', 93_736_000_000, undefined],
+          [3, 'BERKSHIRE HATHAWAY INC', 88_995_000_000, undefined],
+          [4, 'Microsoft Corporation', 88_136_000_000, undefined],
+          [5, 'NVIDIA CORPORATION', 72_880_000_000, undefined],
+          [6, 'JPMORGAN CHASE & CO', 58_471_000_000, 58_500_000_000],
+        ]);
+        expect(output.value_distribution.max).toBe(100_118_000_000);
+        expect(text).toContain('(raw 58471000000) | SEC frame value 58500000000 | period end');
+        const [caveat] = output.caveats.filter((c) => c.includes('DEF 14A'));
+        expect(caveat).toContain('Ranks 1 to 6 were checked');
+        expect(caveat).toContain('Later ranks, and their rows in the dataset, were not checked');
+        expect(caveat).not.toContain('could not be read');
+      });
+
+      it('stages the corrected values with SEC’s in frame_value', async () => {
+        const registerDataframe = vi.fn().mockResolvedValue(undefined);
+        vi.mocked(getCanvasBridge).mockReturnValueOnce({ registerDataframe } as never);
+        await runToolContract(fetchFramesTool, top);
+
+        const { rows } = at(registerDataframe.mock.calls, 0)[1];
+        const row = (name: string) =>
+          rows.find((r: { company_name: string }) => r.company_name === name);
+        expect(row('TheRealReal, Inc.')).toMatchObject({
+          value: -134_202_000,
+          frame_value: 134_202_000_000,
+        });
+        expect(row('Apple Inc.')).toMatchObject({ value: 93_736_000_000, frame_value: null });
+      });
+
+      it('names a company whose facts could not be read, and keeps SEC’s row', async () => {
+        mockApi.tryGetCompanyConcept.mockImplementation(async (cik: string) => {
+          if (cik === '0001573221') throw new Error('socket closed');
+          return { units: { USD: cy2024.facts[cik] } };
+        });
+        const result = await runToolContract(fetchFramesTool, top);
+        const output = fetchFramesTool.output.parse(result.structuredContent);
+
+        expect(at(output.data, 0)).toMatchObject({
+          company_name: 'TheRealReal, Inc.',
+          value: 134_202_000_000,
+        });
+        expect(output.caveats.find((c) => c.includes('DEF 14A'))).toContain(
+          "1 of them could not be read and may still be a proxy's figure: TheRealReal, Inc. (CIK 1573221).",
+        );
+      });
+
+      it('fails when the caller cancels during the check', async () => {
+        const controller = new AbortController();
+        mockApi.tryGetCompanyConcept.mockImplementation(async () => {
+          controller.abort(new DOMException('cancelled', 'AbortError'));
+          throw controller.signal.reason;
+        });
+        const ctx = createMockContext({
+          errors: fetchFramesTool.errors,
+          signal: controller.signal,
+        });
+        await expect(
+          fetchFramesTool.handler(fetchFramesTool.input.parse(top), ctx),
+        ).rejects.toMatchObject({ name: 'AbortError' });
+      });
+
+      it('sends each check as a side read with one attempt', async () => {
+        await runToolContract(fetchFramesTool, top);
+        const scope = at(mockApi.tryGetCompanyConcept.mock.calls, 0)[3] as CallScope;
+        expect([scope.sideRead, scope.singleAttempt]).toEqual([true, true]);
+      });
     });
 
     it('stays silent on quarterly NetIncomeLoss frames, which no proxy holds', async () => {
@@ -1620,23 +1748,27 @@ describe('concept names that are neither a friendly name nor an XBRL tag (#128)'
   });
 
   it.each([
-    ['capital_expenditures', 'PaymentsToAcquirePropertyPlantAndEquipment'],
-    ['cash_and_cash_equivalents', 'CashAndCashEquivalentsAtCarryingValue'],
-    ['operatingIncome', 'OperatingIncomeLoss'],
-  ])('reads the spelling %s as its catalog concept, querying %s (#240)', async (concept, tag) => {
-    const result = await runToolContract(fetchFramesTool, { concept, period: 'CY2023' });
+    ['capital_expenditures', 'PaymentsToAcquirePropertyPlantAndEquipment', 'CY2023'],
+    // A balance, which SEC frames only at an instant: it has no CY2023 frame.
+    ['cash_and_cash_equivalents', 'CashAndCashEquivalentsAtCarryingValue', 'CY2023Q4I'],
+    ['operatingIncome', 'OperatingIncomeLoss', 'CY2023'],
+  ])(
+    'reads the spelling %s as its catalog concept, querying %s (#240)',
+    async (concept, tag, period) => {
+      const result = await runToolContract(fetchFramesTool, { concept, period: 'CY2023' });
 
-    expect(result.isError).toBeFalsy();
-    expect(mockApi.tryGetFrames).toHaveBeenCalledWith(
-      'us-gaap',
-      tag,
-      'USD',
-      'CY2023',
-      expect.any(CallScope),
-    );
-    expect(result.structuredContent).toMatchObject({ concept: tag });
-    expect(blockText(result.content)).toContain(tag);
-  });
+      expect(result.isError).toBeFalsy();
+      expect(mockApi.tryGetFrames).toHaveBeenCalledWith(
+        'us-gaap',
+        tag,
+        'USD',
+        period,
+        expect.any(CallScope),
+      );
+      expect(result.structuredContent).toMatchObject({ concept: tag });
+      expect(blockText(result.content)).toContain(tag);
+    },
+  );
 });
 
 describe('business location', () => {
@@ -1674,7 +1806,12 @@ describe('business location', () => {
     );
 
     const { rows } = at(registerDataframe.mock.calls, 0)[1];
-    expect(rows.map((r: { location: string | null }) => r.location)).toEqual(['US-CA', null, null]);
+    // Rows are staged in ranking order: Amazon, Apple, Alphabet.
+    expect(rows.map((r: { cik: string; location: string | null }) => [r.cik, r.location])).toEqual([
+      ['0001018724', null],
+      ['0000320193', 'US-CA'],
+      ['0001652044', null],
+    ]);
   });
 });
 
@@ -1859,8 +1996,8 @@ describe('fetchFramesTool — staged column names (#253)', () => {
       stagedColumns,
     ]);
     expect(rows.map((row: Record<string, unknown>) => [row.cik, row.company_name])).toEqual([
-      ['0000320193', 'Apple Inc.'],
       ['0001018724', 'AMAZON COM INC'],
+      ['0000320193', 'Apple Inc.'],
       ['0001652044', 'Alphabet Inc.'],
     ]);
     // The inline rows keep their keys, and name each CIK as the staged row does.

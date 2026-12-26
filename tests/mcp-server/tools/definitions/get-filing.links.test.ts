@@ -9,7 +9,6 @@
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { getFilingTool } from '@/mcp-server/tools/definitions/get-filing.tool.js';
-import type { CachedExtract, InDocumentLink } from '@/services/edgar/filing-to-text.js';
 
 // Only the service singleton is mocked; `filingArchiveUrl` stays real.
 vi.mock('@/services/edgar/edgar-api-service.js', async (importOriginal) => ({
@@ -17,31 +16,10 @@ vi.mock('@/services/edgar/edgar-api-service.js', async (importOriginal) => ({
   getEdgarApiService: vi.fn(),
 }));
 
-// The conversion, heading detection, and windowing are spies wired to the real
-// functions below, so a call counts them; the extract cache is a stub each test
-// fills. Everything else — `linkedSectionStart` and the comparisons the section
-// matcher performs — is the real module (#239).
-vi.mock('@/services/edgar/filing-to-text.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/services/edgar/filing-to-text.js')>();
-  return {
-    ...actual,
-    filingToExtract: vi.fn(),
-    detectHeadings: vi.fn(),
-    windowText: vi.fn(),
-    getExtractCache: vi.fn(),
-    setExtractCache: vi.fn(),
-  };
-});
-
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
-import {
-  detectHeadings,
-  filingToExtract,
-  getExtractCache,
-  setExtractCache,
-  windowText,
-} from '@/services/edgar/filing-to-text.js';
-import { allText, at, bag, wireError } from '../../../support/assertions.js';
+import { clearFilingCache } from '@/services/edgar/filing-archive.js';
+import { filingToExtract } from '@/services/edgar/filing-to-text.js';
+import { allText, bag, wireError } from '../../../support/assertions.js';
 
 const ACCN = '0001628280-26-068676';
 const CIK = '0001994000';
@@ -91,17 +69,10 @@ const mockApi = {
 /** The real extraction of the fixture, to read each expected landing off. */
 let TEXT: string;
 
-beforeEach(async () => {
+beforeEach(() => {
   vi.clearAllMocks();
-  const actual = await vi.importActual<typeof import('@/services/edgar/filing-to-text.js')>(
-    '@/services/edgar/filing-to-text.js',
-  );
-  TEXT = actual.filingToExtract(PROSPECTUS);
-  vi.mocked(filingToExtract).mockImplementation(actual.filingToExtract);
-  vi.mocked(detectHeadings).mockImplementation(actual.detectHeadings);
-  vi.mocked(windowText).mockImplementation(actual.windowText);
-  vi.mocked(getExtractCache).mockReturnValue(undefined);
-  vi.mocked(setExtractCache).mockImplementation(() => {});
+  clearFilingCache();
+  TEXT = filingToExtract(PROSPECTUS);
 
   vi.mocked(getEdgarApiService).mockReturnValue(mockApi as never);
   mockApi.findFilingCiks.mockResolvedValue([CIK]);
@@ -175,11 +146,12 @@ describe('get_filing section — a table-of-contents row that links to its secti
     expect(offset).toBe(TEXT.indexOf('81\nUse of Proceeds'));
   });
 
-  it('keeps a row whose link points back to the cover on the row', async () => {
-    const { offset, content } = await landing('prospectus summary');
+  it('passes a row whose link points back to the cover for the line printing its title', async () => {
+    const { offset, content, notice } = await landing('prospectus summary');
 
-    expect(offset).toBe(TEXT.indexOf('PROSPECTUS SUMMARY'));
-    expect(content.startsWith('PROSPECTUS SUMMARY\n1\n')).toBe(true);
+    expect(offset).toBe(TEXT.indexOf('Prospectus Summary'));
+    expect(content.startsWith('Prospectus Summary\n\nThis summary highlights')).toBe(true);
+    expect(notice).toContain('No detected heading outside the table of contents matches');
   });
 
   it('keeps a body heading that links forward where it is', async () => {
@@ -208,22 +180,15 @@ describe('get_filing section — a table-of-contents row that links to its secti
     expect(wireError(result).data.reason).toBe('section_not_found');
   });
 
-  it('caches the links with the extract, and a cache hit lands where the miss did with no document read', async () => {
+  it('keeps the links with the text, so a second call lands where the first did with no archive read', async () => {
     const miss = await landing('risk factors');
-    const [key, entry] = at(vi.mocked(setExtractCache).mock.calls);
-    const cached = entry as CachedExtract & { links: InDocumentLink[] };
-    expect(cached.text).toBe(TEXT);
-    expect(cached.links.map((link) => TEXT.slice(link.offset, link.offset + 12))).toContain(
-      'RISK FACTORS',
-    );
-    vi.mocked(getExtractCache).mockImplementation((k) => (k === key ? entry : undefined));
     mockApi.tryGetFilingDocument.mockClear();
-    vi.mocked(filingToExtract).mockClear();
+    mockApi.tryGetFilingIndex.mockClear();
 
     const hit = await landing('risk factors');
 
     expect(mockApi.tryGetFilingDocument).not.toHaveBeenCalled();
-    expect(filingToExtract).not.toHaveBeenCalled();
+    expect(mockApi.tryGetFilingIndex).not.toHaveBeenCalled();
     expect(hit.offset).toBe(miss.offset);
     expect(hit.offset).toBe(TEXT.indexOf('28\nTable of Contents\nRisk Factors'));
     expect(hit.sc.next_offset).toBe(miss.sc.next_offset);

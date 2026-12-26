@@ -7,7 +7,8 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { findPhrase, foldForHeadingMatch } from '@/services/edgar/filing-to-text.js';
+import { foldForHeadingMatch } from '@/services/edgar/filing-headings.js';
+import { findPhrase } from '@/services/edgar/find-phrase.js';
 
 /** U+00A0, which `\s` reads as whitespace. */
 const NBSP = String.fromCharCode(0xa0);

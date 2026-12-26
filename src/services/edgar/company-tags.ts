@@ -179,9 +179,10 @@ function summarizeTag(
 /**
  * Search the callable XBRL tags a filer reports in `companyfacts`.
  * Excludes zero-fact tags and non-callable namespaces (`ffd`, `srt`) when `taxonomy` is omitted.
- * Ranked by match tier (1 exact tag, 2 whole tokens in tag or label, 3 substring), tie-breaking
- * alphabetically by `tag` then `taxonomy`. When `search` is omitted or blank, returns all
- * callable reported tags sorted alphabetically by `tag`.
+ * Ranked by match tier (1 exact tag, 2 whole tokens in tag or label, 3 substring; one tier when
+ * `search` is omitted or blank), then latest period, fact count, and `tag`. A filer's facts keep
+ * every tag it ever used, so a tag order would fill the first page with ones it stopped using: of
+ * JPMorgan's 215 `securities` tags, the alphabetical first 50 hold 11 of the 102 still reported.
  */
 export function searchCompanyTags(
   facts: CompanyFactsResponse,
@@ -207,6 +208,8 @@ export function searchCompanyTags(
   scored.sort(
     (a, b) =>
       a.rank - b.rank ||
+      (b.match.newest_period_end ?? '').localeCompare(a.match.newest_period_end ?? '') ||
+      b.match.fact_count - a.match.fact_count ||
       a.match.tag.localeCompare(b.match.tag) ||
       a.match.taxonomy.localeCompare(b.match.taxonomy),
   );

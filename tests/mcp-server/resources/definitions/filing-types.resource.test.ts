@@ -35,7 +35,7 @@ describe('filingTypesResource', () => {
   it('writes each form as the forms filter takes it, a common form both tools know (#335)', () => {
     const text = filingTypesResource.handler({}, createMockContext()) as string;
     const listed = [...text.matchAll(/^\| \*\*(.+?)\*\* \|/gm)].map(([, form]) => form ?? '');
-    expect(listed).toHaveLength(11);
+    expect(listed).toHaveLength(13);
     expect(normalizeFormFilter(listed)).toEqual(listed);
     expect(listed.filter((form) => !COMMON_FORMS.some((common) => common === form))).toEqual([]);
   });

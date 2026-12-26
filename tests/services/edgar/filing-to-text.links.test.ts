@@ -8,22 +8,17 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import {
-  detectHeadings,
-  type FilingHeading,
-  filingToExtract,
-  type InDocumentLink,
-  isTocHeading,
-  linkedSectionStart,
-} from '@/services/edgar/filing-to-text.js';
+import { detectHeadings, type FilingHeading } from '@/services/edgar/filing-headings.js';
+import { filingToExtract, readFilingText } from '@/services/edgar/filing-to-text.js';
+import type { InDocumentLink } from '@/services/edgar/link-markers.js';
+import { isTocHeading, linkedSectionStart } from '@/services/edgar/toc-rows.js';
 
 /** `body` inside the `<html><body>` frame a filing's primary document carries. */
 const page = (body: string) => `<html><body>${body}</body></html>`;
 
-/** The extraction and the links `filingToExtract` records for `html`. */
+/** The text and the links {@link readFilingText} gives for `html`. */
 function extractWithLinks(html: string): { links: InDocumentLink[]; text: string } {
-  const links: InDocumentLink[] = [];
-  const text = filingToExtract(html, links);
+  const { links, text } = readFilingText(html);
   return { links, text };
 }
 
@@ -194,40 +189,17 @@ describe('filingToExtract — no links when marking could change the conversion 
   });
 
   /**
-   * html-to-text cuts input past 16,777,216 characters without a word, so marked
-   * input past that would convert differently from the input it marks. The bulk
-   * is one comment, which the parser skips — a 16 MB conversion of it costs
-   * about 50 ms, where 16 MB of text costs over 100.
+   * The size limit counts the document's own markup, so the marks added to one at
+   * the limit cut nothing. The bulk is one comment, which the parser skips.
    */
-  describe('the 16,777,216-character input limit', () => {
-    const MAX_CONVERT_INPUT_CHARS = 16_777_216;
-    const HEAD = '<div><a href="#t">Go</a></div><div id="t">Target</div><!--';
-    const TAIL = '-->';
-    // Each of the two sentinels is an opener, a one-digit index, and a closer.
-    const SENTINEL_CHARS = 2 * 3;
-    /** A document whose marked input is `over` characters past the limit. */
-    const sized = (over: number) =>
-      HEAD +
-      'a'.repeat(MAX_CONVERT_INPUT_CHARS - SENTINEL_CHARS - HEAD.length - TAIL.length + over) +
-      TAIL;
+  it('keeps the links and the last word of a document exactly at the size limit', () => {
+    const head = '<div><a href="#t">Go</a></div><div id="t">Target</div><!--';
+    const tail = '--><p>End</p>';
+    const html = head + 'a'.repeat(16_777_216 - head.length - tail.length) + tail;
+    const { links, text } = extractWithLinks(html);
 
-    it('keeps the links when the marked input is exactly at the limit', () => {
-      const html = sized(0);
-      const { links, text } = extractWithLinks(html);
-
-      expect(html.length + SENTINEL_CHARS).toBe(MAX_CONVERT_INPUT_CHARS);
-      expect(text).toBe('Go\nTarget');
-      expect(links).toEqual([{ offset: 0, target: 3 }]);
-    });
-
-    it('records no links when the marked input is one character past it', () => {
-      const html = sized(1);
-      const { links, text } = extractWithLinks(html);
-
-      expect(html.length).toBeLessThan(MAX_CONVERT_INPUT_CHARS);
-      expect(text).toBe('Go\nTarget');
-      expect(links).toEqual([]);
-    });
+    expect(text).toBe('Go\nTarget\n\nEnd');
+    expect(links).toEqual([{ offset: 0, target: 3 }]);
   });
 });
 
@@ -298,7 +270,7 @@ describe('filingToExtract — the link pass stays linear (#239)', () => {
     return links + targets;
   };
   /** The links a run records, so the timed call is the marked conversion. */
-  const marked = (html: string) => filingToExtract(html, []);
+  const marked = (html: string) => readFilingText(html);
 
   it.each([
     [
@@ -354,12 +326,11 @@ describe('filingToExtract — the link pass stays linear (#239)', () => {
       targets += `<a name="n${i}"></a>`;
     }
     const html = `${links}${targets}${fill('<b></b>', 1_000_000)}x`;
-    const recorded: InDocumentLink[] = [];
+    let recorded: InDocumentLink[] = [];
 
     // Measured near 310 ms on Bun, about 180 of it the parser's unmarked conversion.
     const cpuMs = bestOf3CpuMs(() => {
-      recorded.length = 0;
-      filingToExtract(html, recorded);
+      recorded = readFilingText(html).links;
     });
 
     expect(recorded).toHaveLength(100_000);
@@ -369,11 +340,10 @@ describe('filingToExtract — the link pass stays linear (#239)', () => {
 
   it('stops at the first < with no > after it in a megabyte holding no >', () => {
     const html = `${LINKED}${fill('<a ', 1_000_000)}`;
-    const recorded: InDocumentLink[] = [];
+    let recorded: InDocumentLink[] = [];
 
     const cpuMs = bestOf3CpuMs(() => {
-      recorded.length = 0;
-      filingToExtract(html, recorded);
+      recorded = readFilingText(html).links;
     });
 
     // The target's text never comes, so the link has nowhere to land.

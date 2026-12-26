@@ -55,37 +55,9 @@ vi.mock('@/services/canvas-bridge/canvas-bridge.js', async (importOriginal) => (
   toDatasetField: vi.fn(),
 }));
 
-vi.mock('@/services/edgar/filing-to-text.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/services/edgar/filing-to-text.js')>();
-  return {
-    filingToText: vi.fn(),
-    filingToExtract: vi.fn(),
-    hasExtractCache: vi.fn(),
-    getExtractCache: vi.fn(),
-    setExtractCache: vi.fn(),
-    clearExtractCache: vi.fn(),
-    extractCacheSize: vi.fn(),
-    detectHeadings: vi.fn(),
-    windowText: vi.fn(),
-    // The pure comparisons the section matcher calls run real — a stub would
-    // make the mock an incomplete surface of the module under test.
-    foldForHeadingMatch: actual.foldForHeadingMatch,
-    headingKey: actual.headingKey,
-    MARKER_TITLE_RE: actual.MARKER_TITLE_RE,
-    withoutSubItemLabel: actual.withoutSubItemLabel,
-    isTocHeading: actual.isTocHeading,
-    matchSectionLine: actual.matchSectionLine,
-  };
-});
-
 import { getCanvasBridge } from '@/services/canvas-bridge/canvas-bridge.js';
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
-import {
-  detectHeadings,
-  filingToExtract,
-  getExtractCache,
-  windowText,
-} from '@/services/edgar/filing-to-text.js';
+import { clearFilingCache } from '@/services/edgar/filing-archive.js';
 import { caught, rejection } from '../../../support/assertions.js';
 
 const mockApi = {
@@ -140,18 +112,7 @@ beforeEach(() => {
   mockApi.resolveEntityByName.mockResolvedValue({ matches: [], total: undefined });
   mockApi.resolveNameFallback.mockResolvedValue([]);
   mockApi.findSubsidiaryParents.mockResolvedValue([]);
-  vi.mocked(getExtractCache).mockReturnValue(undefined);
-  vi.mocked(filingToExtract).mockReturnValue('');
-  vi.mocked(detectHeadings).mockReturnValue([]);
-  vi.mocked(windowText).mockImplementation((full: string, offset: number, limit: number) => {
-    const truncated = full.length > offset + limit;
-    return {
-      text: full.slice(offset, offset + limit),
-      truncated,
-      totalLength: full.length,
-      ...(truncated ? { nextOffset: offset + limit } : {}),
-    };
-  });
+  clearFilingCache();
 });
 
 // ---------------------------------------------------------------------------
@@ -350,7 +311,6 @@ describe('getFilingTool — input validation', () => {
     });
     mockApi.tryGetFilingDocument.mockResolvedValue('<html>content</html>');
     mockApi.tryGetFilingHeaders.mockResolvedValue(null);
-    vi.mocked(filingToExtract).mockReturnValue('content');
 
     const ctx = createMockContext({ errors: getFilingTool.errors });
     const input = getFilingTool.input.parse({
@@ -383,7 +343,6 @@ describe('getFilingTool — input validation', () => {
     mockApi.tryGetFilingHeaders.mockResolvedValue(null);
     // Outside the recent window with no index-headers page, the tool reads `.hdr.sgml` (#126).
     mockApi.tryGetSubmissionHeader.mockResolvedValue(null);
-    vi.mocked(filingToExtract).mockReturnValue('SEC filing content');
     const ctx = createMockContext({ errors: getFilingTool.errors });
     const input = getFilingTool.input.parse({ accession_number: '0000320193-23-000106' });
     const result = await getFilingTool.handler(input, ctx);

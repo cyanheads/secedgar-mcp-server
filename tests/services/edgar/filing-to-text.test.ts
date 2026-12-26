@@ -8,27 +8,23 @@ import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getFilingTool } from '@/mcp-server/tools/definitions/get-filing.tool.js';
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
+import { clearFilingCache } from '@/services/edgar/filing-archive.js';
 import {
-  clearExtractCache,
   detectHeadings,
-  encodedDocumentNames,
-  extractCacheSize,
-  filingToExtract,
-  filingToText,
-  findSectionLine,
   foldForHeadingMatch,
-  getExtractCache,
-  hasExtractCache,
   headingKey,
-  isBlankDocument,
-  isTocHeading,
-  matchSectionLine,
-  setExtractCache,
-  windowText,
   withoutSubItemLabel,
-} from '@/services/edgar/filing-to-text.js';
+} from '@/services/edgar/filing-headings.js';
+import { filingToExtract, readFilingText } from '@/services/edgar/filing-to-text.js';
+import { matchSectionLine } from '@/services/edgar/section-lines.js';
+import { encodedDocumentNames, isBlankDocument } from '@/services/edgar/sgml-submission.js';
+import { windowText } from '@/services/edgar/text-page.js';
+import { isTocHeading } from '@/services/edgar/toc-rows.js';
 import { at } from '../../support/assertions.js';
 import { expectLinearTime } from '../../support/linear-time.js';
+
+/** Where the document line a section names starts, whichever tier it ranks in. */
+const findSectionLine = (text: string, section: string) => matchSectionLine(text, section)?.offset;
 
 // Only the service singleton is mocked, for the `get_filing` round trips below;
 // every conversion and heading test runs the real module.
@@ -49,86 +45,68 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  clearExtractCache();
+  clearFilingCache();
   vi.unstubAllGlobals();
 });
 
-describe('filingToText', () => {
-  it('converts basic HTML to plain text', () => {
-    const html = '<html><body><p>Hello world</p></body></html>';
-    const { text, truncated, totalLength } = filingToText(html);
-    expect(text).toContain('Hello world');
-    expect(truncated).toBe(false);
-    expect(totalLength).toBe(text.length);
-  });
-
-  it('strips links but preserves link text', () => {
-    const html = '<a href="https://example.com">Click here</a>';
-    const { text } = filingToText(html);
-    expect(text).toContain('Click here');
-    expect(text).not.toContain('https://example.com');
-  });
-
-  it('skips images', () => {
-    const html = '<p>Before</p><img src="chart.png" alt="chart"><p>After</p>';
-    const { text } = filingToText(html);
-    expect(text).toContain('Before');
-    expect(text).toContain('After');
-    expect(text).not.toContain('chart.png');
-  });
-
-  it('converts tables to text', () => {
+describe('filingToExtract — what the conversion keeps', () => {
+  it('prints link text without its address, and no image', () => {
     const html =
-      '<table><tr><th>Item</th><th>Value</th></tr><tr><td>Revenue</td><td>100M</td></tr></table>';
-    const { text } = filingToText(html);
-    expect(text).toContain('Revenue');
-    expect(text).toContain('100M');
+      '<p>See <a href="https://example.com">Exhibit 21</a></p><img src="chart.png" alt="chart"><p>After</p>';
+    expect(filingToExtract(html)).toBe('See Exhibit 21\n\nAfter');
   });
 
-  it('does not truncate when under limit', () => {
-    const html = '<p>Short text</p>';
-    const { text, truncated } = filingToText(html, 10000);
-    expect(truncated).toBe(false);
-    expect(text).toContain('Short text');
+  it('gives an empty document no text', () => {
+    expect(filingToExtract('')).toBe('');
+  });
+});
+
+describe('readFilingText — markup that prints nothing', () => {
+  it('drops style attributes, inline XBRL tags, and the hidden XBRL header', () => {
+    const html =
+      '<html><body><div style="display:none"><ix:header><ix:hidden>0000937966</ix:hidden></ix:header></div>' +
+      '<p style="margin:0">Net sales <span style="font-weight:700"><ix:nonFraction name="us-gaap:Revenues">32,667</ix:nonFraction></span></p></body></html>';
+    expect(readFilingText(html)).toEqual({ links: [], text: 'Net sales 32,667', unread: 0 });
   });
 
-  it('truncates at word boundary when over limit', () => {
-    const html = `<p>${'word '.repeat(1000)}</p>`;
-    const { text, truncated, totalLength } = filingToText(html, 50);
-    expect(truncated).toBe(true);
-    expect(text.length).toBeLessThanOrEqual(50);
-    expect(totalLength).toBeGreaterThan(50);
-    // Should end at a complete word (truncated at a space boundary)
-    expect(text.endsWith('word')).toBe(true);
+  it('keeps the words of a sentence that reads like an attribute', () => {
+    expect(readFilingText('<p>The tag style="x" sets a style.</p>').text).toBe(
+      'The tag style="x" sets a style.',
+    );
   });
 
-  it('handles truncation when no word boundary is found', () => {
-    // A single very long "word" with no spaces
-    const html = `<p>${'a'.repeat(200)}</p>`;
-    const { text, truncated } = filingToText(html, 50);
-    expect(truncated).toBe(true);
-    expect(text.length).toBe(50);
+  it('converts a report whose styles alone pass the size limit whole', { timeout: 0 }, () => {
+    const padding = `<p style="${'x'.repeat(17_000_000)}">First</p>`;
+    const { text, unread } = readFilingText(`<html><body>${padding}<p>Last</p></body></html>`);
+    expect(text).toBe('First\n\nLast');
+    expect(unread).toBe(0);
   });
 
-  it('does not truncate when limit is undefined', () => {
-    const html = `<p>${'content '.repeat(500)}</p>`;
-    const { truncated } = filingToText(html);
-    expect(truncated).toBe(false);
+  it('says how much markup past the size limit went unread', { timeout: 0 }, () => {
+    const { unread } = readFilingText(`<p>${'a'.repeat(16_777_216)}</p>`);
+    expect(unread).toBe(7);
   });
 
-  it('reports correct totalLength regardless of truncation', () => {
-    const html = `<p>${'test '.repeat(100)}</p>`;
-    const full = filingToText(html);
-    const truncatedResult = filingToText(html, 20);
-    expect(truncatedResult.totalLength).toBe(full.totalLength);
+  it('cuts an encoded image out of a plain-text submission', () => {
+    const submission =
+      '<DOCUMENT>\n<TYPE>10-K\n<TEXT>\nITEM 1. BUSINESS\n</TEXT>\n</DOCUMENT>\n' +
+      '<DOCUMENT>\n<TYPE>GRAPHIC\n<FILENAME>g1.jpg\n<TEXT>\nbegin 644 g1.jpg\nM_]C_X\n end\n</TEXT>\n</DOCUMENT>\n';
+    const text = filingToExtract(submission);
+    expect(text).toContain('ITEM 1. BUSINESS');
+    expect(text).not.toContain('begin 644');
   });
 
-  it('handles empty HTML', () => {
-    const { text, truncated, totalLength } = filingToText('');
-    expect(text).toBe('');
-    expect(truncated).toBe(false);
-    expect(totalLength).toBe(0);
-  });
+  it.each(['<ix:header ', '<ix:a ', '<p style="'])(
+    'reads a run of unclosed %s in linear time',
+    { timeout: 0 },
+    (unit) => {
+      expectLinearTime(
+        (input) => readFilingText(input),
+        (chars) => unit.repeat(Math.ceil(chars / unit.length)),
+        4000,
+      );
+    },
+  );
 });
 
 describe('filingToExtract', () => {
@@ -143,70 +121,6 @@ describe('filingToExtract', () => {
     const first = filingToExtract(html);
     const second = filingToExtract(html);
     expect(first).toBe(second);
-  });
-});
-
-describe('hasExtractCache / getExtractCache / setExtractCache', () => {
-  const entry = (text: string, document = 'doc.htm') => ({ text, document, links: [] });
-
-  it('hasExtractCache returns false before any set', () => {
-    expect(hasExtractCache('no-such-key')).toBe(false);
-  });
-
-  it('hasExtractCache returns true after setExtractCache', () => {
-    setExtractCache('k1', entry('value1'));
-    expect(hasExtractCache('k1')).toBe(true);
-  });
-
-  it('getExtractCache returns undefined for missing key', () => {
-    expect(getExtractCache('missing')).toBeUndefined();
-  });
-
-  it('getExtractCache returns the text and its source document after setExtractCache', () => {
-    setExtractCache('k2', entry('value2', '0000899681-00-000406.txt'));
-    expect(getExtractCache('k2')).toEqual({
-      text: 'value2',
-      document: '0000899681-00-000406.txt',
-      links: [],
-    });
-  });
-
-  it('getExtractCache returns same value on repeated calls (LRU refresh, not eviction)', () => {
-    setExtractCache('k3', entry('value3'));
-    expect(getExtractCache('k3')?.text).toBe('value3');
-    expect(getExtractCache('k3')?.text).toBe('value3');
-  });
-});
-
-describe('LRU eviction', () => {
-  const entry = (text: string) => ({ text, document: 'doc.htm', links: [] });
-
-  it('evicts the oldest entry when capacity (8) is exceeded', () => {
-    // Fill to capacity
-    for (let i = 0; i < 8; i++) {
-      setExtractCache(`lru-key-${i}`, entry(`value-${i}`));
-    }
-    expect(extractCacheSize()).toBe(8);
-    expect(hasExtractCache('lru-key-0')).toBe(true);
-
-    // Add a 9th entry — lru-key-0 is oldest and should be evicted
-    setExtractCache('lru-key-8', entry('value-8'));
-    expect(extractCacheSize()).toBe(8);
-    expect(hasExtractCache('lru-key-0')).toBe(false);
-    expect(hasExtractCache('lru-key-8')).toBe(true);
-  });
-
-  it('accessing an entry refreshes it (moves it to MRU position)', () => {
-    for (let i = 0; i < 8; i++) {
-      setExtractCache(`refresh-key-${i}`, entry(`value-${i}`));
-    }
-    // Access key-0 to move it to MRU
-    getExtractCache('refresh-key-0');
-
-    // Adding a 9th should evict key-1 (now oldest), not key-0
-    setExtractCache('refresh-key-8', entry('new-value'));
-    expect(hasExtractCache('refresh-key-0')).toBe(true);
-    expect(hasExtractCache('refresh-key-1')).toBe(false);
   });
 });
 
@@ -227,6 +141,13 @@ describe('windowText', () => {
     expect(truncated).toBe(true);
     expect(text).toBe('alpha beta');
     expect(nextOffset).toBe(10);
+  });
+
+  it('ends a page after a whole table row, so the next page opens on a row label', () => {
+    const rows = 'Products\t$\t307,003\nServices\t$\t109,158\nTotal net sales\t$\t416,161\n';
+    const { text, nextOffset } = windowText(rows, 0, 45);
+    expect(text).toBe('Products\t$\t307,003\nServices\t$\t109,158\n');
+    expect(rows.slice(nextOffset)).toBe('Total net sales\t$\t416,161\n');
   });
 
   it('starts at effectiveOffset', () => {
@@ -3686,13 +3607,6 @@ describe('filingToExtract — nesting depth and SGML page markers (#118)', () =>
     expect(filingToExtract(nest('<span>', '</span>', 600, 'deep'))).toBe(
       `before ${ELLIPSIS} after`,
     );
-  });
-
-  it('applies the same limit through filingToText', () => {
-    const { text, truncated } = filingToText(nest('<div>', '</div>', 30_000));
-
-    expect(text).toBe(`before\n${ELLIPSIS}\nafter`);
-    expect(truncated).toBe(false);
   });
 
   it('converts an 800-page SGML text document whole — every page, no ellipsis', () => {

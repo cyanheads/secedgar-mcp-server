@@ -322,34 +322,6 @@ describe('CanvasBridge.query error classification (#47)', () => {
     expect(err.message).toContain('df_ABCDE_12345');
   });
 
-  // #60 — the pre-check path: DuckdbProvider's catch reclassifies the framework's own
-  // structured clash into a bare databaseError (classifyDuckdbError has no McpError
-  // rethrow guard), so a TRACKED clashing register_as target must be rejected before
-  // the provider ever runs. The rewrap above remains the fallback for untracked tables.
-  it('tracked register_as clash → structured error via pre-check, provider never called (#60)', async () => {
-    const instance = {
-      canvasId: 'cid_test',
-      query: vi.fn(),
-    };
-    const acquireShared = vi.fn().mockResolvedValue(instance);
-    const canvas = { acquireShared } as unknown as ConstructorParameters<typeof CanvasBridge>[0];
-    const bridge = new CanvasBridge(canvas, { listingEnabled: true });
-    const ctx = createMockContext({ tenantId: 'test-tenant' });
-    await ctx.state.set('df-meta/df_TRACK_00001', {
-      tableName: 'df_TRACK_00001',
-      expiresAt: '2999-01-01T00:00:00.000Z',
-    });
-
-    const err = await bridge
-      .query(ctx, 'SELECT 1', { registerAs: 'df_TRACK_00001' })
-      .catch((e) => e);
-    expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
-    expect(err.data.reason).toBe('register_as_clash');
-    expect(err.data.tableName).toBe('df_TRACK_00001');
-    expect(err.data.recovery.hint).toMatch(/secedgar_dataframe_drop/);
-    expect(instance.query).not.toHaveBeenCalled();
-  });
-
   it('unclassified DuckDB error → generic invalid_sql reason (#47)', async () => {
     const instance = {
       canvasId: 'cid_test',

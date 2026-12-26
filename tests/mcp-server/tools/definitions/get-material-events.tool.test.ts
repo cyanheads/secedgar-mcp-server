@@ -231,6 +231,40 @@ describe('getMaterialEventsTool', () => {
     expect(result.filings[1]?.items[0]?.regime).toBe('legacy');
   });
 
+  it.each([
+    // Costco's 8-Ks of 2004 and 2005: results filed as item 12, then as 2.02.
+    [
+      ['2.02'],
+      '1 more of the 8-Ks scanned reports the same kind of event under its number across the 2004-08-23 renumbering; add "12" to items to include it.',
+    ],
+    [
+      ['12', '5'],
+      '2 more of the 8-Ks scanned report the same kind of event under its number across the 2004-08-23 renumbering; add "2.02", "8.01" to items to include them.',
+    ],
+    [['2.02', '12'], undefined],
+    // Non-reliance on earlier financials had no item before the renumbering.
+    [['4.02', '1.01'], undefined],
+  ])(
+    'names what an items filter of %j passes over in the other numbering',
+    async (items, notice) => {
+      mockApi.getSubmissions.mockResolvedValue(
+        buildSubmissions({
+          filings: [
+            { accession: '0001193125-05-111111', date: '2005-04-07', items: '1.01,8.01' },
+            { accession: '0001193125-05-040237', date: '2005-03-02', items: '2.02,9.01' },
+            { accession: '0000909832-04-000010', date: '2004-05-27', items: '12' },
+            { accession: '0000909832-04-000004', date: '2004-02-12', items: '5,7' },
+          ],
+        }),
+      );
+
+      const result = await runToolContract(getMaterialEventsTool, { company: 'COST', items });
+
+      expect(bag(result.structuredContent).notice).toBe(notice);
+      if (notice) expect(allText(result)).toContain(notice);
+    },
+  );
+
   it('pages into the archive for a date window older than the recent block', async () => {
     mockApi.getSubmissions.mockResolvedValue(
       buildSubmissions({

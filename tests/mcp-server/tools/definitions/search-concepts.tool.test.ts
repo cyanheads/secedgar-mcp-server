@@ -92,8 +92,37 @@ describe('searchConceptsTool', () => {
     const notice = getEnrichment(ctx).notice;
     expect(typeof notice).toBe('string');
     expect(readCommonMark(String(notice))).toBe(
-      'No concepts matched "zzz *no* [match](x)". Try a broader search term, a different group, or call with no filters to see the full catalog.',
+      'No concepts matched "zzz *no* [match](x)". Omit every input to list the full catalog, or pass company to search all the XBRL tags one filer reports.',
     );
+  });
+
+  it.each([
+    [
+      'a derived figure with its formula',
+      { search: 'free cash flow' },
+      'No concepts matched "free cash flow". Derive it as operating_cash_flow − capex from those concepts.',
+    ],
+    [
+      'a near miss with the closest name',
+      { search: 'capital spending' },
+      'No concepts matched "capital spending". The closest supported name is capex.',
+    ],
+    [
+      'a match the filters hide with its name',
+      { search: 'revenue', group: 'cash_flow', taxonomy: 'us-gaap' },
+      'No concepts matched "revenue" with filters (group=cash_flow, taxonomy=us-gaap). Without them it matches cogs, revenue.',
+    ],
+    [
+      'filters no concept fits, without a search',
+      { group: 'entity_info', taxonomy: 'ifrs-full' },
+      'No concepts matched with filters (group=entity_info, taxonomy=ifrs-full). Omit every input',
+    ],
+  ] as const)('answers %s, on both surfaces', async (_label, input, expected) => {
+    const result = await runToolContract(searchConceptsTool, input);
+
+    expect(bag(result.structuredContent).total).toBe(0);
+    expect(String(bag(result.structuredContent).notice)).toContain(expected);
+    expect(readCommonMark(allText(result))).toContain(expected);
   });
 
   it('does not populate enrichment notice when concepts are found', async () => {
@@ -481,19 +510,19 @@ describe('searchConceptsTool — company-scoped XBRL tag search (#307)', () => {
     expect(output.reported_tags).toEqual([
       {
         taxonomy: 'us-gaap',
-        tag: 'DebtSecuritiesHeldToMaturityAllowanceForCreditLoss',
-        label: 'Debt Securities, Held-to-maturity, Allowance for Credit Loss',
-        units: ['USD'],
-        newest_period_end: '2022-12-31',
-        fact_count: 1,
-      },
-      {
-        taxonomy: 'us-gaap',
         tag: 'HeldToMaturitySecurities',
         label: 'Debt Securities, Held-to-maturity',
         units: ['USD'],
         newest_period_end: '2022-12-31',
         fact_count: 2,
+      },
+      {
+        taxonomy: 'us-gaap',
+        tag: 'DebtSecuritiesHeldToMaturityAllowanceForCreditLoss',
+        label: 'Debt Securities, Held-to-maturity, Allowance for Credit Loss',
+        units: ['USD'],
+        newest_period_end: '2022-12-31',
+        fact_count: 1,
       },
       {
         taxonomy: 'us-gaap',
@@ -556,7 +585,7 @@ describe('searchConceptsTool — company-scoped XBRL tag search (#307)', () => {
     );
   });
 
-  it('ranks exact tag > whole-token > substring with alphabetical tag tie-breaks', async () => {
+  it('ranks exact tag > whole-token > substring', async () => {
     mockApi.resolveCik.mockResolvedValue({ cik: '0000719739', name: 'SVB Financial Group' });
     mockApi.tryGetCompanyFacts.mockResolvedValue(SVB_COMPANY_FACTS);
 
@@ -1091,12 +1120,11 @@ describe('searchConceptsTool — the whole tag list behind a cut page (#321)', (
     try {
       const bridge = new CanvasBridge(canvas, { listingEnabled: true });
       vi.mocked(getCanvasBridge).mockReturnValue(bridge);
-      // The first 120 rows carry neither a label nor a period, past the 100 rows a schema is read from.
+      // The first 120 rows carry no label, past the 100 rows a schema is read from, and the last 120 no period.
       const facts = filerWithTags(643);
       for (const [i, concept] of Object.values(facts.facts['us-gaap'] ?? {}).entries()) {
-        if (i >= 120) continue;
-        delete concept.label;
-        concept.units = { USD: [{ ...sampleFact(''), end: '' }] };
+        if (i < 120) delete concept.label;
+        if (i >= 523) concept.units = { USD: [{ ...sampleFact(''), end: '' }] };
       }
       reports(facts);
 
@@ -1109,13 +1137,13 @@ describe('searchConceptsTool — the whole tag list behind a cut page (#321)', (
         `SELECT tag, label, units, newest_period_end FROM ${dataset?.name} WHERE rank IN (1, 101, 643) ORDER BY rank`,
       );
       expect(result.rows).toEqual([
-        { tag: 'MetricTag001', label: null, units: 'USD', newest_period_end: null },
-        { tag: 'MetricTag101', label: null, units: 'USD', newest_period_end: null },
+        { tag: 'MetricTag001', label: null, units: 'USD', newest_period_end: '2022-12-31' },
+        { tag: 'MetricTag101', label: null, units: 'USD', newest_period_end: '2022-12-31' },
         {
           tag: 'MetricTag643',
           label: 'Metric Tag 643',
           units: 'USD',
-          newest_period_end: '2022-12-31',
+          newest_period_end: null,
         },
       ]);
     } finally {

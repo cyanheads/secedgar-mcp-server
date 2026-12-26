@@ -7,8 +7,9 @@
  */
 
 import { type Context, tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, McpError, notFound } from '@cyanheads/mcp-ts-core/errors';
-import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { escapeMarkdownInline, markdown } from '@cyanheads/mcp-ts-core/utils';
+import { type CompanySearch, companySearchFor } from '@/mcp-server/tools/company-in-text.js';
 import { datasetSchema } from '@/mcp-server/tools/dataset-schema.js';
 import {
   eightKItemSchema,
@@ -34,6 +35,37 @@ import {
   withLimitClamps,
 } from '@/mcp-server/tools/limit-clamp.js';
 import {
+  ARCHIVE_ERA_END,
+  type ArchiveRows,
+  collectFullIndexRows,
+  collectSubmissionsRows,
+  DOCUMENT_SCAN_CAP,
+  EDGAR_ARCHIVE_START,
+  FULL_INDEX_QUARTER_SCAN_CAP,
+  type ScanSummary,
+  scanFilingText,
+} from '@/mcp-server/tools/search-archive.js';
+import {
+  EFTS_FULLTEXT_FLOOR,
+  fetchEftsRows,
+  fullTextFormGroups,
+  SPLIT_SEARCH_NOTE,
+  searchFormGroups,
+  windowHits,
+  windowHoldsEveryMatch,
+  windowsCoverage,
+} from '@/mcp-server/tools/search-full-text.js';
+import {
+  buildFormDistribution,
+  collapseEftsHits,
+  formMatches,
+  type SearchFilingsResult,
+  type SearchRow,
+  sortRows,
+  toCanvasRow,
+  toInlineResult,
+} from '@/mcp-server/tools/search-rows.js';
+import {
   EFTS_DEGRADED_ERROR,
   SEC_UPSTREAM_ERRORS,
 } from '@/mcp-server/tools/sec-upstream-errors.js';
@@ -43,35 +75,8 @@ import {
   toDatasetField,
 } from '@/services/canvas-bridge/canvas-bridge.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
-import {
-  cleanDisplayName,
-  getEdgarApiService,
-  quartersInRange,
-} from '@/services/edgar/edgar-api-service.js';
-import {
-  type DecodedEightKItem,
-  decodeEightKItem,
-  eightKItemColumns,
-  isMaterialEventForm,
-  parseEightKItems,
-} from '@/services/edgar/eight-k-items.js';
-import { filingToExtract } from '@/services/edgar/filing-to-text.js';
-import { SubmissionsArchiveWalk } from '@/services/edgar/submissions-archive.js';
-import type { EftsHit, EftsResponse, FilingSource, FilingsRecent } from '@/services/edgar/types.js';
-
-/**
- * The EFTS full-text index only covers filings from this date onward, even
- * though the archives reach 1993. A date range entirely before this floor is
- * routed to the archive-backed paths; a range straddling it is split at the
- * floor and the two sides merged (#87).
- */
-const EFTS_FULLTEXT_FLOOR = '2001-01-01';
-
-/** Last day the archive arms serve when a range is split at {@link EFTS_FULLTEXT_FLOOR}. */
-const ARCHIVE_ERA_END = '2000-12-31';
-
-/** First day of EDGAR's archives — where a lone pre-2001 `filed_before` starts. */
-const EDGAR_ARCHIVE_START = '1993-01-01';
+import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
+import { sameCik } from '@/services/edgar/same-cik.js';
 
 /**
  * The deepest `from` EDGAR full-text search answers. It returns 100 documents from
@@ -108,372 +113,8 @@ function dateWindow(
   return;
 }
 
-/**
- * Cap on quarterly full-index files fetched in one unscoped pre-2001 browse.
- * Each `master.idx` is a multi-MB whole-quarter download and is not
- * form-filterable server-side, so this arm is the heaviest — the cap bounds it
- * hard. When older quarters go unscanned, `effectiveQuery` and the notice name the
- * quarters read and `total_is_exact` / `dataset.truncated` turn false / true.
- */
-const FULL_INDEX_QUARTER_SCAN_CAP = 8;
-
-/**
- * Cap on filing documents fetched in one pre-2001 local text scan. The cost is
- * SEC's rate limit, not the work: a document fetches in ~47ms and converts in
- * ~16ms, so at `EDGAR_RATE_LIMIT_RPS` (default 10) a full 50-document scan is
- * ~5s of throttling and little else. `scan.capped` discloses when candidates
- * were left unscanned (#87).
- */
-const DOCUMENT_SCAN_CAP = 50;
-
 /** Assembled-path guidance when the sources held more matches than were read. */
 const MORE_MATCHES_BEYOND_ROWS = 'More matches exist beyond the rows fetched — narrow the range.';
-
-/**
- * One document of a filing that matched a full-text query. `name` is the filename
- * `secedgar_get_filing` takes as `document`; `type` is EDGAR's document type
- * (`10-K`, `EX-99.1`), which tells the body from an exhibit.
- */
-type MatchedDocument = { name: string; type?: string | undefined };
-
-/**
- * Canonical, fully-keyed row for one filing — one shape across all three
- * sources (efts, submissions, full-index) so the canvas schema is stable and a
- * `source` column is always present. Absent fields are `null`; the inline
- * result mapper drops nulls to `undefined` for the optional output fields.
- * `items` is an 8-K or 8-K/A row's decoded items (`[]` when EDGAR records none),
- * and `null` on every other form and on full-index rows, whose index has none (#277).
- */
-type SearchRow = {
-  accession_number: string;
-  form: string | null;
-  filing_date: string;
-  period_ending: string | null;
-  company_name: string;
-  cik: string | null;
-  ticker: string | null;
-  file_description: string | null;
-  matched_documents: MatchedDocument[] | null;
-  items: DecodedEightKItem[] | null;
-  sic: string | null;
-  location: string | null;
-  source: FilingSource;
-};
-
-/**
- * Rows from one archive-backed collector, plus whether its page/quarter cap bound
- * before the requested range was exhausted (which makes the row count a lower bound).
- * `quarterCap` is the full-index arm's account of a bound cap: the quarters it read
- * and the range end that reaches the next older ones.
- */
-type ArchiveRows = {
-  rows: SearchRow[];
-  scanTruncated: boolean;
-  quarterCap?: QuarterCap | undefined;
-};
-
-/**
- * The quarters a capped full-index browse read, out of the `count` its range spans —
- * `read` and `range` as `1998Q1–1999Q4` — and `olderEnd`, the last day of the
- * newest quarter left unread, where a follow-up range ends to read on.
- */
-type QuarterCap = { read: string; range: string; count: number; olderEnd: string };
-
-/**
- * Disclosure for the pre-2001 local text scan: how many filings the form+date
- * pre-filter produced, how many of those documents were actually read, and how
- * many matched. `capped` is true when candidates outran {@link DOCUMENT_SCAN_CAP}.
- */
-type ScanSummary = { candidates: number; scanned: number; matched: number; capped: boolean };
-
-/**
- * The tool's domain return shape — shared by the EFTS and archive-backed paths.
- * Optionals carry an explicit `| undefined` to match `z.infer` of the output
- * schema under `exactOptionalPropertyTypes` (the EFTS mapping emits present-but-
- * undefined optional fields).
- */
-type SearchFilingsResult = {
-  total: number;
-  total_is_exact: boolean;
-  total_documents?: number | undefined;
-  next_offset?: number | undefined;
-  results: Array<{
-    accession_number: string;
-    form?: string | undefined;
-    filing_date: string;
-    period_ending?: string | undefined;
-    company_name: string;
-    cik: string;
-    ticker?: string | undefined;
-    file_description?: string | undefined;
-    matched_documents?: MatchedDocument[] | undefined;
-    items?: DecodedEightKItem[] | undefined;
-    sic?: string | undefined;
-    location?: string | undefined;
-    source?: FilingSource | undefined;
-  }>;
-  form_distribution?: Record<string, number> | undefined;
-  scan?: ScanSummary | undefined;
-  dataset?: { name: string; row_count: number; expires_at: string; truncated: boolean } | undefined;
-};
-
-/**
- * Collapse full-text hits into one row per filing, in first-occurrence order. EFTS
- * answers one hit per matching document (`_id` is `<accession>:<filename>`), so a
- * filing whose body and exhibits both match arrives several times. A row takes its
- * first-ranked hit's fields — the filing-level ones agree across a filing's hits —
- * and lists every matching document in rank order (#124). Every hit of an 8-K carries
- * the filing's `items`, an exhibit's too, decoded on 8-K rows alone (#277).
- */
-function collapseEftsHits(hits: EftsHit[]): SearchRow[] {
-  const rows = new Map<string, SearchRow>();
-  for (const hit of hits) {
-    const [idAccession, filename] = hit._id.split(':');
-    const accession = hit._source.adsh || idAccession || hit._id;
-    const document: MatchedDocument[] = filename
-      ? [{ name: filename, ...(hit._source.file_type && { type: hit._source.file_type }) }]
-      : [];
-    const existing = rows.get(accession);
-    if (existing) {
-      existing.matched_documents?.push(...document);
-      continue;
-    }
-    const displayName = hit._source.display_names?.[0] || '';
-    const form = hit._source.form ?? null;
-    rows.set(accession, {
-      accession_number: accession,
-      form,
-      filing_date: hit._source.file_date,
-      period_ending: hit._source.period_ending ?? null,
-      company_name: cleanDisplayName(displayName),
-      cik: hit._source.ciks?.[0] ?? null,
-      ticker: extractTicker(displayName),
-      file_description: hit._source.file_description ?? null,
-      matched_documents: document,
-      items:
-        form && isMaterialEventForm(form) ? (hit._source.items ?? []).map(decodeEightKItem) : null,
-      sic: hit._source.sics?.[0] ?? null,
-      location: hit._source.biz_locations?.[0] ?? null,
-      source: 'efts',
-    });
-  }
-  return [...rows.values()];
-}
-
-/**
- * True when one EFTS window holds every matching document — fetched from 0, as
- * many hits as the reported total, and a total EFTS calls exact. Only then do a
- * search's collapsed rows count every matching filing; otherwise they are a lower
- * bound, because a search matches documents and no request yields its filing count
- * (#124). A browse is the exception: it matches one document per filing.
- */
-function windowHoldsEveryMatch(response: EftsResponse, from: number): boolean {
-  return (
-    from === 0 &&
-    response.hits.hits.length >= response.hits.total.value &&
-    response.hits.total.relation === 'eq'
-  );
-}
-
-/** One forms group's full-text window: the forms it searched and EDGAR's answer. */
-type FormWindow = { forms: string[] | undefined; response: EftsResponse };
-
-/**
- * Search each group of {@link fullTextFormGroups} with the same parameters. Every answer is
- * a primary read, so either failing fails the call, as one request's failure does. Two
- * groups run side by side under a scope of their own: the call's signal, plus one the first
- * failure fires with that same error, so the other request ends at once instead of running
- * on after the call returns, and the call fails with the first failure, never a cancellation
- * (#286). That scope starts at the call's spent failure budget and charges the call what it
- * spends, so both requests draw on the call's one budget.
- */
-async function searchFormGroups(
-  scope: CallScope,
-  groups: Array<string[] | undefined>,
-  params: {
-    query: string;
-    ciks: string[] | undefined;
-    startDate: string | undefined;
-    endDate: string | undefined;
-    from: number;
-    size: number;
-  },
-): Promise<FormWindow[]> {
-  const api = getEdgarApiService();
-  const search = (forms: string[] | undefined, under: CallScope): Promise<FormWindow> =>
-    api.searchFilings({ ...params, forms }, under).then((response) => ({ forms, response }));
-  if (groups.length < 2) return Promise.all(groups.map((forms) => search(forms, scope)));
-
-  const firstFailure = new AbortController();
-  const groupScope = new CallScope(AbortSignal.any([scope.signal, firstFailure.signal]), {
-    singleAttempt: scope.singleAttempt,
-    sideRead: scope.sideRead,
-  });
-  const spentBefore = scope.spentMs;
-  groupScope.charge(spentBefore);
-  try {
-    return await Promise.all(
-      groups.map((forms) =>
-        search(forms, groupScope).catch((err: unknown) => {
-          // The other request ends with this same error, so whichever rejection lands first is it.
-          firstFailure.abort(err);
-          throw err;
-        }),
-      ),
-    );
-  } finally {
-    scope.charge(groupScope.spentMs - spentBefore);
-  }
-}
-
-/** A hit's relevance score: EDGAR sends `_score` on a search with terms and null on a browse. */
-function hitScore(hit: EftsHit): number {
-  return hit._score ?? Number.NEGATIVE_INFINITY;
-}
-
-/**
- * Every hit of a search's windows as one list. Two windows of a search with terms interleave
- * by score, highest first, when `byScore`: EDGAR scores a document the same whichever group's
- * filter it passed, so the two lists' scores compare. Otherwise the windows follow each other,
- * for the date sort to reorder.
- */
-function windowHits(windows: FormWindow[], byScore: boolean): EftsHit[] {
-  const hits = windows.flatMap((window) => window.response.hits.hits);
-  return byScore && windows.length > 1 ? hits.sort((a, b) => hitScore(b) - hitScore(a) || 0) : hits;
-}
-
-/** Why a forms list naming base and `/A` forms runs as two searches, for the notices naming both windows. */
-const SPLIT_SEARCH_NOTE =
-  'searched apart, since EDGAR full-text search cannot match base forms and /A forms in one request';
-
-/** How far each window of a split search reached, as `[10-K] 100 of 150, [8-K/A] 1 of 1`. */
-function windowsCoverage(windows: FormWindow[]): string {
-  return windows
-    .map(({ forms, response }) => {
-      const { value, relation } = response.hits.total;
-      // The forms are caller text inside authored Markdown.
-      const named = escapeMarkdownInline((forms ?? []).join(', '));
-      return `[${named}] ${response.hits.hits.length} of ${value}${relation === 'eq' ? '' : '+'}`;
-    })
-    .join(', ');
-}
-
-/** Map a fully-keyed {@link SearchRow} to an inline output row (nulls → omitted optionals). */
-function toInlineResult(row: SearchRow): SearchFilingsResult['results'][number] {
-  return {
-    accession_number: row.accession_number,
-    ...(row.form != null && { form: row.form }),
-    filing_date: row.filing_date,
-    ...(row.period_ending != null && { period_ending: row.period_ending }),
-    company_name: row.company_name,
-    cik: row.cik ?? '',
-    ...(row.ticker != null && { ticker: row.ticker }),
-    ...(row.file_description != null && { file_description: row.file_description }),
-    ...(row.matched_documents != null &&
-      row.matched_documents.length > 0 && { matched_documents: row.matched_documents }),
-    ...(row.items != null && { items: row.items }),
-    ...(row.sic != null && { sic: row.sic }),
-    ...(row.location != null && { location: row.location }),
-    source: row.source,
-  };
-}
-
-/**
- * Map a {@link SearchRow} to its dataframe row: matched documents ride as a
- * comma-separated filename column (EDGAR filenames carry no commas), null on
- * archive rows, so the column stays VARCHAR. Items ride as the columns
- * `secedgar_get_material_events` stages, null on rows without items, so the two
- * tools' tables union (#277).
- */
-function toCanvasRow(row: SearchRow): Record<string, unknown> {
-  const { items, ...fields } = row;
-  return {
-    ...fields,
-    matched_documents: row.matched_documents?.length
-      ? row.matched_documents.map((doc) => doc.name).join(',')
-      : null,
-    ...(items
-      ? eightKItemColumns(items)
-      : { item_codes: null, item_labels: null, item_regime: null }),
-  };
-}
-
-/**
- * True when a filing's form matches a requested form, counting amendments
- * (requested "10-K" matches "10-K" and "10-K/A"), mirroring EFTS forms
- * semantics so the archive-backed arms honor the same forms contract as the
- * post-2001 full-text path. `requestedForms` arrives normalized (uppercase,
- * trimmed, no blanks — `normalizeFormFilter`).
- */
-function formMatches(filingForm: string, requestedForms: string[]): boolean {
-  const f = filingForm.toUpperCase();
-  return requestedForms.some((r) => f === r || f.startsWith(`${r}/`));
-}
-
-/**
- * The form lists a search sends EDGAR full-text search, one request each (#286). Full-text
- * search matches a listed base form by root form, its amendments included, and a listed `/A`
- * form by exact form, and when a list names both kinds it requires both: `10-K` beside
- * `10-K/A` returns only the amendments, and `10-K` beside `8-K/A` returns nothing. So an `/A`
- * form whose base is listed is dropped, since the base already matches it, and a list still
- * naming both kinds becomes two lists, its base forms and its `/A` forms, whose matches are
- * disjoint: no `/A` form left has its base listed. Duplicates drop too; `[undefined]` searches
- * every form. The archive arms read the whole list through {@link formMatches}, which already
- * matches either kind.
- */
-function fullTextFormGroups(forms: string[] | undefined): Array<string[] | undefined> {
-  if (!forms) return [undefined];
-  const listed = new Set(forms);
-  const bases = [...listed].filter((form) => !form.endsWith('/A'));
-  const amendments = [...listed].filter(
-    (form) => form.endsWith('/A') && !listed.has(form.slice(0, -2)),
-  );
-  if (bases.length > 0 && amendments.length > 0) return [bases, amendments];
-  return [bases.length > 0 ? bases : amendments];
-}
-
-/** Count filings by form, dropping the field when nothing carried a form. */
-function buildFormDistribution(
-  forms: Iterable<string | null | undefined>,
-): Record<string, number> | undefined {
-  const dist: Record<string, number> = {};
-  for (const form of forms) {
-    if (form) dist[form] = (dist[form] ?? 0) + 1;
-  }
-  return Object.keys(dist).length > 0 ? dist : undefined;
-}
-
-/**
- * Pull the primary ticker out of `display_names[0]`. Strips the CIK parenthetical
- * first, then captures the trailing parens iff they look like ticker symbols
- * (uppercase letters, digits, dots, hyphens — optionally a comma-separated list
- * for multi-class issuers like BRK-A/BRK-B). Returns null when no ticker
- * parenthetical is present (private filers, foreign filers, filings with no
- * exchange listing).
- */
-function extractTicker(displayName: string): string | null {
-  const withoutCik = displayName.replace(/\s*\(CIK\s*\d+\)/gi, '');
-  const match = withoutCik.match(/\(([A-Z][A-Z0-9.-]*(?:,\s*[A-Z][A-Z0-9.-]*)*)\)\s*$/);
-  if (!match?.[1]) return null;
-  const first = match[1].split(',')[0]?.trim();
-  return first ? first : null;
-}
-
-/**
- * Order rows for the inline window. The archives carry no relevance score, so
- * relevance collapses to date-descending; only an explicit ascending request
- * reorders. Also picks which end of a candidate list the scan cap keeps.
- */
-function sortRows(
-  rows: SearchRow[],
-  sort: 'filing_date_desc' | 'filing_date_asc' | 'relevance',
-): SearchRow[] {
-  return [...rows].sort((a, b) =>
-    sort === 'filing_date_asc'
-      ? a.filing_date.localeCompare(b.filing_date)
-      : b.filing_date.localeCompare(a.filing_date),
-  );
-}
 
 /**
  * Shared tail for every row set this tool assembles in memory (the pre-2001 arms
@@ -583,265 +224,39 @@ async function finishAssembledResult(
 }
 
 /**
- * Pre-2001 entity-scoped rows: the CIK's full submissions history (the `recent`
- * window plus the `filings.files[]` archive pages reused from #78) filtered by
- * form + date, read through the shared archive walk (`SubmissionsArchiveWalk`,
- * newest-first, page cap included). Rows are tagged `source: 'submissions'`; the EFTS-only fields
- * (period_ending, ticker, file_description, matched_documents, sic, location) are left
- * null for a uniform archive-row shape. An 8-K row's items come from the feed's own
- * `items` column, which carries pre-2001 codes too (#277).
+ * The company search an unscoped text query stands for, or `undefined` when it names no listed
+ * company. It reads the ticker index alone. The search has its answer without it, so an index
+ * SEC fails to deliver leaves the notice out; the caller's cancel still ends the call.
  */
-async function collectSubmissionsRows(
+async function companyNamed(
   ctx: Context,
-  scope: CallScope,
-  args: {
-    entityCik: string;
-    forms: string[] | undefined;
-    startDate: string;
-    endDate: string;
+  input: {
+    query?: string | undefined;
+    filed_after?: string | undefined;
+    filed_before?: string | undefined;
   },
-): Promise<ArchiveRows> {
-  const api = getEdgarApiService();
-
-  // A `cik:` targeting token is only shape-validated (1-10 digits), never checked
-  // against the ticker cache, so a well-formed filing-agent/transmitter CIK reaches
-  // the submissions feed and 404s. Resolve it here to tell a cache-hit registrant
-  // from a bare CIK, then convert only the bare-CIK 404 into the declared contract
-  // error — no raw SEC URL (#93). A registrant that 404s is an EDGAR-side problem
-  // and propagates unchanged, same reasoning as #55 and #76. The lookup is confined
-  // to this pre-2001 arm (already multi-fetch) so the EFTS path stays untouched.
-  const resolved = await api.resolveCik(args.entityCik, scope);
-  const cacheMatch = Array.isArray(resolved) ? resolved[0] : resolved;
-  const isBareCikFallback = !cacheMatch?.name && !cacheMatch?.ticker;
-
-  let submissions: Awaited<ReturnType<typeof api.getSubmissions>>;
+  forms: string[] | undefined,
+): Promise<CompanySearch | undefined> {
+  const scope = new CallScope(ctx.signal, { singleAttempt: true, sideRead: true });
   try {
-    submissions = await api.getSubmissions(args.entityCik, scope);
-  } catch (err) {
-    if (isBareCikFallback && err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
-      ctx.log.debug('CIK has no submissions feed', { cik: args.entityCik });
-      throw notFound(
-        `No EDGAR filer found for CIK ${args.entityCik}. If this looks like an accession-number prefix, it's the filing agent, not the issuer — use secedgar_company_search to find the company.`,
-        { reason: 'entity_not_found', ...ctx.recoveryFor('entity_not_found') },
-        { cause: err },
-      );
-    }
-    throw err;
+    return await companySearchFor(
+      foldDoubleQuotes(input.query ?? ''),
+      { forms, filed_after: input.filed_after, filed_before: input.filed_before },
+      getEdgarApiService(),
+      scope,
+    );
+  } catch (error) {
+    ctx.signal.throwIfAborted();
+    ctx.log.warning('Ticker index unavailable for the company notice', { error: String(error) });
+    return;
   }
-  const companyName = submissions.name;
-
-  const rows: SearchRow[] = [];
-  const pushBlock = (block: FilingsRecent) => {
-    for (let i = 0; i < block.accessionNumber.length; i++) {
-      const form = block.form[i] ?? '';
-      const filingDate = block.filingDate[i] ?? '';
-      if (filingDate < args.startDate || filingDate > args.endDate) continue;
-      if (args.forms && !formMatches(form, args.forms)) continue;
-      rows.push({
-        accession_number: block.accessionNumber[i] ?? '',
-        form: form || null,
-        filing_date: filingDate,
-        period_ending: null,
-        company_name: companyName,
-        cik: args.entityCik,
-        ticker: null,
-        file_description: null,
-        matched_documents: null,
-        items: isMaterialEventForm(form)
-          ? parseEightKItems(block.items?.[i]).map(decodeEightKItem)
-          : null,
-        sic: null,
-        location: null,
-        source: 'submissions',
-      });
-    }
-  };
-
-  pushBlock(submissions.filings.recent);
-
-  // Older filings live in the archive pages covering the requested pre-2001 range.
-  const walk = new SubmissionsArchiveWalk(
-    api,
-    submissions,
-    { filedAfter: args.startDate, filedBefore: args.endDate, order: 'newest-first' },
-    scope,
-  );
-  for await (const { block } of walk) pushBlock(block);
-
-  return { rows, scanTruncated: walk.truncated };
 }
 
-/**
- * Pre-2001 unscoped browse rows: fetch the quarterly full-index (`master.idx`)
- * files spanning the range and filter by form + date client-side (the index is
- * not form-filterable server-side). Bounded by FULL_INDEX_QUARTER_SCAN_CAP —
- * the heaviest arm. Rows are tagged `source: 'full-index'`.
- *
- * `master.idx` lists a filing once per CIK it names — a Schedule 13G under the
- * filer and the subject company — so lines collapse to one row per accession,
- * keeping the first line's `cik` and `company_name`; the index carries no
- * filer/subject role to choose by (#124).
- *
- * Quarters are read newest first, so a capped browse covers the end of its range;
- * `quarterCap` names that slice, which `effectiveQuery` and the notice disclose.
- */
-async function collectFullIndexRows(
-  scope: CallScope,
-  args: {
-    forms: string[];
-    startDate: string;
-    endDate: string;
-  },
-): Promise<ArchiveRows> {
-  const api = getEdgarApiService();
-  // EDGAR full-index quarters start on EDGAR_ARCHIVE_START (1993-01-01); earlier
-  // quarters return HTTP 403 and must not count toward FULL_INDEX_QUARTER_SCAN_CAP (#299).
-  const effectiveStart =
-    args.startDate < EDGAR_ARCHIVE_START ? EDGAR_ARCHIVE_START : args.startDate;
-  const quarters =
-    effectiveStart <= args.endDate ? quartersInRange(effectiveStart, args.endDate) : [];
-  const quarterLimit = Math.min(quarters.length, FULL_INDEX_QUARTER_SCAN_CAP);
-  const scanTruncated = quarters.length > quarterLimit;
-
-  const rows: SearchRow[] = [];
-  const seen = new Set<string>();
-  for (let i = 0; i < quarterLimit; i++) {
-    const quarter = quarters[i];
-    if (!quarter) break;
-    const entries = await api.fetchFullIndexQuarter(quarter.year, quarter.quarter, scope);
-    for (const entry of entries) {
-      if (entry.filingDate < effectiveStart || entry.filingDate > args.endDate) continue;
-      if (!formMatches(entry.form, args.forms)) continue;
-      if (seen.has(entry.accessionNumber)) continue;
-      seen.add(entry.accessionNumber);
-      rows.push({
-        accession_number: entry.accessionNumber,
-        form: entry.form || null,
-        filing_date: entry.filingDate,
-        period_ending: null,
-        company_name: entry.companyName,
-        cik: entry.cik,
-        ticker: null,
-        file_description: null,
-        matched_documents: null,
-        // `master.idx` lists no items, so an 8-K's are unknown here, not none.
-        items: null,
-        sic: null,
-        location: null,
-        source: 'full-index',
-      });
-    }
-  }
-
-  // A quarter past the limit exists only when the cap bound.
-  const newestUnread = quarters[quarterLimit];
-  const newest = quarters[0];
-  const oldestRead = quarters[quarterLimit - 1];
-  const oldest = quarters.at(-1);
-  if (!newestUnread || !newest || !oldestRead || !oldest) return { rows, scanTruncated };
-  const label = (q: { year: number; quarter: number }) => `${q.year}Q${q.quarter}`;
-  const quarterEnd = ['03-31', '06-30', '09-30', '12-31'][newestUnread.quarter - 1];
-  return {
-    rows,
-    scanTruncated,
-    quarterCap: {
-      read: `${label(oldestRead)}–${label(newest)}`,
-      range: `${label(oldest)}–${label(newest)}`,
-      count: quarters.length,
-      olderEnd: `${newestUnread.year}-${quarterEnd}`,
-    },
-  };
-}
-
-/**
- * Read candidate filings and keep the ones whose text satisfies the query — the
- * pre-2001 entity-scoped free-text arm. There is no pre-2001 full-text index, so
- * the match is local and the candidate set must already be bounded by the form +
- * date pre-filter that produced it.
- *
- * The unit fetched is the whole accession `.txt`. A pre-1997 filing's index lists
- * its exhibits with **empty `name` fields**, so per-document URLs do not exist —
- * SEC's original flat-submission format concatenates every exhibit into that one
- * file as SGML `<DOCUMENT>` blocks (Apple's 1996 10-K holds 7). A hit can
- * therefore land in an attached exhibit rather than the primary form's body,
- * which is why the scan discloses its shape rather than presenting a match as
- * necessarily being in the requested form.
- *
- * Candidates arrive pre-sorted, so the cap keeps the end the caller's `sort`
- * asked for. Documents are fetched concurrently; `EdgarApiService`'s throttle
- * serializes them at the configured request rate, which is the real cost.
- */
-async function scanFilingText(
-  ctx: Context,
-  scope: CallScope,
-  candidates: SearchRow[],
-  matches: (text: string) => boolean,
-): Promise<{ rows: SearchRow[]; scan: ScanSummary }> {
-  const api = getEdgarApiService();
-  const targets = candidates.slice(0, DOCUMENT_SCAN_CAP);
-
-  const outcomes = await Promise.all(
-    targets.map(async (row) => {
-      const text = await api.tryGetFilingDocument(
-        row.cik ?? '',
-        row.accession_number,
-        `${row.accession_number}.txt`,
-        scope,
-      );
-      if (text === null) return null;
-      return matches(filingToExtract(text)) ? row : null;
-    }),
-  );
-
-  const rows = outcomes.filter((row): row is SearchRow => row !== null);
-  const scan: ScanSummary = {
-    candidates: candidates.length,
-    scanned: targets.length,
-    matched: rows.length,
-    capped: candidates.length > targets.length,
-  };
-  ctx.log.info('Pre-2001 local text scan completed', scan);
-  return { rows, scan };
-}
-
-/**
- * Fetch one 100-document EFTS window per forms group, collapsed to its filings, plus
- * the index's own document total. Used by the straddling merge for the ≥2001 side,
- * where the rows join an archive row set and are sorted and sliced together — so each
- * window is always fetched from offset 0 regardless of the caller's `offset`, which
- * addresses the merged list instead. The groups' matches are disjoint, so their
- * document totals sum, and the rows are every match only when every window held its own.
- */
-async function fetchEftsRows(
-  scope: CallScope,
-  args: {
-    query: string;
-    formGroups: Array<string[] | undefined>;
-    entityCik: string | undefined;
-    startDate: string;
-    endDate: string;
-  },
-): Promise<{
-  rows: SearchRow[];
-  totalIsExact: boolean;
-  totalDocuments: number;
-  windows: FormWindow[];
-}> {
-  const windows = await searchFormGroups(scope, args.formGroups, {
-    query: args.query,
-    ciks: args.entityCik ? [args.entityCik] : undefined,
-    startDate: args.startDate,
-    endDate: args.endDate,
-    from: 0,
-    size: 100,
-  });
-  return {
-    rows: collapseEftsHits(windowHits(windows, false)),
-    totalIsExact: windows.every((window) => windowHoldsEveryMatch(window.response, 0)),
-    totalDocuments: windows.reduce((sum, window) => sum + window.response.hits.total.value, 0),
-    windows,
-  };
-}
+/** Whether the row is one of the filings the company search would list. */
+const isFiledBy = (
+  { cik, form }: SearchFilingsResult['results'][number],
+  { company, call }: CompanySearch,
+): boolean => sameCik(cik, company.cik) && (!call.forms || formMatches(form ?? '', call.forms));
 
 /** `limit`: a page holds at most 100 filings, one EDGAR full-text window (#197). */
 const resultsLimit = limitClamp({
@@ -1497,6 +912,15 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
       ? `${searched} (filed ${dates.startDate} to ${dates.endDate})`
       : searched;
     ctx.enrich.echo(effectiveQuery);
+
+    const named = hasFreeText && !entityCik ? await companyNamed(ctx, input, forms) : undefined;
+    if (named && !results.every((row) => isFiledBy(row, named))) {
+      const { company, call } = named;
+      notices.open(
+        `This search matched every filer's documents. If its text means ${escapeMarkdownInline(company.name)} (${company.ticker}), get that company's own filings with ${markdown().inlineCode(JSON.stringify(call)).build()}.`,
+      );
+    }
+
     const narrowBy = (): string => {
       if (entityCik) return split ? 'dates' : 'forms or dates';
       return split ? 'dates or entity targeting' : 'forms, dates, or entity targeting';

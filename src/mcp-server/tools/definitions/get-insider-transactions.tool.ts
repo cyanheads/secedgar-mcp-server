@@ -5,10 +5,11 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { ambiguousMatches } from '@/mcp-server/tools/ambiguous-matches.js';
 import { blockquote } from '@/mcp-server/tools/blockquote.js';
+import { addDays } from '@/mcp-server/tools/calendar-quarter.js';
 import { datasetSchema } from '@/mcp-server/tools/dataset-schema.js';
 import {
   checkFilingDates,
@@ -16,13 +17,17 @@ import {
   filingDateField,
 } from '@/mcp-server/tools/filing-dates.js';
 import { fixedPoint } from '@/mcp-server/tools/fixed-point.js';
-import { groupedDigits } from '@/mcp-server/tools/format-usd.js';
+import { formatUsd, groupedDigits } from '@/mcp-server/tools/format-usd.js';
 import {
   type LimitClampOptions,
   limitClamp,
   withLimitClamps,
 } from '@/mcp-server/tools/limit-clamp.js';
-import { type FilerCandidates, resolveFiler } from '@/mcp-server/tools/resolve-filer.js';
+import {
+  type FilerCandidates,
+  readFilerFeed,
+  resolveFiler,
+} from '@/mcp-server/tools/resolve-filer.js';
 import { resolvedAsField } from '@/mcp-server/tools/resolved-as.js';
 import {
   EFTS_DEGRADED_ERROR,
@@ -36,6 +41,7 @@ import {
 import { CallScope } from '@/services/edgar/call-scope.js';
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 import { filerName } from '@/services/edgar/filer-name.js';
+import { AND } from '@/services/edgar/fiscal-periods.js';
 import {
   type Form4Amendments,
   pairAmendments,
@@ -43,6 +49,7 @@ import {
   type ScannedForm4,
 } from '@/services/edgar/form4-amendments.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
+import { openMarketByMonth } from '@/services/edgar/open-market-trades.js';
 import {
   type DerivativeTerms,
   type FootnoteRef,
@@ -54,9 +61,8 @@ import { sameCik } from '@/services/edgar/same-cik.js';
 import { SubmissionsArchiveWalk } from '@/services/edgar/submissions-archive.js';
 import type { FilingsRecent } from '@/services/edgar/types.js';
 
-/** Transaction type filter → SEC transaction codes. */
-const PURCHASE_CODES = new Set(['P']);
-const SALE_CODES = new Set(['S']);
+/** The one SEC transaction code each `transaction_type` filter keeps. */
+const FILTER_CODES = { purchase: 'P', sale: 'S' } as const;
 
 /**
  * When a canvas is available, scan at least this many recent Form 4 filings —
@@ -153,12 +159,8 @@ function capAtWholeDate(
   return start === 0 ? { rows, overCapDate: next.filingDate } : { rows: rows.slice(0, start) };
 }
 
-/** A YYYY-MM-DD date one day earlier, in UTC. */
-function dayBefore(date: string): string {
-  const day = new Date(`${date}T00:00:00Z`);
-  day.setUTCDate(day.getUTCDate() - 1);
-  return day.toISOString().slice(0, 10);
-}
+/** The date one day before a YYYY-MM-DD one. */
+const dayBefore = (date: string) => addDays(date, -1);
 
 /** The way past an archive walk the page cap ended: the date its oldest page starts on. */
 function archiveCapNote(walk: SubmissionsArchiveWalk): string {
@@ -243,13 +245,6 @@ function issuerClause(tx: {
   return ` at ${escapeMarkdownInline(tx.issuer_name)}${ids ? ` (${ids})` : ''}`;
 }
 
-/** `a`, `a and b`, `a, b, and c`. */
-function listed(items: string[]): string {
-  return items.length <= 2
-    ? items.join(' and ')
-    : `${items.slice(0, -1).join(', ')}, and ${items.at(-1)}`;
-}
-
 /**
  * The notice sentences on the scan's Form 4/A amendments whose filings put a row in the
  * result (#267): each pair, each case no rule settled, and for a 4/A whose Form 4 predates
@@ -277,7 +272,7 @@ function amendmentSentences(
     sentences.push(
       shared.length === 1
         ? `${oneShared.amendment} restates a security, date, and code that several rows of ${oneShared.original} share, so those rows carry no amended_by; check them against it.`
-        : `${listed(shared.map((pair) => pair.amendment))} each restate a security, date, and code that several rows of the Form 4 it amends share, so those rows carry no amended_by; check them against the 4/A.`,
+        : `${AND.format(shared.map((pair) => pair.amendment))} each restate a security, date, and code that several rows of the Form 4 it amends share, so those rows carry no amended_by; check them against the 4/A.`,
     );
   }
   const [oneUnmatched] = unmatched;
@@ -285,14 +280,14 @@ function amendmentSentences(
     sentences.push(
       unmatched.length === 1
         ? `${oneUnmatched.amendment} holds a row matching no row of ${oneUnmatched.original} by security, date, and code — a corrected date or code — so any row it replaces carries no amended_by; check them against it.`
-        : `${listed(unmatched.map((pair) => pair.amendment))} each hold a row matching no row of the Form 4 it amends by security, date, and code — a corrected date or code — so any row it replaces carries no amended_by; check them against the 4/A.`,
+        : `${AND.format(unmatched.map((pair) => pair.amendment))} each hold a row matching no row of the Form 4 it amends by security, date, and code — a corrected date or code — so any row it replaces carries no amended_by; check them against the 4/A.`,
     );
   }
   for (const { original, amendments: several } of amendments.contested) {
     if (!inResult.has(original) && !several.some((accession) => inResult.has(accession))) continue;
     const two = several.length === 2;
     sentences.push(
-      `${listed(several)} ${two ? 'both' : 'all'} amend ${original}, so none of its rows carries amended_by; check them against ${two ? 'both' : 'each'}.`,
+      `${AND.format(several)} ${two ? 'both' : 'all'} amend ${original}, so none of its rows carries amended_by; check them against ${two ? 'both' : 'each'}.`,
     );
   }
 
@@ -331,7 +326,7 @@ function amendmentSentences(
       scan.filedBefore !== newest && `filed_before=${newest}`,
     ].filter(Boolean);
     const one = group.length === 1;
-    const lead = `${listed(group)} ${one ? 'amends a Form 4' : 'amend Form 4s'} filed ${amendsDate}`;
+    const lead = `${AND.format(group)} ${one ? 'amends a Form 4' : 'amend Form 4s'} filed ${amendsDate}`;
     sentences.push(
       levers.length > 0
         ? `${lead}, before the filings this call read; pass ${levers.join(' and ')} to read ${one ? 'it with the Form 4 it amends' : 'them with the Form 4s they amend'}.`
@@ -342,10 +337,7 @@ function amendmentSentences(
 }
 
 function matchesFilter(tx: InsiderTransaction, filter: 'purchase' | 'sale' | 'all'): boolean {
-  if (filter === 'all') return true;
-  if (filter === 'purchase') return PURCHASE_CODES.has(tx.transaction_code);
-  if (filter === 'sale') return SALE_CODES.has(tx.transaction_code);
-  return true;
+  return filter === 'all' || tx.transaction_code === FILTER_CODES[filter];
 }
 
 /** Build a human-readable relationship string from reporting owner flags. */
@@ -711,6 +703,30 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
       .describe(
         "Insider transactions, newest filing first, capped at limit; dataset or the notice's next call reaches the rest.",
       ),
+    open_market_by_month: z
+      .array(
+        z
+          .object({
+            month: z.string().describe('Month of the transaction dates (YYYY-MM).'),
+            purchases: z.number().describe('Code P trades.'),
+            buyers: z.number().describe('Distinct reporting persons buying.'),
+            purchased_usd: z
+              .number()
+              .optional()
+              .describe('Shares times price, summed. Absent when a trade states no price.'),
+            sales: z.number().describe('Code S trades.'),
+            sellers: z.number().describe('Distinct reporting persons selling.'),
+            sold_usd: z
+              .number()
+              .optional()
+              .describe('Shares times price, summed. Absent when a trade states no price.'),
+          })
+          .describe('One month.'),
+      )
+      .optional()
+      .describe(
+        'Purchases and sales per month, newest first, in every Form 4 scanned, whatever transaction_type and limit. Excludes derivatives and rows with amended_by. Months up to that of history_scanned_through can be incomplete. Absent when there were none.',
+      ),
     footnote_texts: z
       .array(
         z
@@ -827,38 +843,19 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
       INSIDER_FILING_SCAN_CAP,
     );
 
-    // Bare-CIK fallback: a numeric CIK absent from the ticker cache resolves to { cik }
-    // with no name/ticker. The submissions feed 404s for such a CIK — it's a
-    // filer/transmitter (e.g. an accession-number prefix), not a registrant. Convert
-    // that to the declared contract error instead of leaking the raw SEC URL (#91).
-    // A cache-hit or ticker-resolved match that 404s signals an EDGAR-side problem,
-    // not a bad query — propagate unchanged, same reasoning as #55 and #76.
-    const isBareCikFallback = !match.name && !match.ticker;
-    const readSubmissionsFeed = async <T>(read: Promise<T>): Promise<T> => {
-      try {
-        return await read;
-      } catch (err) {
-        if (
-          isBareCikFallback &&
-          err instanceof McpError &&
-          err.code === JsonRpcErrorCode.NotFound
-        ) {
-          ctx.log.debug('CIK has no submissions feed', { cik: match.cik });
-          throw ctx.fail(
-            'company_not_found',
-            `No EDGAR filer found for CIK ${match.cik}. If this looks like an accession-number prefix, it's the filing agent, not the issuer — use secedgar_company_search to find the company.`,
-            { ...ctx.recoveryFor('company_not_found') },
-          );
-        }
-        throw err;
-      }
-    };
+    const submissions = await readFilerFeed(api, match, scope);
+    if (!submissions) {
+      throw ctx.fail(
+        'company_not_found',
+        `No EDGAR filer found for CIK ${match.cik}. If this looks like an accession-number prefix, it's the filing agent, not the issuer — use secedgar_company_search to find the company.`,
+        { ...ctx.recoveryFor('company_not_found') },
+      );
+    }
 
     const ownerRole = input.role === 'reporting_owner';
     // The in-window Form 4 rows, newest first: the recent window, then in a date window
     // the archive pages overlapping it, read until the scan budget plus one sentinel row
     // the role reads is in hand or the shared page cap ends the walk.
-    const submissions = await readSubmissionsFeed(api.getSubmissions(match.cik, scope));
     const inWindow = (date: string) =>
       (!filedAfter || date >= filedAfter) && (!filedBefore || date <= filedBefore);
     const form4Rows: Form4Filing[] = [];
@@ -920,7 +917,12 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
     // on a former name takes the name its submissions document carries, already read (#260).
     const companyName = filerName(match, submissions.name) ?? input.company;
 
-    const transactions: TransactionRow[] = [];
+    /** Every transaction read, the filter's and the rest: the monthly totals count both sides. */
+    const allRows: TransactionRow[] = [];
+    /** How many of them the filter keeps. */
+    let matching = 0;
+    /** Filings that gave no rows though they may hold trades: SEC served no document, or none of its owners has the CIK. */
+    const unreadable: string[] = [];
 
     /** The filings whose rows this call reads, for pairing each 4/A with its Form 4 (#267). */
     const scanned: ScannedForm4[] = [];
@@ -936,11 +938,7 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
     for (const filing of filingsToScan) {
       // Whole filing dates only: once limit and the floor are in hand, stop where the
       // next date begins, so filed_before the day before resumes without a gap (#261).
-      if (
-        transactions.length >= limit &&
-        filingsRead >= scanFloor &&
-        filing.filingDate !== scannedThrough
-      ) {
+      if (matching >= limit && filingsRead >= scanFloor && filing.filingDate !== scannedThrough) {
         break;
       }
       reached++;
@@ -954,20 +952,13 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
         docName,
         scope,
       );
-      if (!xmlText) continue;
-
-      filingsRead++;
-
-      let parsed: ReturnType<typeof parseForm4Xml>;
-      try {
-        parsed = parseForm4Xml(xmlText);
-      } catch {
-        // Malformed XML in edge cases — skip and continue
-        ctx.log.warning('Failed to parse Form 4 XML', {
-          accessionNumber: filing.accessionNumber,
-        });
+      if (!xmlText) {
+        unreadable.push(filing.accessionNumber);
         continue;
       }
+
+      filingsRead++;
+      const parsed = parseForm4Xml(xmlText);
 
       // A Form 4 this company filed as a reporting owner of another issuer is that issuer's
       // insider activity, not this one's (#157), and under `reporting_owner` the very filing
@@ -989,6 +980,7 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
         ctx.log.warning('Form 4 lists no reporting owner with the resolved CIK', {
           accessionNumber: filing.accessionNumber,
         });
+        unreadable.push(filing.accessionNumber);
         continue;
       }
       const personName = primaryOwner?.name ?? 'Unknown';
@@ -1016,10 +1008,8 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
       if (parsed.footnotes) footnoteTexts.set(filing.accessionNumber, parsed.footnotes);
       const amendsDate = filing.form === '4/A' ? parsed.date_of_original_submission : undefined;
 
-      // Collect every matching transaction — the full set backs the canvas; the
-      // inline response is sliced to `limit` after the scan completes.
       for (const tx of parsed.transactions) {
-        if (!matchesFilter(tx, input.transaction_type)) continue;
+        if (matchesFilter(tx, input.transaction_type)) matching++;
 
         // Derive direction from the raw signed shares_traded, then store magnitude (#46).
         const rawShares = tx.shares_traded;
@@ -1027,7 +1017,7 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
           rawShares !== undefined ? (rawShares < 0 ? 'dispose' : 'acquire') : undefined;
         const sharesMagnitude = rawShares !== undefined ? Math.abs(rawShares) : undefined;
 
-        transactions.push({
+        allRows.push({
           filing_date: filing.filingDate,
           period_of_report: parsed.period_of_report,
           accession_number: filing.accessionNumber,
@@ -1050,10 +1040,13 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
     // sum can leave it out and count the trade once, as corrected (#267).
     const amendments = pairAmendments(scanned);
     const pairOf = new Map(amendments.pairs.map((pair) => [pair.original, pair]));
-    for (const row of transactions) {
+    for (const row of allRows) {
       const pair = pairOf.get(row.accession_number);
       if (pair?.restated.has(rowKey(row))) row.amended_by = pair.amendment;
     }
+    // The full matching set backs the canvas; the inline response is its first `limit`.
+    const transactions = allRows.filter((row) => matchesFilter(row, input.transaction_type));
+    const openMarket = openMarketByMonth(allRows);
 
     // The rows skipped as another issuer's that the scan passed count as scanned and as
     // naming another issuer (#265): those filed on or after the oldest filing read, or every
@@ -1097,8 +1090,14 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
     const windowText = dateWindow && describeWindow(filedAfter, filedBefore);
     // The notices are authored Markdown, so the caller's company text is escaped.
     const companyText = escapeMarkdownInline(input.company);
-    // `ctx.enrich.notice` is last-wins, so the continuation closes whichever notice is set.
-    const continuationTail = continuation ? ` ${continuation}` : '';
+    const unreadableNote =
+      unreadable.length > 0 &&
+      `${AND.format(unreadable)} could not be used, so any trades there are missing here; open ${unreadable.length === 1 ? 'it' : 'each'} with secedgar_get_filing.`;
+    // `ctx.enrich.notice` is last-wins, so these close whichever notice is set.
+    const continuationTail = [unreadableNote, continuation]
+      .filter(Boolean)
+      .map((sentence) => ` ${sentence}`)
+      .join('');
     if (windowText && filingBatch.length === 0 && otherIssuerRows.length === 0) {
       // The walk runs newest first, so only an earlier upper bound reaches older filings.
       const walkNote = walk?.truncated ? ` ${archiveCapNote(walk)}` : '';
@@ -1254,6 +1253,7 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
           new Set(transactions.map((row) => row.accession_number)),
           { scannedThrough, filedAfter, filedBefore },
         ),
+        unreadableNote,
         wayOn,
       ];
       const sentences = (...parts: Array<string | false | undefined>) =>
@@ -1295,6 +1295,7 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
       issuer_ticker: issuerTicker,
       ...(ownerRole && { role: 'reporting_owner' as const }),
       transactions: inlineTransactions,
+      ...(openMarket.length > 0 && { open_market_by_month: openMarket }),
       ...(citedTexts.size > 0 && { footnote_texts: [...citedTexts.values()] }),
       filings_scanned: filingsScanned,
       filings_other_issuer: filingsOtherIssuer,
@@ -1315,6 +1316,26 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
       `**Insider Transactions** — ${escapeMarkdownInline(result.issuer_name)} (CIK ${result.issuer_cik}${result.issuer_ticker ? `, ${result.issuer_ticker}` : ''})${owner ? ' as reporting owner' : ''}`,
       `${result.transactions.length} transaction(s) from ${result.filings_scanned} Form 4 filing(s) scanned${otherIssuerNote}${owner ? ' (role: reporting_owner)' : ''}`,
     ];
+
+    if (result.open_market_by_month) {
+      const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? '' : 's'}`;
+      // A month without a trade on one side has no person or amount to state there.
+      const side = (trades: number, trade: string, people: string, usd: number | undefined) =>
+        trades === 0
+          ? count(0, trade)
+          : `${count(trades, trade)} by ${people}, ${usd === undefined ? 'amount not stated' : `${formatUsd(usd)} (${formatUsd(usd, 'exact')})`}`;
+      const since = result.history_scanned_through;
+      lines.push(
+        '',
+        `Open-market trades by month${since ? `, from Form 4s filed since ${since}` : ''}:`,
+      );
+      for (const m of result.open_market_by_month) {
+        lines.push(
+          `${m.month}: ${side(m.purchases, 'purchase', count(m.buyers, 'buyer'), m.purchased_usd)} | ${side(m.sales, 'sale', count(m.sellers, 'seller'), m.sold_usd)}`,
+        );
+      }
+      lines.push('');
+    }
 
     // One legend rather than a per-row tag: every row spells the direction out
     // as "shares acquired" / "shares disposed", and repeating the raw enum on

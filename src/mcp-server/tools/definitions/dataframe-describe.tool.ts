@@ -11,7 +11,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdown } from '@cyanheads/mcp-ts-core/utils';
-import { getCanvasBridge } from '@/services/canvas-bridge/canvas-bridge.js';
+import { getCanvasBridge, MISSING_TABLE_HINT } from '@/services/canvas-bridge/canvas-bridge.js';
 
 export const dataframeDescribeTool = tool('secedgar_dataframe_describe', {
   description:
@@ -83,8 +83,14 @@ export const dataframeDescribeTool = tool('secedgar_dataframe_describe', {
           })
           .describe('Provenance and schema for one dataframe.'),
       )
-      .describe('Active dataframes for this tenant, newest first. Empty when none are registered.'),
+      .describe(
+        'Active dataframes, newest first; with `name`, that one. Empty when none is active or none has that name.',
+      ),
   }),
+
+  enrichment: {
+    notice: z.string().optional().describe('What to do when no dataframe is returned.'),
+  },
 
   async handler(input, ctx) {
     const bridge = getCanvasBridge();
@@ -103,6 +109,13 @@ export const dataframeDescribeTool = tool('secedgar_dataframe_describe', {
     }
 
     const entries = await bridge.describe(ctx, name);
+    if (entries.length === 0) {
+      ctx.enrich.notice(
+        name === undefined
+          ? 'No dataframe is active: none has been staged, or each has expired. A data tool stages one when its response carries a `dataset` field.'
+          : `No active dataframe has that name. ${MISSING_TABLE_HINT}`,
+      );
+    }
     return {
       dataframes: entries.map((meta) => ({
         name: meta.tableName,
@@ -124,7 +137,7 @@ export const dataframeDescribeTool = tool('secedgar_dataframe_describe', {
 
   format: (result) => {
     if (result.dataframes.length === 0) {
-      return [{ type: 'text', text: 'No active dataframes.' }];
+      return [{ type: 'text', text: '**0 active dataframes**' }];
     }
     const lines: string[] = [`**${result.dataframes.length} active dataframe(s):**\n`];
     for (const df of result.dataframes) {

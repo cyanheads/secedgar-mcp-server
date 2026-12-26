@@ -8,14 +8,13 @@ import { readFileSync } from 'node:fs';
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createGetFilingTool,
   getFilingTool,
 } from '@/mcp-server/tools/definitions/get-filing.tool.js';
 import { buildToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
-import type { CachedExtract, InDocumentLink } from '@/services/edgar/filing-to-text.js';
 import type { FilingIndex, SubmissionsResponse } from '@/services/edgar/types.js';
 
 // The index-listing wiring case runs the real service's index.json read over a
@@ -39,47 +38,27 @@ vi.mock('@/services/edgar/edgar-api-service.js', async (importOriginal) => ({
   initEdgarApiService: vi.fn(),
 }));
 
-// `foldForHeadingMatch`, `headingKey`, `MARKER_TITLE_RE`, `withoutSubItemLabel`,
-// `isTocHeading`, `matchSectionLine`, `spaceRunInMarker`, `linkedSectionStart`,
-// and `findPhrase` are not mocked: they are the comparisons and scans the section
-// and phrase matchers under test perform, so the real ones have to run (#106,
-// #166, #169, #174, #175, #180, #238, #239).
-vi.mock('@/services/edgar/filing-to-text.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/services/edgar/filing-to-text.js')>();
-  return {
-    filingToText: vi.fn(),
-    filingToExtract: vi.fn(),
-    hasExtractCache: vi.fn(),
-    getExtractCache: vi.fn(),
-    setExtractCache: vi.fn(),
-    clearExtractCache: vi.fn(),
-    deleteExtractCache: vi.fn(),
-    extractCacheSize: vi.fn(),
-    detectHeadings: vi.fn(),
-    windowText: vi.fn(),
-    encodedDocumentNames: actual.encodedDocumentNames,
-    isBlankDocument: actual.isBlankDocument,
-    foldForHeadingMatch: actual.foldForHeadingMatch,
-    headingKey: actual.headingKey,
-    MARKER_TITLE_RE: actual.MARKER_TITLE_RE,
-    withoutSubItemLabel: actual.withoutSubItemLabel,
-    isTocHeading: actual.isTocHeading,
-    matchSectionLine: actual.matchSectionLine,
-    spaceRunInMarker: actual.spaceRunInMarker,
-    linkedSectionStart: actual.linkedSectionStart,
-    findPhrase: actual.findPhrase,
-  };
-});
+// The conversion, heading detection, and the page cut are stubbed. Everything the
+// section and phrase matchers compare with stays real, as it is under test.
+// `readFilingText` returns what a test gives `filingToExtract`, with no links.
+vi.mock('@/services/edgar/filing-to-text.js', () => ({
+  filingToExtract: vi.fn(),
+  readFilingText: vi.fn(),
+}));
+vi.mock('@/services/edgar/filing-headings.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/services/edgar/filing-headings.js')>()),
+  detectHeadings: vi.fn(),
+}));
+vi.mock('@/services/edgar/text-page.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/services/edgar/text-page.js')>()),
+  windowText: vi.fn(),
+}));
 
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
-import {
-  deleteExtractCache,
-  detectHeadings,
-  filingToExtract,
-  getExtractCache,
-  setExtractCache,
-  windowText,
-} from '@/services/edgar/filing-to-text.js';
+import { clearFilingCache } from '@/services/edgar/filing-archive.js';
+import { detectHeadings } from '@/services/edgar/filing-headings.js';
+import { filingToExtract, readFilingText } from '@/services/edgar/filing-to-text.js';
+import { windowText } from '@/services/edgar/text-page.js';
 import {
   allText,
   at,
@@ -97,18 +76,26 @@ const ACCN = '0000320193-23-000106';
 const ACCN_NO_DASHES = '000032019323000106';
 const CIK = '0000320193';
 
-/**
- * An extract-cache entry as get_filing writes it: past the `CachedExtract` fields,
- * the CIK whose archive served the text, which a hit reports.
- */
-function cachedExtract(
-  text: string,
-  document: string,
-  cik: string,
-  links: InDocumentLink[] = [],
-): CachedExtract {
-  const entry = { text, document, cik, links };
-  return entry;
+/** The real functions behind the stubs above, for a test that reads real text. */
+async function realTextFunctions() {
+  const { filingToExtract } = await vi.importActual<
+    typeof import('@/services/edgar/filing-to-text.js')
+  >('@/services/edgar/filing-to-text.js');
+  const { detectHeadings } = await vi.importActual<
+    typeof import('@/services/edgar/filing-headings.js')
+  >('@/services/edgar/filing-headings.js');
+  const { windowText } = await vi.importActual<typeof import('@/services/edgar/text-page.js')>(
+    '@/services/edgar/text-page.js',
+  );
+  return { detectHeadings, filingToExtract, windowText };
+}
+
+/** Run `read`, then forget its archive requests, so a later assertion counts the next call's alone. */
+async function readBefore(read: () => Promise<unknown>): Promise<void> {
+  await read();
+  mockApi.tryGetFilingDocument.mockClear();
+  mockApi.tryGetFilingIndex.mockClear();
+  mockApi.tryGetFilingHeaders.mockClear();
 }
 
 const mockIndex: FilingIndex = {
@@ -176,10 +163,10 @@ const SYNTHETIC_FULL_TEXT =
 
 const SYNTHETIC_HEADINGS = [
   { heading: 'RISK FACTORS', offset: 0 },
-  { heading: 'USE OF PROCEEDS', offset: 54 },
-  { heading: 'ITEM 7 MANAGEMENTS DISCUSSION', offset: 93 },
-  { heading: 'FINANCIAL STATEMENTS', offset: 142 },
-  { heading: 'SIGNATURES', offset: 186 },
+  { heading: 'USE OF PROCEEDS', offset: 51 },
+  { heading: 'ITEM 7 MANAGEMENTS DISCUSSION', offset: 92 },
+  { heading: 'FINANCIAL STATEMENTS', offset: 143 },
+  { heading: 'SIGNATURES', offset: 187 },
 ];
 
 beforeEach(() => {
@@ -204,9 +191,12 @@ beforeEach(() => {
   // index-headers page 404s (#126); anything else reaching it fails loudly.
   mockApi.tryGetSubmissionHeader.mockRejectedValue(new Error('unexpected .hdr.sgml read'));
 
-  // Default: cache miss
-  vi.mocked(getExtractCache).mockReturnValue(undefined);
-  vi.mocked(setExtractCache).mockImplementation(() => {});
+  clearFilingCache();
+  vi.mocked(readFilingText).mockImplementation((html) => ({
+    links: [],
+    text: vi.mocked(filingToExtract)(html),
+    unread: 0,
+  }));
   vi.mocked(filingToExtract).mockReturnValue('Filing content');
   vi.mocked(detectHeadings).mockReturnValue([]);
   vi.mocked(windowText).mockReturnValue({
@@ -1092,8 +1082,6 @@ describe('paging', () => {
 
 describe('cache short-circuit', () => {
   it('second call with same accession+document performs zero additional document fetches', async () => {
-    // First call: cache miss
-    vi.mocked(getExtractCache).mockReturnValueOnce(undefined);
     vi.mocked(filingToExtract).mockReturnValueOnce('cached extracted text');
 
     const ctx1 = createMockContext({ errors: getFilingTool.errors });
@@ -1102,11 +1090,6 @@ describe('cache short-circuit', () => {
     const firstFetchCount = (mockApi.tryGetFilingDocument as ReturnType<typeof vi.fn>).mock.calls
       .length;
     expect(firstFetchCount).toBe(1);
-
-    // Second call: cache hit
-    vi.mocked(getExtractCache).mockReturnValueOnce(
-      cachedExtract('cached extracted text', 'aapl-20230930.htm', CIK),
-    );
 
     const ctx2 = createMockContext({ errors: getFilingTool.errors });
     await getFilingTool.handler(input, ctx2);
@@ -1123,17 +1106,11 @@ describe('cache short-circuit', () => {
       totalLength: 17,
     });
 
-    // First call: cache miss
-    vi.mocked(getExtractCache).mockReturnValueOnce(undefined);
     vi.mocked(filingToExtract).mockReturnValueOnce('extracted content');
     const ctx1 = createMockContext({ errors: getFilingTool.errors });
     const input = getFilingTool.input.parse({ accession_number: ACCN, cik: '320193' });
     const r1 = await getFilingTool.handler(input, ctx1);
 
-    // Second call: cache hit
-    vi.mocked(getExtractCache).mockReturnValueOnce(
-      cachedExtract('extracted content', 'aapl-20230930.htm', CIK),
-    );
     const ctx2 = createMockContext({ errors: getFilingTool.errors });
     const r2 = await getFilingTool.handler(input, ctx2);
 
@@ -1144,30 +1121,53 @@ describe('cache short-circuit', () => {
     expect(r1.filing_url).toBe(r2.filing_url);
   });
 
-  it('setExtractCache records the text, the document it was read from, and the CIK that served it', async () => {
-    vi.mocked(getExtractCache).mockReturnValue(undefined);
-    vi.mocked(filingToExtract).mockReturnValue('full text');
-    const ctx = createMockContext({ errors: getFilingTool.errors });
-    const input = getFilingTool.input.parse({ accession_number: ACCN, cik: '320193' });
-    await getFilingTool.handler(input, ctx);
-    expect(vi.mocked(setExtractCache)).toHaveBeenCalledWith(expect.stringContaining(ACCN), {
-      text: 'full text',
-      links: [],
-      document: 'aapl-20230930.htm',
-      cik: CIK,
+  it('sends the archive nothing for a later page, and serves it while the archive answers 404', async () => {
+    const page = (offset: number) =>
+      runToolContract(getFilingTool, { accession_number: ACCN, cik: '320193', offset });
+    const first = await page(0);
+    mockApi.tryGetFilingIndex.mockClear().mockResolvedValue(null);
+    mockApi.tryGetFilingHeaders.mockClear().mockResolvedValue(null);
+    mockApi.tryGetFilingDocument.mockClear().mockResolvedValue(null);
+
+    const later = await page(5);
+
+    expect(later.isError).toBeFalsy();
+    expect(bag(later.structuredContent).documents).toEqual(bag(first.structuredContent).documents);
+    expect(mockApi.tryGetFilingIndex).not.toHaveBeenCalled();
+    expect(mockApi.tryGetFilingHeaders).not.toHaveBeenCalled();
+    expect(mockApi.tryGetFilingDocument).not.toHaveBeenCalled();
+  });
+
+  it('reads a co-registrant’s copy from its own directory after another filer’s was read', async () => {
+    const read = (cik: string) => runToolContract(getFilingTool, { accession_number: ACCN, cik });
+    await read('320193');
+    mockApi.tryGetFilingDocument.mockClear();
+
+    const other = await read('1018724');
+
+    expect(mockApi.tryGetFilingDocument).toHaveBeenCalledOnce();
+    expect(bag(other.structuredContent)).toMatchObject({
+      cik: '0001018724',
+      filing_url:
+        'https://www.sec.gov/Archives/edgar/data/1018724/000032019323000106/aapl-20230930.htm',
     });
   });
 
-  it('cache hit with failed metadata re-resolution throws filing_not_served, not placeholders', async () => {
-    vi.mocked(getExtractCache).mockReturnValueOnce(
-      cachedExtract('cached extracted text', 'aapl-20230930.htm', CIK),
-    );
-    mockApi.tryGetFilingIndex.mockResolvedValue(null);
-    const ctx = createMockContext({ errors: getFilingTool.errors });
-    const input = getFilingTool.input.parse({ accession_number: ACCN, cik: '320193' });
-    const err = await caught(getFilingTool.handler(input, ctx));
-    // The cached text shows the filing exists, so the archive not serving it is retryable (#256).
-    expect((err as { data?: { reason?: string } })?.data?.reason).toBe('filing_not_served');
+  it('keeps the eight documents read last, a repeated one among them', async () => {
+    const read = (n: number) =>
+      runToolContract(getFilingTool, {
+        accession_number: `0000320193-23-00000${n}`,
+        cik: '320193',
+      });
+    for (let n = 0; n < 8; n++) await read(n);
+    await read(0);
+    await read(8);
+    mockApi.tryGetFilingDocument.mockClear();
+
+    await read(0);
+    expect(mockApi.tryGetFilingDocument).not.toHaveBeenCalled();
+    await read(1);
+    expect(mockApi.tryGetFilingDocument).toHaveBeenCalledOnce();
   });
 });
 
@@ -1218,7 +1218,7 @@ describe('section targeting', () => {
 
     expect(vi.mocked(windowText)).toHaveBeenCalledWith(
       expect.any(String),
-      93, // offset of ITEM 7 MANAGEMENTS DISCUSSION
+      92, // offset of ITEM 7 MANAGEMENTS DISCUSSION
       expect.any(Number),
     );
   });
@@ -1298,8 +1298,8 @@ describe('section targeting', () => {
     });
     await getFilingTool.handler(input, ctx);
 
-    // Should use heading offset (54), not input offset (999)
-    expect(vi.mocked(windowText)).toHaveBeenCalledWith(expect.any(String), 54, expect.any(Number));
+    // Should use heading offset (51), not input offset (999)
+    expect(vi.mocked(windowText)).toHaveBeenCalledWith(expect.any(String), 51, expect.any(Number));
   });
 });
 
@@ -1311,9 +1311,7 @@ describe('section targeting — paging on from a section landing', () => {
   const FOOTER_RE = /Showing (\d+) of (\d+) characters\. Pass next_offset \((\d+)\) as offset/;
 
   beforeEach(async () => {
-    const actual = await vi.importActual<typeof import('@/services/edgar/filing-to-text.js')>(
-      '@/services/edgar/filing-to-text.js',
-    );
+    const actual = await realTextFunctions();
     vi.mocked(filingToExtract).mockReturnValue(TEXT);
     vi.mocked(detectHeadings).mockImplementation(actual.detectHeadings);
     vi.mocked(windowText).mockImplementation(actual.windowText);
@@ -2153,6 +2151,53 @@ describe('section targeting — the line fallback (#166)', () => {
   });
 });
 
+describe('section targeting — a landing the value does not print', () => {
+  const FIGURES = Array.from({ length: 10 }, (_, i) => `Line ${i}\t$\t${1000 + i}\t$\t${900 + i}`);
+  const TEXT = [
+    'PART I',
+    'Item 1. Financial Statements',
+    'Consolidated Statements of Operations',
+    ...FIGURES,
+    'PART II',
+    'Item 1. Legal Proceedings',
+    'None.',
+    'Item 1A. Risk Factors',
+    'Risk prose.',
+  ].join('\n');
+
+  beforeEach(async () => {
+    const actual = await realTextFunctions();
+    vi.mocked(filingToExtract).mockReturnValue(TEXT);
+    vi.mocked(detectHeadings).mockImplementation(actual.detectHeadings);
+    vi.mocked(windowText).mockImplementation(actual.windowText);
+  });
+
+  it.each([
+    [
+      'income statement',
+      'Consolidated Statements of Operations',
+      "This page starts at the statement section 'income statement' names, titled 'Consolidated Statements of Operations' here.",
+    ],
+    [
+      'Part II, Item 1A',
+      'Item 1A. Risk Factors',
+      "No heading or line matches section 'Part II, Item 1A', so it was read as Item 1A of Part II.",
+    ],
+  ])('says on both surfaces where section "%s" landed', async (section, start, notice) => {
+    const result = await runToolContract(getFilingTool, {
+      accession_number: ACCN,
+      cik: '320193',
+      section,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const sc = bag(result.structuredContent);
+    expect((sc.content as string).startsWith(start)).toBe(true);
+    expect(sc.notice).toBe(notice);
+    expect(allText(result)).toContain(notice);
+  });
+});
+
 describe('section targeting — an equal line ranks between Item/Part and other headings (#177)', () => {
   const TEXT = [
     'Cost of Revenues',
@@ -2395,13 +2440,19 @@ describe('section targeting — body headings ahead of TOC rows in each heading 
     },
   );
 
+  // A row printing the whole value points at its section, so the line heading that section wins.
+  it('gives a TOC row equal to the value up to an equal line of the body', async () => {
+    expect(await landingOver(TEXT, HEADINGS, 'selected financial data')).toBe(
+      pos('Selected Financial Data'),
+    );
+  });
+
   /**
    * Characterization: a TOC row is still a landing when it is its tier's only
    * match, ahead of the line steps and of every later tier. Each value matches
    * no heading in an earlier tier, and a later step holds a line for it.
    */
   it.each([
-    ['the exact tier', 'selected financial data', pos('SELECTED')],
     ['the Item/Part tier', 'item 6', pos('Item 6.')],
     ['the other-heading tier', 'financial data', pos('SELECTED')],
   ])('lands on a TOC row that is the only match in %s', async (_label, section, offset) => {
@@ -2695,9 +2746,7 @@ describe('section targeting — every resolution step stays linear in a caller-s
   let headings: Array<{ heading: string; offset: number }> = [];
 
   beforeAll(async () => {
-    const actual = await vi.importActual<typeof import('@/services/edgar/filing-to-text.js')>(
-      '@/services/edgar/filing-to-text.js',
-    );
+    const actual = await realTextFunctions();
     headings = actual.detectHeadings(DOC);
   });
 
@@ -2781,8 +2830,10 @@ describe('section targeting — every resolution step stays linear in a caller-s
       await expectLinear((n) => `${fill('§1 x', n)}\ny`, form, 80_000, 'miss');
     }, 0);
 
+    // Matches nothing as given, in any tier, and is then read as the Item it opens on.
     it('case C', async () => {
-      await expectLinear((n) => `item 1${'.'.repeat(n)}x`, form, 80_000, 'miss');
+      const item1 = DOC.indexOf('ITEM 1. BUSINESS');
+      await expectLinear((n) => `item 1${'.'.repeat(n)}x`, form, 80_000, item1);
     }, 0);
 
     // Folds to "analysis", which lands apart in the two forms, so each run takes its own order.
@@ -2871,7 +2922,6 @@ describe('out-of-range offset', () => {
   it('throws offset_out_of_range with total length when offset >= content_total_length', async () => {
     const fullText = 'short document content';
     vi.mocked(filingToExtract).mockReturnValue(fullText);
-    vi.mocked(getExtractCache).mockReturnValue(undefined);
 
     const ctx = createMockContext({ errors: getFilingTool.errors });
     const input = getFilingTool.input.parse({
@@ -2892,7 +2942,6 @@ describe('out-of-range offset', () => {
   it('error message includes the document total length', async () => {
     const fullText = 'short document content';
     vi.mocked(filingToExtract).mockReturnValue(fullText);
-    vi.mocked(getExtractCache).mockReturnValue(undefined);
 
     const ctx = createMockContext({ errors: getFilingTool.errors });
     const input = getFilingTool.input.parse({
@@ -3242,9 +3291,7 @@ describe('the filing body reads back from its fenced block (#226)', () => {
     const LANDING = TEXT.indexOf('RISK FACTORS');
 
     beforeEach(async () => {
-      const actual = await vi.importActual<typeof import('@/services/edgar/filing-to-text.js')>(
-        '@/services/edgar/filing-to-text.js',
-      );
+      const actual = await realTextFunctions();
       vi.mocked(filingToExtract).mockReturnValue(TEXT);
       vi.mocked(detectHeadings).mockImplementation(actual.detectHeadings);
       vi.mocked(windowText).mockImplementation(actual.windowText);
@@ -3280,17 +3327,17 @@ describe('the filing body reads back from its fenced block (#226)', () => {
       [
         'the first page',
         {},
-        '\n\n**truncated:** true\n**shown:** 974\n**cap:** 1000\n> Showing 974 of 3825 characters. Pass next_offset (974) as offset to read the next page, or jump with section.',
+        '\n\n**truncated:** true\n**shown:** 975\n**cap:** 1000\n> Showing 975 of 3825 characters. Pass next_offset (975) as offset to read the next page, or jump with section.',
       ],
       [
         'a page from offset',
         { offset: 1000 },
-        '\n\n**truncated:** true\n**shown:** 997\n**cap:** 1000\n> Showing 997 of 3825 characters. Pass next_offset (1997) as offset to read the next page, or jump with section.',
+        '\n\n**truncated:** true\n**shown:** 969\n**cap:** 1000\n> Showing 969 of 3825 characters. Pass next_offset (1969) as offset to read the next page, or jump with section.',
       ],
       [
         'a section landing',
         { section: 'risk factors' },
-        '\n\n**truncated:** true\n**shown:** 988\n**cap:** 1000\n> Showing 988 of 3825 characters. Pass next_offset (2894) as offset without section to read the next page — section takes precedence over offset.',
+        '\n\n**truncated:** true\n**shown:** 989\n**cap:** 1000\n> Showing 989 of 3825 characters. Pass next_offset (2895) as offset without section to read the next page — section takes precedence over offset.',
       ],
     ])(
       'leaves the guidance after the END sentinel on %s as it was',
@@ -3572,10 +3619,8 @@ describe('metadata for filings outside the recent window (#126)', () => {
   });
 
   it('fills the fields on the extract-cache hit path too', async () => {
-    vi.mocked(getExtractCache).mockReturnValueOnce(
-      cachedExtract('cached extracted text', 'aapl-20230930.htm', '0000019617'),
-    );
     mockApi.tryGetFilingHeaders.mockResolvedValue({ documents, submission: JPM_HEADER });
+    await readBefore(() => call(OLD_ACCN));
 
     const result = await call(OLD_ACCN);
 
@@ -3652,12 +3697,6 @@ describe('primary document the archive does not serve (#158)', () => {
       [LEGACY_CIK, LEGACY_ACCN, `${LEGACY_ACCN}-0001.htm`, expect.any(CallScope)],
       [LEGACY_CIK, LEGACY_ACCN, SUBMISSION, expect.any(CallScope)],
     ]);
-    expect(vi.mocked(setExtractCache)).toHaveBeenCalledWith(expect.stringContaining(LEGACY_ACCN), {
-      text: 'Submission text',
-      links: [],
-      document: SUBMISSION,
-      cik: LEGACY_CIK,
-    });
   });
 
   it('composes the notice with the paging guidance on a truncated page', async () => {
@@ -3676,9 +3715,7 @@ describe('primary document the archive does not serve (#158)', () => {
   });
 
   it('answers a cache hit from the document the primary read fell back to', async () => {
-    vi.mocked(getExtractCache).mockReturnValueOnce(
-      cachedExtract('Submission text', SUBMISSION, LEGACY_CIK),
-    );
+    await readBefore(() => call());
     const result = await call();
 
     expect(mockApi.tryGetFilingDocument).not.toHaveBeenCalled();
@@ -3729,8 +3766,6 @@ describe('primary document the archive does not serve (#158)', () => {
     mockApi.findFilingCiks.mockResolvedValue(['0000899681', LEGACY_CIK]);
     mockApi.tryGetFilingDocument.mockImplementation(servePrimaryUnder(LEGACY_CIK));
     const miss = await runToolContract(getFilingTool, { accession_number: LEGACY_ACCN });
-    const [, entry] = at(vi.mocked(setExtractCache).mock.calls);
-    vi.mocked(getExtractCache).mockReturnValueOnce(entry);
     const hit = await runToolContract(getFilingTool, { accession_number: LEGACY_ACCN });
 
     const missUrl = `https://www.sec.gov/Archives/edgar/data/74091/000089968100000406/0001.htm`;
@@ -3875,9 +3910,7 @@ describe('a sequence-numbered document under its accession-prefixed name (#213)'
 
   beforeEach(async () => {
     // The page window is real, so `content` is the text extracted from what was read.
-    const actual = await vi.importActual<typeof import('@/services/edgar/filing-to-text.js')>(
-      '@/services/edgar/filing-to-text.js',
-    );
+    const actual = await realTextFunctions();
     vi.mocked(windowText).mockImplementation(actual.windowText);
     mockApi.tryGetFilingIndex.mockResolvedValue(legacyIndex);
     mockApi.tryGetFilingDocument.mockImplementation(asSecServesIt);
@@ -3916,12 +3949,6 @@ describe('a sequence-numbered document under its accession-prefixed name (#213)'
     expect(text).toContain(`Primary: ${PREFIXED_10Q} |`);
     expect(text).toContain(`URL: ${DIR_URL}/${PREFIXED_10Q}`);
     expect(text).not.toContain('does not serve');
-    expect(vi.mocked(setExtractCache)).toHaveBeenCalledWith(`${LEGACY_ACCN}:\x00primary`, {
-      text: '10-Q text',
-      links: [],
-      document: PREFIXED_10Q,
-      cik: LEGACY_CIK,
-    });
   });
 
   it.each([
@@ -4100,8 +4127,6 @@ describe('a sequence-numbered document under its accession-prefixed name (#213)'
 
   it('answers a cache hit with the prefixed primary the miss read, reading no document', async () => {
     const miss = await call();
-    const [key, entry] = at(vi.mocked(setExtractCache).mock.calls);
-    vi.mocked(getExtractCache).mockImplementation((k) => (k === key ? entry : undefined));
     mockApi.tryGetFilingDocument.mockClear();
 
     const hit = await call();
@@ -4120,11 +4145,7 @@ describe('a sequence-numbered document under its accession-prefixed name (#213)'
   });
 
   it('answers a cache hit for a caller-named prefixed exhibit', async () => {
-    vi.mocked(getExtractCache).mockImplementation((key) =>
-      key === `${LEGACY_ACCN}:${PREFIXED_EX27}`
-        ? cachedExtract('EX-27 text', PREFIXED_EX27, LEGACY_CIK)
-        : undefined,
-    );
+    await readBefore(() => call({ document: PREFIXED_EX27 }));
 
     const result = await call({ document: PREFIXED_EX27 });
 
@@ -4139,8 +4160,6 @@ describe('a sequence-numbered document under its accession-prefixed name (#213)'
 
   it('answers a cache hit for the listed name with the prefixed path the miss read', async () => {
     await call({ document: '0002.txt' });
-    const [key, entry] = at(vi.mocked(setExtractCache).mock.calls);
-    vi.mocked(getExtractCache).mockImplementation((k) => (k === key ? entry : undefined));
     mockApi.tryGetFilingDocument.mockClear();
 
     const hit = await call({ document: '0002.txt' });
@@ -4339,9 +4358,7 @@ describe('primary document selection (#161)', () => {
   });
 
   it('answers a cache hit with the same primary and no fallback notice', async () => {
-    vi.mocked(getExtractCache).mockReturnValueOnce(
-      cachedExtract('cached 8-K text', FORM_DOC, MSFT_CIK),
-    );
+    await readBefore(() => call());
 
     const result = await call();
 
@@ -4349,23 +4366,6 @@ describe('primary document selection (#161)', () => {
     const sc = bag(result.structuredContent);
     expect(sc.primary_document).toBe(FORM_DOC);
     expect(sc.notice).toBeUndefined();
-    expect(allText(result)).not.toContain('does not serve');
-  });
-
-  it('reports no unserved-primary swap for a cached primary that is not the full submission', async () => {
-    // Only the full submission marks the #158 fallback; a primary key cached from
-    // another document never reads as one.
-    vi.mocked(getExtractCache).mockReturnValueOnce(
-      cachedExtract('cached text', EXHIBIT_DOC, MSFT_CIK),
-    );
-
-    const result = await call();
-
-    expect(mockApi.tryGetFilingDocument).not.toHaveBeenCalled();
-    const sc = bag(result.structuredContent);
-    expect(sc.primary_document).toBe(FORM_DOC);
-    expect(sc.notice).toBeUndefined();
-    expect(allText(result)).toContain(`Primary: ${FORM_DOC} |`);
     expect(allText(result)).not.toContain('does not serve');
   });
 
@@ -4884,7 +4884,8 @@ describe('documents leave out the entries index.json lists with no filename (#20
     const names = [documents.primary, documents.exhibits, documents.auxiliary].flatMap((bucket) =>
       records(bucket).map((entry) => entry.name),
     );
-    expect(names.sort()).toEqual([...NAMED].sort());
+    // SEC's own index pages are left out too, so the full submission is the one entry.
+    expect(names).toEqual(['0001047469-99-011848.txt']);
     // A nameless entry would render as ` [unknown, 73605B]` in the catalog line.
     expect(allText(result)).not.toContain('73605B');
   });
@@ -4896,9 +4897,9 @@ describe('a blank document reads as omitted (#203)', () => {
     ['whitespace', '  '],
   ])('reads the primary for an %s document, as when it is omitted', async (_label, document) => {
     const omitted = await runToolContract(getFilingTool, { accession_number: ACCN, cik: '320193' });
-    const omittedKey = at(vi.mocked(setExtractCache).mock.calls)[0];
-    vi.clearAllMocks();
-    vi.mocked(getEdgarApiService).mockReturnValue(mockApi as any);
+    expect(mockApi.tryGetFilingDocument.mock.calls).toEqual([
+      [CIK, ACCN, 'aapl-20230930.htm', expect.any(CallScope)],
+    ]);
 
     const blank = await runToolContract(getFilingTool, {
       accession_number: ACCN,
@@ -4907,16 +4908,13 @@ describe('a blank document reads as omitted (#203)', () => {
     });
 
     expect(blank.isError).toBeFalsy();
-    expect(mockApi.tryGetFilingDocument.mock.calls).toEqual([
-      [CIK, ACCN, 'aapl-20230930.htm', expect.any(CallScope)],
-    ]);
+    // The document read for the omitted call answers this one.
+    expect(mockApi.tryGetFilingDocument).toHaveBeenCalledOnce();
     const sc = bag(blank.structuredContent);
     expect(sc.requested_document).toBeUndefined();
     expect(sc.filing_url).toBe(bag(omitted.structuredContent).filing_url);
     expect(allText(blank)).toContain('Primary: aapl-20230930.htm |');
     expect(allText(blank)).not.toContain('Requested:');
-    // One cache entry serves both calls.
-    expect(at(vi.mocked(setExtractCache).mock.calls)[0]).toBe(omittedKey);
   });
 });
 
@@ -5438,60 +5436,15 @@ describe('an existing filing whose directory listing the archive answers 404 for
     });
   });
 
-  it('fails a cache hit whose index.json re-read 404s as filing_not_served, never asking a cik caller for cik', async () => {
-    vi.mocked(getExtractCache).mockReturnValueOnce(
-      cachedExtract('Lucid 10-Q text', 'lcid-20260930.htm', LCID),
-    );
+  it('serves a filing it has read while the archive answers 404 for its listing', async () => {
+    mockApi.tryGetFilingIndex.mockResolvedValue(mockIndex);
+    await readBefore(() => call({ cik: '1811210' }));
+    mockApi.tryGetFilingIndex.mockResolvedValue(null);
 
     const result = await call({ cik: '1811210' });
 
-    const error = wireError(result);
-    const message = `Filing '${LCID_ACCN}' exists — this server read it earlier under CIK ${LCID} — but the SEC archive is not serving it there now.`;
-    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
-    expect(error.message).toBe(message);
-    expect(error.data).toMatchObject({
-      reason: 'filing_not_served',
-      retryable: true,
-      accession_number: LCID_ACCN,
-      ciks_tried: [LCID],
-    });
-    const hint = String(bag(error.data.recovery).hint);
-    expect(hint).toBe(NOT_SERVED_RECOVERY);
-    expect(allText(result)).toContain(message);
-    expect(allText(result)).not.toContain('cik');
-    expect(archiveReads({ search: true })).toEqual([`index ${LCID}`]);
-  });
-
-  it('evicts a cache hit the archive stops serving, so the next call resolves the filing in full', async () => {
-    // The real extract cache stands behind the module mock for this test alone.
-    const real = await vi.importActual<typeof import('@/services/edgar/filing-to-text.js')>(
-      '@/services/edgar/filing-to-text.js',
-    );
-    real.clearExtractCache();
-    vi.mocked(getExtractCache).mockImplementation(real.getExtractCache);
-    vi.mocked(setExtractCache).mockImplementation(real.setExtractCache);
-    vi.mocked(deleteExtractCache).mockImplementation(real.deleteExtractCache);
-    onTestFinished(() => {
-      vi.mocked(deleteExtractCache).mockReset();
-      real.clearExtractCache();
-    });
-    mockApi.tryGetFilingIndex.mockResolvedValue(mockIndex);
-    expect((await call({ cik: '1811210' })).isError).toBeFalsy();
-    expect(real.extractCacheSize()).toBe(1);
-
-    // The archive stops serving the directory listing: the hit fails, and drops its entry.
-    mockApi.tryGetFilingIndex.mockResolvedValue(null);
-    const hit = wireError(await call({ cik: '1811210' }));
-    expect(hit.message).toContain('this server read it earlier');
-    expect(real.extractCacheSize()).toBe(0);
-
-    // The next call resolves in full: it searches, and answers from what the search found.
-    vi.mocked(mockApi.findFilingCiks).mockClear();
-    const next = wireError(await call({ cik: '1811210' }));
-    expect(next.message).toBe(
-      `Filing '${LCID_ACCN}' exists — EDGAR full-text search lists it — but the SEC archive answered 404 for its directory listing under CIK ${LCID}.`,
-    );
-    expect(mockApi.findFilingCiks).toHaveBeenCalledOnce();
+    expect(result.isError).toBeFalsy();
+    expect(archiveReads()).toEqual([]);
   });
 
   it('declares filing_not_served, and filing_not_found as no EDGAR source listing the accession', () => {
@@ -5569,9 +5522,7 @@ describe('a structured XML form reads as SEC renders it (#216)', () => {
 
   beforeEach(async () => {
     // The page window is real, so `content` is the text extracted from what was read.
-    const actual = await vi.importActual<typeof import('@/services/edgar/filing-to-text.js')>(
-      '@/services/edgar/filing-to-text.js',
-    );
+    const actual = await realTextFunctions();
     vi.mocked(windowText).mockImplementation(actual.windowText);
     mockApi.tryGetFilingIndex.mockResolvedValue(indexListing('25851'));
     mockApi.tryGetFilingHeaders.mockResolvedValue({
@@ -5608,12 +5559,6 @@ describe('a structured XML form reads as SEC renders it (#216)', () => {
     expect(text).toContain(`Primary: ${RENDERING} |`);
     expect(text).toContain(`Primary (1): ${RAW} [SCHEDULE 13D/A`);
     expect(text).toContain(`URL: ${DIR_URL}/${RENDERING}`);
-    expect(vi.mocked(setExtractCache)).toHaveBeenCalledWith(`${ACCN_13D}:\x00primary`, {
-      text: 'rendered text',
-      links: [],
-      document: RENDERING,
-      cik: MAPLEBEAR_CIK,
-    });
   });
 
   it('reads the raw file a caller names, as it always has', async () => {
@@ -5748,8 +5693,6 @@ describe('a structured XML form reads as SEC renders it (#216)', () => {
 
   it('answers a cache hit with the rendering the miss read, reading no document', async () => {
     await call();
-    const [key, entry] = at(vi.mocked(setExtractCache).mock.calls);
-    vi.mocked(getExtractCache).mockImplementation((k) => (k === key ? entry : undefined));
     mockApi.tryGetFilingDocument.mockClear();
 
     const hit = await call();
@@ -5764,11 +5707,7 @@ describe('a structured XML form reads as SEC renders it (#216)', () => {
   });
 
   it('answers a cache hit for a caller-named rendering path', async () => {
-    vi.mocked(getExtractCache).mockImplementation((key) =>
-      key === `${ACCN_13D}:${RENDERING}`
-        ? cachedExtract('rendered text', RENDERING, MAPLEBEAR_CIK)
-        : undefined,
-    );
+    await readBefore(() => call({ document: RENDERING }));
 
     const result = await call({ document: RENDERING });
 
@@ -5783,9 +5722,7 @@ describe('a structured XML form reads as SEC renders it (#216)', () => {
 
   describe('through the HTML extraction', () => {
     beforeEach(async () => {
-      const actual = await vi.importActual<typeof import('@/services/edgar/filing-to-text.js')>(
-        '@/services/edgar/filing-to-text.js',
-      );
+      const actual = await realTextFunctions();
       vi.mocked(filingToExtract).mockImplementation(actual.filingToExtract);
       vi.mocked(detectHeadings).mockImplementation(actual.detectHeadings);
       vi.mocked(windowText).mockImplementation(actual.windowText);
@@ -5861,9 +5798,7 @@ describe('a structured XML form reads as SEC renders it (#216)', () => {
 // tests/mcp-server/tools/limit-clamp.test.ts (#197).
 describe('content_limit above the 200000 cap (#197)', () => {
   beforeEach(async () => {
-    const actual = await vi.importActual<typeof import('@/services/edgar/filing-to-text.js')>(
-      '@/services/edgar/filing-to-text.js',
-    );
+    const actual = await realTextFunctions();
     // One unbroken run, so the window cuts at exactly the limit it is handed.
     vi.mocked(filingToExtract).mockReturnValue('A'.repeat(300_000));
     vi.mocked(windowText).mockImplementation(actual.windowText);
@@ -6224,9 +6159,7 @@ describe('later filings that amend or withdraw the filing read (#268)', () => {
   });
 
   it('names them on an extract-cache hit too', async () => {
-    vi.mocked(getExtractCache).mockReturnValueOnce(
-      cachedExtract('cached extracted text', 'aapl-20230930.htm', CIK),
-    );
+    await readBefore(() => read('0001500435-26-000006', GOPRO));
 
     const result = await read('0001500435-26-000006', GOPRO);
 
@@ -6391,16 +6324,20 @@ describe('later filings that amend or withdraw the filing read (#268)', () => {
     });
 
     it('reads the number of the CIK whose archive served the cached text on an extract-cache hit', async () => {
-      vi.mocked(getExtractCache).mockReturnValueOnce(
-        cachedExtract('cached extracted text', 'aapl-20230930.htm', '0001665650'),
-      );
       registration('S-3', { '0000019617': '333-280000', '0001665650': '333-280000-01' });
+      await readBefore(() =>
+        runToolContract(getFilingTool, { accession_number: OLD_10K, cik: '1665650' }),
+      );
 
-      const result = await read(OLD_10K, [
-        ['0000019617-26-000071', 'S-3/A', '2026-03-01', '', '333-280000-01'],
-        ['0000019617-26-000070', 'S-3/A', '2026-02-01', '', '333-280000'],
-        ...RECENT,
-      ]);
+      const result = await read(
+        OLD_10K,
+        [
+          ['0000019617-26-000071', 'S-3/A', '2026-03-01', '', '333-280000-01'],
+          ['0000019617-26-000070', 'S-3/A', '2026-02-01', '', '333-280000'],
+          ...RECENT,
+        ],
+        { cik: '1665650' },
+      );
 
       expect(mockApi.tryGetFilingDocument).not.toHaveBeenCalled();
       expect(records(later(result)).map((f) => f.accession_number)).toEqual([
@@ -6679,9 +6616,7 @@ describe('later filings that amend or withdraw the filing read (#268)', () => {
 
 describe('inputAliases on secedgar_get_filing (#317)', () => {
   beforeEach(async () => {
-    const actual = await vi.importActual<typeof import('@/services/edgar/filing-to-text.js')>(
-      '@/services/edgar/filing-to-text.js',
-    );
+    const actual = await realTextFunctions();
     // Unbroken run so content_limit / max_chars cuts at exact requested length.
     vi.mocked(filingToExtract).mockReturnValue('A'.repeat(300_000));
     vi.mocked(windowText).mockImplementation(actual.windowText);

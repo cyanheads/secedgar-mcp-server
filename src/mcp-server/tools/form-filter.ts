@@ -76,6 +76,17 @@ export function normalizeFormFilter(forms: readonly string[] | undefined): strin
   return named.length > 0 ? named : undefined;
 }
 
+/**
+ * The common form a word or two of search text names (`10K`, `Form 4`, `DEF 14A`), its `/A` kept,
+ * or `undefined`. Only a name holding both a digit and a letter counts: `3`, `144`, and `ARS` are
+ * forms too, but stand for other things in a text.
+ */
+export function commonForm(text: string): string | undefined {
+  if (!/\d/.test(text) || !/\p{L}/u.test(text)) return;
+  const [read] = readForms([text]);
+  return read && COMMON_BY_KEY.has(formKey(read.form).key) ? read.form : undefined;
+}
+
 /** The common forms that start or end with a form that is not one, its `/A` kept. */
 export function nearForms(form: string): string[] {
   const { key, amendment } = formKey(form);
@@ -119,6 +130,11 @@ export function formNotices(
   const [alone] = reading;
   if (alone) enrich.notice(alone);
   return {
+    /** Write `text` at once, and open every notice after it with it. */
+    open: (text: string) => {
+      reading.push(text);
+      enrich.notice(reading.join(' '));
+    },
     /** A notice on a result that matched something. */
     notice: (text: string) => enrich.notice([...reading, text].join(' ')),
     /** The notice of a result nothing matched. */

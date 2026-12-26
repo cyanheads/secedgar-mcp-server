@@ -85,9 +85,7 @@ const ServerConfigSchema = z.object({
     .int()
     .min(60)
     .default(86400)
-    .describe(
-      'Per-table TTL for canvas-registered dataframes, in seconds. Bridge-side bookkeeping in ctx.state (backstop for cyanheads/mcp-ts-core#140 until the framework exposes RegisterTableOptions.ttlMs).',
-    ),
+    .describe('Seconds a dataframe lasts after it is staged. Queries do not extend it.'),
   dataframeDropEnabled: z
     .stringbool()
     .default(false)

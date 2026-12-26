@@ -82,6 +82,19 @@ const FILING_TYPES = [
     description: 'Foreign private issuer annual report (equivalent of 10-K).',
     use_cases: 'International company analysis',
   },
+  {
+    form: '40-F',
+    cadence: 'Annual',
+    description: 'Annual report of an eligible Canadian issuer, built on its home-country filings.',
+    use_cases: 'Canadian company analysis',
+  },
+  {
+    form: '6-K',
+    cadence: 'Event-driven',
+    description:
+      'Current report of a foreign private issuer, filed where a domestic one files 8-K and 10-Q. It carries no item codes.',
+    use_cases: 'Foreign company results and announcements',
+  },
 ] as const;
 
 export const filingTypesResource = resource('secedgar://filing-types', {

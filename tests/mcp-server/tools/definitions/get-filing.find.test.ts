@@ -11,7 +11,6 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { getFilingTool } from '@/mcp-server/tools/definitions/get-filing.tool.js';
-import type { CachedExtract } from '@/services/edgar/filing-to-text.js';
 import type { FilingIndex, SubmissionsResponse } from '@/services/edgar/types.js';
 
 vi.mock('@/config/server-config.js', async (importOriginal) => ({
@@ -31,17 +30,13 @@ vi.mock('@/services/edgar/edgar-api-service.js', async (importOriginal) => ({
   initEdgarApiService: vi.fn(),
 }));
 
-// Only the extraction and its cache are stubbed: `findPhrase`, `windowText`, and
-// `detectHeadings` are the scans and the page cut under test, so the real ones run.
-vi.mock('@/services/edgar/filing-to-text.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@/services/edgar/filing-to-text.js')>()),
-  filingToExtract: vi.fn(),
-  getExtractCache: vi.fn(),
-  setExtractCache: vi.fn(),
-}));
+// Only the conversion is stubbed: `findPhrase`, `windowText`, and `detectHeadings`
+// are the scans and the page cut under test, so the real ones run.
+vi.mock('@/services/edgar/filing-to-text.js', () => ({ readFilingText: vi.fn() }));
 
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
-import { filingToExtract, getExtractCache } from '@/services/edgar/filing-to-text.js';
+import { clearFilingCache } from '@/services/edgar/filing-archive.js';
+import { readFilingText } from '@/services/edgar/filing-to-text.js';
 import { bag, blockText, records, wireError } from '../../../support/assertions.js';
 import { readCommonMark } from '../../../support/commonmark.js';
 
@@ -111,12 +106,12 @@ beforeEach(() => {
   mockApi.getSubmissions.mockResolvedValue(mockSubmissions);
   mockApi.tryGetFilingPartyCiks.mockResolvedValue(null);
   mockApi.tryGetSubmissionHeader.mockRejectedValue(new Error('unexpected .hdr.sgml read'));
-  vi.mocked(getExtractCache).mockReturnValue(undefined);
 });
 
-/** Serve `text` as the document's extraction. */
+/** Serve `text` as the document's extraction, in place of any read before. */
 function serve(text: string): void {
-  vi.mocked(filingToExtract).mockReturnValue(text);
+  clearFilingCache();
+  vi.mocked(readFilingText).mockReturnValue({ links: [], text, unread: 0 });
 }
 
 /** One get_filing call through the framework's production parse and format(). */
@@ -255,17 +250,10 @@ describe('find — the motivating filing (#238)', () => {
 
   it('a cache hit lands the find page and lists the occurrences the miss did', async () => {
     const miss = await page({ find: PHRASE, offset: 21405 });
-    const entry: CachedExtract & { cik: string } = {
-      text: MOTIVATING,
-      document: 'aapl-20230930.htm',
-      cik: CIK,
-      links: [],
-    };
-    vi.mocked(getExtractCache).mockReturnValue(entry);
-    vi.mocked(filingToExtract).mockClear();
+    vi.mocked(readFilingText).mockClear();
     mockApi.tryGetFilingDocument.mockClear();
     const hit = await page({ find: PHRASE, offset: 21405 });
-    expect(filingToExtract).not.toHaveBeenCalled();
+    expect(readFilingText).not.toHaveBeenCalled();
     expect(mockApi.tryGetFilingDocument).not.toHaveBeenCalled();
     expect(hit.sc).toEqual(miss.sc);
     expect(hit.result.content).toEqual(miss.result.content);
@@ -341,7 +329,7 @@ describe('find — where the page opens', () => {
 // ── Occurrences, their context, and the continuation ─────────────────────────
 
 describe('find — occurrences and their context', () => {
-  it('gives each occurrence the match and 40 characters either side, whitespace runs as one space', async () => {
+  it('gives each occurrence the match and the whole words within 40 characters either side, whitespace runs as one space', async () => {
     serve(
       `Over the year our${NBSP}net\nrevenue  retention held at 120% while churn fell to nearly nothing at all.`,
     );
@@ -354,23 +342,34 @@ describe('find — occurrences and their context', () => {
     ]);
   });
 
+  // Apple's FY2026 10-K (0000320193-26-000026): 40 characters back falls inside "Operating",
+  // 40 on inside "2024".
+  it('starts and ends a context on a whole word, with no escaped space on either surface', async () => {
+    serve(
+      'Segment Operating Performance\nThe following table shows net sales by reportable segment for 2026, 2025 and 2024',
+    );
+    const { sc, result } = await page({ find: 'net sales by' });
+    const context =
+      'Performance The following table shows net sales by reportable segment for 2026, 2025 and';
+    expect(records(sc.occurrences).map((o) => o.context)).toEqual([context]);
+    expect(blockText(result.content)).toContain(`  [56] ${context}\n`);
+  });
+
   it('renders a context through the Markdown escaper, so content[] reads back the structuredContent value', async () => {
     const text = ' *a* `b` [c](http://e.com) <b>d</b> &amp; | e |\nNEEDLE \\ _f_ # g ---\t  ';
     serve(text);
     const { sc, read } = await page({ find: 'needle' });
-    const context = ' [c](http://e.com) <b>d</b> &amp; | e | NEEDLE \\ _f_ # g --- ';
+    const context = '[c](http://e.com) <b>d</b> &amp; | e | NEEDLE \\ _f_ # g ---';
     expect(sc.occurrences).toEqual([{ offset: 48, context }]);
     expect(read).toContain(`Occurrences (1 in the document):\n[48] ${context}\nURL: `);
   });
 
   // 40 characters either side of the match start inside the first emoji and end inside the last.
-  it('keeps both context edges off the middle of a surrogate pair', async () => {
-    const text = `😀${'x'.repeat(38)} needle ${'y'.repeat(38)}😀`;
+  it('leaves out a word that runs past 40 characters, so no edge splits a surrogate pair', async () => {
+    const text = `${'x'.repeat(5)}😀${'x'.repeat(35)} our needle is ${'y'.repeat(35)}😀${'y'.repeat(5)}`;
     serve(text);
     const { sc } = await page({ find: 'needle' });
-    expect(sc.occurrences).toEqual([
-      { offset: 41, context: `${'x'.repeat(38)} needle ${'y'.repeat(38)}` },
-    ]);
+    expect(sc.occurrences).toEqual([{ offset: 47, context: 'our needle is' }]);
   });
 
   describe('more occurrences than one response lists', () => {

@@ -6,7 +6,7 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdown } from '@cyanheads/mcp-ts-core/utils';
 import { ambiguousMatches } from '@/mcp-server/tools/ambiguous-matches.js';
 import { datasetSchema } from '@/mcp-server/tools/dataset-schema.js';
@@ -16,6 +16,7 @@ import {
   limitClamp,
   withLimitClamps,
 } from '@/mcp-server/tools/limit-clamp.js';
+import { readFilerFeed } from '@/mcp-server/tools/resolve-filer.js';
 import { resolvedAsField } from '@/mcp-server/tools/resolved-as.js';
 import { SEC_UPSTREAM_ERRORS } from '@/mcp-server/tools/sec-upstream-errors.js';
 import {
@@ -26,6 +27,7 @@ import {
 import { CallScope } from '@/services/edgar/call-scope.js';
 import { getEdgarApiService, suggestCompanies } from '@/services/edgar/edgar-api-service.js';
 import {
+  counterpartItems,
   type DecodedEightKItem,
   decodeEightKItem,
   EIGHT_K_ITEM_CODES,
@@ -156,6 +158,22 @@ function zipEightKs(block: FilingsRecent): EventRow[] {
   return rows;
 }
 
+/**
+ * The filings an items filter passes over that report the same event under its number in the other
+ * numbering, as a sentence with a leading space, or empty: SEC renumbered every item at once, so
+ * `2.02` never matches a results announcement filed as item `12`.
+ */
+function renumberedNote(filter: readonly string[] | undefined, passedOver: EventRow[]): string {
+  const counterparts = new Set(filter?.flatMap(counterpartItems));
+  const codes = [...counterparts].filter((code) =>
+    passedOver.some((row) => row.item_codes.includes(code)),
+  );
+  if (codes.length === 0) return '';
+  const count = passedOver.filter((row) => row.item_codes.some((c) => codes.includes(c))).length;
+  const add = codes.map((code) => `"${code}"`).join(', ');
+  return ` ${count} more of the 8-Ks scanned ${count === 1 ? 'reports' : 'report'} the same kind of event under its number across the ${EIGHT_K_RENUMBERING_DATE} renumbering; add ${add} to items to include ${count === 1 ? 'it' : 'them'}.`;
+}
+
 /** `limit`: the inline list holds at most 100 filings (#197). */
 const eventsLimit = limitClamp({
   tool: 'secedgar_get_material_events',
@@ -171,7 +189,7 @@ const eventsLimit = limitClamp({
 export const getMaterialEventsTool = tool('secedgar_get_material_events', {
   title: 'Get Material Events',
   description:
-    "Retrieve a company's 8-K filings with their item codes decoded, optionally filtered to specific items. 8-K item codes are how material events are actually scoped — 1.01 material agreements, 2.02 results of operations, 4.02 non-reliance on previously issued financials, 5.02 officer and director departures — and filtering by them is narrower than a form filter. This tool reads one company; secedgar_search_filings returns each 8-K's decoded items across companies, so a cross-company item screen filters its dataframe on item_codes. Each row carries the accession number and primary document for secedgar_get_filing; press releases usually ride as EX-99 exhibits rather than in the primary document. Two numbering regimes exist: filings from 2004-08-23 onward use the x.xx codes, earlier ones use single integers (12 was the old results-of-operations item, 9 the old Regulation FD item), and both are accepted as filters and decoded in the response. A date window reaches filings older than the recent submissions window by reading every archive page it overlaps, up to 10; without one, the scan reads back only as far as it needs to fill limit with filings passing the items filter, within the same 10 pages. Every scanned filing that passes the filter is materialized as df_<id> for item-distribution analysis over time (pass a date window to cover a longer span) — inspect it with secedgar_dataframe_describe, then analyze it with secedgar_dataframe_query.",
+    "Retrieve a company's 8-K filings with their item codes decoded, optionally filtered to specific items: 1.01 material agreements, 2.02 results of operations, 4.02 non-reliance on previously issued financials, 5.02 officer and director changes. Read an 8-K with secedgar_get_filing; its press release is usually an EX-99 exhibit, not the primary document. This tool reads one company; secedgar_search_filings returns each 8-K's decoded items across companies, so a cross-company item screen filters its dataframe on item_codes. Without a date window the scan reads back only as far as it needs to fill limit, so pass one to cover a longer span. When the scan reads more matches than limit, all of them are staged as df_<id> — inspect it with secedgar_dataframe_describe, then analyze it with secedgar_dataframe_query.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   errors: [
@@ -359,20 +377,8 @@ export const getMaterialEventsTool = tool('secedgar_get_material_events', {
     }
     if (match.reading) ctx.enrich({ resolvedAs: match.reading });
 
-    // A numeric query that missed the ticker cache resolves to a bare CIK; only
-    // that shape converts a submissions 404 into a no-match. A cache-hit match
-    // that 404s is an EDGAR-side problem and propagates (#55).
-    const isBareCikFallback = !match.name && !match.ticker;
-    let submissions: Awaited<ReturnType<typeof api.getSubmissions>>;
-    try {
-      submissions = await api.getSubmissions(match.cik, scope);
-    } catch (err) {
-      if (isBareCikFallback && err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
-        ctx.log.debug('CIK not found in EDGAR submissions', { cik: match.cik });
-        throw ctx.fail('no_match', `No company found for '${input.company}'.`);
-      }
-      throw err;
-    }
+    const submissions = await readFilerFeed(api, match, scope);
+    if (!submissions) throw ctx.fail('no_match', `No company found for '${input.company}'.`);
 
     // Every read of the limit takes the applied value, so a call above the cap answers
     // exactly as the same call at the cap does, archive walk included (#197).
@@ -497,6 +503,11 @@ export const getMaterialEventsTool = tool('secedgar_get_material_events', {
         }`
       : '';
 
+    const numberingNote = renumberedNote(
+      itemsFilter,
+      scanned.filter((row) => !passesItems(row)),
+    );
+
     if (scanned.length === 0) {
       // Cut short by the cap, the empty result covers only the span scanned, and a
       // wider range would reach nothing further — the depth sentence names the lever.
@@ -518,7 +529,7 @@ export const getMaterialEventsTool = tool('secedgar_get_material_events', {
     } else if (matched.length === 0) {
       const present = Object.keys(itemDistribution).sort().join(', ');
       ctx.enrich.notice(
-        `${scanned.length} 8-K filings found ${windowText}, none reporting items [${(itemsFilter ?? []).join(', ')}]. Items actually reported in this window: ${present}. Filings before ${EIGHT_K_RENUMBERING_DATE} use single-integer item codes, so a dotted filter never matches them.${depthNote}`,
+        `${scanned.length} 8-K filings found ${windowText}, none reporting items [${(itemsFilter ?? []).join(', ')}]. Items actually reported in this window: ${present}. Filings before ${EIGHT_K_RENUMBERING_DATE} use single-integer item codes, so a dotted filter never matches them.${numberingNote}${depthNote}`,
       );
     } else if (matched.length > limit) {
       const guidance = dataset
@@ -527,10 +538,10 @@ export const getMaterialEventsTool = tool('secedgar_get_material_events', {
       ctx.enrich.truncated({
         shown: limit,
         cap: limit,
-        guidance: `${guidance}${depthNote}`,
+        guidance: `${guidance}${depthNote}${numberingNote}`,
       });
-    } else if (depthNote) {
-      ctx.enrich.notice(depthNote.trimStart());
+    } else if (depthNote || numberingNote) {
+      ctx.enrich.notice(`${depthNote}${numberingNote}`.trimStart());
     }
 
     ctx.log.info('Material events retrieved', {

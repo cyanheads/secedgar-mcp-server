@@ -177,11 +177,11 @@ describe('searchCompanyTags', () => {
     });
 
     expect(matches.map((m) => m.tag)).toEqual([
-      'DebtSecuritiesHeldToMaturityAllowanceForCreditLoss',
       'HeldToMaturitySecurities',
+      'DebtSecuritiesHeldToMaturityAllowanceForCreditLoss',
       'HeldToMaturitySecuritiesInUnrealizedLossPositionsQualitativeDisclosureNumberOfPositions',
     ]);
-    expect(matches[1]).toEqual({
+    expect(matches[0]).toEqual({
       taxonomy: 'us-gaap',
       tag: 'HeldToMaturitySecurities',
       label: 'Debt Securities, Held-to-maturity',
@@ -201,7 +201,7 @@ describe('searchCompanyTags', () => {
     });
   });
 
-  it('ranks exact tag (1) > whole-token (2) > substring (3), tie-breaking alphabetically by tag', () => {
+  it('ranks exact tag (1) > whole-token (2) > substring (3)', () => {
     const deposits = searchCompanyTags(SVB_FACTS, { search: 'deposits', taxonomy: 'us-gaap' });
     expect(deposits[0]?.tag).toBe('Deposits');
     expect(deposits.slice(1).map((m) => m.tag)).toEqual([
@@ -246,9 +246,33 @@ describe('searchCompanyTags', () => {
     expect(tags).not.toContain('ScheduleTag');
     expect(tags).not.toContain('ZeroFactTag');
     expect(tags).not.toContain('EmptyUnitArrayTag');
-    // Unfiltered results are sorted alphabetically by tag.
-    const sorted = [...tags].sort((a, b) => a.localeCompare(b));
-    expect(tags).toEqual(sorted);
+  });
+
+  it('ranks a tier by latest period, then fact count, then tag, with an undated tag last', () => {
+    const reported = (ends: string[]) => ({ units: { USD: ends.map((end) => fact(end)) } });
+    const facts: CompanyFactsResponse = {
+      facts: {
+        'us-gaap': {
+          LoansAcquired: reported(['2010-12-31', '2009-12-31', '2008-12-31']),
+          LoansHeldForSale: reported(['2026-09-30']),
+          LoansNet: reported(['2026-09-30', '2026-06-30']),
+          LoansGross: reported(['2026-09-30']),
+          LoansUndated: reported(['']),
+          InterestOnLoans: reported(['2025-12-31']),
+        },
+      },
+    };
+    const ranked = [
+      'LoansNet',
+      'LoansGross',
+      'LoansHeldForSale',
+      'InterestOnLoans',
+      'LoansAcquired',
+      'LoansUndated',
+    ];
+
+    expect(searchCompanyTags(facts, { search: 'loans' }).map((m) => m.tag)).toEqual(ranked);
+    expect(searchCompanyTags(facts).map((m) => m.tag)).toEqual(ranked);
   });
 
   it('omits label when absent or blank and omits newest_period_end when no fact carries end', () => {

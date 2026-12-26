@@ -8,12 +8,13 @@ import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testi
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { dataframeDescribeTool } from '@/mcp-server/tools/definitions/dataframe-describe.tool.js';
 
-vi.mock('@/services/canvas-bridge/canvas-bridge.js', () => ({
+vi.mock('@/services/canvas-bridge/canvas-bridge.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/services/canvas-bridge/canvas-bridge.js')>()),
   getCanvasBridge: vi.fn(),
 }));
 
 import { getCanvasBridge } from '@/services/canvas-bridge/canvas-bridge.js';
-import { at, bag, blockText, wireError } from '../../../support/assertions.js';
+import { allText, at, bag, blockText, wireError } from '../../../support/assertions.js';
 import { readCommonMark } from '../../../support/commonmark.js';
 
 const mockBridge = {
@@ -146,15 +147,37 @@ describe('dataframeDescribeTool', () => {
     expect(df.column_schema[0]).toMatchObject({ name: 'cik', type: 'VARCHAR', nullable: true });
   });
 
-  it('returns empty array when no dataframes exist', async () => {
+  it.each([
+    [
+      'an unknown or expired name says how to get a live one',
+      { name: 'df_ZZZZZ_ZZZZZ' },
+      'No active dataframe has that name. Reference the df_<id> name the producing tool returned in its `dataset` field, or a register_as name, and re-run that tool if the table expired.',
+    ],
+    [
+      'an empty listing says what stages a dataframe',
+      {},
+      'No dataframe is active: none has been staged, or each has expired. A data tool stages one when its response carries a `dataset` field.',
+    ],
+  ])('%s, on both surfaces', async (_label, input, expected) => {
     vi.mocked(getCanvasBridge).mockReturnValue(mockBridge as any);
     mockBridge.describe.mockResolvedValue([]);
 
-    const ctx = createMockContext({ errors: dataframeDescribeTool.errors });
-    const input = dataframeDescribeTool.input.parse({});
-    const result = await dataframeDescribeTool.handler(input, ctx);
+    const result = await runToolContract(dataframeDescribeTool, input);
 
-    expect(result.dataframes).toHaveLength(0);
+    expect(result.isError).toBeFalsy();
+    const { dataframes, notice } = bag(result.structuredContent);
+    expect(dataframes).toEqual([]);
+    expect(String(notice)).toContain(expected);
+    expect(allText(result)).toContain(expected);
+  });
+
+  it('adds no notice when it returns a dataframe', async () => {
+    vi.mocked(getCanvasBridge).mockReturnValue(mockBridge as any);
+    mockBridge.describe.mockResolvedValue([sampleMeta]);
+
+    const result = await runToolContract(dataframeDescribeTool, { name: 'df_ABCDE_FGHIJ' });
+
+    expect(bag(result.structuredContent)).not.toHaveProperty('notice');
   });
 
   it('passes name filter to bridge describe when specified', async () => {
@@ -201,13 +224,6 @@ describe('dataframeDescribeTool', () => {
     const result = await dataframeDescribeTool.handler(input, ctx);
 
     expect(result.dataframes[0]!.query_params).toEqual(params);
-  });
-
-  it('formats empty dataframes list with no-active message', () => {
-    const result = { dataframes: [] };
-    const blocks = dataframeDescribeTool.format!(result);
-    expect(blocks).toHaveLength(1);
-    expect(blockText(blocks)).toBe('No active dataframes.');
   });
 
   it('formats single dataframe with provenance and schema', () => {

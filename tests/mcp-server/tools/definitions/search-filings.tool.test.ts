@@ -2780,6 +2780,63 @@ describe('searchFilingsTool — a query holding backslashes (#205)', () => {
 });
 
 // Through the real argument-parsing path, where `inputAliases` is applied (#115).
+describe('searchFilingsTool — a text query that names a company', () => {
+  const APPLE = { cik: '0000320193', ticker: 'AAPL', name: 'Apple Inc.' };
+  const LEAD =
+    "This search matched every filer's documents. If its text means Apple Inc. (AAPL), get that company's own filings with ";
+  // Both rows of the stubbed page are Apple's, a 10-K and a 10-Q.
+  const call = (args: Record<string, unknown>) => runToolContract(searchFilingsTool, args as never);
+  afterEach(() => void mockApi.resolveCik.mockReset());
+
+  it('names the search scoped to that company, on both surfaces', async () => {
+    mockApi.resolveCik.mockImplementation(async (name: string) => (name === 'Apple' ? APPLE : []));
+
+    const result = await call({ query: 'Apple 10-K 2023 iPhone' });
+
+    const args = '{"query":"ticker:AAPL iPhone","forms":["10-K"],"filed_after":"2023-01-01"}';
+    expect(bag(result.structuredContent).notice).toBe(`${LEAD}\`${args}\`.`);
+    expect(readCommonMark(allText(result))).toContain(`${LEAD}⟨code_inline:${args}⟩`);
+    // The search itself runs as typed.
+    expect(mockApi.searchFilings).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ query: 'Apple 10-K 2023 iPhone', ciks: undefined }),
+      expect.any(CallScope),
+    );
+  });
+
+  it('opens the notice that pages the search', async () => {
+    mockApi.resolveCik.mockImplementation(async (name: string) => (name === 'Apple' ? APPLE : []));
+
+    const { structuredContent } = await call({ query: 'Apple 8-K', limit: 1 });
+
+    expect(bag(structuredContent).notice).toMatch(
+      /^This search matched .+`\. Page on with offset 1\./,
+    );
+  });
+
+  it('says nothing when the page already holds only the filings that search would list', async () => {
+    mockApi.resolveCik.mockResolvedValue(APPLE);
+
+    expect(bag((await call({ query: 'Apple' })).structuredContent).notice).toBeUndefined();
+  });
+
+  it('answers without it when the ticker index fails, and still ends on the caller’s cancel', async () => {
+    mockApi.resolveCik.mockRejectedValue(new Error('SEC EDGAR returned 503'));
+    const result = await call({ query: 'Apple 10-K' });
+    expect(result.isError).toBeFalsy();
+    expect(bag(result.structuredContent).notice).toBeUndefined();
+
+    const caller = new AbortController();
+    mockApi.resolveCik.mockImplementation(async () => {
+      caller.abort(new DOMException('cancelled by the caller', 'AbortError'));
+      throw new Error('unrelated');
+    });
+    const ctx = createMockContext({ errors: searchFilingsTool.errors, signal: caller.signal });
+    await expect(
+      searchFilingsTool.handler(searchFilingsTool.input.parse({ query: 'Apple 10-K' }), ctx),
+    ).rejects.toThrow('cancelled by the caller');
+  });
+});
+
 describe('searchFilingsTool parameter names (#115)', () => {
   const call = (args: Record<string, unknown>) => runToolContract(searchFilingsTool, args as never);
 

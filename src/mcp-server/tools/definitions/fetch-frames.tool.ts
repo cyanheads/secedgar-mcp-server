@@ -8,7 +8,7 @@
  * @module mcp-server/tools/definitions/fetch-frames
  */
 
-import { tool, z } from '@cyanheads/mcp-ts-core';
+import { type Context, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { datasetSchema } from '@/mcp-server/tools/dataset-schema.js';
@@ -28,6 +28,7 @@ import { CallScope } from '@/services/edgar/call-scope.js';
 import {
   describeUnknownConcepts,
   findUnknownConcept,
+  listConcepts,
   resolveConcept,
   resolveConceptTarget,
   resolveTitleCaseFallback,
@@ -36,6 +37,13 @@ import {
 import { relatedTagsFor } from '@/services/edgar/concept-series.js';
 import { frameWindowClosesMs, getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 import { fiscalQ4Caveats } from '@/services/edgar/fiscal-periods.js';
+import {
+  type CheckedEntry,
+  type CheckedFrame,
+  checkProxyHeldRows,
+  PROXY_REPEATED_TAGS,
+} from '@/services/edgar/proxy-held-frames.js';
+import type { FramesResponse } from '@/services/edgar/types.js';
 
 /**
  * A frame row's business location, or `undefined` when SEC has none. SEC writes
@@ -44,6 +52,101 @@ import { fiscalQ4Caveats } from '@/services/edgar/fiscal-periods.js';
  */
 function businessLocation(loc: string): string | undefined {
   return loc && loc !== '-' ? loc : undefined;
+}
+
+/** The tags of the catalog's balance-sheet concepts, which filers report only as of a date. */
+const BALANCE_SHEET_TAGS: ReadonlySet<string> = new Set(
+  listConcepts()
+    .filter(({ group }) => group === 'balance_sheet')
+    .flatMap(({ relatedTags = [], tags }) => [...tags, ...relatedTags.map(({ tag }) => tag)]),
+);
+
+/**
+ * The frame `period` names for `tag`: a balance-sheet tag has instant frames alone, so a duration
+ * period can only mean the balance at its close (`CY2024` → `CY2024Q4I`, `CY2024Q2` → `CY2024Q2I`).
+ */
+function framePeriodFor(tag: string, period: string): string {
+  if (period.endsWith('I') || !BALANCE_SHEET_TAGS.has(tag)) return period;
+  return period.includes('Q') ? `${period}I` : `${period}Q4I`;
+}
+
+/** The most ranks checked against filers' own reports, however deep the page asked for is. */
+const MAX_RANKS_CHECKED = 200;
+/** How long that check may take, queue time included. What is unread by then keeps SEC's value. */
+const PROXY_CHECK_MS = 10_000;
+/** Companies a caveat names before it counts the rest. */
+const UNREAD_NAMED = 10;
+
+/**
+ * The frame with its first `through` ranks answered from filers' own annual reports where SEC's
+ * row is a proxy statement's. Best-effort: each request is one side read under a shared
+ * deadline, so a failure leaves SEC's value and only the caller's cancel rejects.
+ */
+function checkedFrame(
+  frame: FramesResponse,
+  { descending, through }: { descending: boolean; through: number },
+  ctx: Context,
+): Promise<CheckedFrame> {
+  const api = getEdgarApiService();
+  const scope = new CallScope(AbortSignal.any([ctx.signal, AbortSignal.timeout(PROXY_CHECK_MS)]), {
+    sideRead: true,
+    singleAttempt: true,
+  });
+  const attempt = async <T>(what: string, read: Promise<T>): Promise<T | undefined> => {
+    try {
+      return await read;
+    } catch (error) {
+      ctx.signal.throwIfAborted();
+      ctx.log.warning(`${what} could not be read to check a net income frame`, {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return;
+    }
+  };
+  return checkProxyHeldRows(
+    frame,
+    { descending, through },
+    {
+      facts: async (cik) =>
+        (
+          await attempt(
+            `The facts of CIK ${cik}`,
+            api.tryGetCompanyConcept(cik, 'us-gaap', frame.tag, scope),
+          )
+        )?.units.USD,
+      operatingCashFlow: () =>
+        attempt(
+          'The operating cash flow frame',
+          api.tryGetFrames(
+            'us-gaap',
+            'NetCashProvidedByUsedInOperatingActivities',
+            'USD',
+            frame.ccp,
+            scope,
+          ),
+        ),
+    },
+  );
+}
+
+/** What was checked of an annual net-income frame, and what still may be a proxy's figure. */
+function proxyCaveat(
+  tag: string,
+  { through, total, unread }: { through: number; total: number; unread: readonly CheckedEntry[] },
+): string {
+  const named = unread
+    .slice(0, UNREAD_NAMED)
+    .map(({ cik, entityName }) => `${entityName} (CIK ${cik})`);
+  const rest = unread.length - named.length;
+  const notRead =
+    unread.length === 0
+      ? ''
+      : ` ${unread.length} of them could not be read and may still be a proxy's figure: ${named.join(', ')}${rest > 0 ? `, and ${rest} more` : ''}.`;
+  const unchecked =
+    through < total
+      ? ` Later ranks, and their rows in the dataset, were not checked: confirm one with secedgar_get_financials, which reads the company's own report.`
+      : '';
+  return `For many companies SEC's annual ${tag} frame holds the net income repeated in a proxy statement (DEF 14A) under the pay-versus-performance rule, at times in the wrong scale or sign. Ranks 1 to ${Math.min(through, total)} were checked against each company's own filings. A row with frame_value shows its annual report's value in place of the frame's.${notRead}${unchecked}`;
 }
 
 /** `limit`: a page holds at most 100 companies (#197). */
@@ -107,7 +210,7 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
       .min(1)
       .regex(/^CY\d{4}(Q[1-4]I?)?$/, 'Expected CY####, CY####Q#, or CY####Q#I')
       .describe(
-        'Calendar period. Use duration periods (no I suffix) for income/cash-flow items: "CY2023" (full year), "CY2024Q2" (single quarter). Use instant periods (I suffix) for balance-sheet items: "CY2023Q4I" (snapshot at Q4 close).',
+        'Calendar period. Use duration periods (no I suffix) for income/cash-flow items: "CY2023" (full year), "CY2024Q2" (single quarter). Use instant periods (I suffix) for balance-sheet items: "CY2023Q4I" (snapshot at Q4 close), which "CY2023" reads as.',
       ),
     unit: z
       .enum(['USD', 'USD-per-shares', 'USD/shares', 'shares', 'pure'])
@@ -139,7 +242,7 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
       .describe(
         'Frames namespace the tag was read from (us-gaap or dei); a friendly name mapped to dei reads dei.',
       ),
-    period: z.string().describe('Calendar period the data was fetched for, echoed from input.'),
+    period: z.string().describe('Calendar period read (a balance reads its instant form).'),
     unit: z.string().describe('Unit of measure, in dashed form (e.g., "USD-per-shares").'),
     label: z.string().describe('Human-readable concept label.'),
     total_companies: z.number().describe('Total companies reporting this metric for this period.'),
@@ -157,6 +260,12 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
             cik: z.string().describe('Company CIK, zero-padded to 10 digits.'),
             ticker: z.string().optional().describe('Ticker symbol (if available).'),
             value: z.number().describe('Reported value.'),
+            frame_value: z
+              .number()
+              .optional()
+              .describe(
+                "SEC's frame value, set where the annual report's replaced a proxy statement's.",
+              ),
             location: z
               .string()
               .optional()
@@ -212,7 +321,7 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
     caveats: z
       .array(z.string())
       .describe(
-        'Completeness warnings, else empty: fiscal-Q4 filers missing from quarterly frames (CY####Q#), proxy pay-versus-performance NetIncomeLoss rows in annual frames, 10-Q trailing-twelve-month figures in an annual frame through October of the next year, split or scale artifacts in top rows.',
+        'Completeness warnings, else empty: fiscal-Q4 filers missing from quarterly frames (CY####Q#), which ranks of an annual net income frame were checked against annual reports, 10-Q trailing-twelve-month figures in an annual frame through October of the next year, split or scale artifacts in top rows.',
       ),
   }),
 
@@ -255,18 +364,20 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
     /** One call reads one tag; the rest of a friendly name's tags are reported either way. */
     let unqueriedTags = target.tags.slice(1);
 
-    let framesResponse = await api.tryGetFrames(taxonomy, tag, unit, input.period, scope);
+    let period = framePeriodFor(tag, input.period);
+    let framesResponse = await api.tryGetFrames(taxonomy, tag, unit, period, scope);
     let usedFallback: TitleCaseFallback | undefined;
     if (!framesResponse) {
       const fallback = resolveTitleCaseFallback(concept, input.taxonomy);
       const fbTag = fallback?.target.tags[0];
       if (fallback && fbTag && (fallback.target.taxonomy !== taxonomy || fbTag !== tag)) {
         const fbUnit = (fallback.target.unit ?? input.unit).replace('/', '-per-');
+        period = framePeriodFor(fbTag, input.period);
         const fbResponse = await api.tryGetFrames(
           fallback.target.taxonomy,
           fbTag,
           fbUnit,
-          input.period,
+          period,
           scope,
         );
         effectiveConcept = fallback.friendlyName;
@@ -309,37 +420,55 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
           : ' This read the us-gaap frames; a cover-page tag such as EntityCommonStockSharesOutstanding needs taxonomy: dei.';
       throw ctx.fail(
         'no_data',
-        `No data for ${tag}/${unit}/${input.period} in the ${taxonomy} frames.${unqueriedNote}`,
+        `No data for ${tag}/${unit}/${period} in the ${taxonomy} frames.${unqueriedNote}`,
         {
           recovery: {
             hint: `Check duration vs. instant period (add "I" for balance sheet items) and the unit (USD-per-shares for EPS). A tag has a frame only for the periods filers reported it in: older periods hold fewer filers, and a tag adopted later has none before it.${alternatesNote}${namespaceNote}`,
           },
           concept: tag,
           taxonomy,
-          period: input.period,
+          period,
           unit,
           unqueried_tags: unqueriedTags,
         },
       );
     }
 
-    const enriched = await Promise.all(
-      framesResponse.data.map(async (entry) => {
-        const cik = String(entry.cik).padStart(10, '0');
-        const ticker = await api.cikToTicker(cik, scope);
-        return { entry, cik, ticker, location: businessLocation(entry.loc) };
-      }),
-    );
-
-    const sorted = [...enriched].sort((a, b) =>
-      input.sort === 'desc' ? b.entry.val - a.entry.val : a.entry.val - b.entry.val,
-    );
-
     // Offset paging over the whole sorted frame — the retrieval path for ranks past
     // `limit` when no canvas is available to hold the full set (#89). The frame is
     // fetched whole, so slicing it is contiguous and stable across pages.
     const limit = frameLimit.apply(input.limit, ctx);
     const pageEnd = input.offset + limit;
+    const descending = input.sort === 'desc';
+    const annualYear = /^CY(\d{4})$/.exec(period)?.[1];
+    /**
+     * SEC frames the latest-filed fact for a period, which for annual net income is often a
+     * proxy statement's. The mirror's assembly reads each fact's form and has already
+     * answered those rows with the 10-K (#123).
+     */
+    const proxyRepeated =
+      annualYear !== undefined &&
+      unit === 'USD' &&
+      PROXY_REPEATED_TAGS.has(tag) &&
+      !framesResponse.holderFormsResolved;
+    const through = Math.min(pageEnd, MAX_RANKS_CHECKED);
+    const { ranked, unread }: CheckedFrame = proxyRepeated
+      ? await checkedFrame(framesResponse, { descending, through }, ctx)
+      : {
+          ranked: framesResponse.data.toSorted((a, b) =>
+            descending ? b.val - a.val : a.val - b.val,
+          ),
+          unread: [],
+        };
+    const totalCompanies = framesResponse.pts - (framesResponse.data.length - ranked.length);
+
+    const sorted = await Promise.all(
+      ranked.map(async (entry) => {
+        const cik = String(entry.cik).padStart(10, '0');
+        const ticker = await api.cikToTicker(cik, scope);
+        return { entry, cik, ticker, location: businessLocation(entry.loc) };
+      }),
+    );
     const sliced = sorted.slice(input.offset, pageEnd);
     const nextOffset = pageEnd < sorted.length ? pageEnd : undefined;
     const data = sliced.map(({ entry, cik, ticker, location }, i) => ({
@@ -348,6 +477,7 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
       cik,
       ticker: ticker || undefined,
       value: entry.val,
+      ...(entry.frameVal !== undefined && { frame_value: entry.frameVal }),
       location,
       period_end: entry.end,
       accession_number: entry.accn,
@@ -356,11 +486,12 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
     let dataset: { name: string; row_count: number; expires_at: string } | undefined;
     const bridge = getCanvasBridge();
     if (bridge) {
-      const allRows = enriched.map(({ entry, cik, ticker, location }) => ({
+      const allRows = sorted.map(({ entry, cik, ticker, location }) => ({
         cik,
         company_name: entry.entityName,
         ticker: ticker ?? null,
         value: entry.val,
+        ...(proxyRepeated && { frame_value: entry.frameVal ?? null }),
         location: location ?? null,
         period_start: entry.start ?? null,
         period_end: entry.end,
@@ -369,11 +500,12 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
 
       const registered = await bridge.registerDataframe(ctx, {
         rows: allRows,
+        ...(proxyRepeated && { typeWhenAllNull: { frame_value: 'BIGINT' } }),
         sourceTool: 'secedgar_fetch_frames',
         queryParams: {
           concept: tag,
           taxonomy,
-          period: input.period,
+          period,
           unit,
         },
       });
@@ -399,7 +531,7 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
       ctx.enrich.notice(dataframeGuidance(dataset));
     }
 
-    const sortedValues = framesResponse.data.map((e) => e.val).sort((a, b) => a - b);
+    const sortedValues = ranked.map((e) => e.val).sort((a, b) => a - b);
     const n = sortedValues.length;
     const median = n > 0 ? (sortedValues[Math.floor(n / 2)] ?? 0) : 0;
     const p95 = n > 0 ? (sortedValues[Math.floor(n * 0.95)] ?? 0) : 0;
@@ -411,7 +543,7 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
       max_to_p95_ratio: p95 > 0 ? Math.round((maxVal / p95) * 10) / 10 : 0,
     };
 
-    const sortedEnds = framesResponse.data.map((e) => e.end).sort();
+    const sortedEnds = ranked.map((e) => e.end).sort();
     const periodEndRange = {
       min: sortedEnds[0] ?? '',
       max: sortedEnds[sortedEnds.length - 1] ?? '',
@@ -420,27 +552,20 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
     // us-gaap elements: none is named for a read under ifrs-full or dei (#258).
     const relatedTags = [...relatedTagsFor(effectiveConcept, input.taxonomy)];
     const caveats = [
+      ...(period === input.period
+        ? []
+        : [
+            `${tag} is a balance-sheet amount, which SEC frames only as of a date, so ${input.period} was read as ${period}: each company's balance dated nearest the end of that calendar ${input.period.includes('Q') ? 'quarter' : 'year'}, not the close of its own fiscal period.`,
+          ]),
       ...(usedFallback
         ? [
             `No raw XBRL tag "${concept}" frame exists for ${input.period} under ${input.taxonomy}; fell back to friendly concept "${usedFallback.friendlyName}" (${tag}). Pass "${usedFallback.friendlyName}" in lowercase to query the friendly concept directly.`,
           ]
         : []),
-      ...fiscalQ4Caveats(input.period),
+      ...fiscalQ4Caveats(period),
     ];
 
-    /**
-     * SEC frames the latest-filed fact for a period, and since the
-     * pay-versus-performance rule a DEF 14A re-tags five years of annual
-     * `NetIncomeLoss` — so the frame row is often the proxy's figure, and the
-     * frames API carries no form to detect it by. The mirror's assembly reads the
-     * form and has already answered those rows with the 10-K (#123).
-     */
-    const annualYear = /^CY(\d{4})$/.exec(input.period)?.[1];
-    if (tag === 'NetIncomeLoss' && annualYear && !framesResponse.holderFormsResolved) {
-      caveats.push(
-        "SEC assigns an annual NetIncomeLoss frame to the latest-filed fact for the period, and since the pay-versus-performance rule a filer's DEF 14A proxy statement re-tags five years of net income — so for many filers this frame row is the proxy's figure, often rounded and sometimes mis-scaled or sign-flipped, not the 10-K's. The frames endpoint does not say which form a row came from; check a company's value with secedgar_get_financials, which answers the period from the filer's own report, before relying on a ranking.",
-      );
-    }
+    if (proxyRepeated) caveats.push(proxyCaveat(tag, { through, total: ranked.length, unread }));
 
     /**
      * SEC frames any year-long duration as `CY####`, including the
@@ -456,10 +581,10 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
     if (
       annualYear &&
       !framesResponse.holderFormsResolved &&
-      Date.now() < frameWindowClosesMs(input.period)
+      Date.now() < frameWindowClosesMs(period)
     ) {
       caveats.push(
-        `${input.period} has not closed for every filer: until a filer files its annual report for the calendar year, its row can be a trailing-twelve-month figure from a quarterly report (10-Q) rather than a fiscal year, and the frames endpoint does not say which. Check a company's annual value with secedgar_get_financials, which leaves a 10-Q trailing-twelve-month figure out of the annual series.`,
+        `${period} has not closed for every filer: until a filer files its annual report for the calendar year, its row can be a trailing-twelve-month figure from a quarterly report (10-Q) rather than a fiscal year, and the frames endpoint does not say which. Check a company's annual value with secedgar_get_financials, which leaves a 10-Q trailing-twelve-month figure out of the annual series.`,
       );
     }
 
@@ -478,8 +603,8 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
 
     ctx.log.info('Frames fetched', {
       concept: tag,
-      period: input.period,
-      totalCompanies: framesResponse.pts,
+      period,
+      totalCompanies,
       returned: data.length,
       datasetName: dataset?.name,
       maxToP95Ratio: valueDistribution.max_to_p95_ratio,
@@ -488,10 +613,10 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
     return {
       concept: tag,
       taxonomy,
-      period: input.period,
+      period,
       unit,
       label: framesResponse.label || label,
-      total_companies: framesResponse.pts,
+      total_companies: totalCompanies,
       offset: input.offset,
       next_offset: nextOffset,
       data,
@@ -523,8 +648,9 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
             ? formatUsd(d.value, 'per-share')
             : groupedDigits(d.value);
       const location = d.location ? ` | ${escapeMarkdownInline(d.location)}` : '';
+      const frameValue = d.frame_value === undefined ? '' : ` | SEC frame value ${d.frame_value}`;
       lines.push(
-        `${d.rank}. ${escapeMarkdownInline(d.company_name)}${ticker} — CIK ${d.cik}: ${formatted} (raw ${d.value}) | period end ${d.period_end}${location} [${d.accession_number}]`,
+        `${d.rank}. ${escapeMarkdownInline(d.company_name)}${ticker} — CIK ${d.cik}: ${formatted} (raw ${d.value})${frameValue} | period end ${d.period_end}${location} [${d.accession_number}]`,
       );
     }
     if (result.dataset) {
@@ -549,7 +675,7 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
     );
     lines.push(`Period ends: ${result.period_end_range.min} → ${result.period_end_range.max}`);
     for (const c of result.caveats) {
-      lines.push(`\nCaveat: ${c}`);
+      lines.push(`\nCaveat: ${escapeMarkdownInline(c)}`);
     }
 
     return [{ type: 'text', text: lines.join('\n') }];

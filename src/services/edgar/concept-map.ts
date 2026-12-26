@@ -5,6 +5,7 @@
  * @module services/edgar/concept-map
  */
 
+import { tokenizeTagText } from './company-tags.js';
 import { trigramScorer } from './trigram-similarity.js';
 import type { ConceptMapping, ConceptTaxonomy, TagSelection } from './types.js';
 
@@ -781,24 +782,26 @@ const SUGGESTION_THRESHOLD = 0.3;
 const SUGGESTION_LIMIT = 3;
 
 /**
- * Up to three catalog names nearest an input's key, each scored on its friendly
- * name and on its label (words, not underscores) and kept at the higher of the
- * two, ties broken by name. The label is what reaches `capex` from
- * `capital_spending`, which scores 0.24 against the name alone. Aliases are not
- * scored, so they move no suggestion.
+ * Up to three catalog names nearest an input's key: first the concepts holding all its
+ * words ({@link wordMatches}), since `net_sales` is `revenue` by its `SalesRevenueNet` tag
+ * where letters alone name only `net_income`, then the closest by letters. Those are scored
+ * on the friendly name and on the label (words, not underscores) and kept at the higher of
+ * the two, ties broken by name. The label is what reaches `capex` from `capital_spending`,
+ * which scores 0.24 against the name alone. Aliases are not scored, so they move no suggestion.
  */
 function nearestConcepts(key: string): string[] {
   const scoreName = trigramScorer(key);
   const scoreLabel = trigramScorer(key.replace(/_/g, ' '));
-  return Object.entries(CONCEPT_MAP)
+  const byLetters = Object.entries(CONCEPT_MAP)
     .map(([name, mapping]) => ({
       name,
       score: Math.max(scoreName(name), scoreLabel(mapping.label.toLowerCase())),
     }))
     .filter((candidate) => candidate.score >= SUGGESTION_THRESHOLD)
     .sort((a, b) => b.score - a.score || a.name.localeCompare(b.name))
-    .slice(0, SUGGESTION_LIMIT)
     .map((candidate) => candidate.name);
+  const byWords = wordMatches(key, listConcepts()).map((entry) => entry.name);
+  return [...new Set([...byWords, ...byLetters])].slice(0, SUGGESTION_LIMIT);
 }
 
 /** Closing sentence of every unknown-concept hint. */
@@ -831,9 +834,14 @@ function unknownConceptDetail({ derivation, suggestions }: UnknownConcept): stri
  * unknown concept words it with this.
  */
 export function unknownConceptHint(unknown: UnknownConcept): string {
-  if (!unknown.derivation && unknown.suggestions.length === 0) return UNKNOWN_CONCEPT_TAIL;
+  return [unknownConceptLead(unknown), UNKNOWN_CONCEPT_TAIL].filter(Boolean).join(' ');
+}
+
+/** One unknown concept's derivation or suggestions as a sentence, `undefined` when it has neither. */
+export function unknownConceptLead(unknown: UnknownConcept): string | undefined {
+  if (!unknown.derivation && unknown.suggestions.length === 0) return;
   const detail = unknownConceptDetail(unknown);
-  return `${detail[0]?.toUpperCase()}${detail.slice(1)}. ${UNKNOWN_CONCEPT_TAIL}`;
+  return `${detail[0]?.toUpperCase()}${detail.slice(1)}.`;
 }
 
 /**
@@ -969,7 +977,7 @@ export function resolveTitleCaseFallback(
   return { friendlyName, target };
 }
 
-/** Get all concept mappings for reference resource generation. */
+/** The catalog as written, name to mapping. */
 export function getAllConcepts(): Record<string, ConceptMapping> {
   return CONCEPT_MAP;
 }
@@ -996,9 +1004,51 @@ function normalizeForSearch(s: string): string {
     .trim();
 }
 
+/** Every spelling a concept is searched by: its name, aliases, label, and tags. */
+function searchedSpellings(entry: ConceptEntry): string[] {
+  return [
+    entry.name,
+    ...(entry.aliases ?? []),
+    entry.label,
+    ...entry.tags,
+    ...(entry.ifrsTags ?? []),
+    ...(entry.relatedTags ?? []).map((related) => related.tag),
+  ];
+}
+
+/**
+ * The most words a spelling may have for its words to count in {@link wordMatches}. A
+ * longer element name mentions other lines (the pre-tax income tag names noncontrolling
+ * interest), so `interest income` would find it.
+ */
+const MAX_SPELLING_WORDS = 9;
+
+/**
+ * The entries with one spelling that holds every word of the query, in any order
+ * (`diluted eps`, `net sales`). A query word matches the start of a spelling's word
+ * (`stock comp`), or the whole word when it is one or two letters. An `&` inside a word
+ * is dropped, so `R&D`, `SG&A`, and `PP&E` read as the `rd`, `sga`, and `ppe` of the names.
+ */
+function wordMatches(query: string, entries: readonly ConceptEntry[]): ConceptEntry[] {
+  const words = normalizeForSearch(query.replace(/(?<=\w)&(?=\w)/g, ''))
+    .split(' ')
+    .filter(Boolean);
+  if (words.length === 0) return [];
+  return entries.filter((entry) =>
+    searchedSpellings(entry).some((spelling) => {
+      const tokens = tokenizeTagText(spelling);
+      if (tokens.length > MAX_SPELLING_WORDS) return false;
+      return words.every((word) =>
+        tokens.some((token) => (word.length < 3 ? token === word : token.startsWith(word))),
+      );
+    }),
+  );
+}
+
 /**
  * Search concepts by substring against friendly name, aliases, label, and XBRL
- * tags. An alias is searched on its own: a label spelling `&` holds no `and`.
+ * tags, or, when none holds the query whole, by its words ({@link wordMatches}).
+ * An alias is searched on its own: a label spelling `&` holds no `and`.
  * Passing a raw XBRL tag will reverse-lookup the friendly mapping(s).
  * Empty/whitespace query returns all entries.
  *
@@ -1016,15 +1066,8 @@ export function searchConcepts(query: string, taxonomy?: string): ConceptEntry[]
 
   if (!needle) return entries;
 
-  return entries.filter((entry) => {
-    const haystacks = [
-      normalizeForSearch(entry.name),
-      ...(entry.aliases ?? []).map(normalizeForSearch),
-      normalizeForSearch(entry.label),
-      ...entry.tags.map(normalizeForSearch),
-      ...(entry.ifrsTags ?? []).map(normalizeForSearch),
-      ...(entry.relatedTags ?? []).map((r) => normalizeForSearch(r.tag)),
-    ];
-    return haystacks.some((h) => h.includes(needle));
-  });
+  const whole = entries.filter((entry) =>
+    searchedSpellings(entry).some((spelling) => normalizeForSearch(spelling).includes(needle)),
+  );
+  return whole.length > 0 ? whole : wordMatches(query, entries);
 }

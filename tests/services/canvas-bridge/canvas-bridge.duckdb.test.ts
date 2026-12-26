@@ -20,6 +20,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   CanvasBridge,
   MISSING_TABLE_HINT,
+  REGISTER_AS_CLASH_HINT,
   SQL_READ_ONLY_HINT,
   SYSTEM_CATALOG_HINT,
 } from '@/services/canvas-bridge/canvas-bridge.js';
@@ -392,6 +393,25 @@ describe('SQL gate rejections through the bridge', () => {
     expect((await bridge.describe(ctx(), 'df_CHAIN_00001')).map((m) => m.tableName)).toEqual([
       'df_CHAIN_00001',
     ]);
+  });
+
+  it('refuses a register_as name a staged table holds, leaving that table as it was (#60)', async () => {
+    const name = await stage(2);
+
+    const err = await bridge
+      .query(ctx(), `SELECT v FROM ${name} WHERE v = 0`, { registerAs: name })
+      .then(
+        () => undefined,
+        (error: { code: number; data: Record<string, unknown> }) => error,
+      );
+
+    expect(err?.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(err?.data).toEqual({
+      reason: 'register_as_clash',
+      tableName: name,
+      recovery: { hint: REGISTER_AS_CLASH_HINT },
+    });
+    expect(await countRows(name)).toBe(2);
   });
 });
 

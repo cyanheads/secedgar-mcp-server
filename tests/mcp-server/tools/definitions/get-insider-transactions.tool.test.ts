@@ -325,6 +325,49 @@ describe('getInsiderTransactionsTool', () => {
     expect(result.filings_scanned).toBe(0);
   });
 
+  it('names a filing SEC serves no document for, since its trades are missing', async () => {
+    mockApi.getSubmissions.mockResolvedValue(
+      submissionsWith([
+        { accession: 'A-NULL', date: '2024-03-18', doc: 'form4.xml' },
+        { accession: 'A-1', date: '2024-03-16', doc: 'form4.xml' },
+      ]),
+    );
+    mockApi.tryGetFilingDocument.mockImplementation(async (_cik: string, accession: string) =>
+      accession === 'A-NULL' ? null : SALE_XML,
+    );
+    const missing =
+      'A-NULL could not be used, so any trades there are missing here; open it with secedgar_get_filing.';
+
+    const found = await runToolContract(getInsiderTransactionsTool, { company: 'AAPL' });
+    expect(found.structuredContent).toMatchObject({ filings_scanned: 1, notice: missing });
+
+    const none = await runToolContract(getInsiderTransactionsTool, {
+      company: 'AAPL',
+      transaction_type: 'purchase',
+    });
+    expect(none.structuredContent).toMatchObject({ transactions: [] });
+    expect(String(bag(none.structuredContent).notice)).toContain(missing);
+  });
+
+  it('totals both sides by month whatever transaction_type and limit keep', async () => {
+    mockApi.getSubmissions.mockResolvedValue(
+      submissionsWith([{ accession: 'A-1', date: '2024-03-16', doc: 'form4.xml' }]),
+    );
+    mockApi.tryGetFilingDocument.mockResolvedValue(SALE_XML);
+
+    const result = await runToolContract(getInsiderTransactionsTool, {
+      company: 'AAPL',
+      transaction_type: 'purchase',
+    });
+
+    const [month] = bag(result.structuredContent).open_market_by_month as unknown[];
+    expect(result.structuredContent).toMatchObject({ transactions: [] });
+    expect(month).toMatchObject({ purchases: 0, buyers: 0, sales: 1, sellers: 1 });
+    expect(blockText(result.content)).toMatch(
+      /\n\d{4}-\d{2}: 0 purchases \| 1 sale by 1 seller, \$/,
+    );
+  });
+
   it('strips xslF345X06/ prefix from primaryDocument before fetching', async () => {
     mockApi.getSubmissions.mockResolvedValue(
       submissionsWith([
@@ -2086,12 +2129,31 @@ describe('getInsiderTransactionsTool — format() values read back under CommonM
  * stripped: generated with `z.toJSONSchema` from that release's tool source, plus the
  * keys added since on purpose, each allowed and none required — the owner CIKs (#264),
  * the form and amendment keys (#267), the Rule 10b5-1 flag, footnote references, and
- * footnote texts (#285), the equity-swap flag (#331), and the derivative terms (#339). Every
- * object is closed, so any other key the default path starts emitting fails the parse.
+ * footnote texts (#285), the equity-swap flag (#331), the derivative terms (#339), and the
+ * monthly open-market totals. Every object is closed, so any other key the default path starts
+ * emitting fails the parse.
  */
 const OUTPUT_SCHEMA_0_20_0 = {
   type: 'object',
   properties: {
+    // Added after 0.23.5.
+    open_market_by_month: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          month: { type: 'string' },
+          purchases: { type: 'number' },
+          buyers: { type: 'number' },
+          purchased_usd: { type: 'number' },
+          sales: { type: 'number' },
+          sellers: { type: 'number' },
+          sold_usd: { type: 'number' },
+        },
+        required: ['month', 'purchases', 'buyers', 'sales', 'sellers'],
+        additionalProperties: false,
+      },
+    },
     issuer_name: { type: 'string' },
     issuer_cik: { type: 'string' },
     issuer_ticker: { type: 'string' },

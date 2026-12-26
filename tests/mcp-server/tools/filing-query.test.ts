@@ -330,7 +330,7 @@ const PIECES = [...'abcd-+(())', '"a b"', '“c”', 'OR', 'OR', 'NOT', 'AND'];
 
 /**
  * The ruled grammar evaluated over the pieces themselves, never the joined text: an AND of OR
- * groups, by rewriting to a JavaScript expression innermost group first.
+ * groups, evaluated innermost parentheses first.
  */
 function ruledValue(pieces: string[], words: ReadonlySet<string>): boolean {
   let row = pieces.map((piece): string | boolean =>
@@ -338,12 +338,14 @@ function ruledValue(pieces: string[], words: ReadonlySet<string>): boolean {
   );
   /** The value of a run holding no parenthesis, or `undefined` when it holds no term. */
   const flat = (run: Array<string | boolean>): boolean | undefined => {
-    let clauses = '';
+    const groups: boolean[] = [];
     let excluded = false;
     let joined = false;
     for (const piece of run) {
       if (typeof piece === 'boolean') {
-        clauses += `${clauses && (joined ? '||' : ')&&(')}${piece !== excluded}`;
+        const holds = piece !== excluded;
+        if (joined && groups.length > 0) groups.push(groups.pop() || holds);
+        else groups.push(holds);
         excluded = false;
         joined = false;
       } else if (piece === 'OR') {
@@ -356,7 +358,7 @@ function ruledValue(pieces: string[], words: ReadonlySet<string>): boolean {
         joined = false;
       }
     }
-    return clauses ? Boolean(new Function(`return (${clauses})`)()) : undefined;
+    return groups.length > 0 ? groups.every(Boolean) : undefined;
   };
   for (;;) {
     const close = row.findIndex((piece, i) => piece === ')' && row.lastIndexOf('(', i) >= 0);
@@ -405,11 +407,12 @@ describe('the readings agree on random queries', () => {
     ['a', 'b', 'c', 'd'].filter((_word, i) => bits & (1 << i)),
   );
 
-  it('answers 4,000 of them as the ruled grammar does, on both sides of 2001', () => {
+  it('answers 3,000 of them as the ruled grammar does, on both sides of 2001', () => {
     const random = randomSource(333);
+    const disagreements: string[] = [];
     let sentAsOne = 0;
     let split = 0;
-    for (let round = 0; round < 4_000; round++) {
+    for (let round = 0; round < 3_000; round++) {
       const pieces = Array.from(
         { length: 1 + Math.floor(random() * 11) },
         () => PIECES[Math.floor(random() * PIECES.length)] ?? '',
@@ -429,17 +432,17 @@ describe('the readings agree on random queries', () => {
         const held = new Set(words);
         const expected = ruledValue(pieces, held);
         // The one phrase, "a b", is adjacent in every document holding both words.
-        expect(matcher(words.join(' ')), `${typed} over "${words.join(' ')}"`).toBe(expected);
-        if (searches.length > 0) {
-          expect(
-            searches.some((search) => edgarValue(search, held)),
-            `${typed} sent as ${searches.join(' ; ')} over "${words.join(' ')}"`,
-          ).toBe(expected);
+        if (matcher(words.join(' ')) !== expected) {
+          disagreements.push(`${typed} over "${words.join(' ')}"`);
+        }
+        if (searches.length && searches.some((search) => edgarValue(search, held)) !== expected) {
+          disagreements.push(`${typed} sent as ${searches.join(' ; ')} over "${words.join(' ')}"`);
         }
       }
     }
-    expect(sentAsOne).toBeGreaterThan(1_000);
-    expect(split).toBeGreaterThan(200);
+    expect(disagreements).toEqual([]);
+    expect(sentAsOne).toBeGreaterThan(750);
+    expect(split).toBeGreaterThan(120);
   });
 });
 

@@ -103,6 +103,32 @@ export const LEGACY_EIGHT_K_ITEMS: Record<string, string> = {
 };
 
 /**
+ * Each legacy item beside the current one that took over its event. `6` covered directors who
+ * resigned over a disagreement and `8` a new fiscal year, each now one part of a wider item.
+ */
+const RENUMBERED_ITEMS: ReadonlyArray<readonly [legacy: string, current: string]> = [
+  ['1', '5.01'],
+  ['2', '2.01'],
+  ['3', '1.03'],
+  ['4', '4.01'],
+  ['5', '8.01'],
+  ['6', '5.02'],
+  ['7', '9.01'],
+  ['8', '5.03'],
+  ['9', '7.01'],
+  ['10', '5.05'],
+  ['11', '5.04'],
+  ['12', '2.02'],
+];
+
+/** The number `code`'s event has in the other numbering; none for an item new since. */
+export function counterpartItems(code: string): string[] {
+  return RENUMBERED_ITEMS.flatMap(([legacy, current]) =>
+    code === legacy ? [current] : code === current ? [legacy] : [],
+  );
+}
+
+/**
  * Every filterable item code across both regimes. Backs the `items` input enum,
  * so a caller reads the whole vocabulary off the JSON Schema and an unknown code
  * is rejected before any fetch. Declared current-first, but the schema serves the
