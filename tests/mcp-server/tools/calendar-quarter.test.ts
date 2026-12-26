@@ -1,10 +1,11 @@
 /**
- * @fileoverview The calendar-quarter parse both 13F tools share (#272): which spellings
- *   name a quarter, the quarter-end and next-quarter-end dates, the inverse from a
+ * @fileoverview The calendar-quarter parse and input both 13F tools share (#272, #280): which
+ *   spellings name a quarter, the quarter-end and next-quarter-end dates, the inverse from a
  *   quarter-end date, and the newest quarter past a deadline. Tool suites prove only their wiring.
  * @module tests/mcp-server/tools/calendar-quarter
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
 import { describe, expect, it } from 'vitest';
 import {
   addDays,
@@ -12,6 +13,8 @@ import {
   parseQuarter,
   quarterOf,
 } from '@/mcp-server/tools/calendar-quarter.js';
+import { findHoldersTool } from '@/mcp-server/tools/definitions/find-holders.tool.js';
+import { getInstitutionalHoldingsTool } from '@/mcp-server/tools/definitions/get-institutional-holdings.tool.js';
 
 describe('parseQuarter', () => {
   it.each([
@@ -36,6 +39,21 @@ describe('parseQuarter', () => {
     '26-Q2',
   ])('reads %j as no quarter', (quarter) => {
     expect(parseQuarter(quarter)).toBeUndefined();
+  });
+});
+
+describe('quarterField', () => {
+  it.each([
+    ['get_institutional_holdings', getInstitutionalHoldingsTool.input],
+    ['find_holders', findHoldersTool.input],
+  ])('advertises one YYYY-QN pattern on %s (#280)', (_tool, input) => {
+    const { properties } = z.toJSONSchema(input, { io: 'input' });
+    expect(properties?.quarter).toMatchObject({
+      anyOf: [
+        { type: 'string', const: '' },
+        { type: 'string', pattern: '^\\d{4}-[Qq][1-4]$' },
+      ],
+    });
   });
 });
 

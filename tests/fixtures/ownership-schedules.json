@@ -1,0 +1,549 @@
+{
+  "042873109": [
+    [
+      "0001072613-17-000603",
+      "2017-11-29",
+      "SC 13D",
+      ["0001501697", "0001694560"],
+      [
+        "Arsanis, Inc.  (XFOR, XFOWW)  (CIK 0001501697)",
+        "New Enterprise Associates 16, L.P.  (CIK 0001694560)"
+      ]
+    ],
+    [
+      "0000947871-17-000977",
+      "2017-11-30",
+      "SC 13D",
+      ["0001501697", "0001055951"],
+      ["Arsanis, Inc.  (XFOR, XFOWW)  (CIK 0001501697)", "ORBIMED ADVISORS LLC  (CIK 0001055951)"]
+    ],
+    [
+      "0000947871-18-000061",
+      "2018-01-26",
+      "SC 13D/A",
+      ["0001501697", "0001055951"],
+      ["Arsanis, Inc.  (XFOR, XFOWW)  (CIK 0001501697)", "ORBIMED ADVISORS LLC  (CIK 0001055951)"]
+    ],
+    [
+      "0000898432-18-000200",
+      "2018-02-13",
+      "SC 13G",
+      ["0001501697", "0001663801"],
+      [
+        "Arsanis, Inc.  (XFOR, XFOWW)  (CIK 0001501697)",
+        "Bill & Melinda Gates Foundation  (CIK 0001663801)"
+      ]
+    ]
+  ],
+  "96812T102": [
+    [
+      "0001085146-17-000447",
+      "2017-02-10",
+      "SC 13G",
+      ["0000828916", "0001386060"],
+      ["WEINGARTEN REALTY INVESTORS /TX/  (CIK 0000828916)", "Boston Partners  (CIK 0001386060)"]
+    ],
+    [
+      "0001085146-17-000454",
+      "2017-02-10",
+      "SC 13G/A",
+      ["0001681714", "0001386060"],
+      ["WildHorse Resource Development Corp  (CIK 0001681714)", "Boston Partners  (CIK 0001386060)"]
+    ],
+    [
+      "0001140361-18-004945",
+      "2018-02-05",
+      "SC 13G",
+      ["0001681714", "0001472698"],
+      [
+        "WildHorse Resource Development Corp  (CIK 0001681714)",
+        "KKR Fund Holdings L.P.  (CIK 0001472698)"
+      ]
+    ],
+    [
+      "0001085146-18-000572",
+      "2018-02-12",
+      "SC 13G/A",
+      ["0001681714", "0001386060"],
+      ["WildHorse Resource Development Corp  (CIK 0001681714)", "Boston Partners  (CIK 0001386060)"]
+    ],
+    [
+      "0001140361-18-013292",
+      "2018-03-13",
+      "SC 13G/A",
+      ["0001681714", "0001472698"],
+      [
+        "WildHorse Resource Development Corp  (CIK 0001681714)",
+        "KKR Fund Holdings L.P.  (CIK 0001472698)"
+      ]
+    ]
+  ],
+  "G28195124": [
+    [
+      "0000902219-16-000756",
+      "2016-02-11",
+      "SC 13G",
+      ["0001575988", "0000902219"],
+      [
+        "Silver Eagle Acquisition Corp.  (CIK 0001575988)",
+        "WELLINGTON MANAGEMENT GROUP LLP  (CIK 0000902219)"
+      ]
+    ],
+    [
+      "0001172661-16-002593",
+      "2016-02-12",
+      "SC 13G",
+      ["0001647088", "0001426196"],
+      [
+        "Double Eagle Acquisition Corp.  (WSC)  (CIK 0001647088)",
+        "CAPSTONE INVESTMENT ADVISORS, LLC  (CIK 0001426196)"
+      ]
+    ],
+    [
+      "0000902664-16-005816",
+      "2016-02-16",
+      "SC 13G",
+      ["0001647088", "0001454288"],
+      [
+        "Double Eagle Acquisition Corp.  (WSC)  (CIK 0001647088)",
+        "ARROWGRASS CAPITAL PARTNERS (US) LP  (CIK 0001454288)"
+      ]
+    ],
+    [
+      "0000902664-17-001167",
+      "2017-02-14",
+      "SC 13G/A",
+      ["0001647088", "0001454288"],
+      [
+        "Double Eagle Acquisition Corp.  (WSC)  (CIK 0001647088)",
+        "ARROWGRASS CAPITAL PARTNERS (US) LP  (CIK 0001454288)"
+      ]
+    ],
+    [
+      "0000902219-17-000582",
+      "2017-10-10",
+      "SC 13G/A",
+      ["0001647088", "0000902219"],
+      [
+        "Double Eagle Acquisition Corp.  (WSC)  (CIK 0001647088)",
+        "WELLINGTON MANAGEMENT GROUP LLP  (CIK 0000902219)"
+      ]
+    ]
+  ],
+  "95709T100": [
+    [
+      "0000891804-03-000991",
+      "2003-04-29",
+      "SC 13G",
+      ["0000883965", "0000054507"],
+      ["WEITZ WALLACE R & CO  (CIK 0000883965)", "WESTAR ENERGY INC /KS  (CIK 0000054507)"]
+    ],
+    [
+      "0000891804-03-002420",
+      "2003-11-04",
+      "SC 13G/A",
+      ["0000883965", "0000054507"],
+      ["WEITZ WALLACE R & CO  (CIK 0000883965)", "WESTAR ENERGY INC /KS  (CIK 0000054507)"]
+    ],
+    [
+      "0000019617-09-000091",
+      "2009-01-15",
+      "SC 13G/A",
+      ["0000054507", "0000019617"],
+      [
+        "WESTAR ENERGY INC /KS  (CIK 0000054507)",
+        "J P MORGAN CHASE & CO  (JPM, AMJB, JPM-PC, JPM-PD, JPM-PJ, JPM-PK, JPM-PL, JPM-PM)  (CIK 0000019617)"
+      ]
+    ],
+    [
+      "0001086364-15-001027",
+      "2015-01-26",
+      "SC 13G/A",
+      ["0000054507", "0001364742"],
+      ["WESTAR ENERGY INC /KS  (CIK 0000054507)", "BlackRock Inc.  (BLK)  (CIK 0001364742)"]
+    ]
+  ],
+  "33733E856": [
+    [
+      "0000092230-25-000137",
+      "2025-10-10",
+      "SCHEDULE 13G",
+      ["0001329377", "0000092230"],
+      [
+        "FIRST TRUST EXCHANGE-TRADED FUND  (CIK 0001329377)",
+        "TRUIST FINANCIAL CORP  (CIK 0000092230)"
+      ]
+    ],
+    [
+      "0000092230-26-000019",
+      "2026-01-20",
+      "SCHEDULE 13G/A",
+      ["0001329377", "0000092230"],
+      [
+        "FIRST TRUST EXCHANGE-TRADED FUND  (CIK 0001329377)",
+        "TRUIST FINANCIAL CORP  (CIK 0000092230)"
+      ]
+    ],
+    [
+      "0000092230-26-000122",
+      "2026-10-22",
+      "SCHEDULE 13G/A",
+      ["0001329377", "0000092230"],
+      [
+        "FIRST TRUST EXCHANGE-TRADED FUND  (CIK 0001329377)",
+        "TRUIST FINANCIAL CORP  (CIK 0000092230)"
+      ]
+    ]
+  ],
+  "90184L102": [
+    [
+      "0001144204-14-007686",
+      "2014-02-12",
+      "SC 13G",
+      ["0001418091", "0001309626"],
+      ["TWITTER, INC.  (CIK 0001418091)", "UNION SQUARE VENTURES 2004 LP  (CIK 0001309626)"]
+    ],
+    [
+      "0001104659-22-045641",
+      "2022-04-14",
+      "SC 13D/A",
+      ["0001418091", "0001494730"],
+      ["TWITTER, INC.  (CIK 0001418091)", "Musk Elon  (CIK 0001494730)"]
+    ],
+    [
+      "0001640334-24-000751",
+      "2024-05-09",
+      "SC 13D",
+      ["0001697935", "0002022338"],
+      [
+        "MAPTELLIGENT, INC.  (MAPT)  (CIK 0001697935)",
+        "Cosio-Barron Joseph Anthony  (CIK 0002022338)"
+      ]
+    ],
+    [
+      "0001640334-24-000753",
+      "2024-05-09",
+      "SC 13D",
+      ["0001697935", "0002022421"],
+      ["MAPTELLIGENT, INC.  (MAPT)  (CIK 0001697935)", "Ziccardi Richard Edward  (CIK 0002022421)"]
+    ],
+    [
+      "0001640334-24-000829",
+      "2024-05-16",
+      "SC 13D",
+      ["0001697935"],
+      ["MAPTELLIGENT, INC.  (MAPT)  (CIK 0001697935)"]
+    ]
+  ],
+  "254687106": [
+    [
+      "0000897423-01-500026",
+      "2001-09-24",
+      "SC 13G",
+      ["0000900165", "0001001039"],
+      ["BASS MANAGEMENT TRUST  (CIK 0000900165)", "WALT DISNEY CO/  (CIK 0001001039)"]
+    ],
+    [
+      "0001193125-06-103741",
+      "2006-05-08",
+      "SC 13D",
+      ["0001001039", "0001007844"],
+      ["WALT DISNEY CO/  (CIK 0001001039)", "JOBS STEVEN P  (CIK 0001007844)"]
+    ],
+    [
+      "0001305227-14-000157",
+      "2014-02-11",
+      "SC 13G",
+      ["0001001039", "0001364742"],
+      ["WALT DISNEY CO/  (CIK 0001001039)", "BlackRock Inc.  (BLK)  (CIK 0001364742)"]
+    ],
+    [
+      "0000902595-16-000049",
+      "2016-02-16",
+      "SC 13G/A",
+      ["0001001039", "0001636087"],
+      ["WALT DISNEY CO/  (CIK 0001001039)", "Laurene Powell Jobs Trust  (CIK 0001636087)"]
+    ],
+    [
+      "0000834237-20-008739",
+      "2020-02-10",
+      "SC 13G/A",
+      ["0001744489", "0001364742"],
+      ["Walt Disney Co  (DIS)  (CIK 0001744489)", "BlackRock Inc.  (BLK)  (CIK 0001364742)"]
+    ],
+    [
+      "0000834237-22-006180",
+      "2022-02-03",
+      "SC 13G/A",
+      ["0001744489", "0001364742"],
+      ["Walt Disney Co  (DIS)  (CIK 0001744489)", "BlackRock Inc.  (BLK)  (CIK 0001364742)"]
+    ],
+    [
+      "0001086364-24-004870",
+      "2024-01-26",
+      "SC 13G",
+      ["0001744489", "0001364742"],
+      ["Walt Disney Co  (DIS)  (CIK 0001744489)", "BlackRock Inc.  (BLK)  (CIK 0001364742)"]
+    ]
+  ],
+  "690370101": [
+    [
+      "0001167483-03-000013",
+      "2003-06-23",
+      "SC 13G",
+      ["0001167483", "0001130713"],
+      [
+        "TIGER TECHNOLOGY MANAGEMENT LLC  (CIK 0001167483)",
+        "OVERSTOCK COM INC  (BYON)  (CIK 0001130713)"
+      ]
+    ],
+    [
+      "0001072613-04-000263",
+      "2004-02-11",
+      "SC 13G",
+      ["0001130713", "0000897070"],
+      [
+        "OVERSTOCK COM INC  (BYON)  (CIK 0001130713)",
+        "ASHFORD CAPITAL MANAGEMENT INC  (CIK 0000897070)"
+      ]
+    ],
+    [
+      "0001193125-20-035091",
+      "2020-02-13",
+      "SC 13G/A",
+      ["0001130713", "0001567940"],
+      [
+        "OVERSTOCK.COM, INC  (BYON)  (CIK 0001130713)",
+        "Allianz Global Investors U.S. Holdings LLC  (CIK 0001567940)"
+      ]
+    ]
+  ],
+  "524901105": [
+    [
+      "0000820027-01-000066",
+      "2001-02-02",
+      "SC 13G",
+      ["0000704051", "0000820027"],
+      [
+        "LEGG MASON INC  (CIK 0000704051)",
+        "AMERICAN EXPRESS FINANCIAL ADVISORS  (AMP)  (CIK 0000820027)"
+      ]
+    ],
+    [
+      "0001193125-09-025389",
+      "2009-02-11",
+      "SC 13G/A",
+      ["0000200217", "0000704051"],
+      ["DODGE & COX  (CIK 0000200217)", "LEGG MASON INC  (CIK 0000704051)"]
+    ],
+    [
+      "0000932471-13-003417",
+      "2013-02-12",
+      "SC 13G/A",
+      ["0000704051", "0000102909"],
+      ["LEGG MASON, INC.  (CIK 0000704051)", "VANGUARD GROUP INC  (CIK 0000102909)"]
+    ]
+  ],
+  "075896100": [
+    [
+      "0000950129-01-000700",
+      "2001-02-09",
+      "SC 13G",
+      ["0000886158", "0000911218"],
+      [
+        "BED BATH & BEYOND INC  (CIK 0000886158)",
+        "A I M MANAGEMENT GROUP INC /DE/  (CIK 0000911218)"
+      ]
+    ],
+    [
+      "0000093751-17-000164",
+      "2017-02-09",
+      "SC 13G",
+      ["0000886158", "0000093751"],
+      [
+        "BED BATH & BEYOND INC  (CIK 0000886158)",
+        "STATE STREET CORP  (STT, STT-PG)  (CIK 0000093751)"
+      ]
+    ]
+  ],
+  "30303M102": [
+    [
+      "0000315066-13-002447",
+      "2013-02-14",
+      "SC 13G",
+      ["0001326801", "0000315066"],
+      ["Facebook Inc  (META)  (CIK 0001326801)", "FMR LLC  (CIK 0000315066)"]
+    ],
+    [
+      "0000834237-20-008676",
+      "2020-02-10",
+      "SC 13G/A",
+      ["0001326801", "0001364742"],
+      ["Facebook Inc  (META)  (CIK 0001326801)", "BlackRock Inc.  (BLK)  (CIK 0001364742)"]
+    ]
+  ],
+  "82889N566": [
+    [
+      "0001979884-25-000003",
+      "2025-03-10",
+      "SCHEDULE 13G",
+      ["0001810747", "0001979884"],
+      [
+        "Simplify Exchange Traded Funds  (CIK 0001810747)",
+        "Kensington Asset Management, LLC  (CIK 0001979884)"
+      ]
+    ],
+    [
+      "0001979884-25-000004",
+      "2025-03-10",
+      "SCHEDULE 13G/A",
+      ["0001810747", "0001979884"],
+      [
+        "Simplify Exchange Traded Funds  (CIK 0001810747)",
+        "Kensington Asset Management, LLC  (CIK 0001979884)"
+      ]
+    ]
+  ],
+  "G1792A100": [
+    [
+      "0000902664-23-001123",
+      "2023-02-02",
+      "SC 13G",
+      ["0001856724", "0000919185"],
+      [
+        "Bullpen Parlay Acquisition Co  (CIK 0001856724)",
+        "HIGHBRIDGE CAPITAL MANAGEMENT LLC  (CIK 0000919185)"
+      ]
+    ],
+    [
+      "0001140361-23-005964",
+      "2023-02-10",
+      "SC 13G/A",
+      ["0001856724", "0001856737"],
+      ["Bullpen Parlay Acquisition Co  (CIK 0001856724)", "BPAC Partners LLC  (CIK 0001856737)"]
+    ],
+    [
+      "0001062993-23-003033",
+      "2023-02-14",
+      "SC 13G/A",
+      ["0001856724", "0001510281"],
+      [
+        "Bullpen Parlay Acquisition Co  (CIK 0001856724)",
+        "Saba Capital Management, L.P.  (CIK 0001510281)"
+      ]
+    ],
+    [
+      "0001062993-24-002195",
+      "2024-02-07",
+      "SC 13G/A",
+      ["0001856724", "0001510281"],
+      [
+        "Bullpen Parlay Acquisition Co  (CIK 0001856724)",
+        "Saba Capital Management, L.P.  (CIK 0001510281)"
+      ]
+    ],
+    [
+      "0001376474-25-000950",
+      "2025-11-19",
+      "SCHEDULE 13G",
+      ["0002064177", "0001891626"],
+      [
+        "Blueport Acquisition Ltd  (BPAC, BPACU)  (CIK 0002064177)",
+        "Feis Equities LLC  (CIK 0001891626)"
+      ]
+    ],
+    [
+      "0001376474-26-000052",
+      "2026-01-20",
+      "SCHEDULE 13G/A",
+      ["0002064177", "0001891626"],
+      [
+        "Blueport Acquisition Ltd  (BPAC, BPACR, BPACU)  (CIK 0002064177)",
+        "Feis Equities LLC  (CIK 0001891626)"
+      ]
+    ],
+    [
+      "0001104659-26-013815",
+      "2026-02-12",
+      "SCHEDULE 13G",
+      ["0002064177", "0001335730"],
+      [
+        "Blueport Acquisition Ltd  (BPAC, BPACR, BPACU)  (CIK 0002064177)",
+        "MIZUHO FINANCIAL GROUP INC  (CIK 0001335730)"
+      ]
+    ]
+  ],
+  "81947T201": [
+    [
+      "0001104659-24-023819",
+      "2024-02-14",
+      "SC 13G/A",
+      ["0001784851", "0001540352"],
+      [
+        "Shapeways Holdings, Inc.  (SHPWQ)  (CIK 0001784851)",
+        "Andreessen Horowitz Fund III, L.P.  (CIK 0001540352)"
+      ]
+    ]
+  ],
+  "81947T110": [
+    [
+      "0001193125-24-035026",
+      "2024-02-14",
+      "SC 13G",
+      ["0001784851", "0001218710"],
+      [
+        "Shapeways Holdings, Inc.  (SHPWQ)  (CIK 0001784851)",
+        "BALYASNY ASSET MANAGEMENT L.P.  (CIK 0001218710)"
+      ]
+    ],
+    [
+      "0001193125-24-257932",
+      "2024-11-14",
+      "SC 13G/A",
+      ["0001784851", "0001218710"],
+      [
+        "Shapeways Holdings, Inc.  (SHPWQ)  (CIK 0001784851)",
+        "BALYASNY ASSET MANAGEMENT L.P.  (CIK 0001218710)"
+      ]
+    ]
+  ],
+  "97717W786": [
+    [
+      "0001074683-08-000172",
+      "2008-02-04",
+      "SC 13G",
+      ["0001350487", "0000036995"],
+      ["WisdomTree Trust  (CIK 0001350487)", "WACHOVIA CORP NEW  (CIK 0000036995)"]
+    ],
+    [
+      "0001085146-09-000700",
+      "2009-02-02",
+      "SC 13G",
+      ["0000072971", "0001350487"],
+      [
+        "WELLS FARGO & CO/MN  (WFC, WFCNP, WFC-PA, WFC-PC, WFC-PD, WFC-PL, WFC-PY, WFC-PZ)  (CIK 0000072971)",
+        "WisdomTree Trust  (CIK 0001350487)"
+      ]
+    ],
+    [
+      "0000072971-10-000462",
+      "2010-01-26",
+      "SC 13G/A",
+      ["0000072971", "0001350487"],
+      [
+        "WELLS FARGO & CO/MN  (WFC, WFCNP, WFC-PA, WFC-PC, WFC-PD, WFC-PL, WFC-PY, WFC-PZ)  (CIK 0000072971)",
+        "WisdomTree Trust  (CIK 0001350487)"
+      ]
+    ],
+    [
+      "0000072971-11-000232",
+      "2011-01-20",
+      "SC 13G/A",
+      ["0000072971", "0001350487"],
+      [
+        "WELLS FARGO & CO/MN  (WFC, WFCNP, WFC-PA, WFC-PC, WFC-PD, WFC-PL, WFC-PY, WFC-PZ)  (CIK 0000072971)",
+        "WisdomTree Trust  (CIK 0001350487)"
+      ]
+    ]
+  ]
+}

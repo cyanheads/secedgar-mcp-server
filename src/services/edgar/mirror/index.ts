@@ -1,15 +1,11 @@
 /**
- * @fileoverview Public barrel and server-side singleton for the EDGAR local
- * mirror. The singleton is constructed in `setup()` only when the mirror is
- * enabled and the runtime supports it (Node/Bun, not Workers); `getEdgarMirror()`
- * returns `undefined` otherwise and the service stays on the live API.
+ * @fileoverview The server's one EDGAR mirror instance. `setup()` constructs it only
+ * when the mirror is enabled and the runtime supports it (Node/Bun, not Workers);
+ * `getEdgarMirror()` returns `undefined` otherwise and the service stays on the live API.
  * @module services/edgar/mirror
  */
 
 import { EdgarMirror, type EdgarMirrorOptions } from './edgar-mirror.js';
-
-export { EdgarMirror, type EdgarMirrorOptions, type MirrorRunArgs } from './edgar-mirror.js';
-export * from './types.js';
 
 let _mirror: EdgarMirror | undefined;
 

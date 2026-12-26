@@ -1,34 +1,18 @@
 /**
- * @fileoverview Rate-limited HTTP client for all SEC EDGAR API interactions.
- * Handles User-Agent compliance, request pacing, SEC's rate-limit block, retry
- * with backoff, CIK resolution, and ticker/entity caching.
+ * @fileoverview Every SEC EDGAR endpoint the tools read, over {@link SecClient}: company and
+ * fund resolution, submissions, filings, XBRL, and full-text search, with their caches and
+ * the local mirror's point reads.
  * @module services/edgar/edgar-api-service
  */
 
-import {
-  JsonRpcErrorCode,
-  McpError,
-  notFound,
-  rateLimited,
-  requestCancelled,
-  serviceUnavailable,
-  timeout,
-} from '@cyanheads/mcp-ts-core/errors';
-import {
-  createPacer,
-  httpErrorFromResponse,
-  httpStatusToErrorCode,
-  isRecord,
-  logger,
-  type Pacer,
-  requestContextService,
-  withExtra,
-} from '@cyanheads/mcp-ts-core/utils';
+import { McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import { isRecord, logger, requestContextService, withExtra } from '@cyanheads/mcp-ts-core/utils';
 import { parseDocument } from 'htmlparser2';
 import { getServerConfig } from '@/config/server-config.js';
-import { type EdgarMirror, getEdgarMirror } from '@/services/edgar/mirror/index.js';
-import { type BodyCharset, BodyTextDecoder } from './body-text-decoder.js';
-import { CALL_FAILURE_BUDGET_MS, CallScope } from './call-scope.js';
+import type { EdgarMirror } from '@/services/edgar/mirror/edgar-mirror.js';
+import { getEdgarMirror } from '@/services/edgar/mirror/index.js';
+import { untilAborted } from './abort-waits.js';
+import { CallScope } from './call-scope.js';
 import {
   buildWordOrderIndex,
   isWholeName,
@@ -40,11 +24,19 @@ import {
   type NameTier,
   nameQuery,
   nameTier,
+  SUBSTRING_TIER,
+  stripCompanySuffix,
   withoutTrailingTag,
   wordOrderQueryKey,
 } from './company-names.js';
 import formerNamesData from './data/former-names.json' with { type: 'json' };
 import formerTickersData from './data/former-tickers.json' with { type: 'json' };
+import {
+  EFTS_DEGRADED_REASON,
+  eftsBackendError,
+  eftsBackendFailure,
+  transientEftsError,
+} from './efts-errors.js';
 import {
   type FailsFileState,
   type FailsMonth,
@@ -71,11 +63,15 @@ import {
   type FormerTickerIndex,
   type FormerTickerRow,
   readFormerTicker,
+  withEarlierHolderMeta,
   withEarlierHolders,
 } from './former-tickers.js';
-import { type CusipLookup, cusipQuery, lookUpCusip } from './issuer-cusip.js';
+import { cusipQuery, type ListedCusips, lookUpCusip, readsFails } from './issuer-cusip.js';
 import { listedSymbol, readTickerSpelling } from './listing-codes.js';
 import { MF_TICKERS_URL, parseTickerFile, TICKERS_URL } from './mirror/types.js';
+import type { HeadCutoff } from './response-body.js';
+import { unexpectedShape } from './sec-attempt.js';
+import { isBudgetEnded, SecClient } from './sec-client.js';
 import { trigramScorer } from './trigram-similarity.js';
 import type {
   CikMatch,
@@ -98,178 +94,6 @@ const formerTickerRows: readonly FormerTickerRow[] = formerTickersData as Array<
   [string, string, string, string]
 >;
 
-const MAX_RETRIES = 3;
-const BASE_BACKOFF_MS = 1000;
-/**
- * Statuses worth a retry. 429 is deliberately absent: SEC holds a rate-limit block
- * until the request rate has stayed under the threshold for ten minutes, so the
- * ~3s retry budget cannot outlast it and every retry restarts the clock the caller
- * is waiting on (#112). An attempt that gets no HTTP response at all (#173), and
- * one whose body fails to read after its headers (#181), retry on the same ladder.
- */
-const RETRYABLE_STATUSES = new Set([500, 502, 503, 504]);
-
-/**
- * How long one attempt may wait for response headers, counted from dispatch, before
- * it is aborted and retried as a no-response failure (#173). Bun applies no connect
- * timeout of its own — an unanswered connect waits out the OS TCP timeout, 75 s on
- * macOS — and neither runtime bounds a server that accepts and never answers, so one
- * attempt could outlast the MCP client's 60 s request timeout alone. Each wait is
- * also clamped to what is left of the call's {@link CALL_FAILURE_BUDGET_MS}, which
- * bounds a whole tool call's failure time (#179). The clock starts once the
- * pacer dispatches the request, so queue time never counts, and stops at headers;
- * the body is bounded only by {@link BODY_IDLE_TIMEOUT_MS}, so a multi-megabyte body
- * that keeps arriving is never cut off. SEC's slowest reads sampled send headers in
- * under 2 s.
- */
-const ATTEMPT_HEADERS_TIMEOUT_MS = 15_000;
-
-/**
- * How long a response body may go without a byte before the read is abandoned and
- * the attempt retried as a body-read failure (#181). Measured between reads, never
- * across the whole body, so a body still arriving, however slowly, is never cut.
- * Without it a stalled body holds the call until undici's 300 s body timeout on
- * Node, and indefinitely on Bun.
- */
-const BODY_IDLE_TIMEOUT_MS = 15_000;
-
-/**
- * `data.reason` once SEC gave no complete, readable answer: the last attempt got no
- * HTTP response (#173) or its body failed to read, or a 200 body was not JSON
- * (#181) or lacked the shape its readers index (#186). Declared retryable on every
- * tool that reaches SEC; set on `data.retryable` here for the same reason as
- * `rate_limited` (#122).
- */
-const SEC_UNREACHABLE_REASON = 'sec_unreachable';
-
-/**
- * `data.reason` once SEC answered the last attempt with a 500, 502, 503, or 504,
- * whatever the earlier attempts got (#233). Declared and set retryable beside
- * `sec_unreachable`, under one code for all four: a 504 is SEC's gateway failing,
- * as this service's own header timeout is (#173), not this request timing out.
- */
-const SEC_UNAVAILABLE_REASON = 'sec_unavailable';
-
-/**
- * One attempt's outcome: SEC's HTTP answer, whatever its status, or none at all — a
- * runtime `fetch` rejection (connection refused or reset, DNS failure, a connect
- * timeout) or no response headers within `capMs`, the lesser of
- * {@link ATTEMPT_HEADERS_TIMEOUT_MS} and the call's failure budget left (#179).
- * `waitedMs` runs from dispatch to headers or to the rejection — for a call that
- * counted a probe's attempt as its own, the time it waited on that probe.
- */
-type Attempt =
-  | { readonly kind: 'answered'; readonly response: Response; readonly waitedMs: number }
-  | {
-      readonly kind: 'unanswered';
-      readonly capMs: number;
-      readonly rejection: unknown;
-      readonly timedOut: boolean;
-      readonly waitedMs: number;
-    };
-
-type UnansweredAttempt = Extract<Attempt, { kind: 'unanswered' }>;
-
-/** An attempt never sent because the call's failure budget was already spent (#179). */
-interface BudgetSpent {
-  readonly kind: 'budget_spent';
-}
-
-const BUDGET_SPENT: BudgetSpent = { kind: 'budget_spent' };
-
-/**
- * An attempt SEC answered whose body then failed to read (#181): the read rejected —
- * the connection broke off, the chunk framing or the compression was invalid — or no
- * bytes arrived for `capMs` (`stalled`), the lesser of {@link BODY_IDLE_TIMEOUT_MS}
- * and the budget left. `waitedMs` is the failing read's own wait, never the time
- * earlier bytes took to arrive.
- */
-interface BodyFailedAttempt {
-  readonly capMs: number;
-  readonly kind: 'body_failed';
-  readonly rejection: unknown;
-  readonly stalled: boolean;
-  readonly waitedMs: number;
-}
-
-/**
- * One attempt's body read: its text, or why it failed and the text read before it
- * did — which only the error-body capture keeps (#202).
- */
-type BodyRead =
-  | { readonly kind: 'read'; readonly text: string }
-  | (BodyFailedAttempt & { readonly text: string });
-
-/** Where a head read stops: once `stopAt`, when given, appears in the text so far, or `maxBytes` have arrived. */
-interface HeadCutoff {
-  readonly maxBytes: number;
-  readonly stopAt?: string;
-}
-
-/**
- * A failure EDGAR full-text search relays in a 200 body in place of its payload (#206):
- * `errorType` is the class of the error its OpenSearch client threw, `errorMessage`
- * that error's message, when the body carries one as a string.
- */
-interface EftsBackendError {
-  readonly errorMessage: string | undefined;
-  readonly errorType: string;
-}
-
-/**
- * An attempt whose 200 body read whole but relays a transient failure of the search
- * backend behind it (#206). `waitedMs` is the body read's own time, charged with the
- * wait for the attempt's headers.
- */
-interface BackendFailedAttempt {
-  readonly error: EftsBackendError;
-  readonly kind: 'backend_failed';
-  readonly waitedMs: number;
-}
-
-/** An attempt the ladder may retry, or the last one, whose failure decides the error. */
-type FailedAttempt = Attempt | BodyFailedAttempt | BackendFailedAttempt;
-
-/** A 2xx body as a request's reader returns it: what it read, or the failure that fails the attempt. */
-type BodyOutcome<T> =
-  { readonly kind: 'read'; readonly value: T } | BodyFailedAttempt | BackendFailedAttempt;
-
-/** How one request reads its answer. */
-interface ReadOptions {
-  /**
-   * The transient backend failure a whole 2xx body relays, which fails the attempt
-   * like a 5xx — or `undefined` for a body to return. Opt-in per request: only EDGAR
-   * full-text search answers its backend's failures this way (#206).
-   */
-  readonly backendFailure?: (text: string, url: string) => EftsBackendError | undefined;
-  /** Read only the body's head (`tryGetFilingDocumentHead`). */
-  readonly cutoff?: HeadCutoff;
-}
-
-/**
- * Every way SEC gives no complete, readable answer — each ends as `sec_unreachable`,
- * including a request the call's spent failure budget kept from being sent (#179),
- * and a 200 body that is not the JSON the request reads: not JSON at all (#181), or
- * JSON without the shape its readers index (#186).
- */
-type Unreadable =
-  | UnansweredAttempt
-  | BodyFailedAttempt
-  | BudgetSpent
-  | { readonly kind: 'unexpected_body'; readonly rejection: unknown };
-
-/**
- * How a request's retry ladder ended: on which attempt of how many its scope allows,
- * and whether the call's failure budget ended it — retries it stopped, or a last
- * wait it cut short (#179).
- */
-interface LadderEnd {
-  readonly attempt: number;
-  /** `MAX_RETRIES`, or 1 under a single-attempt scope (#258). */
-  readonly attempts: number;
-  readonly budgetStopped: boolean;
-}
-
 /** A load several calls await: its promise and the scope it runs under. */
 interface SharedLoad<T> {
   readonly promise: Promise<T>;
@@ -280,54 +104,6 @@ interface SharedLoad<T> {
    * holds one abort listener and is charged the load's failure time once.
    */
   readonly waits: Map<CallScope, Promise<T>>;
-}
-
-/**
- * `data.reason` on every SEC rate-limit failure — the upstream 429 and a call
- * refused locally while the cool-down after one runs — so a caller branches the
- * same way on either (#116). Both also set `data.retryable: true` (#122): the
- * tools declare the reason retryable, and the framework copies that onto a
- * service throw only at the tool boundary, so the error carries it itself to hold
- * wherever it surfaces.
- */
-const RATE_LIMITED_REASON = 'rate_limited';
-
-/**
- * This server's view of SEC's rate-limit block (#116). SEC stops serving an IP
- * until its request rate has stayed under the limit for ten minutes, and every
- * request sent meanwhile restarts that clock, so after a 429 nothing may go out:
- * - `open` — send normally.
- * - `closed` — refuse every call locally until `reopensAt`; the first call after
- *   that instant becomes the probe.
- * - `probing` — the probe is in flight; every other call waits on `settled`, then
- *   re-reads the gate. `settled` carries the probe's attempt when it got no HTTP
- *   response, which every waiter counts as one of its own (#173). A probe whose own
- *   call is cancelled settles with nothing, so a waiter probes in its place (#179).
- */
-type BlockGate =
-  | { readonly state: 'open' }
-  | { readonly state: 'closed'; readonly reopensAt: number }
-  | { readonly state: 'probing'; readonly settled: Promise<UnansweredAttempt | undefined> };
-
-const OPEN_GATE: BlockGate = { state: 'open' };
-
-/** A call cleared to send: the gate it was admitted under, and — for the probe — how to settle it. */
-interface Admission {
-  gate: BlockGate;
-  /**
-   * Present on the probe only: the probe's attempt, or `undefined` when none was
-   * made — it threw first, or its call was cancelled.
-   */
-  releaseProbe?: (outcome: Attempt | BudgetSpent | undefined) => void;
-}
-
-/**
- * Recovery hint for both the upstream 429 and the local refusal. The message
- * carries the seconds remaining too, so a client reading only `content[]` sees
- * the wait as well as one reading `data.retryAfter`.
- */
-function rateLimitHint(retryAfterSeconds: number): string {
-  return `SEC is rate-limiting this server's IP. It resumes serving an IP only after its request rate has stayed below 10 requests/second for 10 minutes, and any request sent meanwhile restarts that clock, so this server sends nothing to SEC until the cool-down ends — retry in ${retryAfterSeconds} seconds. A shared outbound IP can trigger the block even while this server stays under the limit.`;
 }
 
 /**
@@ -668,7 +444,9 @@ export interface SeriesFilingFeed {
 
 /**
  * Run a trigram similarity scan over the in-memory entry set. Each entry is scored
- * on its name and on its ticker, and keeps the higher of the two — one ranked,
+ * on its name, on its name without the corporate suffix, which a caller leaves off
+ * (`Nvidea` is nearer `nvidia` than `nvidia corp`, and a three-letter ticker than
+ * either), and on its ticker, and keeps the highest — one ranked,
  * deduped, TRIGRAM_TOP_N-capped list rather than two disjoint ones, so a strong
  * ticker match can outrank a weak name match and vice versa (#111). An entry
  * missing either field is simply not scored on it: former-name entries carry a
@@ -680,8 +458,11 @@ export function suggestCompanies(query: string, allEntries: CikMatch[]): Company
   const scored: Array<{ score: number; entry: CikMatch }> = [];
 
   for (const entry of allEntries) {
+    const name = entry.name?.toLowerCase();
+    const bare = name && stripCompanySuffix(name);
     const score = Math.max(
-      entry.name ? similarity(entry.name.toLowerCase()) : 0,
+      name ? similarity(name) : 0,
+      bare ? similarity(bare) : 0,
       entry.ticker ? similarity(entry.ticker.toLowerCase()) : 0,
     );
     if (score >= TRIGRAM_THRESHOLD) {
@@ -708,154 +489,9 @@ export function suggestCompanies(query: string, allEntries: CikMatch[]): Company
   return suggestions;
 }
 
-// ---------------------------------------------------------------------------
-// Side reads (#283)
-// ---------------------------------------------------------------------------
-
-/** The pacer's name, which its `RequestCancelled` message on disposal carries. */
-const PACER_NAME = 'sec-edgar';
-
-/**
- * How many pacer start gaps a side read may wait for its turn before it leaves unsent
- * (#283). Every waiter settles by it whatever its own signal, so sustained primary load
- * cannot pile side reads up, and it scales with `EDGAR_RATE_LIMIT_RPS`.
- */
-const SIDE_READ_MAX_WAIT_GAPS = 100;
-
-/** A side read waiting for its turn. */
-interface SideReadWaiter {
-  readonly onAbort: () => void;
-  readonly reject: (reason: unknown) => void;
-  readonly resolve: (release: () => void) => void;
-  readonly signal: AbortSignal;
-  readonly timer: ReturnType<typeof setTimeout>;
-}
-
-/**
- * The tier in front of the FIFO pacer that lets best-effort side reads yield to primary
- * reads (#283). A side read is handed to the pacer only while no primary read is queued
- * there, and one at a time, so a primary read arriving behind waiting side reads starts
- * ahead of all of them, behind at most the one already handed over. A side read that leaves
- * while it waits — its signal fires, a 429 closes the block gate, the service is disposed,
- * or {@link SIDE_READ_MAX_WAIT_GAPS} gaps pass — sends nothing and costs no slot.
- */
-class SideReadTier {
-  /** Primary reads handed to the pacer and not yet dispatched or withdrawn. */
-  #primariesQueued = 0;
-  /** Set while a side read holds the turn: handed to the pacer, not yet dispatched or withdrawn. */
-  #turnTaken = false;
-  readonly #waiting: SideReadWaiter[] = [];
-  readonly #maxWaitMs: number;
-
-  constructor(maxWaitMs: number) {
-    this.#maxWaitMs = maxWaitMs;
-  }
-
-  /** Counts a primary read as queued in the pacer until the returned release, idempotent, runs. */
-  queuePrimary(): () => void {
-    this.#primariesQueued++;
-    return this.#release(() => {
-      this.#primariesQueued--;
-    });
-  }
-
-  /**
-   * The turn's release when the turn is free and no primary read is queued, else
-   * `undefined`. Synchronous, as a primary read joins the pacer, so a side read asking
-   * while the pacer holds no primary read is never overtaken by one asking just after it.
-   */
-  tryTurn(): (() => void) | undefined {
-    return this.#open() ? this.#take() : undefined;
-  }
-
-  /**
-   * Waits, in arrival order, for the turn. Rejects with `signal`'s reason when it fires,
-   * and with a `Timeout` once {@link SIDE_READ_MAX_WAIT_GAPS} gaps pass, never having sent.
-   */
-  waitTurn(signal: AbortSignal): Promise<() => void> {
-    if (signal.aborted) return Promise.reject(signal.reason);
-    const { promise, resolve, reject } = Promise.withResolvers<() => void>();
-    const onAbort = () => this.#drop(waiter, signal.reason);
-    const timer = setTimeout(
-      () =>
-        this.#drop(
-          waiter,
-          timeout(
-            `SEC EDGAR request not sent: this best-effort read waited ${seconds(this.#maxWaitMs)} s for a pacer slot while other requests held it.`,
-          ),
-        ),
-      this.#maxWaitMs,
-    );
-    timer.unref?.();
-    const waiter: SideReadWaiter = { resolve, reject, signal, onAbort, timer };
-    signal.addEventListener('abort', onAbort, { once: true });
-    this.#waiting.push(waiter);
-    return promise;
-  }
-
-  /** Rejects every waiting side read with `error()` — none of them sent. */
-  refuseWaiting(error: () => unknown): void {
-    for (const waiter of this.#waiting.splice(0)) {
-      this.#detach(waiter);
-      waiter.reject(error());
-    }
-  }
-
-  #open(): boolean {
-    return !this.#turnTaken && this.#primariesQueued === 0;
-  }
-
-  #take(): () => void {
-    this.#turnTaken = true;
-    return this.#release(() => {
-      this.#turnTaken = false;
-    });
-  }
-
-  /** A once-only release: `undo`, then the turn to the next waiter if that opened it. */
-  #release(undo: () => void): () => void {
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      undo();
-      this.#pass();
-    };
-  }
-
-  /** Hands the turn to the longest waiter once it is open. */
-  #pass(): void {
-    if (!this.#open()) return;
-    const next = this.#waiting.shift();
-    if (!next) return;
-    this.#detach(next);
-    next.resolve(this.#take());
-  }
-
-  #drop(waiter: SideReadWaiter, reason: unknown): void {
-    const index = this.#waiting.indexOf(waiter);
-    if (index === -1) return;
-    this.#waiting.splice(index, 1);
-    this.#detach(waiter);
-    waiter.reject(reason);
-  }
-
-  #detach(waiter: SideReadWaiter): void {
-    clearTimeout(waiter.timer);
-    waiter.signal.removeEventListener('abort', waiter.onAbort);
-  }
-}
-
 class EdgarApiService {
-  /**
-   * One queue for every SEC request in the process, spacing starts at the configured rate.
-   * Side reads reach it through {@link sideReads}.
-   */
-  private readonly pacer: Pacer;
-  /** Holds best-effort side reads back while primary reads are queued in the pacer (#283). */
-  private readonly sideReads: SideReadTier;
-  private readonly cooldownMs: number;
-  private gate: BlockGate = OPEN_GATE;
+  /** Every request the service makes: one pacer and one rate-limit gate for the process. */
+  readonly sec = new SecClient();
   private tickerCache: TickerCache | undefined;
   private tickerCacheLoad: SharedLoad<TickerCache> | undefined;
   /**
@@ -908,67 +544,9 @@ class EdgarApiService {
   /** Each fails-to-deliver month being loaded, which the calls asking meanwhile share. */
   private readonly failsLoads = new Map<string, FailsLoad>();
 
-  constructor() {
-    const config = getServerConfig();
-    this.cooldownMs = config.rateLimitCooldownSeconds * 1000;
-    /**
-     * Start spacing only. No concurrency cap, so a slow response never holds the
-     * next start back; no wait budget, so an ordinary burst drains at the
-     * configured rate instead of being shed; and no pacer cooldown — the pacer's
-     * gate would hold queued calls until it reopened and then release them all,
-     * where SEC's block needs local refusals and a single probe (the block gate).
-     */
-    const minStartGapMs = Math.ceil(1000 / config.rateLimitRps);
-    this.pacer = createPacer({ name: PACER_NAME, minStartGapMs });
-    this.sideReads = new SideReadTier(SIDE_READ_MAX_WAIT_GAPS * minStartGapMs);
-  }
-
-  /**
-   * Stop the pacer: queued requests and waiting side reads reject with
-   * `RequestCancelled`, and so does any request made afterwards. Requests already
-   * sent are left to finish.
-   */
+  /** Stop the SEC client's pacer ({@link SecClient.dispose}). */
   dispose(): void {
-    this.pacer.dispose();
-    this.sideReads.refuseWaiting(() =>
-      requestCancelled(`The ${PACER_NAME} pacer has been disposed.`),
-    );
-  }
-
-  /**
-   * Fetch and parse JSON, throwing on non-OK responses and on a body that is not JSON.
-   * `backendFailure` names the 200 bodies that fail an attempt (#206).
-   */
-  async fetchJson<T>(
-    url: string,
-    scope: CallScope,
-    options?: Pick<ReadOptions, 'backendFailure'>,
-  ): Promise<T> {
-    const text = await this.rawFetch(url, true, scope, options);
-    if (text === null) {
-      throw notFound(`SEC EDGAR API returned 404 for ${url}`, { url, status: 404 });
-    }
-    return parseJson<T>(url, text);
-  }
-
-  /** Fetch JSON, returning `null` on 404 and throwing on other non-OK responses. */
-  async tryFetchJson<T>(url: string, scope: CallScope): Promise<T | null> {
-    const text = await this.rawFetch(url, true, scope);
-    return text === null ? null : parseJson<T>(url, text);
-  }
-
-  /** Fetch raw text content (HTML filing documents). */
-  async fetchText(url: string, scope: CallScope): Promise<string> {
-    const text = await this.rawFetch(url, false, scope);
-    if (text === null) {
-      throw notFound(`SEC EDGAR returned 404 for ${url}`, { url, status: 404 });
-    }
-    return text;
-  }
-
-  /** Fetch raw text content, returning `null` on 404 and throwing on other failures. */
-  tryFetchText(url: string, scope: CallScope): Promise<string | null> {
-    return this.rawFetch(url, false, scope);
+    this.sec.dispose();
   }
 
   // --- CIK Resolution ---
@@ -990,14 +568,17 @@ class EdgarApiService {
    *   ending at a word boundary; substring as written starting at one — resolved within the
    *   best tier a current name reaches). Typed in
    *   uppercase, a former ticker (#237) answers ahead of it unless a current name is the
-   *   input exactly, or the former holder is listed no more and the names find one company
+   *   input exactly, or the former holder is listed no more and the names find one company, by
+   *   a current name the input starts (with a `reading` naming that holder) or by a former name
+   *   the input is
    * - No name tier matching and two or more words → the word-order tier (#236)
    * - Then, for input not typed in uppercase, the ticker lookup, then a former ticker
    * - Then the name fallback (`resolveNameFallback`, #352), which a caller that asks EDGAR's
    *   entity index leaves out here and runs after it
    * Returns a single match, an array of multiple matches, or an empty array (no match).
    * Multiple matches are every candidate of that tier, deduplicated by CIK, current names
-   * first, never cut: a consumer shows the first ten through `ambiguousMatches` and counts
+   * first (after a former name the query is exactly, when the current ones only hold it inside
+   * them), never cut: a consumer shows the first ten through `ambiguousMatches` and counts
    * the rest, which a cut here would hide (#229).
    * On no-result name search, the returned empty array carries `suggestions` on
    * the thrown error at the handler layer — call `suggestCompanies` there.
@@ -1014,7 +595,7 @@ class EdgarApiService {
     if (/^\d+$/.test(trimmed)) {
       const padded = trimmed.padStart(10, '0');
       const match = cache.byCik.get(padded);
-      if (match) return match;
+      if (match) return withEarlierHolderMeta(match, cache);
       // CIK may be valid even if absent from the tickers file (e.g. individual filers) —
       // return a CIK-only match and let the caller resolve identity from submissions.
       return { cik: padded };
@@ -1031,7 +612,8 @@ class EdgarApiService {
     // naming it (`XOM` stays ExxonMobil Holdings Corp and names EXXON MOBIL CORP, #237).
     const listed = listedSymbol(upper, cache.byTicker);
     if (listed && (typedUpper || /^[A-Z]{1,5}$/.test(upper))) {
-      return withEarlierHolders(listed, cache);
+      const holder = withEarlierHolders(listed, cache);
+      return typedUpper ? holder : withNamesakes(trimmed, holder, cache.allEntries);
     }
 
     // Uppercase spellings vendors write for listed symbols, ahead of the name passes, which
@@ -1082,35 +664,79 @@ class EdgarApiService {
     }
 
     const bestCurrent = NAME_TIERS.find((tier) => current[tier].length > 0);
+    const exactCurrent = bestCurrent !== undefined && bestCurrent <= LAST_EXACT_TIER;
+    const formerIn = (within: (tier: NameTier) => boolean) =>
+      NAME_TIERS.filter(within).flatMap((tier) => former[tier]);
+    const exactFormer = formerIn((tier) => tier <= LAST_EXACT_TIER);
+    // Where the current names only hold the query inside them, a former name the query is exactly
+    // is listed first, so the ten a consumer shows of a long ambiguity hold it (`Square`: Block,
+    // Inc., once Square, Inc., beside ten names with "Square" in them).
     const candidates =
       bestCurrent === undefined
         ? (NAME_TIERS.map((tier) => former[tier]).find((hits) => hits.length > 0) ?? [])
-        : [
-            ...current[bestCurrent],
-            ...NAME_TIERS.filter((tier) => tier <= bestCurrent).flatMap((tier) => former[tier]),
-          ];
+        : bestCurrent < SUBSTRING_TIER
+          ? [...current[bestCurrent], ...formerIn((tier) => tier <= bestCurrent)]
+          : [
+              ...exactFormer.map(
+                (entry) => current[bestCurrent].find(({ cik }) => cik === entry.cik) ?? entry,
+              ),
+              ...current[bestCurrent],
+              ...formerIn((tier) => tier > LAST_EXACT_TIER && tier <= bestCurrent),
+            ];
 
     const named = matchesByCik(candidates);
     // The former ticker answers ahead of the names (`BK` is BNY, not BK Technologies, whose
     // name only starts with it; `STR` starts many names) unless a current name is the input
     // exactly (`CHUBB` is Chubb Ltd, not CommerceHub), or its holder is listed no more and the
-    // names find one company (`DINE` stays Dine Brands, not Rewards Network) (#237).
-    const exactCurrent = bestCurrent !== undefined && bestCurrent <= LAST_EXACT_TIER;
-    if (
-      formerTicker &&
-      !exactCurrent &&
-      (formerTicker.ticker !== undefined || named.length !== 1)
-    ) {
+    // names find one company (`DINE` stays Dine Brands, not Rewards Network) (#237). A current
+    // name that only holds the input inside it is no such find (`FDC` is First Data, not
+    // FDCTech), nor a former name that is not exactly the input: `KED` is Kayne Anderson Energy
+    // Development, not SurgePays, once Mar Ked Mineral Exploration.
+    const findsOne =
+      named.length === 1 &&
+      ((bestCurrent !== undefined && bestCurrent < SUBSTRING_TIER) || exactFormer.length > 0);
+    if (formerTicker && !exactCurrent && (formerTicker.ticker !== undefined || !findsOne)) {
       return formerTicker;
     }
-    if (named.length > 0) return named.length === 1 ? (named[0] as CikMatch) : named;
+    // Current names that only hold the query inside them lose to a company the ticker file used to
+    // list under exactly that name: `Health Net` is HEALTH NET INC, not Mobile-health Network
+    // Solutions (#353). A current name that is the query but for its trailing tag keeps it.
+    if (
+      bestCurrent === SUBSTRING_TIER &&
+      !current[SUBSTRING_TIER].some(({ name }) => name && isWholeName(name, forms))
+    ) {
+      const whole = wholeListedNames(forms, this.formerListedNames);
+      const listedBefore = formerListingMatches(trimmed, whole, this.formerListedNames, cache);
+      if (listedBefore.length > 0) {
+        // When a caller asks EDGAR's entity index on a miss (`nameFallback: false`), defer to it
+        // so both `company_search` and `resolveFiler` consult the index alongside the former
+        // listed name (#353).
+        if (!nameFallback && exactFormer.length === 0) {
+          return [];
+        }
+        // Another company's former name the query is exactly stays beside it, under its current
+        // listing when it has one.
+        const exactCurrentOrFormer = exactFormer.map(
+          (entry) => cache.byCik.get(entry.cik) ?? entry,
+        );
+        return oneOrAllWithEarlier(matchesByCik([...listedBefore, ...exactCurrentOrFormer]), cache);
+      }
+    }
+    const [firstNamed] = named;
+    if (firstNamed) {
+      if (named.length === 1) {
+        const enriched = withEarlierHolderMeta(firstNamed, cache);
+        return formerTicker && !exactCurrent && bestCurrent !== undefined
+          ? withFormerHolder(trimmed, enriched, formerTicker)
+          : enriched;
+      }
+      return named;
+    }
 
     // When no tier reaches any name, a query of two or more words may reorder one: SEC writes
     // `SCHWAB CHARLES CORP` for `Charles Schwab` (#236). Current names before former ones (#155).
     const reordered = this.reordered(forms, cache.allEntries, 'written');
-    if (reordered.length > 0) {
-      return reordered.length === 1 ? (reordered[0] as CikMatch) : reordered;
-    }
+    if (reordered.length > 0) return oneOrAllWithEarlier(reordered, cache);
 
     // A symbol typed in mixed or lower case, outside the short alphabetic shape, keeps the name
     // passes ahead of its ticker lookup (`brk.b`, `Bf.b`), and so does a former ticker (`amrk`,
@@ -1120,8 +746,7 @@ class EdgarApiService {
     if (spelledLower) return spelledLower;
 
     if (!nameFallback) return [];
-    const fallback = await this.resolveNameFallback(trimmed, scope);
-    return fallback.length === 1 ? (fallback[0] as CikMatch) : fallback;
+    return oneOrAllWithEarlier(await this.resolveNameFallback(trimmed, scope), cache);
   }
 
   /**
@@ -1239,9 +864,13 @@ class EdgarApiService {
   private async searchEntityIndex(name: string, scope: CallScope): Promise<EntityNameResolution> {
     const url = new URL('https://efts.sec.gov/LATEST/search-index');
     url.searchParams.set('keysTyped', escapeEftsText(name));
-    const response = await this.fetchJson<EftsEntityAutocompleteResponse>(url.toString(), scope, {
-      backendFailure: transientEftsError,
-    });
+    const response = await this.sec.fetchJson<EftsEntityAutocompleteResponse>(
+      url.toString(),
+      scope,
+      {
+        backendFailure: transientEftsError,
+      },
+    );
     const backendError = eftsBackendError(response);
     if (backendError) throw eftsBackendFailure(url.toString(), backendError);
 
@@ -1365,7 +994,7 @@ class EdgarApiService {
     url.searchParams.set('owner', 'include');
     url.searchParams.set('count', String(count));
     url.searchParams.set('output', 'atom');
-    return parseSeriesFilingFeed(await this.fetchText(url.toString(), scope));
+    return parseSeriesFilingFeed(await this.sec.fetchText(url.toString(), scope));
   }
 
   /** Return the current in-memory entry list (used by the handler for trigram suggestions). */
@@ -1392,7 +1021,7 @@ class EdgarApiService {
     const cached = this.readFresh(this.submissionsCache, padded);
     if (cached !== undefined) return cached;
     const url = `https://data.sec.gov/submissions/CIK${padded}.json`;
-    const data = await this.fetchJson<unknown>(url, scope);
+    const data = await this.sec.fetchJson<unknown>(url, scope);
     if (!isSubmissionsBody(data)) throw unexpectedShape(url, 'a submissions document');
     const bytes = SUBMISSIONS_DOC_BYTES + filingColumnsBytes(data.filings.recent);
     this.submissionsCache.set(padded, { at: Date.now(), data }, bytes);
@@ -1412,7 +1041,7 @@ class EdgarApiService {
     const cached = this.readFresh(this.archivePageCache, name);
     if (cached !== undefined) return cached;
     const url = `https://data.sec.gov/submissions/${name}`;
-    const data = await this.fetchJson<unknown>(url, scope);
+    const data = await this.sec.fetchJson<unknown>(url, scope);
     if (!isFilingColumns(data)) throw unexpectedShape(url, 'a submissions archive page');
     this.archivePageCache.set(name, { at: Date.now(), data }, filingColumnsBytes(data));
     return data;
@@ -1436,7 +1065,7 @@ class EdgarApiService {
     const key = `${year}Q${quarter}`;
     const cached = this.readFresh(this.fullIndexCache, key);
     if (cached !== undefined) return cached;
-    const text = await this.fetchText(
+    const text = await this.sec.fetchText(
       `https://www.sec.gov/Archives/edgar/full-index/${year}/QTR${quarter}/master.idx`,
       scope,
     );
@@ -1446,22 +1075,22 @@ class EdgarApiService {
   }
 
   /**
-   * The CUSIP SEC's fails-to-deliver files list an issuer under in `month` (YYYY-MM), or why
-   * they give none (#329). `match` is what {@link resolveCik} returned for `input`; `cusipQuery`
-   * says which of its tickers is looked up. A file SEC does not deliver is an outcome here,
-   * never a failure: only the ticker index's own load and the caller's cancel reject.
+   * The CUSIPs SEC's fails-to-deliver files list an issuer's tickers under in `month` (YYYY-MM),
+   * or why they give none (#329). `match` is what {@link resolveCik} returned for `input`;
+   * `cusipQuery` says which of its tickers are looked up. A file SEC does not deliver is an
+   * outcome here, never a failure: only the ticker index's own load and the caller's cancel
+   * reject.
    */
   async findCusip(
     input: string,
     match: CikMatch,
     month: string,
     scope: CallScope,
-  ): Promise<CusipLookup> {
+  ): Promise<ListedCusips> {
     const query = cusipQuery(input, match, month, await this.getTickerCache(scope));
-    const asksNothing = 'reason' in query.primary && query.others.length === 0;
     return lookUpCusip(
       query,
-      asksNothing ? failsMonthOf([]) : await this.getFailsMonth(month, scope),
+      readsFails(query) ? await this.getFailsMonth(month, scope) : failsMonthOf([]),
     );
   }
 
@@ -1531,7 +1160,7 @@ class EdgarApiService {
   private async readFailsFile(half: string, scope: CallScope): Promise<FailsFile> {
     const url = `https://www.sec.gov/files/data/fails-deliver-data/cnsfails${half}.zip`;
     try {
-      const zip = await this.tryFetchBytes(url, scope);
+      const zip = await this.sec.tryFetchBytes(url, scope);
       return zip === null
         ? { securities: new Map(), state: 'absent' }
         : { securities: parseFailsFile(zip), state: 'read' };
@@ -1596,7 +1225,7 @@ class EdgarApiService {
 
     // A transport failure of the search backend retries on the ladder; any other
     // backend error fails on its one request (#206).
-    const response = await this.fetchJson<EftsResponse>(url.toString(), scope, {
+    const response = await this.sec.fetchJson<EftsResponse>(url.toString(), scope, {
       backendFailure: transientEftsError,
     });
     const backendError = eftsBackendError(response);
@@ -1659,7 +1288,7 @@ class EdgarApiService {
     accessionNumber: string,
     scope: CallScope,
   ): Promise<FilingIndex | null> {
-    const index = await this.tryFetchJson<FilingIndex>(
+    const index = await this.sec.tryFetchJson<FilingIndex>(
       filingArchiveUrl(cik, accessionNumber, 'index.json'),
       scope,
     );
@@ -1679,7 +1308,7 @@ class EdgarApiService {
     accessionNumber: string,
     scope: CallScope,
   ): Promise<FilingHeaders | null> {
-    const text = await this.tryFetchText(
+    const text = await this.sec.tryFetchText(
       filingArchiveUrl(cik, accessionNumber, `${accessionNumber}-index-headers.html`),
       scope,
     );
@@ -1700,7 +1329,7 @@ class EdgarApiService {
     accessionNumber: string,
     scope: CallScope,
   ): Promise<string[] | null> {
-    const html = await this.tryFetchText(
+    const html = await this.sec.tryFetchText(
       filingArchiveUrl(cik, accessionNumber, `${accessionNumber}-index.html`),
       scope,
     );
@@ -1718,7 +1347,7 @@ class EdgarApiService {
     accessionNumber: string,
     scope: CallScope,
   ): Promise<SubmissionHeader | null> {
-    const text = await this.tryFetchText(
+    const text = await this.sec.tryFetchText(
       filingArchiveUrl(cik, accessionNumber, `${accessionNumber}.hdr.sgml`),
       scope,
     );
@@ -1731,7 +1360,7 @@ class EdgarApiService {
     document: string,
     scope: CallScope,
   ): Promise<string> {
-    return this.fetchText(filingArchiveUrl(cik, accessionNumber, document), scope);
+    return this.sec.fetchText(filingArchiveUrl(cik, accessionNumber, document), scope);
   }
 
   /**
@@ -1743,7 +1372,7 @@ class EdgarApiService {
     document: string,
     scope: CallScope,
   ): Promise<string | null> {
-    return this.tryFetchText(filingArchiveUrl(cik, accessionNumber, document), scope);
+    return this.sec.tryFetchText(filingArchiveUrl(cik, accessionNumber, document), scope);
   }
 
   /**
@@ -1771,9 +1400,11 @@ class EdgarApiService {
     options: HeadCutoff,
     scope: CallScope,
   ): Promise<string | null> {
-    return this.rawFetch(filingArchiveUrl(cik, accessionNumber, document), false, scope, {
-      cutoff: options,
-    });
+    return this.sec.tryFetchTextHead(
+      filingArchiveUrl(cik, accessionNumber, document),
+      scope,
+      options,
+    );
   }
 
   /**
@@ -1791,7 +1422,7 @@ class EdgarApiService {
       scope,
       (mirror) => mirror.getCompanyFacts(cik),
       () =>
-        this.tryFetchJson<CompanyFactsResponse>(
+        this.sec.tryFetchJson<CompanyFactsResponse>(
           `https://data.sec.gov/api/xbrl/companyfacts/CIK${padded}.json`,
           scope,
         ),
@@ -1821,7 +1452,7 @@ class EdgarApiService {
       scope,
       (mirror) => mirror.getCompanyConcept(cik, taxonomy, tag),
       () =>
-        this.tryFetchJson<CompanyConceptResponse>(
+        this.sec.tryFetchJson<CompanyConceptResponse>(
           `https://data.sec.gov/api/xbrl/companyconcept/CIK${padded}/${taxonomy}/${tag}.json`,
           scope,
         ),
@@ -1852,7 +1483,7 @@ class EdgarApiService {
     scope: CallScope,
   ): Promise<FramesResponse | null> {
     const live = () =>
-      this.tryFetchJson<FramesResponse>(
+      this.sec.tryFetchJson<FramesResponse>(
         `https://data.sec.gov/api/xbrl/frames/${taxonomy}/${tag}/${unit}/${period}.json`,
         scope,
       );
@@ -2010,348 +1641,19 @@ class EdgarApiService {
   /**
    * Have the store answer for the filer without asking SEC — no recency read, no live
    * point read — for {@link FILER_RETRY_MS}, or the failure's `retryAfter` when longer.
-   * A failure the call's own failure budget ended ({@link budgetEndedFailures}) or a
+   * A failure the call's own failure budget ended ({@link isBudgetEnded}) or a
    * best-effort side read's failure (`scope.sideRead`, which can time out unsent in
    * {@link SideReadTier} or fail on a single attempt) marks nothing, so it never
    * suppresses primary reads (#179, #288).
    */
   private markFilerFailed(cik: string, error: unknown, scope: CallScope): void {
     if (scope.sideRead) return;
-    if (error instanceof McpError && budgetEndedFailures.has(error)) return;
+    if (isBudgetEnded(error)) return;
     const until = Date.now() + Math.max(FILER_RETRY_MS, retryAfterMs(error));
     this.filerFailures.set(cik, until, 1);
   }
 
   // --- Internals ---
-
-  /** {@link fetchBody} for a body read as text, only its head when `cutoff` is given. */
-  private rawFetch(
-    url: string,
-    acceptJson: boolean,
-    scope: CallScope,
-    options: ReadOptions = {},
-  ): Promise<string | null> {
-    return this.fetchBody(url, acceptJson, scope, async (response) => {
-      const readFrom = Date.now();
-      const charset = acceptJson ? 'utf-8' : 'declared';
-      const body = await readBody(response, scope, charset, options.cutoff);
-      if (body.kind === 'body_failed') return body;
-      const error = options.backendFailure?.(body.text, url);
-      return error === undefined
-        ? { kind: 'read', value: body.text }
-        : { kind: 'backend_failed', error, waitedMs: Date.now() - readFrom };
-    });
-  }
-
-  /** {@link fetchBody} for a body kept as the bytes SEC sent: `null` on 404. */
-  private tryFetchBytes(url: string, scope: CallScope): Promise<Uint8Array | null> {
-    return this.fetchBody(url, false, scope, (response) => readBytes(response, scope));
-  }
-
-  /**
-   * Paced fetch with retry/backoff. Returns what `read` makes of the body on 2xx and
-   * `null` on 404. A body the ladder has no use for — a
-   * 404's, a retried 5xx's, a 429's, one that lands as the caller cancels — is
-   * cancelled unread (#188); an error the last attempt earns carries a bounded head
-   * of its body on its `cause`, for the log only, read like any other (#202, #244).
-   * The body is read inside the ladder (#181): a 5xx, an attempt that got no HTTP
-   * response, a 2xx whose body failed to read, and a 2xx whose whole body `read` says
-   * relays a transient failure of the search backend (#206) all retry up to
-   * `MAX_RETRIES` attempts (one under a
-   * single-attempt scope, #258), and then
-   * the last attempt decides — a 5xx throws `sec_unavailable` (#233), a backend
-   * failure `efts_degraded_response`, the other two `sec_unreachable`. Other
-   * non-OK statuses throw at once, as does the local refusal while SEC's
-   * rate-limit block is active, the pacer's `RequestCancelled`, and a side read's
-   * refusal while it waits for its turn (#283) — those are `McpError`s from
-   * `send()`, never retried.
-   *
-   * Every failed attempt and every backoff is charged to the call's failure budget,
-   * and the ladder ends early once the budget cannot cover another backoff and
-   * attempt (#179). Once the caller's signal has fired, whatever rejects is rethrown
-   * untouched — a queued request leaves the pacer unsent, and an attempt in flight,
-   * a body read, or a backoff sleep ends at once — never retried or classified.
-   */
-  private async fetchBody<T>(
-    url: string,
-    acceptJson: boolean,
-    scope: CallScope,
-    read: (response: Response) => Promise<BodyOutcome<T>>,
-  ): Promise<T | null> {
-    scope.signal.throwIfAborted();
-    const headers: Record<string, string> = { 'User-Agent': getServerConfig().userAgent };
-    if (acceptJson) headers.Accept = 'application/json';
-
-    /** The previous attempt's failure, which a request the budget stops before its next attempt ends with. */
-    let failed: FailedAttempt | undefined;
-    const attempts = scope.singleAttempt ? 1 : MAX_RETRIES;
-    for (let attempt = 1; ; attempt++) {
-      const outcome = scope.remainingMs > 0 ? await this.send(url, headers, scope) : BUDGET_SPENT;
-      if (scope.signal.aborted) {
-        // An answer that lands as the caller cancels is not read.
-        if (outcome.kind === 'answered') await discardBody(outcome.response);
-        scope.signal.throwIfAborted();
-      }
-      if (outcome.kind === 'budget_spent') {
-        // Spent before this attempt could go out — by an earlier request, or by a
-        // concurrent one while this retry waited for its slot. A 5xx it ends with had
-        // its body released before the backoff, so the error is built without one.
-        if (failed === undefined) throw endedByBudget(secUnreachable(url, outcome));
-        throw await this.ladderFailure(
-          url,
-          failed,
-          { attempt: attempt - 1, attempts, budgetStopped: true },
-          null,
-        );
-      }
-
-      let last: FailedAttempt = outcome;
-      if (outcome.kind === 'answered') {
-        const { response } = outcome;
-        if (response.status === 404) {
-          await discardBody(response);
-          return null;
-        }
-        if (response.ok) {
-          const body = await read(response);
-          if (body.kind === 'read') return body.value;
-          last = body;
-        }
-      }
-
-      const transient = last.kind !== 'answered' || RETRYABLE_STATUSES.has(last.response.status);
-      if (!transient) {
-        throw await this.ladderFailure(
-          url,
-          last,
-          { attempt, attempts, budgetStopped: false },
-          scope,
-        );
-      }
-
-      // A failed body read adds its own wait to the wait for the headers.
-      const readWaitMs =
-        last.kind === 'body_failed' || last.kind === 'backend_failed' ? last.waitedMs : 0;
-      scope.charge(outcome.waitedMs + readWaitMs);
-      const backoffMs = BASE_BACKOFF_MS * 2 ** (attempt - 1);
-      if (attempt < attempts && scope.remainingMs > backoffMs) {
-        if (last.kind === 'answered') await discardBody(last.response);
-        scope.charge(backoffMs);
-        await sleep(backoffMs, scope.signal);
-        failed = last;
-        continue;
-      }
-      const cut = cutByBudget(last);
-      const error = await this.ladderFailure(
-        url,
-        last,
-        { attempt, attempts, budgetStopped: attempt < attempts || cut },
-        scope,
-      );
-      // A wait this call's budget cut spends what is left of it, so no attempt follows one:
-      // a first attempt cut short means SEC failed none of this request's attempts.
-      throw attempt === 1 && cut ? endedByBudget(error) : error;
-    }
-  }
-
-  /**
-   * The error a request's last attempt earned: `sec_unreachable` for no response or
-   * an unreadable body; `efts_degraded_response` for a body relaying a failure of the
-   * search backend (#206); `sec_unavailable` for a 500, 502, 503, or 504, its message
-   * naming the attempt the ladder ended on and, when the failure budget stopped it,
-   * the budget (#179, #233); for any other HTTP answer, its status-classified
-   * `McpError`, with the 403 and 429 hints. Every HTTP answer keeps the status
-   * mapping's `data`: `url`, `status`, and SEC's `Retry-After` when it sends one.
-   *
-   * An HTTP answer's body is read under `scope` for the error's diagnostic
-   * (`errorBodyHead`, #202), which rides the error's `cause` to the log and never its
-   * `data` (#244) — except a 429's, and the one `scope` is `null` for: a retried 5xx
-   * whose body was released before its backoff. Either is built without a body, the
-   * 429's cancelled unread (#188).
-   */
-  private async ladderFailure(
-    url: string,
-    last: FailedAttempt,
-    end: LadderEnd,
-    scope: CallScope | null,
-  ): Promise<McpError> {
-    if (last.kind === 'backend_failed') return eftsBackendFailure(url, last.error, end);
-    if (last.kind !== 'answered') return secUnreachable(url, last, end);
-
-    const { response } = last;
-    const { status } = response;
-    const host = new URL(url).hostname;
-    const data: Record<string, unknown> = { url };
-    if (status === 403) {
-      data.recovery = {
-        hint: `${host} may be blocking requests. Check EDGAR_USER_AGENT format ("AppName contact@email.com") or retry later.`,
-      };
-    } else if (status === 429) {
-      // send() closed the gate on this response, so the wait is the full cool-down.
-      const retryAfter = this.cooldownSecondsRemaining();
-      data.reason = RATE_LIMITED_REASON;
-      data.retryable = true;
-      data.retryAfter = retryAfter;
-      data.recovery = { hint: rateLimitHint(retryAfter) };
-    } else if (RETRYABLE_STATUSES.has(status)) {
-      data.reason = SEC_UNAVAILABLE_REASON;
-      data.retryable = true;
-      data.recovery = {
-        hint: `SEC EDGAR (${host}) answered the last attempt with HTTP ${status} — a failure on SEC's side, not a problem with the request. Retry the same call in a minute.`,
-      };
-    }
-    // A 429's body is SEC's full HTML block page; the hint above carries everything
-    // actionable, so the markup is not read (#112).
-    let body: string | undefined;
-    if (scope === null || status === 429) {
-      await discardBody(response);
-    } else {
-      body = await errorBodyHead(response, scope);
-    }
-    const error = await httpErrorFromResponse(response, {
-      service: 'SEC EDGAR',
-      data,
-      captureBody: false,
-      ...(body !== undefined && { cause: errorBodyCause(status, body) }),
-    });
-    if (!RETRYABLE_STATUSES.has(status)) return error;
-    const { close, onAttempt } = ladderEndText(end);
-    return serviceUnavailable(
-      `SEC EDGAR (${host}) answered HTTP ${status} on ${onAttempt}${close}`,
-      error.data,
-      { cause: error },
-    );
-  }
-
-  /**
-   * One attempt through the block gate, the side-read tier, and the pacer, under the
-   * caller's signal. A primary read joins the pacer at once; a side read (#283) waits
-   * in the tier for its turn, leaving unsent when its signal fires, a 429 closes the
-   * gate, the service is disposed, or the tier's wait bound passes. A 429 closes the
-   * gate before the response is handed back, so no call admitted after it sends. A
-   * `fetch` rejection comes back as an unanswered attempt, and so does a probe this
-   * call waited on that got no HTTP response; an attempt the spent failure budget kept
-   * from going out comes back as `budget_spent`. The gate's refusal, the pacer's
-   * `RequestCancelled`, and the tier's refusals throw, and so does the caller's cancel,
-   * with its own reason — then a probe settles as having got no answer.
-   */
-  private async send(
-    url: string,
-    headers: Record<string, string>,
-    scope: CallScope,
-  ): Promise<Attempt | BudgetSpent> {
-    const admission = await this.admit(scope);
-    if ('kind' in admission) return admission;
-    let outcome: Attempt | BudgetSpent | undefined;
-    try {
-      // Released at dispatch, or on leaving the pacer unsent.
-      const release = scope.sideRead
-        ? (this.sideReads.tryTurn() ?? (await this.sideReads.waitTurn(scope.signal)))
-        : this.sideReads.queuePrimary();
-      try {
-        // A 429 may have closed the gate while this side read waited for its turn, after
-        // the refusal of the side reads still waiting had passed it by.
-        if (scope.sideRead && this.gate !== admission.gate) throw this.cooldownRefusal();
-        outcome = await this.pacer.run(
-          () => {
-            release();
-            // Re-read at dispatch: a 429 may have landed while this call waited for its
-            // slot, and a call queued before the block must not go out inside it.
-            if (this.gate !== admission.gate) throw this.cooldownRefusal();
-            return fetchUntilHeaders(url, headers, scope);
-          },
-          { signal: scope.signal },
-        );
-      } finally {
-        release();
-      }
-      if (outcome.kind === 'answered' && outcome.response.status === 429) this.closeGate();
-      return outcome;
-    } finally {
-      admission.releaseProbe?.(outcome);
-    }
-  }
-
-  /**
-   * Wait until this call may send, or throw the local refusal while the
-   * cool-down runs. The first call after the cool-down becomes the probe; every
-   * call behind it waits for the probe to resolve and then reads the gate again —
-   * unless the probe got no HTTP response, which each waiter takes as its own
-   * unanswered attempt, its wait on the probe charged to its own budget. Otherwise
-   * calls queued behind a silent SEC would probe one at a time, 15 s each, and the
-   * last of N would wait about 45·N s (#173). A waiter whose call is cancelled
-   * leaves with the caller's reason and leaves the gate as it found it (#179).
-   */
-  private async admit(scope: CallScope): Promise<Admission | UnansweredAttempt> {
-    for (;;) {
-      const gate = this.gate;
-      if (gate.state === 'open') return { gate };
-      if (gate.state === 'probing') {
-        const waitedFrom = Date.now();
-        const unanswered = await untilAborted(gate.settled, scope.signal);
-        if (unanswered) return { ...unanswered, waitedMs: Date.now() - waitedFrom };
-        continue;
-      }
-      if (gate.reopensAt > Date.now()) throw this.cooldownRefusal();
-
-      const { promise: settled, resolve: settle } = Promise.withResolvers<
-        UnansweredAttempt | undefined
-      >();
-      const probe: BlockGate = { state: 'probing', settled };
-      this.gate = probe;
-      return {
-        gate: probe,
-        releaseProbe: (outcome) => {
-          /**
-           * A probe 429 has already closed the gate for a full cool-down. Any other
-           * reply means SEC is serving again, even when its body then fails to read —
-           * the probe settles at headers, and only its own call retries the body
-           * (#181). No reply at all (a network error, or no headers within the
-           * per-attempt cap) proves nothing about the block, so the gate stays shut
-           * for the next call to probe in its place. Nor does a probe whose own call
-           * was cancelled, or never sent for a spent budget: it settles with nothing,
-           * so no waiter counts it as one of its own attempts (#179).
-           */
-          if (this.gate === probe) {
-            this.gate =
-              outcome?.kind === 'answered' ? OPEN_GATE : { state: 'closed', reopensAt: Date.now() };
-          }
-          settle(outcome?.kind === 'unanswered' ? outcome : undefined);
-        },
-      };
-    }
-  }
-
-  /**
-   * Close the gate for the full cool-down on SEC's 429, refusing at once every side
-   * read still waiting for its turn (#283); a call already queued in the pacer is
-   * refused at its slot.
-   */
-  private closeGate(): void {
-    this.gate = { state: 'closed', reopensAt: Date.now() + this.cooldownMs };
-    this.sideReads.refuseWaiting(() => this.cooldownRefusal());
-  }
-
-  /** The error for a call made while the cool-down runs — nothing was sent. */
-  private cooldownRefusal(): McpError {
-    const retryAfter = this.cooldownSecondsRemaining();
-    return rateLimited(
-      `SEC EDGAR request not sent: SEC is rate-limiting this server's IP, and requests are held for another ${retryAfter}s so the block can clear.`,
-      {
-        reason: RATE_LIMITED_REASON,
-        retryable: true,
-        retryAfter,
-        recovery: { hint: rateLimitHint(retryAfter) },
-      },
-    );
-  }
-
-  /** Whole seconds until the gate reopens — never below 1, since a caller told to wait 0s is refused again. */
-  private cooldownSecondsRemaining(): number {
-    const gate = this.gate;
-    const remainingMs = gate.state === 'closed' ? gate.reopensAt - Date.now() : 0;
-    return Math.max(1, Math.ceil(remainingMs / 1000));
-  }
 
   private getTickerCache(scope: CallScope): Promise<TickerCache> {
     const cache = this.tickerCache;
@@ -2457,7 +1759,7 @@ class EdgarApiService {
 
   /** company_tickers.json as equity rows; a 200 holding no ticker entry fails as `sec_unreachable`. */
   private async fetchTickerFile(scope: CallScope): Promise<EquityRow[]> {
-    const rows = parseTickerFile(await this.fetchJson<unknown>(TICKERS_URL, scope));
+    const rows = parseTickerFile(await this.sec.fetchJson<unknown>(TICKERS_URL, scope));
     if (!rows) throw unexpectedShape(TICKERS_URL, 'the ticker file');
     return rows.map((row) => ({ ...row, kind: 'equity' }));
   }
@@ -2479,7 +1781,7 @@ class EdgarApiService {
     let retryMs = FUND_SLICE_RETRY_MS;
     let cause: Record<string, unknown> = { reason: 'malformed_body' };
     try {
-      const rows = parseMfTickerFile(await this.fetchJson<MfTickerFile>(MF_TICKERS_URL, scope));
+      const rows = parseMfTickerFile(await this.sec.fetchJson<MfTickerFile>(MF_TICKERS_URL, scope));
       if (rows) return { retryAt: undefined, rows };
     } catch (error) {
       retryMs = Math.max(FUND_SLICE_RETRY_MS, retryAfterMs(error));
@@ -2882,6 +2184,57 @@ export function quartersInRange(
   return quarters;
 }
 
+/** Companies a {@link withNamesakes} reading names before it counts the rest. */
+const NAMESAKES_SHOWN = 3;
+
+/**
+ * `holder`, which `input` reached as a ticker not typed in uppercase, with a `reading` naming the
+ * listed companies `input` also names or starts the name of, when the holder's own name does
+ * neither: `Ross` is the ticker of BPGC Acquisition Corp. and the name of Ross Stores, and nothing
+ * else in the answer would say that the second was not read.
+ */
+function withNamesakes(input: string, holder: CikMatch, entries: readonly CikMatch[]): CikMatch {
+  const forms = nameQuery(input);
+  const named = ({ name }: CikMatch) => {
+    const tier = name && nameTier(name, forms);
+    return tier !== undefined && tier !== '' && tier < SUBSTRING_TIER;
+  };
+  if (named(holder)) return holder;
+  const namesakes = matchesByCik(
+    entries.filter((entry) => entry.ticker && entry.cik !== holder.cik && named(entry)),
+  );
+  if (namesakes.length === 0) return holder;
+  const shown = namesakes
+    .slice(0, NAMESAKES_SHOWN)
+    .map(({ cik, name, ticker }) => `${name} (${ticker}, CIK ${cik})`);
+  const rest = namesakes.length - shown.length;
+  const reading = `'${input}' read as the ticker ${holder.ticker}${holder.name ? ` of ${holder.name}` : ''}, not as the name of ${shown.join(' or ')}${rest > 0 ? ` or ${rest} more` : ''}`;
+  return { ...holder, reading: holder.reading ? `${reading}; ${holder.reading}` : reading };
+}
+
+/**
+ * `match`, a listed company whose name `input` starts, with a `reading` naming the company `input`
+ * was the ticker of: `DINE` starts Dine Brands' name and was Rewards Network's ticker, and nothing
+ * else in the answer would say that the second was not read.
+ */
+function withFormerHolder(input: string, match: CikMatch, holder: CikMatch): CikMatch {
+  if (match.cik === holder.cik) return match;
+  const ticker = match.ticker ? `${match.ticker}, ` : '';
+  return {
+    ...match,
+    reading: `${input} read as part of the name ${match.name} (${ticker}CIK ${match.cik}), not as the former ticker of ${holder.name} (CIK ${holder.cik})`,
+  };
+}
+
+/**
+ * {@link EdgarApiService.resolveCik}'s answer: one match alone (with any earlier-holder metadata
+ * for its current ticker attached without setting `reading`, #359), or several/none as the list.
+ */
+function oneOrAllWithEarlier(matches: CikMatch[], cache: TickerCache): CikMatch | CikMatch[] {
+  const [only, ...others] = matches;
+  return only && others.length === 0 ? withEarlierHolderMeta(only, cache) : matches;
+}
+
 /**
  * Pick the better of two ticker entries sharing a CIK. SEC's
  * `company_tickers.json` lists every class, preferred-share, and debt-security
@@ -2910,45 +2263,6 @@ export function pickPreferredTicker(a: CikMatch, b: CikMatch): CikMatch {
   return a;
 }
 
-/** Sleep `ms`, or until `signal` fires — then reject with its reason. */
-function sleep(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(signal.reason);
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener('abort', onAbort, { once: true });
-    if (signal.aborted) onAbort();
-  });
-}
-
-/**
- * `promise`, or the rejection `signal` fires with, whichever comes first. A wait on
- * work this call does not own — the block-gate probe, the shared ticker load —
- * leaves that work running when the caller cancels.
- */
-function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(signal.reason);
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      (error: unknown) => {
-        signal.removeEventListener('abort', onAbort);
-        reject(error);
-      },
-    );
-    if (signal.aborted) onAbort();
-  });
-}
-
 /**
  * Wait on a shared load under the waiter's own signal, charging the waiter the
  * failure time the load spent while it waited — no more, so a call that joins a
@@ -2965,298 +2279,6 @@ function awaitShared<T>(shared: SharedLoad<T>, waiter: CallScope): Promise<T> {
     shared.waits.set(waiter, wait);
   }
   return wait;
-}
-
-/**
- * One `fetch` under the caller's signal, aborted when no response headers arrive
- * within the lesser of {@link ATTEMPT_HEADERS_TIMEOUT_MS} and the call's failure
- * budget left (#179) — or, with no budget left, not sent at all. The timer is
- * cleared once `fetch` settles, so the body read is never bounded by it. `fetch`
- * rejects with whatever reason the signal carries, so the timeout is recognized by
- * the reason's identity; once the caller's signal has fired, the rejection is
- * rethrown as it came. A controller and `setTimeout` rather than
- * `AbortSignal.timeout()` or `AbortSignal.any()`, as the framework's
- * `fetchWithTimeout` does: those can fail on a realm mismatch under Bun.
- */
-async function fetchUntilHeaders(
-  url: string,
-  headers: Record<string, string>,
-  scope: CallScope,
-): Promise<Attempt | BudgetSpent> {
-  scope.signal.throwIfAborted();
-  const capMs = Math.min(ATTEMPT_HEADERS_TIMEOUT_MS, scope.remainingMs);
-  if (capMs <= 0) return BUDGET_SPENT;
-  const controller = new AbortController();
-  const deadline = new DOMException(`No response headers within ${capMs}ms.`, 'TimeoutError');
-  const timer = setTimeout(() => controller.abort(deadline), capMs);
-  const cancel = () => controller.abort(scope.signal.reason);
-  scope.signal.addEventListener('abort', cancel, { once: true });
-  const dispatchedAt = Date.now();
-  try {
-    const response = await globalThis.fetch(url, { headers, signal: controller.signal });
-    return { kind: 'answered', response, waitedMs: Date.now() - dispatchedAt };
-  } catch (rejection) {
-    if (scope.signal.aborted) throw rejection;
-    return {
-      kind: 'unanswered',
-      capMs,
-      rejection,
-      timedOut: controller.signal.reason === deadline,
-      waitedMs: Date.now() - dispatchedAt,
-    };
-  } finally {
-    clearTimeout(timer);
-    scope.signal.removeEventListener('abort', cancel);
-  }
-}
-
-/**
- * Read one attempt's body as text, whole or up to `cutoff`, through {@link readChunks}.
- * Both cutoff checks run between reads, so neither can cut below one read chunk. A
- * failed read carries the text that arrived before it failed. `charset` picks the
- * decoding ({@link BodyTextDecoder}): UTF-8, or the charset the response declares in its
- * `Content-Type` or a `<meta>` (#273); a head read settles the declared charset on its
- * first chunk, so it stops where it always did.
- */
-async function readBody(
-  response: Response,
-  scope: CallScope,
-  charset: BodyCharset,
-  cutoff?: HeadCutoff,
-): Promise<BodyRead> {
-  const decoder = new BodyTextDecoder(
-    charset,
-    response.headers.get('content-type'),
-    cutoff !== undefined,
-  );
-  let text = '';
-  let bytes = 0;
-  const end = await readChunks(response, scope, (chunk) => {
-    bytes += chunk.byteLength;
-    text += decoder.push(chunk);
-    if (cutoff === undefined) return false;
-    return (
-      bytes >= cutoff.maxBytes || (cutoff.stopAt !== undefined && text.includes(cutoff.stopAt))
-    );
-  });
-  if (end.kind === 'body_failed') return { ...end, text: text + decoder.settle() };
-  return { kind: 'read', text: end.whole ? text + decoder.end() : text };
-}
-
-/** Read one attempt's whole body as the bytes SEC sent (#329), through {@link readChunks}. */
-async function readBytes(response: Response, scope: CallScope): Promise<BodyOutcome<Uint8Array>> {
-  const chunks: Uint8Array[] = [];
-  let length = 0;
-  const end = await readChunks(response, scope, (chunk) => {
-    chunks.push(chunk);
-    length += chunk.byteLength;
-    return false;
-  });
-  if (end.kind === 'body_failed') return end;
-  const value = new Uint8Array(length);
-  let offset = 0;
-  for (const chunk of chunks) {
-    value.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return { kind: 'read', value };
-}
-
-/**
- * Hand one attempt's body to `take` chunk by chunk, until it ends (`whole`) or `take`
- * returns true, failing the read once no bytes arrive for the lesser of
- * {@link BODY_IDLE_TIMEOUT_MS} and the call's failure budget left (#179). The one place
- * an attempt's body is read (#181). The body is cancelled once the read stops, so an
- * early stop, a stall, and the caller's cancel all release the connection without
- * reading the rest; a cancel that fails is not a body failure, since the body is being
- * discarded either way. Once the caller's signal has fired, the read's rejection is
- * rethrown as it came, never a body failure.
- */
-async function readChunks(
-  response: Response,
-  scope: CallScope,
-  take: (chunk: Uint8Array) => boolean,
-): Promise<{ readonly kind: 'read'; readonly whole: boolean } | BodyFailedAttempt> {
-  if (!response.body) return { kind: 'read', whole: true };
-  const stalled = new DOMException("No body bytes within the read's idle limit.", 'TimeoutError');
-  const reader = response.body.getReader();
-  let capMs = 0;
-  let readFrom = 0;
-  try {
-    for (;;) {
-      capMs = Math.min(BODY_IDLE_TIMEOUT_MS, scope.remainingMs);
-      readFrom = Date.now();
-      const { done, value } = await nextChunk(reader, stalled, capMs, scope.signal);
-      if (done) return { kind: 'read', whole: true };
-      if (take(value)) return { kind: 'read', whole: false };
-    }
-  } catch (rejection) {
-    if (scope.signal.aborted) throw rejection;
-    // A stall is this read's own idle marker, recognized by identity.
-    return {
-      kind: 'body_failed',
-      capMs,
-      rejection,
-      stalled: rejection === stalled,
-      waitedMs: Date.now() - readFrom,
-    };
-  } finally {
-    await reader.cancel().catch(() => {
-      /* the body is being discarded; a cancel racing its end has nothing to report */
-    });
-  }
-}
-
-/** Body bytes an error keeps as its diagnostic: the bound `httpErrorFromResponse` applies to the bodies it captures. */
-const ERROR_BODY_LIMIT_BYTES = 500;
-
-const utf8 = new TextEncoder();
-
-/**
- * The diagnostic head of an error response's body: the whole body up to
- * {@link ERROR_BODY_LIMIT_BYTES}, or that many bytes — never a partial code point —
- * and `…` for a body cut short. Read through {@link readBody}, so a body that stalls
- * after its headers ends at the idle limit or the call's budget left, keeping what
- * arrived, with that wait charged to the budget, and the caller's cancel rethrows at
- * once (#202) — the framework's own capture awaits each read with no bound or
- * signal. `undefined` when a failed read left nothing.
- */
-async function errorBodyHead(response: Response, scope: CallScope): Promise<string | undefined> {
-  // Up to 3 bytes of a split code point stay in the decoder, so a read stopped at
-  // this cutoff still holds more than the limit as text: a body cut short is never
-  // mistaken for a whole one.
-  const read = await readBody(response, scope, 'utf-8', { maxBytes: ERROR_BODY_LIMIT_BYTES + 4 });
-  if (read.kind === 'body_failed') scope.charge(read.waitedMs);
-  const cut = cutToErrorLimit(read.text);
-  if (cut !== undefined) return cut;
-  if (read.kind === 'read') return read.text;
-  return read.text === '' ? undefined : `${read.text}…`;
-}
-
-/**
- * An error response's diagnostic body ({@link errorBodyHead}) as the `cause` of the
- * error built from that response (#244). The call's failure log record writes every
- * cause's `data` under the call's `requestId`, and no client envelope carries a cause.
- * On the error's own `data` the body would reach the caller as given: the framework
- * keeps off the wire only a body its own capture read, and that capture has no stall
- * bound or signal (#202).
- */
-function errorBodyCause(status: number, body: string): McpError {
-  return new McpError(
-    httpStatusToErrorCode(status) ?? JsonRpcErrorCode.InternalError,
-    `SEC EDGAR's HTTP ${status} response body.`,
-    { body },
-  );
-}
-
-/**
- * `text`'s first {@link ERROR_BODY_LIMIT_BYTES} bytes — never a partial code point —
- * and `…`, or `undefined` when the whole of it fits: the bound on every upstream
- * text an error carries (#202, #206).
- */
-function cutToErrorLimit(text: string): string | undefined {
-  const bytes = utf8.encode(text);
-  if (bytes.byteLength <= ERROR_BODY_LIMIT_BYTES) return;
-  // A streaming decode holds back the code point the cut splits instead of emitting U+FFFD.
-  const head = new TextDecoder().decode(bytes.subarray(0, ERROR_BODY_LIMIT_BYTES), {
-    stream: true,
-  });
-  return `${head}…`;
-}
-
-/**
- * Release a body the ladder will not read (#188), so no runtime holds its
- * connection for it. A cancel that fails changes nothing: the body is discarded
- * either way.
- */
-async function discardBody(response: Response): Promise<void> {
-  await response.body?.cancel().catch(() => {
-    /* nothing to report for a body being discarded */
-  });
-}
-
-/**
- * The body's next read, rejecting with `stalled` once `capMs` pass with no bytes,
- * and with the signal's reason once it fires.
- */
-async function nextChunk(
-  reader: ReadableStreamDefaultReader<Uint8Array>,
-  stalled: DOMException,
-  capMs: number,
-  signal: AbortSignal,
-) {
-  // Checked before the read: a chunk already buffered would otherwise win the race.
-  signal.throwIfAborted();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let onAbort: (() => void) | undefined;
-  const idle = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => reject(stalled), capMs);
-    onAbort = () => reject(signal.reason);
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-  try {
-    return await Promise.race([reader.read(), idle]);
-  } finally {
-    clearTimeout(timer);
-    if (onAbort) signal.removeEventListener('abort', onAbort);
-  }
-}
-
-/**
- * True when the failure budget cut the attempt's last wait short of its own cap —
- * headers or body bytes that might still have come (#179).
- */
-function cutByBudget(last: FailedAttempt): boolean {
-  switch (last.kind) {
-    case 'answered':
-    case 'backend_failed':
-      return false;
-    case 'unanswered':
-      return last.timedOut && last.capMs < ATTEMPT_HEADERS_TIMEOUT_MS;
-    case 'body_failed':
-      return last.stalled && last.capMs < BODY_IDLE_TIMEOUT_MS;
-    default: {
-      const unhandled: never = last;
-      return unhandled;
-    }
-  }
-}
-
-/**
- * The failures the call's own failure budget caused, SEC failing none of the request's
- * attempts (#179): a request the spent budget kept from being sent, and one whose only
- * attempt the budget cut short of its own 15 s wait. A filer is never marked failed for one
- * (`markFilerFailed`, #234). Tracked here rather than on `data`, which reaches the caller.
- */
-const budgetEndedFailures = new WeakSet<McpError>();
-
-/** `error`, recorded as one the call's own failure budget caused ({@link budgetEndedFailures}). */
-function endedByBudget(error: McpError): McpError {
-  budgetEndedFailures.add(error);
-  return error;
-}
-
-/** How a failure the call's failure budget ended says so, in its message (#179). */
-const BUDGET_STOP_TEXT = `retries stopped at this call's ${CALL_FAILURE_BUDGET_MS / 1000} s budget for SEC failures`;
-
-/** A wait in seconds, to one decimal where it is not whole: `15`, `9.1`. */
-function seconds(ms: number): string {
-  return String(Math.round(ms / 100) / 10);
-}
-
-/**
- * Parse a 200's body as JSON. Every SEC route read as JSON serves JSON, so a body
- * that does not parse — an HTML error page served as a 200 — fails as
- * `sec_unreachable`, unretried since the body arrived whole; the parser's text,
- * which quotes the body, rides `cause` only (#181). The parse is not a shape check:
- * the submissions readers check theirs (#186).
- */
-function parseJson<T>(url: string, text: string): T {
-  try {
-    return JSON.parse(text) as T;
-  } catch (rejection) {
-    throw secUnreachable(url, { kind: 'unexpected_body', rejection });
-  }
 }
 
 /** The parallel-array columns every submissions reader indexes, in `filings.recent` and on an archive page. */
@@ -3292,91 +2314,6 @@ function isSubmissionsBody(value: unknown): value is SubmissionsResponse {
 }
 
 /**
- * A 200 whose JSON lacks the shape its readers index, failed before any cache write
- * like a body that is not JSON (#186). `what` names the document expected, for the
- * log's `cause`; the caller sees the message and hint of any unexpected body.
- */
-function unexpectedShape(url: string, what: string): McpError {
-  const rejection = new TypeError(`The JSON body does not have the shape of ${what}.`);
-  return secUnreachable(url, { kind: 'unexpected_body', rejection });
-}
-
-/**
- * The failure once SEC gave no complete, readable answer. For the two ladder cases
- * — no HTTP response (#173), a body that failed to read (#181) — the earlier
- * attempts may have drawn a 5xx or failed the other way, so the message claims only
- * the last. Message and `data` are composed here from the host, the attempt count,
- * and the last attempt's transport code or timeout: the runtime's own text is
- * developer-facing (Bun's advice to pass `verbose: true`, its "Is the computer able
- * to access the url?"), and Bun carries the full request URL on `path` and, for
- * some body failures, in its message. The rejection rides `cause`, which the log
- * records and the caller never sees. A ladder the call's failure budget ended
- * names the attempt it ended on and the budget (#179). A 200 body that is not the
- * JSON its request reads — unparseable (#181), or without the shape its readers
- * index (#186) — gets one message and hint for both.
- */
-function secUnreachable(url: string, last: Unreadable, end?: LadderEnd): McpError {
-  const host = new URL(url).hostname;
-  const { message, hint } = unreadableText(host, last, end);
-  return serviceUnavailable(
-    message,
-    { reason: SEC_UNREACHABLE_REASON, retryable: true, url, recovery: { hint } },
-    last.kind === 'budget_spent' ? undefined : { cause: last.rejection },
-  );
-}
-
-/** The message and recovery hint for each way SEC's answer was unreadable. */
-function unreadableText(
-  host: string,
-  last: Unreadable,
-  end: LadderEnd | undefined,
-): { hint: string; message: string } {
-  const transportEnding = (rejection: unknown) =>
-    `ended with ${transportCode(rejection) ?? 'a network error that carried no code'}`;
-  const { close, onAttempt } = ladderEndText(end);
-  switch (last.kind) {
-    case 'unanswered':
-      return {
-        message: `No HTTP response from SEC EDGAR (${host}) on ${onAttempt}, which ${last.timedOut ? `got no response headers within ${seconds(last.capMs)} s` : transportEnding(last.rejection)}${close}`,
-        hint: `SEC EDGAR (${host}) sent no HTTP response to the last attempt — a network failure between this server and SEC, not a problem with the request. Retry the same call in a minute.`,
-      };
-    case 'body_failed':
-      return {
-        message: `The response body from SEC EDGAR (${host}) failed to read on ${onAttempt}, which ${last.stalled ? `got no body bytes for ${seconds(last.capMs)} s` : transportEnding(last.rejection)}${close}`,
-        hint: `SEC EDGAR (${host}) answered the last attempt, but its response body broke off or stalled before it finished — a network failure between this server and SEC, not a problem with the request. Retry the same call in a minute.`,
-      };
-    case 'budget_spent':
-      return {
-        message: `No request sent to SEC EDGAR (${host}): ${BUDGET_STOP_TEXT}, which its earlier requests spent.`,
-        hint: `SEC EDGAR (${host}) failed this call's earlier requests until its budget for SEC failures ran out — a network failure between this server and SEC, not a problem with the request. Retry the same call in a minute.`,
-      };
-    case 'unexpected_body':
-      return {
-        message: `SEC EDGAR (${host}) answered, but its response body is not the JSON this request expects.`,
-        hint: `SEC EDGAR (${host}) answered with something other than the JSON it serves for this request, such as a temporary error page — not a problem with the request. Retry the same call in a minute.`,
-      };
-    default: {
-      const unhandled: never = last;
-      return unhandled;
-    }
-  }
-}
-
-/**
- * Where a ladder's failure says it ended: on the last of its attempts, or — when the
- * call's failure budget ended it — on the attempt it reached, naming the budget (#179).
- * A single-attempt scope's request ends on its only attempt either way (#258).
- */
-function ladderEndText(end: LadderEnd | undefined): { close: string; onAttempt: string } {
-  const attempts = end?.attempts ?? MAX_RETRIES;
-  const close = end?.budgetStopped ? `; ${BUDGET_STOP_TEXT}.` : '.';
-  if (attempts === 1) return { onAttempt: 'its only attempt', close };
-  return end?.budgetStopped
-    ? { onAttempt: `attempt ${end.attempt} of ${attempts}`, close }
-    : { onAttempt: `the last of ${attempts} attempts`, close };
-}
-
-/**
  * Caller text as it is sent to EDGAR full-text search, the one encoding every `q` and
  * `keysTyped` value goes through: each backslash doubled and each control character
  * (Unicode category Cc) written as `\uXXXX`, so a term holding either is searched as
@@ -3387,107 +2324,6 @@ function escapeEftsText(text: string): string {
   return text.replace(/[\\\p{Cc}]/gu, (char) =>
     char === '\\' ? '\\\\' : `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`,
   );
-}
-
-/** `data.reason` when EDGAR full-text search answers a 200 without its results (#61, #206). */
-const EFTS_DEGRADED_REASON = 'efts_degraded_response';
-
-/**
- * The `errorType` values naming a failure to reach EDGAR full-text search's OpenSearch
- * cluster at all — its client's transport errors, which a resend can get past, so a
- * body naming one fails its attempt on the ladder. Every other class fails on its one
- * request: a `ResponseError` is the cluster answering with an error, such as the
- * result window that a `from` past 9,900 overruns (#206).
- */
-const TRANSIENT_EFTS_ERRORS = new Set([
-  'ConnectionError',
-  'TimeoutError',
-  'NoLivingConnectionsError',
-]);
-
-/** The backend error a parsed EDGAR full-text search body relays in place of its results, if it relays one (#206). */
-function eftsBackendError(body: unknown): EftsBackendError | undefined {
-  if (!isRecord(body) || typeof body.errorType !== 'string') return;
-  return {
-    errorType: body.errorType,
-    errorMessage: typeof body.errorMessage === 'string' ? body.errorMessage : undefined,
-  };
-}
-
-/**
- * The ladder's check on an EDGAR full-text search body read whole: the transient
- * backend error it relays, else `undefined` (#206). Only a body holding the key is
- * parsed here, so a page of hits is not parsed twice; one that does not parse fails
- * on its one request, as the caller's own parse would fail it (#181).
- */
-function transientEftsError(text: string, url: string): EftsBackendError | undefined {
-  if (!text.includes('"errorType"')) return;
-  const error = eftsBackendError(parseJson<unknown>(url, text));
-  return error && TRANSIENT_EFTS_ERRORS.has(error.errorType) ? error : undefined;
-}
-
-/**
- * The failure for a 200 relaying a backend error in place of EDGAR full-text search's
- * results (#206). With `end`, a transient one the ladder retried until it ended:
- * `retryable: true`, the message naming the attempt it ended on. Without, any other
- * error, failed on its one request: `retryable: false`, since resending the request
- * unchanged draws the same error. The error's class and message ride typed fields,
- * bounded like an error body and kept out of the message; the body's `trace` (the
- * backend's stack frames) and `requestId` go nowhere — the framework writes its own
- * `data.requestId`.
- */
-function eftsBackendFailure(url: string, error: EftsBackendError, end?: LadderEnd): McpError {
-  const host = new URL(url).hostname;
-  const upstream = {
-    upstreamErrorType: cutToErrorLimit(error.errorType) ?? error.errorType,
-    ...(error.errorMessage !== undefined && {
-      upstreamErrorMessage: cutToErrorLimit(error.errorMessage) ?? error.errorMessage,
-    }),
-  };
-  if (end === undefined) {
-    return serviceUnavailable(
-      `EDGAR full-text search (${host}) answered with an error from its search backend instead of results.`,
-      {
-        reason: EFTS_DEGRADED_REASON,
-        retryable: false,
-        ...upstream,
-        recovery: {
-          hint: `EDGAR full-text search (${host}) refused to run this search, and resending it unchanged fails the same way — upstreamErrorMessage gives the reason to change.`,
-        },
-      },
-    );
-  }
-  const { close, onAttempt } = ladderEndText(end);
-  return serviceUnavailable(
-    `EDGAR full-text search (${host}) answered ${onAttempt} with a failure of its search backend instead of results${close}`,
-    {
-      reason: EFTS_DEGRADED_REASON,
-      retryable: true,
-      ...upstream,
-      recovery: {
-        hint: `EDGAR full-text search (${host}) answered, but its search backend could not run the search — a temporary failure on SEC's side, not a problem with the request. Retry the same call in a minute.`,
-      },
-    },
-  );
-}
-
-/** An identifier-shaped transport code: `ECONNRESET`, `EAI_AGAIN`, `UND_ERR_CONNECT_TIMEOUT`. */
-const TRANSPORT_CODE = /^[A-Za-z][A-Za-z0-9_]*$/;
-
-/**
- * The transport code on a `fetch` or body-read rejection. Bun sets it on the
- * rejection itself (`code: 'ECONNRESET'`, `'InvalidHTTPResponse'`, `'ZlibError'`,
- * no `cause`); Node's undici rejects with `TypeError('fetch failed')` or, mid-body,
- * `TypeError('terminated')` and sets it on `cause` — when it has one: its
- * chunk-framing `HTTPParserError` carries none. Read from the field, never the
- * message, whose wording differs by runtime and version.
- */
-function transportCode(rejection: unknown): string | undefined {
-  const codeOf = (value: unknown) => {
-    const code = typeof value === 'object' && value !== null && 'code' in value && value.code;
-    return typeof code === 'string' && TRANSPORT_CODE.test(code) ? code : undefined;
-  };
-  return codeOf(rejection) ?? (rejection instanceof Error ? codeOf(rejection.cause) : undefined);
 }
 
 // Init/accessor pattern

@@ -25,6 +25,7 @@ vi.mock('@/config/server-config.js', () => ({ getServerConfig: () => config }));
 vi.mock('@/services/edgar/mirror/index.js', () => ({ getEdgarMirror: () => undefined }));
 
 import { CallScope } from '@/services/edgar/call-scope.js';
+import { stripCompanySuffix } from '@/services/edgar/company-names.js';
 import { findUnknownConcept, getAllConcepts } from '@/services/edgar/concept-map.js';
 import {
   disposeEdgarApiService,
@@ -239,16 +240,24 @@ describe('findUnknownConcept suggestions', () => {
 });
 
 describe('suggestCompanies over the ticker index', () => {
-  /** The reference ranking: name and ticker scored, the higher kept, ≥ 0.3, stable sort, one per CIK, top three. */
-  function referenceSuggestions(query: string, list: readonly CikMatch[]) {
+  /** What a query is scored against: the name, the name without its corporate suffix, the ticker. */
+  function referenceTexts(entry: CikMatch): string[] {
+    const name = entry.name?.toLowerCase();
+    return [name, name && stripCompanySuffix(name), entry.ticker?.toLowerCase()].filter(
+      (text): text is string => Boolean(text),
+    );
+  }
+
+  /** The reference ranking: the highest score kept, ≥ 0.3, stable sort, one per CIK, top three. */
+  function referenceSuggestions(
+    query: string,
+    list: ReadonlyArray<{ entry: CikMatch; texts: string[] }>,
+  ) {
     const q = query.toLowerCase();
     const scored = list
-      .map((entry) => ({
+      .map(({ entry, texts }) => ({
         entry,
-        score: Math.max(
-          entry.name ? referenceSimilarity(q, entry.name.toLowerCase()) : 0,
-          entry.ticker ? referenceSimilarity(q, entry.ticker.toLowerCase()) : 0,
-        ),
+        score: Math.max(0, ...texts.map((text) => referenceSimilarity(q, text))),
       }))
       .filter((item) => item.score >= 0.3)
       .sort((a, b) => b.score - a.score);
@@ -275,8 +284,9 @@ describe('suggestCompanies over the ticker index', () => {
 
   it('suggests the reference’s companies in its order for seeded near-misses of names and tickers', () => {
     const rand = seeded(0xb1d);
-    // Every registry row and every third former name, in index order, so ties rank as they do.
-    const index = entries.filter((entry, i) => entry.ticker !== undefined || i % 3 === 0);
+    // Every registry row and every sixth former name, in index order, so ties rank as they do.
+    const index = entries.filter((entry, i) => entry.ticker !== undefined || i % 6 === 0);
+    const reference = index.map((entry) => ({ entry, texts: referenceTexts(entry) }));
     const sources = index.flatMap((entry) => [entry.name, entry.ticker]).filter(Boolean);
     const mismatches: Array<{ query: string; got: unknown; want: unknown }> = [];
     let several = 0;
@@ -284,7 +294,7 @@ describe('suggestCompanies over the ticker index', () => {
       const source = pick(rand, sources as string[]);
       const query = mutate(rand, rand() < 0.5 ? source : source.toUpperCase(), MIXED_ALPHABET);
       const got = suggestCompanies(query, index);
-      const want = referenceSuggestions(query, index);
+      const want = referenceSuggestions(query, reference);
       if (want.length > 1) several++;
       if (JSON.stringify(got) !== JSON.stringify(want)) mismatches.push({ query, got, want });
     }

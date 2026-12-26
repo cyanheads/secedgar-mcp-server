@@ -10,7 +10,7 @@
  */
 
 import { getServerConfig } from '@/config/server-config.js';
-import { EdgarMirror } from '@/services/edgar/mirror/index.js';
+import { EdgarMirror } from '@/services/edgar/mirror/edgar-mirror.js';
 
 async function main(): Promise<void> {
   const cfg = getServerConfig();

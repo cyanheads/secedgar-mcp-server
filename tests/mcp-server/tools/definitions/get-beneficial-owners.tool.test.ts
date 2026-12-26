@@ -777,15 +777,21 @@ describe('getBeneficialOwnersTool', () => {
     ).toThrow();
   });
 
-  it('states that 13G has no purpose item rather than leaving the section blank', () => {
+  it('says a purpose is not stated on a 13D alone, since a 13G has no such item', () => {
+    const filing = {
+      is_amendment: true,
+      filing_date: '2026-04-29',
+      cusips: ['037833100'],
+      purpose_truncated: false,
+    };
     const text = getBeneficialOwnersTool.format?.({
       issuer: 'AAPL',
       issuer_cik: '0000320193',
       issuer_name: 'Apple Inc.',
       form_kind: 'all',
-      total_structured_filings: 1,
-      filings_parsed: 1,
-      filings_examined: 1,
+      total_structured_filings: 2,
+      filings_parsed: 2,
+      filings_examined: 2,
       filings_excluded_other_issuer: 0,
       filings_not_examined: 0,
       filings_failed: [],
@@ -794,13 +800,24 @@ describe('getBeneficialOwnersTool', () => {
       legacy_filings_before_coverage: 23,
       filings: [
         {
-          form: 'SCHEDULE 13G',
+          ...filing,
+          form: 'SCHEDULE 13D/A',
+          schedule: '13D',
+          accession_number: '0000000002-26-000002',
+          reporting_persons: [
+            {
+              name: 'Elliott',
+              person_types: ['IA'],
+              percent_of_class: 5.1,
+              notes_truncated: false,
+            },
+          ],
+        },
+        {
+          ...filing,
+          form: 'SCHEDULE 13G/A',
           schedule: '13G',
-          is_amendment: false,
           accession_number: '0000000001-26-000001',
-          filing_date: '2026-04-29',
-          cusips: ['037833100'],
-          purpose_truncated: false,
           reporting_persons: [
             {
               name: 'The Vanguard Group',
@@ -814,9 +831,13 @@ describe('getBeneficialOwnersTool', () => {
     })?.[0];
 
     const rendered = text?.type === 'text' ? text.text : '';
-    expect(rendered).toContain('13G is the passive form and has no purpose item');
-    expect(rendered).toContain('7.48% of class');
-    expect(rendered).toContain('23 legacy SC 13D/SC 13G filings');
+    const [head = '', thirteenDText = '', thirteenGText = ''] = rendered.split('\n## ');
+    expect(head).toContain('23 legacy SC 13D/SC 13G filings');
+    expect(thirteenDText).toMatch(
+      /\n\n\*\*Purpose of transaction:\*\* not stated in this filing\.\n$/,
+    );
+    expect(thirteenGText).toContain('7.48% of class');
+    expect(thirteenGText).not.toContain('urpose');
   });
 });
 
@@ -1210,16 +1231,19 @@ describe('getBeneficialOwnersTool — filer text (#200)', () => {
 
   it('closes a note quote inside its person, before the purpose line that follows', async () => {
     const note = 'Held by Fund A.\nShares per Item 5.';
-    serve(thirteenD('Board representation.'), {
-      thirteenGXml: thirteenG('The Vanguard Group', 7.48, { comment: note }),
-    });
+    serve(
+      thirteenD('Board representation.').replace(
+        '<typeOfReportingPerson>OO</typeOfReportingPerson>',
+        `$&<commentContent>${note}</commentContent>`,
+      ),
+    );
 
     const result = await runToolContract(getBeneficialOwnersTool, { issuer: 'AAPL' });
 
-    // The 13G's one person ends with its note: the quote sits in that person's list item,
+    // The 13D's last person ends with its note: the quote sits in that person's list item,
     // and the purpose line below is its own paragraph, never a continuation of the quote.
     expect(rendered(result)).toContain(
-      `Note:\n\n${quoted(note)}\n\n⟨list_item_close⟩\n\n⟨bullet_list_close⟩\n\n⟨strong⟩Purpose of transaction:⟨/strong⟩ not applicable`,
+      `Note:\n\n${quoted(note)}\n\n⟨list_item_close⟩\n\n⟨bullet_list_close⟩\n\n⟨strong⟩Purpose of transaction:⟨/strong⟩\n\n${quoted('Board representation.')}`,
     );
     // Read as plain text, every line of the filer's note carries the quote marker.
     const raw = blockText(result.content).split('\n');

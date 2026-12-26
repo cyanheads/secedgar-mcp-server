@@ -1,18 +1,14 @@
 /**
  * @fileoverview Which CUSIP an issuer's security carried in a past month (#329): picks the
- * ticker to look up in that month's fails-to-deliver files, and reads its CUSIP from them. A
- * ticker can have moved to another company since, so the committed former-ticker record (#237)
- * decides whose it was then.
+ * tickers to look up in that month's fails-to-deliver files, and reads their CUSIPs from them. A
+ * ticker can have moved to another company since, so each row comes with the companies the
+ * committed former-ticker record (#237) lists the ticker for; `cusip-issuer.ts` decides which
+ * company the CUSIP is.
  * @module services/edgar/issuer-cusip
  */
 
 import { type FailsMonth, type FailsSecurity, failsSymbol } from './fails-to-deliver.js';
-import {
-  type FormerHolder,
-  type FormerTickerIndex,
-  type FormerTickerLookup,
-  LAST_STALE_CAPTURE,
-} from './former-tickers.js';
+import type { FormerHolder, FormerTickerIndex, FormerTickerLookup } from './former-tickers.js';
 import { hyphenateClass, listedSymbol } from './listing-codes.js';
 import type { CikMatch } from './types.js';
 
@@ -21,16 +17,21 @@ export interface IssuerListings extends FormerTickerLookup {
   readonly allEntries: readonly CikMatch[];
 }
 
-/** Why no CUSIP was found. */
-export type CusipMiss =
+/** A company and every name on record for it: none for a fund's registrant. */
+export interface NamedCompany {
+  readonly cik: string;
+  readonly names: readonly string[];
+}
+
+/** A company SEC's ticker file listed a ticker for as late as `month`, and lists it for no more. */
+export interface TickerHolder extends FormerHolder, NamedCompany {}
+
+/** Why a ticker has no row in a month's files. */
+export type NoRow =
   /** SEC's ticker file lists no ticker for the issuer. */
   | { readonly reason: 'no_ticker' }
   /** The files' spelling of the ticker is not known here. */
   | { readonly reason: 'unknown_spelling'; readonly ticker: string }
-  /** Another company held the issuer's ticker that month, or may have. */
-  | { readonly reason: 'other_holder'; readonly holder: FormerHolder; readonly ticker: string }
-  /** The fails-to-deliver row describes an unrelated ETF or investment trust, not this issuer. */
-  | { readonly reason: 'other_security'; readonly security: FailsSecurity; readonly ticker: string }
   /** Every file SEC serves for the month was read, and none lists the ticker. */
   | { readonly reason: 'not_listed'; readonly filesRead: number; readonly ticker: string }
   /** SEC answered 404 for both files. */
@@ -44,374 +45,421 @@ export interface OtherSecurity {
   readonly ticker: string;
 }
 
-/** An issuer's CUSIP in a past month, or why there is none. */
-export type CusipLookup = {
-  /** The issuer's other securities the files list, when the input named the company alone. */
-  readonly others: readonly OtherSecurity[];
-} & (
-  | {
-      readonly kind: 'mapped';
-      /**
-       * The company that held a typed ticker then, when a different one lists it now. `'unknown'`
-       * when the record gives the month to a company that never issued the fund in the row (#350).
-       */
-      readonly holder?: FormerHolder | 'unknown';
-      readonly security: FailsSecurity;
-      readonly ticker: string;
-    }
-  | { readonly kind: 'unmapped'; readonly miss: CusipMiss }
-);
-
-/** A ticker to look up, and the files' symbol for it. */
+/** A ticker to look up, the files' symbol for it, and the other companies on record for it. */
 interface Wanted {
-  /** Stale former holders (`<= LAST_STALE_CAPTURE`) that must be ruled out against the row. */
-  readonly staleHolders?: readonly FormerHolder[];
+  readonly holders: readonly TickerHolder[];
   readonly symbol: string;
   readonly ticker: string;
 }
 
 /** What to look up in a month's files. */
 export interface CusipQuery {
-  /** CIK → every name on record for each of `primary.holders`. */
-  readonly holderNames?: ReadonlyMap<string, readonly string[]>;
-  /** Current and former names of the matched operating company; absent for fund tickers. */
-  readonly issuerNames?: readonly string[];
-  /** Quarter's last month (YYYY-MM), used when disambiguating multiple former holders. */
-  readonly month?: string;
+  /** The company the input resolved to. */
+  readonly company: NamedCompany;
+  /** Tickers the company had in the month and has no more, its likeliest common stock first. */
+  readonly earlier: readonly Wanted[];
   /** The issuer's other tickers worth naming; empty when the input named one ticker. */
   readonly others: readonly Wanted[];
-  /** The security to search, or why no file can answer for it. */
-  readonly primary: (Wanted & { readonly holders?: readonly FormerHolder[] }) | CusipMiss;
+  /** The company's own ticker, or why no file can answer for it. */
+  readonly own: Wanted | NoRow;
+  /** The ticker the caller typed, whichever company had it in the month. */
+  readonly typed?: Wanted;
+}
+
+/** A ticker and the security a month's files list it as. */
+export interface ListedTicker {
+  /** The companies SEC's ticker file listed the ticker for then or since, oldest first. */
+  readonly holders: readonly TickerHolder[];
+  readonly security: FailsSecurity;
+  readonly ticker: string;
+}
+
+/** A query's rows in its month's files. */
+export interface ListedCusips {
+  readonly company: NamedCompany;
+  readonly earlier: readonly ListedTicker[];
+  readonly others: readonly OtherSecurity[];
+  readonly own: ListedTicker | NoRow;
+  readonly typed?: ListedTicker;
 }
 
 /**
- * Words SEC's 30-character fails-to-deliver descriptions use for an exchange-traded fund, or for
- * a family's funds together (#346, #350). The files cut and abbreviate "exchange traded" a dozen
- * ways (`EXC TR`, `EXCH-TRAD`, `EXCHG TRADED`).
+ * The company's former tickers looked up at most. Each costs a search, and the right one is the
+ * company's shortest ticker or, when a later one is as short, the next.
  */
-const FTD_ETF_MARKER = /\b(?:ETFS?|ET\s+SELF\s+IDXD|EXC(?:H|HG|HANGE)?[-\s]+TR[ADE]*|FDS|FUNDS)\b/i;
-
-/**
- * Fund families whose descriptions often name only the family and the index (#350). A family that
- * shares its name with operating companies is left out unless a second word settles it:
- * `GORES GUGGENHEIM INC` was a blank-check company, and `COINSHARES PLC` is a manager.
- */
-const FTD_FUND_FAMILY_MARKER =
-  /\b(?:(?:I|ADVISOR|BIO|BULLET|CURRENCY|FLEX|KRANE|POWER|PRO|QUANT|TRUE|VICTORY)SHARES?|SPDR|X-?TRACKERS|DIREXION|VANECK|WISDOMTREE|GLOBAL\s+X|FT\s+(?:CBOE\s+)?VEST|GUGGENHEIM\s+S&P|CLAYMORE\b.*\bGUGGENHEIM)\b/i;
-
-/** Fund, trust, and municipal-fund words, `TRUST` cut by the 30-character limit among them. */
-const FTD_FUND_OR_TRUST_MARKER =
-  /\b(?:TR|TRUS?$|TRUST|TST|FD|FND|FUND|MUN(?:I(?:HLDGS|VEST|YIELD|YLD|C(?!H)\w*)?)?)\b/i;
-
-/** Exchange-traded notes, which are a bank's own debt though a row can call one exchange traded. */
-const FTD_NOTE_MARKER = /\b(?:ETNS?|ETRACS|IPATH|MICROSECTORS|NOTES|VELOCITYSH(?:ARE)?S)\b/i;
-
-/** Debt, preferred, certificate, and royalty-trust markers excluded from the fund/trust guard. */
-const FTD_DEBT_OR_PREF_MARKER =
-  /\b(?:PFD|PRF|PREF|(?:CAP(?:ITAL)?|COLLATERAL|RTY)\s+T(?:R|ST)|NT|NOTE|DEB|CERT|CORTS)\b/i;
-
-/** Operating-company names that are themselves ETFs, trusts, or funds. */
-const ISSUER_ETF_OR_TRUST_MARKER = /\b(?:ETFS?|TRUSTS?|FUNDS?)\b/i;
-
-/** Issuers that legitimately issue trust/fund-titled securities in fails-to-deliver data. */
-const ISSUER_TRUST_LIKE_MARKER =
-  /\b(?:ETFS?|TRUSTS?|FUNDS?|REIT|REALTY|BANCORP|BANK|BANKS|STRATS|DEPOSITOR|ROYALTY|ROYALTIES|PARTNERS)\b/i;
+const EARLIER_TICKERS_READ = 2;
 
 /**
  * Choose what to look up for `match`, which `resolveCik` returned for `input`, in `month`
  * (YYYY-MM):
- * - a listed ticker typed as the input: that ticker, whoever held it then
- * - a former ticker typed as the input (`AMRK`): that ticker while the issuer still held it
+ * - a ticker typed as the input, listed today or once: that ticker, whoever had it then
+ * - then, or for a name or CIK: the company's main ticker, with its other tickers in `others`,
+ *   and the tickers it had then (#356)
  * - any other reading of a ticker (`CFGPH`): the listing it was read as
- * - a name or CIK: the issuer's preferred ticker, with its other tickers in `others`
- *
- * Only a typed listed ticker may belong to another company in `month`. For the rest, a non-stale
- * former holder (`> LAST_STALE_CAPTURE`) is an immediate miss; stale-only former holders
- * (`<= LAST_STALE_CAPTURE`) are verified against the month's fails-to-deliver description (#346).
  */
 export function cusipQuery(
   input: string,
   match: CikMatch,
   month: string,
-  listings: IssuerListings,
+  { allEntries, byCik, byTicker, formerTickers }: IssuerListings,
 ): CusipQuery {
-  const formerHolders = formerHoldersIn(month, listings.formerTickers);
-  // A fund ticker resolves without a name.
-  const issuerNames = match.name && namesOf(match.cik, match.name, listings.allEntries);
-  const meta = { ...(issuerNames && { issuerNames }), month };
-  /** Former holders of `symbol` other than any CIK in `allowed`, oldest first. */
-  const otherHoldersFor = (symbol: string, allowed: ReadonlySet<string>) =>
-    formerHolders(symbol).filter((holder) => !allowed.has(holder.cik));
-  const wanted = (ticker: string, allowedCiks: readonly string[]): Wanted | CusipMiss => {
+  const capture = newestCapture(month, formerTickers);
+  const company: NamedCompany = {
+    cik: match.cik,
+    // Fund tickers resolve with a ticker and no name, and keep an empty name list; bare CIKs and
+    // named matches collect every current and historical name on record (#354).
+    names:
+      match.name !== undefined || match.ticker === undefined
+        ? namesOf(match.cik, match.name, allEntries, formerTickers)
+        : [],
+  };
+  const wanted = (ticker: string): Wanted | NoRow => {
+    const holders = holdersIn(capture, ticker, company.cik, formerTickers).map((holder) => ({
+      ...holder,
+      names: namesOf(holder.cik, holder.title, allEntries, formerTickers),
+    }));
     const symbol = failsSymbol(ticker);
     if (symbol === undefined) return { reason: 'unknown_spelling', ticker };
     if (symbol !== ticker) {
       // A respelled ticker can be another company's own symbol (ARE-C and AREC, both once listed).
-      const allowed = new Set(allowedCiks);
-      const currentCik = listings.byTicker.get(symbol)?.cik;
+      const known = new Set([company.cik, ...holders.map(({ cik }) => cik)]);
+      const current = byTicker.get(symbol);
       if (
-        (currentCik !== undefined && !allowed.has(currentCik)) ||
-        otherHoldersFor(symbol, allowed).length > 0
+        (current && !known.has(current.cik)) ||
+        holdersIn(capture, symbol, company.cik, formerTickers).some(({ cik }) => !known.has(cik))
       ) {
         return { reason: 'unknown_spelling', ticker };
       }
     }
-    return { symbol, ticker };
+    return { holders, symbol, ticker };
   };
+  const spelled = (tickers: readonly string[]) =>
+    tickers.map(wanted).filter((target): target is Wanted => 'symbol' in target);
 
-  const typed = input.trim().toUpperCase();
-  const listed = listedSymbol(typed, listings.byTicker);
-  if (listed?.ticker !== undefined && listed.ticker === match.ticker) {
-    const candidates = formerHolders(listed.ticker).filter((holder) => holder.cik !== match.cik);
-    // Named only when at least one former holder stayed listed past the month's end.
-    const moved = candidates.some((holder) => holder.month > month);
-    const primary = wanted(
-      listed.ticker,
-      moved ? candidates.map((holder) => holder.cik) : [match.cik],
-    );
-    return {
-      ...meta,
-      ...(moved && {
-        holderNames: new Map(
-          candidates.map(({ cik, title }) => [cik, namesOf(cik, title, listings.allEntries)]),
-        ),
-      }),
-      others: [],
-      primary: moved && !('reason' in primary) ? { ...primary, holders: candidates } : primary,
-    };
-  }
-
-  const former = hyphenateClass(typed);
-  if (match.reading !== undefined && !listings.byTicker.has(former)) {
-    const holders = formerHolders(former);
-    if (holders.length > 0 && holders.every((holder) => holder.cik === match.cik)) {
-      return { ...meta, others: [], primary: wanted(former, [match.cik]) };
-    }
-  }
-
+  const upper = input.trim().toUpperCase();
+  const listed = listedSymbol(upper, byTicker)?.ticker;
   // A reading names one ticker, except of a former listed name, which names the company (#352).
   const readAsTicker = match.reading !== undefined && match.listedAs === undefined;
-  const ticker = readAsTicker ? match.ticker : listings.byCik.get(match.cik)?.ticker;
-  if (ticker === undefined) return { ...meta, others: [], primary: { reason: 'no_ticker' } };
-  const matchOnly = new Set([match.cik]);
-  const others: Wanted[] = readAsTicker
-    ? []
-    : listings.allEntries.flatMap((entry) => {
-        if (entry.cik !== match.cik || !entry.ticker || entry.ticker === ticker) return [];
-        const holders = otherHoldersFor(entry.ticker, matchOnly);
-        if (holders.some((holder) => holder.month > LAST_STALE_CAPTURE)) return [];
-        const target = wanted(entry.ticker, [match.cik]);
-        if ('reason' in target) return [];
-        return [holders.length > 0 ? { ...target, staleHolders: holders } : target];
-      });
-  const holders = otherHoldersFor(ticker, matchOnly);
-  const newest = holders.at(-1);
-  if (newest && holders.some((holder) => holder.month > LAST_STALE_CAPTURE)) {
+  const main = byCik.get(match.cik)?.ticker;
+
+  if (listed !== undefined && listed === match.ticker) {
+    const typed = wanted(listed);
     return {
-      ...meta,
-      others,
-      primary: { reason: 'other_holder', holder: newest, ticker },
+      company,
+      // Another class typed (`GOOG`, `BAC-PE`) asks for that class alone.
+      earlier:
+        listed === main ? spelled(earlierTickers(company.cik, capture, main, formerTickers)) : [],
+      others: [],
+      own: typed,
+      ...('symbol' in typed && { typed }),
     };
   }
-  const target = wanted(ticker, [match.cik]);
-  if (newest) {
-    return {
-      ...meta,
-      others,
-      primary:
-        'reason' in target
-          ? { reason: 'other_holder', holder: newest, ticker }
-          : { ...target, staleHolders: holders },
-    };
-  }
-  return { ...meta, others, primary: target };
+
+  const former = hyphenateClass(upper);
+  const typed =
+    readAsTicker && !byTicker.has(former) && formerTickers.has(former) ? wanted(former) : undefined;
+  if (typed && !('symbol' in typed)) return { company, earlier: [], others: [], own: typed };
+
+  const ticker = readAsTicker ? match.ticker : main;
+  return {
+    company,
+    earlier:
+      ticker === main ? spelled(earlierTickers(company.cik, capture, main, formerTickers)) : [],
+    others: readAsTicker
+      ? []
+      : spelled(
+          allEntries.flatMap((entry) =>
+            entry.cik === match.cik && entry.ticker && entry.ticker !== ticker
+              ? [entry.ticker]
+              : [],
+          ),
+        ),
+    own: ticker === undefined ? { reason: 'no_ticker' } : wanted(ticker),
+    ...(typed && { typed }),
+  };
 }
 
-/** Uppercased alphanumeric words of a company or security name, dropping `"THE"`. */
+/** Read a query's CUSIPs from its month's files. */
+export function lookUpCusip(query: CusipQuery, month: FailsMonth): ListedCusips {
+  const { company, own } = query;
+  const rowOf = ({ holders, symbol, ticker }: Wanted): ListedTicker | undefined => {
+    const security = month.securities.get(symbol);
+    return security && { holders, security, ticker };
+  };
+  const rowsOf = (targets: readonly Wanted[]) =>
+    targets.map(rowOf).filter((row) => row !== undefined);
+  const typed = query.typed && rowOf(query.typed);
+  const ownRow = (): ListedTicker | NoRow => {
+    if ('symbol' in own) return rowOf(own) ?? missIn(month, own.ticker);
+    // A company listed no more is looked up by the ticker it had, so the files say why it has none.
+    const [had] = query.earlier;
+    return own.reason === 'no_ticker' && had ? missIn(month, had.ticker) : own;
+  };
+  return {
+    company,
+    earlier: rowsOf(query.earlier).slice(0, EARLIER_TICKERS_READ),
+    others: rowsOf(query.others)
+      .filter((row) => describesOnly(company, row))
+      .map(({ security, ticker }) => ({ cusip: security.cusip, ticker })),
+    own: ownRow(),
+    ...(typed && { typed }),
+  };
+}
+
+/** Whether a query asks the month's files for anything. */
+export function readsFails({ earlier, others, own, typed }: CusipQuery): boolean {
+  return typed !== undefined || 'symbol' in own || earlier.length > 0 || others.length > 0;
+}
+
+/**
+ * Whether SEC's description of a row names `company` and no other company the ticker was listed
+ * for. A fund's registrant has no name on record, so its row counts while nobody else had the
+ * ticker.
+ */
+export function describesOnly(company: NamedCompany, { holders, security }: ListedTicker): boolean {
+  const { description } = security;
+  if (company.names.length === 0) return holders.length === 0;
+  return (
+    isDescribed(company.names, description) &&
+    !holders.some(({ names }) => isDescribed(names, description))
+  );
+}
+
+/** Words in an FTD description marking a fund, ETF, trust, or municipal-bond fund (#357). */
+const DESC_FUND_MARKER = new Set([
+  'ETF',
+  'ETFS',
+  'FD',
+  'FDS',
+  'FUND',
+  'FUNDS',
+  'TR',
+  'TST',
+  'TRUST',
+  'MUNI',
+  'MUNICIPAL',
+]);
+
+/** Words in a candidate company name marking a fund, trust, REIT, or municipal-bond fund (#357). */
+const NAME_FUND_MARKER = new Set([...DESC_FUND_MARKER, 'REIT']);
+
+/**
+ * High-frequency generic opening words shared across many unrelated issuers (`FIRST BANCORP` vs
+ * `FIRST TR CBOE VEST`, `NORTHERN TRUST CORP` vs `NORTHERN LTS FD TR II`, #357). When a name opens
+ * with one, the next content word must also match or abbreviate so the opening word alone cannot
+ * collide across unrelated companies.
+ */
+const GENERIC_OPENING_WORDS = new Set([
+  'ADVANCED',
+  'ALLIED',
+  'AMERICAN',
+  'APPLIED',
+  'ATLANTIC',
+  'BANK',
+  'BLUE',
+  'CAPITAL',
+  'CENTRAL',
+  'CHINA',
+  'CITIZENS',
+  'COMMUNITY',
+  'CONSOLIDATED',
+  'CONTINENTAL',
+  'DIGITAL',
+  'EAST',
+  'EASTERN',
+  'ENERGY',
+  'EQUITY',
+  'FEDERAL',
+  'FIRST',
+  'GENERAL',
+  'GLOBAL',
+  'GOLD',
+  'GOLDEN',
+  'GREAT',
+  'GREEN',
+  'INTERNATIONAL',
+  'LIBERTY',
+  'METROPOLITAN',
+  'MID',
+  'NATIONAL',
+  'NEW',
+  'NORTH',
+  'NORTHERN',
+  'PACIFIC',
+  'PEOPLES',
+  'PREMIER',
+  'ROYAL',
+  'SILVER',
+  'SOUTH',
+  'SOUTHERN',
+  'STANDARD',
+  'STRATEGIC',
+  'UNITED',
+  'UNIVERSAL',
+  'US',
+  'WEST',
+  'WESTERN',
+]);
+
+/**
+ * Whether SEC's description of a security names a company by one of `names`: it opens with the
+ * name's first word, or with SEC's abbreviation of it (`BK OF AMERICA CORP`), or it holds the
+ * name's first two words elsewhere (`STATE STREET SPDR S&P 500 ETF`, `CHARLES SCHWAB CORP`). A
+ * word further into the name says nothing: Internet Gold is not the gold fund's issuer (#357).
+ * A description carrying a fund/ETF/trust marker does not name a non-fund operating company, and a
+ * generic opening word (`FIRST`, `GLOBAL`, `NORTHERN`, `AMERICAN`) also requires the next content
+ * word to match or abbreviate (#357).
+ */
+export function isDescribed(names: readonly string[], description: string): boolean {
+  const described = words(description);
+  const descOpen = openingSpan(described);
+  const descHasFund = described.some((word) => DESC_FUND_MARKER.has(word));
+  return names.some((name) => {
+    const named = words(name);
+    if (named.length === 0) return false;
+    if (descHasFund && !named.some((word) => NAME_FUND_MARKER.has(word))) return false;
+    const nameOpen = openingSpan(named);
+    if (abbreviates(descOpen.word, nameOpen.word)) {
+      if (!GENERIC_OPENING_WORDS.has(nameOpen.word)) return true;
+      const nextName = nextContentWord(named, nameOpen.nextIndex);
+      if (nextName === undefined) return true;
+      const nextDesc = nextContentWord(described, descOpen.nextIndex);
+      return nextDesc !== undefined && abbreviates(nextDesc, nextName);
+    }
+    return named.length > 1 && named.slice(0, 2).every((word) => described.includes(word));
+  });
+}
+
+/** Uppercased alphanumeric words of a company or security name, dropping `THE`. */
 function words(name: string): string[] {
   return name
     .toUpperCase()
-    .replace(/[^A-Z0-9\s]/g, '')
-    .split(/\s+/)
+    .replace(/['’]/g, '')
+    .split(/[^A-Z0-9]+/)
     .filter((word) => word !== '' && word !== 'THE');
 }
 
-/** `name` and every current and former name recorded for `cik`. */
-function namesOf(cik: string, name: string, allEntries: readonly CikMatch[]): string[] {
-  const names = new Set([name]);
+/** A name's first word, with the initials that open it joined (`U S`, `L 3`, `T MOBILE`), and the index after it. */
+function openingSpan(named: readonly string[]): {
+  readonly nextIndex: number;
+  readonly word: string;
+} {
+  const initials = named.findIndex((word) => word.length > 1);
+  if (initials === -1) return { nextIndex: named.length, word: named.join('') };
+  const end = initials > 1 ? initials : initials + 1;
+  return { nextIndex: end, word: named.slice(0, end).join('') };
+}
+
+/** The next word at or after `from` that is not a dropped connector (`OF`, `AND`: `BK MONTR` vs `BANK OF MONTREAL`). */
+function nextContentWord(list: readonly string[], from: number): string | undefined {
+  for (let i = from; i < list.length; i++) {
+    const word = list[i];
+    if (word !== undefined && word !== 'OF' && word !== 'AND') return word;
+  }
+  return undefined;
+}
+
+/** Whether `short` is `word`, its first letters, or its letters less the vowels (`BK`, `HLDGS`). */
+function abbreviates(short: string, word: string): boolean {
+  if (short === word) return word !== '';
+  if (short.length >= 3 && word.startsWith(short)) return true;
+  if (short.length < 2 || short[0] !== word[0] || /[AEIOUY]/.test(short.slice(1))) return false;
+  let matched = 0;
+  for (const letter of word) if (letter === short[matched]) matched++;
+  return matched === short.length;
+}
+
+/** `name` (when given) and every current, former-name, and former-ticker title recorded for `cik`. */
+function namesOf(
+  cik: string,
+  name: string | undefined,
+  allEntries: readonly CikMatch[],
+  formerTickers: FormerTickerIndex,
+): string[] {
+  const names = new Set<string>(name ? [name] : []);
   for (const entry of allEntries) {
     if (entry.cik === cik && entry.name) names.add(entry.name);
+  }
+  for (const holders of formerTickers.values()) {
+    for (const holder of holders) {
+      if (holder.cik === cik && holder.title) names.add(holder.title);
+    }
   }
   return [...names];
 }
 
-/** Whether `description` contains the first significant word of `name`. */
-function firstWordInDescription(name: string, description: string): boolean {
-  const [first] = words(name);
-  return first !== undefined && words(description).includes(first);
-}
-
-/** Whether any name in `names` positively matches `description` by its first significant word. */
-function matchesIssuerName(names: readonly string[], description: string): boolean {
-  return names.some((name) => firstWordInDescription(name, description));
-}
-
-/** Whether any name in `names` shares its first word or any 4+ character word with `description`. */
-function sharesSignificantWord(names: readonly string[], description: string): boolean {
-  const descWords = new Set(words(description));
-  return names.some((name) =>
-    words(name).some((word, i) => (i === 0 || word.length >= 4) && descWords.has(word)),
-  );
-}
-
-/**
- * Whether a fails-to-deliver description names an unrelated ETF or investment trust rather than
- * an issuer whose current or former names are `names` (#346). Excludes debt, exchange-traded
- * notes, trust-preferreds, royalty trusts, fund/trust-like issuers, and descriptions sharing a
- * significant word.
- */
-function isUnrelatedFund(names: readonly string[], description: string): boolean {
-  if (sharesSignificantWord(names, description) || FTD_NOTE_MARKER.test(description)) return false;
-  if (
-    (FTD_ETF_MARKER.test(description) || FTD_FUND_FAMILY_MARKER.test(description)) &&
-    !names.some((name) => ISSUER_ETF_OR_TRUST_MARKER.test(name))
-  ) {
-    return true;
-  }
-  return (
-    FTD_FUND_OR_TRUST_MARKER.test(description) &&
-    !FTD_DEBT_OR_PREF_MARKER.test(description) &&
-    !names.some((name) => ISSUER_TRUST_LIKE_MARKER.test(name))
-  );
-}
-
-/**
- * Whether a former holder had the symbol the security traded under. One the ticker file listed
- * only through {@link LAST_STALE_CAPTURE} may have lost it years before, so SEC's description,
- * which opens with the issuer's name, has to name it.
- */
-function heldThen(holder: FormerHolder, { description }: FailsSecurity): boolean {
-  if (holder.month > LAST_STALE_CAPTURE) return true;
-  return firstWordInDescription(holder.title, description);
-}
-
-/**
- * Pick which former holder held a typed listed ticker in `queryMonth`, when one or more former
- * holders stayed listed past that month.
- */
-function pickHolder(
-  holders: readonly FormerHolder[],
-  queryMonth: string | undefined,
-  security: FailsSecurity,
-): FormerHolder | undefined {
-  if (holders.length === 0) return undefined;
-  if (holders.length === 1) {
-    const [holder] = holders;
-    return holder && heldThen(holder, security) ? holder : undefined;
-  }
-  const byName = holders.filter((holder) =>
-    firstWordInDescription(holder.title, security.description),
-  );
-  if (byName.length > 0) {
-    const postMonth = queryMonth ? byName.filter((holder) => holder.month > queryMonth) : [];
-    return (postMonth.length > 0 ? postMonth : byName)[0];
-  }
-  const nonStalePost = holders.filter(
-    (holder) =>
-      holder.month > LAST_STALE_CAPTURE && (queryMonth === undefined || holder.month > queryMonth),
-  );
-  return nonStalePost.length === 1 ? nonStalePost[0] : undefined;
-}
-
-/** Read a query's CUSIPs from its month's files. */
-export function lookUpCusip(
-  { holderNames, issuerNames, month: queryMonth, others, primary }: CusipQuery,
-  month: FailsMonth,
-): CusipLookup {
-  const found = others.flatMap(({ staleHolders, symbol, ticker }) => {
-    const security = month.securities.get(symbol);
-    if (!security) return [];
-    if (staleHolders && staleHolders.length > 0) {
-      if (staleHolders.some((candidate) => heldThen(candidate, security))) return [];
-      if (!issuerNames || !matchesIssuerName(issuerNames, security.description)) return [];
-    }
-    if (issuerNames && isUnrelatedFund(issuerNames, security.description)) return [];
-    return [{ cusip: security.cusip, ticker }];
-  });
-  const unmapped = (miss: CusipMiss): CusipLookup => ({ kind: 'unmapped', miss, others: found });
-  if ('reason' in primary) return unmapped(primary);
-  const { holders, staleHolders, symbol, ticker } = primary;
-  const security = month.securities.get(symbol);
-
-  const fallbackHolder = staleHolders?.at(-1);
-  if (fallbackHolder && staleHolders) {
-    if (!security) return unmapped({ reason: 'other_holder', holder: fallbackHolder, ticker });
-    const matchedFormer = staleHolders.findLast((candidate) => heldThen(candidate, security));
-    if (matchedFormer) return unmapped({ reason: 'other_holder', holder: matchedFormer, ticker });
-    if (issuerNames && isUnrelatedFund(issuerNames, security.description)) {
-      return unmapped({ reason: 'other_security', security, ticker });
-    }
-    if (!issuerNames || !matchesIssuerName(issuerNames, security.description)) {
-      return unmapped({ reason: 'other_holder', holder: fallbackHolder, ticker });
-    }
-    return { kind: 'mapped', others: found, security, ticker };
-  }
-
-  if (!security) return unmapped(missIn(month, ticker));
-  const { description } = security;
-  const mapped = { kind: 'mapped', others: found, security, ticker } as const;
-  const picked = holders ? pickHolder(holders, queryMonth, security) : undefined;
-  // An earlier name of the holder counts only when the row gives it: Centerspace was a trust, but
-  // not the one in every trust's row.
-  if (
-    picked &&
-    (!isUnrelatedFund([picked.title], description) ||
-      matchesIssuerName(holderNames?.get(picked.cik) ?? [], description))
-  ) {
-    return { ...mapped, holder: picked };
-  }
-  if (issuerNames && isUnrelatedFund(issuerNames, description)) {
-    return unmapped({ reason: 'other_security', security, ticker });
-  }
-  // An operating company SEC's file listed under a fund's ticker (HARD) never issued the fund, and
-  // the ticker's registrant today need not be the fund's either (FLAG), unless the row names it.
-  if (picked && !(issuerNames && sharesSignificantWord(issuerNames, description))) {
-    return { ...mapped, holder: 'unknown' };
-  }
-  return mapped;
-}
-
 /** What a month's files say of a ticker none of the rows read lists. */
-function missIn({ files }: FailsMonth, ticker: string): CusipMiss {
+function missIn({ files }: FailsMonth, ticker: string): NoRow {
   if (files.includes('unread')) return { reason: 'unread' };
   const filesRead = files.filter((state) => state === 'read').length;
   return filesRead === 0 ? { reason: 'no_files' } : { reason: 'not_listed', filesRead, ticker };
 }
 
 /**
- * The former holders of a symbol who may still have held it when `month` ended, oldest first.
- * The record dates each by the last capture listing it. A non-stale holder (`> LAST_STALE_CAPTURE`)
- * listed past the month held the symbol through it, so nobody later counts; stale captures kept
- * defunct listings, so scanning continues past them until a non-stale post-month holder is reached.
- * One last listed in the newest capture up to the month may have given it up before or after.
+ * The newest capture of SEC's ticker file taken by the end of `month`. The record dates a holder
+ * by the last capture listing it, so one listed in this capture may have had its ticker still.
  */
-function formerHoldersIn(
-  month: string,
-  formerTickers: FormerTickerIndex,
-): (symbol: string) => FormerHolder[] {
+function newestCapture(month: string, formerTickers: FormerTickerIndex): string {
   let capture = '';
   for (const holders of formerTickers.values()) {
     for (const holder of holders) {
       if (holder.month <= month && holder.month > capture) capture = holder.month;
     }
   }
-  return (symbol) => {
-    const holders = (formerTickers.get(symbol) ?? [])
-      .filter((holder) => holder.month >= capture)
-      .reverse();
-    const through = holders.findIndex(
-      (holder) => holder.month > month && holder.month > LAST_STALE_CAPTURE,
-    );
-    return through === -1 ? holders : holders.slice(0, through + 1);
-  };
+  return capture;
+}
+
+/** The companies but `cik` that `ticker` was listed for in `capture` or since, oldest first. */
+function holdersIn(
+  capture: string,
+  ticker: string,
+  cik: string,
+  formerTickers: FormerTickerIndex,
+): FormerHolder[] {
+  return (formerTickers.get(ticker) ?? [])
+    .filter((holder) => holder.month >= capture && holder.cik !== cik)
+    .reverse();
+}
+
+/** Whether a former ticker carries a class hyphen or fifth-letter suffix (warrant, unit, preferred, OTC). */
+const SECONDARY_TICKER = /-|^.{5}/;
+
+/**
+ * The former tickers of `cik` listed in `capture` or since, common-stock spellings (1–4 letters,
+ * no hyphen) ahead of secondary ones, then the one it gave up soonest, then shortest. One that
+ * adds letters to another of them is its warrant, unit, note, or preferred (`LMHA` beside `LM`),
+ * never the security the company's name asks for. One that adds letters to the ticker it has now
+ * can be the stock before a change (`JEC` to `J`, `PSTG` to `P`), so it is tried last, unless it
+ * has a class or the fifth letter Nasdaq marks those others with.
+ */
+function earlierTickers(
+  cik: string,
+  capture: string,
+  main: string | undefined,
+  formerTickers: FormerTickerIndex,
+): string[] {
+  const rows = [...formerTickers].flatMap(([ticker, holders]) =>
+    holders
+      .filter((holder) => holder.cik === cik && holder.month >= capture)
+      .map(({ month }) => ({
+        extendsMain: main !== undefined && ticker !== main && ticker.startsWith(main),
+        month,
+        secondary: SECONDARY_TICKER.test(ticker),
+        ticker,
+      })),
+  );
+  return rows
+    .filter(
+      ({ extendsMain, secondary, ticker }) =>
+        !(extendsMain && secondary) &&
+        !rows.some((other) => other.ticker !== ticker && ticker.startsWith(other.ticker)),
+    )
+    .sort(
+      (a, b) =>
+        Number(a.extendsMain) - Number(b.extendsMain) ||
+        Number(a.secondary) - Number(b.secondary) ||
+        a.month.localeCompare(b.month) ||
+        a.ticker.length - b.ticker.length,
+    )
+    .map(({ ticker }) => ticker);
 }

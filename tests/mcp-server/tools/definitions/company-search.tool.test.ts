@@ -566,33 +566,19 @@ describe('companySearchTool', () => {
       ),
     );
 
-    const ctx = createMockContext({ errors: companySearchTool.errors });
-    const input = companySearchTool.input.parse({ query: '99999', include_filings: false });
+    const error = wireError(
+      await runToolContract(companySearchTool, { query: '99999', include_filings: false }),
+    );
 
-    let caught: unknown;
-    try {
-      await companySearchTool.handler(input, ctx);
-    } catch (e) {
-      caught = e;
-    }
-
-    expect(caught).toBeDefined();
-    const err = caught as {
-      message?: string;
-      data?: { reason?: string; recovery?: { hint?: string } };
-    };
-    // Must surface as no_match, not a raw 404
-    expect(err.data?.reason).toBe('no_match');
-    // Recovery hint must be present, and must not point at suggestions it lacks (#153)
-    expect(typeof err.data?.recovery?.hint).toBe('string');
-    expect(err.data!.recovery!.hint!.length).toBeGreaterThan(0);
-    expect(err.data!.recovery!.hint).not.toContain('data.suggestions');
-    expect(err.data).not.toHaveProperty('suggestions');
-    // Internal SEC URL must NOT appear in the error message
-    expect(err.message).not.toContain('data.sec.gov');
-    expect(err.message).not.toContain('CIK0000099999');
-    // Message must reference the query
-    expect(err.message).toContain('99999');
+    // A no-match, not the raw 404 and its URL.
+    expect(error.message).toBe("No company found for '99999'.");
+    // The hint must not point at suggestions this error lacks (#153).
+    expect(error.data).toMatchObject({
+      reason: 'no_match',
+      recovery: { hint: expect.stringMatching(/\S/) },
+    });
+    expect(JSON.stringify(error.data)).not.toContain('data.suggestions');
+    expect(error.data).not.toHaveProperty('suggestions');
   });
 
   it('propagates a 404 unchanged when the match came from the ticker cache (has name/ticker)', async () => {
@@ -2101,10 +2087,12 @@ function stubSec({
   index,
   fullText,
   submissions = {},
+  tickers = INDEX_TICKER_FILE,
 }: {
   index?: SecAnswer;
   fullText?: SecAnswer;
   submissions?: Record<string, SubmissionsResponse>;
+  tickers?: Record<string | number, { cik_str: number; ticker: string; title: string }>;
 }) {
   const requested: URL[] = [];
   const unrouted: string[] = [];
@@ -2112,7 +2100,7 @@ function stubSec({
     const url = new URL(input);
     requested.push(url);
     if (url.pathname === '/files/company_tickers.json') {
-      return Promise.resolve(Response.json(INDEX_TICKER_FILE));
+      return Promise.resolve(Response.json(tickers));
     }
     if (url.pathname === '/files/company_tickers_mf.json') {
       return Promise.resolve(
@@ -2502,6 +2490,171 @@ describe('companySearchTool — a name SEC’s ticker file misses (#236)', () =>
           "'Twitter' matched TWITTER, INC. (CIK 0001418091) in EDGAR's entity index, with no listed ticker",
       });
     });
+
+    it.each([
+      [
+        // The index holds a renamed company under its name of today alone.
+        'LendingClub',
+        ['1409971', 'LendingClub CORP'],
+        '0001409970',
+        "'LendingClub' read as LendingClub Corp (CIK 0001409970), listed in SEC's ticker file as late as 2026-04; EDGAR's entity index also holds LendingClub CORP (CIK 0001409971) under that name",
+      ],
+      [
+        // A second registrant, with 14 no-action letters to its name.
+        'Dow Chemical',
+        ['936498', 'DOW CHEMICAL CO'],
+        '0000029915',
+        "'Dow Chemical' read as Dow Chemical Co (CIK 0000029915), listed in SEC's ticker file as late as 2019-07 (the file kept long-delisted companies until 2020-05); EDGAR's entity index also holds DOW CHEMICAL CO (CIK 0000936498) under that name",
+      ],
+    ] as const)(
+      'answers %s with the one company listed by it, not the index’s one other hit (#353)',
+      async (query, hit, cik, reading) => {
+        stubSec({
+          index: entityIndex({ value: 1, relation: 'eq' }, [[...hit]]),
+          submissions: { [`/submissions/CIK${cik}.json`]: bareSubmissions(cik, query) },
+        });
+
+        const result = await search({ query });
+
+        expect(result.structuredContent).toMatchObject({ cik, resolvedAs: reading });
+        expect(readCommonMark(allText(result))).toContain(reading);
+      },
+    );
+
+    it.each([
+      [
+        // The company files 13Fs; the file listed the registrant of its receipts.
+        'AIA Group Ltd',
+        ['1522877', 'AIA Group Ltd'],
+        '0001522877',
+        'AIA Group Ltd/ADR (CIK 0001511634)',
+      ],
+      [
+        'Ambrx Biopharma Inc.',
+        ['1990550', 'Ambrx Biopharma, Inc.'],
+        '0001990550',
+        'Ambrx Biopharma Inc. (CIK 0001836056)',
+      ],
+      [
+        // Closed /ADR/ tag: the company's own registrant in EDGAR's entity index wins.
+        'Brother Industries',
+        ['1999999', 'BROTHER INDUSTRIES LTD'],
+        '0001999999',
+        'BROTHER INDUSTRIES LTD/ADR/ (CIK 0000014595)',
+      ],
+    ] as const)(
+      'keeps the index’s one hit for %s, naming who else was listed by it (#353)',
+      async (query, hit, cik, named) => {
+        stubSec({
+          index: entityIndex({ value: 1, relation: 'eq' }, [[...hit]]),
+          submissions: { [`/submissions/CIK${cik}.json`]: bareSubmissions(cik, hit[1]) },
+        });
+
+        const { structuredContent } = await search({ query });
+
+        expect(structuredContent).toMatchObject({
+          cik,
+          resolvedAs: `'${query}' matched ${hit[1]} (CIK ${cik}) in EDGAR's entity index, with no listed ticker; SEC's ticker file listed ${named} under that name`,
+        });
+      },
+    );
+
+    it('reaches the entity index for sharp instead of letting SHARP CORP /FI intercept at SUBSTRING_TIER (#353)', async () => {
+      const cik = '0001999888';
+      const sec = stubSec({
+        tickers: {
+          ...INDEX_TICKER_FILE,
+          99: { cik_str: 1981535, ticker: 'SBET', title: 'Sharplink, Inc.' },
+        },
+        index: entityIndex({ value: 1, relation: 'eq' }, [['1999888', 'SHARP CORP']]),
+        submissions: { [`/submissions/CIK${cik}.json`]: bareSubmissions(cik, 'SHARP CORP') },
+      });
+
+      const result = await search({ query: 'sharp' });
+      const reading =
+        "'sharp' matched SHARP CORP (CIK 0001999888) in EDGAR's entity index, with no listed ticker; SEC's ticker file listed SHARP CORP /FI (CIK 0000800840) under that name";
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        cik,
+        name: 'SHARP CORP',
+        resolvedAs: reading,
+      });
+      expect(readCommonMark(allText(result))).toContain(reading);
+      expect(sec.efts()).toEqual(['index']);
+    });
+
+    it('reaches the entity index for tier-4 delisted names, resolving to the former listing while disclosing unlisted namesakes (#353)', async () => {
+      const sec = stubSec({
+        tickers: {
+          ...INDEX_TICKER_FILE,
+          98: { cik_str: 1976695, ticker: 'MNDR', title: 'Mobile-health Network Solutions' },
+          99: { cik_str: 1736510, ticker: 'NICHX', title: 'Variant Alternative Income Fund' },
+        },
+        index: entityIndex({ value: 1, relation: 'eq' }, [['1999777', 'VARIAN LLC']]),
+        submissions: {
+          '/submissions/CIK0001079028.json': bareSubmissions('0001079028', 'VARIAN INC'),
+        },
+      });
+
+      const result = await search({ query: 'Varian' });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        cik: '0001079028',
+        name: 'VARIAN INC',
+      });
+      const resolvedAs = String(bag(result.structuredContent).resolvedAs);
+      expect(resolvedAs).toContain("'Varian' read as VARIAN INC (CIK 0001079028)");
+      expect(resolvedAs).toContain(
+        "EDGAR's entity index also holds VARIAN LLC (CIK 0001999777) under that name",
+      );
+      expect(readCommonMark(allText(result))).toContain(resolvedAs);
+      expect(sec.efts()).toEqual(['index']);
+    });
+
+    it.each([
+      [
+        'Health Net',
+        { cik_str: 1976695, ticker: 'MNDR', title: 'Mobile-health Network Solutions' },
+        '0000916085',
+        'HEALTH NET INC',
+      ],
+      [
+        'XL Group',
+        { cik_str: 813298, ticker: 'DXLG', title: 'DESTINATION XL GROUP, INC.' },
+        '0000875159',
+        'XL GROUP LTD',
+      ],
+      [
+        'Livent',
+        { cik_str: 1593549, ticker: 'NUGN', title: 'Livento Group, Inc.' },
+        '0001742924',
+        'Livent Corp.',
+      ],
+      [
+        'Titan Corp',
+        { cik_str: 1999901, ticker: 'TTNC', title: 'Super Titan Corp Holdings' },
+        '0000032258',
+        'TITAN CORP',
+      ],
+    ] as const)(
+      'still resolves tier-4 delisted %s to its exact former listing after consulting the entity index (#353)',
+      async (query, substringRow, cik, name) => {
+        const sec = stubSec({
+          tickers: { ...INDEX_TICKER_FILE, 99: substringRow },
+          index: NO_INDEX_HITS,
+          submissions: { [`/submissions/CIK${cik}.json`]: bareSubmissions(cik, name) },
+        });
+
+        const result = await search({ query });
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toMatchObject({ cik, name });
+        expect(String(bag(result.structuredContent).resolvedAs)).toContain(
+          `'${query}' read as ${name} (CIK ${cik})`,
+        );
+        expect(sec.efts()).toEqual(['index']);
+      },
+    );
 
     it('names the index’s other exact hits beside the company once listed by the name', async () => {
       // The LLC files the 13Fs; SEC's ticker file listed only its parent.
@@ -2934,7 +3087,7 @@ describe('companySearchTool — a name typed as people write it (#327, #334)', (
     const { result, sec, typed } = await search('Nestlé');
 
     const reading =
-      "'Nestlé' matched NESTLE SA (CIK 0000792990) in EDGAR's entity index, with no listed ticker";
+      "'Nestlé' matched NESTLE SA (CIK 0000792990) in EDGAR's entity index, with no listed ticker; SEC's ticker file listed NESTLE SA /FI (CIK 0000800921) under that name";
     expect(result.isError).toBeFalsy();
     expect(result.structuredContent).toMatchObject({
       cik: '0000792990',

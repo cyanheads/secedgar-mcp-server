@@ -547,7 +547,7 @@ describe('EdgarApiService — a 200 relaying a failure of the search backend (#2
       ];
       await vi.advanceTimersByTimeAsync(500);
       // Another call draws a 429 while the search sleeps its backoff, closing the gate.
-      const blocked = api.fetchText(
+      const blocked = api.sec.fetchText(
         'https://www.sec.gov/Archives/edgar/data/320193/a.htm',
         scope(),
       );

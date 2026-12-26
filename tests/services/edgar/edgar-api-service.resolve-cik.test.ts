@@ -32,6 +32,7 @@ const { config, formerTickerRows } = vi.hoisted(() => ({
     ['AET', '0001122304', '2021-11', 'AETNA INC /PA/'],
     ['AIFLF', '0001065199', '2020-05', 'AIFUL CORP /FI'],
     ['AMRK', '0001591588', '2025-12', 'A-Mark Precious Metals, Inc.'],
+    ['ASGLF', '0000007646', '2021-11', 'AGC Inc./ADR'],
     ['BANFP', '0000867655', '2019-07', 'BancFirst Corporation'],
     ['BBBY', '0001130713', '2026-09', 'NEIGHBORHOOD INTELLIGENCE, INC.'],
     ['BBBY', '0000886158', '2023-05', 'BED BATH & BEYOND INC'],
@@ -42,22 +43,32 @@ const { config, formerTickerRows } = vi.hoisted(() => ({
     ['BK', '0001390777', '2026-04', 'Bank of New York Mellon Corp'],
     ['BLDE', '0001779128', '2025-08', 'Blade Air Mobility, Inc.'],
     ['BRKKD', '0001532926', '2020-10', 'BRK, Inc.'],
+    ['BRTHY', '0000014595', '2021-11', 'BROTHER INDUSTRIES LTD/ADR/'],
     ['CHUBB', '0001665658', '2020-05', 'CommerceHub, Inc.'],
     ['CMFT', '0001179500', '2020-11', 'COMMUNITY FIRST INC'],
     ['DINE', '0000078536', '2020-05', 'REWARDS NETWORK INC'],
     ['EDNMY', '0001581671', '2021-11', 'Edenred/ADR'],
+    ['EXAS', '0001124140', '2026-03', 'EXACT SCIENCES CORP'],
     ['GOOG', '0001288776', '2019-07', 'Google Inc.'],
     ['GOOGL', '0001288776', '2019-07', 'Google Inc.'],
+    ['GTLL', '0000932021', '2026-11', 'GLOBAL TECHNOLOGIES LTD'],
+    ['HNT', '0000916085', '2020-05', 'HEALTH NET INC'],
     ['K', '0000055067', '2025-12', 'KELLANOVA'],
     ['K-WI', '0000055067', '2023-10', 'KELLOGG CO'],
+    ['KED', '0001363890', '2020-05', 'KAYNE ANDERSON ENERGY DEVELOPMENT CO'],
     ['LC', '0001409970', '2026-04', 'LendingClub Corp'],
     ['RAD', '0000084129', '2023-11', 'RITE AID CORP'],
     ['RADCQ', '0000084129', '2024-09', 'RITE AID CORP'],
+    ['SHCAF', '0000800840', '2021-11', 'SHARP CORP /FI'],
+    ['SIX', '0000701374', '2024-06', 'Six Flags Entertainment Corp'],
     ['STR', '0001949543', '2025-08', 'Sitio Royalties Corp.'],
     ['STR', '0001703785', '2023-01', 'Sitio Royalties Corp.'],
     ['STR', '0000751652', '2020-05', 'DOMINION QUESTAR CORP'],
+    ['TTN', '0000032258', '2020-05', 'TITAN CORP'],
     ['TWTR', '0001418091', '2023-02', 'TWITTER, INC.'],
+    ['VARI', '0001079028', '2020-05', 'VARIAN INC'],
     ['VJET', '0001582581', '2024-04', 'voxeljet AG'],
+    ['XL', '0000875159', '2020-05', 'XL GROUP LTD'],
     ['XOM', '0000034088', '2026-04', 'EXXON MOBIL CORP'],
   ],
 }));
@@ -68,6 +79,7 @@ vi.mock('@/services/edgar/data/former-tickers.json', () => ({ default: formerTic
 
 import { CallScope } from '@/services/edgar/call-scope.js';
 import { getEdgarApiService, initEdgarApiService } from '@/services/edgar/edgar-api-service.js';
+import { isForeignShareListing } from '@/services/edgar/former-listed-names.js';
 import type { CikMatch } from '@/services/edgar/types.js';
 
 const scope = () => new CallScope(new AbortController().signal);
@@ -216,6 +228,10 @@ const REGISTRY: Array<{ cik_str: number; ticker: string; title: string }> = [
   // listed no more (#237).
   { cik_str: 896159, ticker: 'CB', title: 'Chubb Ltd' },
   { cik_str: 49754, ticker: 'DIN', title: 'Dine Brands Global, Inc.' },
+  // A listed name holding a former ticker inside a word (`EXAS`), and a company one of whose
+  // former names, `mar ked mineral exploration, inc.`, holds another as a word (`KED`).
+  { cik_str: 2109869, ticker: 'XLAB', title: 'Exascale Labs Holdings Inc.' },
+  { cik_str: 1392694, ticker: 'SURG', title: 'SurgePays, Inc.' },
   // A conformed name that inverts the name callers write (#236).
   { cik_str: 316709, ticker: 'SCHW', title: 'SCHWAB CHARLES CORP' },
   { cik_str: 316709, ticker: 'SCHW-PD', title: 'SCHWAB CHARLES CORP' },
@@ -259,6 +275,25 @@ const REGISTRY: Array<{ cik_str: number; ticker: string; title: string }> = [
   { cik_str: 799292, ticker: 'MHO', title: 'M/I HOMES, INC.' },
   { cik_str: 39263, ticker: 'CFR', title: 'CULLEN/FROST BANKERS, INC.' },
   { cik_str: 740806, ticker: 'FMBM', title: 'F&M BANK CORP' },
+  // Names holding a delisted company's whole name inside them, and one that is another's but for
+  // its tag (#353).
+  { cik_str: 1976695, ticker: 'MNDR', title: 'Mobile-health Network Solutions' },
+  { cik_str: 813298, ticker: 'DXLG', title: 'DESTINATION XL GROUP, INC.' },
+  { cik_str: 1736510, ticker: 'NICHX', title: 'Variant Alternative Income Fund' },
+  { cik_str: 1999001, ticker: 'FUN', title: 'Six Flags Entertainment Corporation/NEW' },
+  { cik_str: 815097, ticker: 'CCL', title: 'CARNIVAL CORP' },
+  { cik_str: 1125259, ticker: 'CUK', title: 'CARNIVAL PLC' },
+  // Substring registrants overlapping foreign /ADR or /FI former listings, and a currently listed
+  // company whose former name in former-names.json ties a former listed company (#353).
+  { cik_str: 880266, ticker: 'AGCO', title: 'AGCO CORP /DE' },
+  { cik_str: 1981535, ticker: 'SBET', title: 'Sharplink, Inc.' },
+  { cik_str: 1630212, ticker: 'CHGA', title: 'CHG Global Holdings Corp' },
+  { cik_str: 1330016, ticker: 'BSGT', title: 'Basis Global Technologies, Inc.' },
+  // A name holding another company's exact former name inside it (`square, inc.` is Block's).
+  { cik_str: 2026053, ticker: 'PS', title: 'PERSHING SQUARE INC.' },
+  // A ticker that is the first word of another company's name.
+  { cik_str: 1841610, ticker: 'ROSS', title: 'BPGC Acquisition Corp.' },
+  { cik_str: 745732, ticker: 'ROST', title: 'ROSS STORES, INC.' },
 ];
 
 const jsonResponse = (body: unknown) =>
@@ -609,7 +644,13 @@ describe('EdgarApiService.resolveCik', () => {
   it('keeps a SPAC former name typed with its period beside the title containing it (#218)', async () => {
     // 'helix acquisition corp. iii' contains 'helix acquisition corp. ii' as written, from its
     // first word; the former name equals the query as written and joins the tie (#155).
-    expect(await resolveCiks('Helix Acquisition Corp. II')).toEqual(['0002099656', '0001869105']);
+    // The exact former name leads the title that only holds it.
+    expect(await resolveCiks('Helix Acquisition Corp. II')).toEqual(['0001869105', '0002099656']);
+  });
+
+  it('lists an exact former name ahead of current names that only hold it inside them', async () => {
+    // A consumer shows ten candidates; the live file has ten current names holding "Square".
+    expect((await resolveCiks('Square'))[0]).toBe('0001512673');
   });
 
   it('no longer reaches a title holding a delisted symbol mid-word (#218)', async () => {
@@ -814,9 +855,28 @@ describe('EdgarApiService.resolveCik', () => {
 
   it('keeps the one company the name passes find ahead of a former ticker whose holder is unlisted (#237)', async () => {
     // DINE was REWARDS NETWORK INC's ticker; the prefix tier finds only Dine Brands Global.
-    const match = await resolveOne('DINE');
-    expect(match.cik).toBe('0000049754');
-    expect(match).not.toHaveProperty('reading');
+    // The reading says which of the two answered.
+    expect(await resolveOne('DINE')).toMatchObject({
+      cik: '0000049754',
+      reading:
+        'DINE read as part of the name Dine Brands Global, Inc. (DIN, CIK 0000049754), not as the former ticker of REWARDS NETWORK INC (CIK 0000078536)',
+    });
+  });
+
+  it('reads a former ticker as its holder, not as a listed company with it inside its name (#237)', async () => {
+    // The letters start a word of Exascale Labs' name and are no word of it.
+    expect(await resolveOne('EXAS')).toMatchObject({
+      cik: '0001124140',
+      reading:
+        "EXAS read as a former ticker of EXACT SCIENCES CORP (CIK 0001124140) as late as 2026-03 in SEC's ticker file",
+    });
+  });
+
+  it('reads a former ticker as its holder, not as a company once named with it inside (#237)', async () => {
+    expect(await resolveOne('KED')).toMatchObject({
+      cik: '0001363890',
+      name: 'KAYNE ANDERSON ENERGY DEVELOPMENT CO',
+    });
   });
 
   it('keeps the name passes ahead of a former ticker typed in lowercase (#237)', async () => {
@@ -1263,6 +1323,135 @@ describe('EdgarApiService.resolveCik', () => {
     expect(await getEdgarApiService().resolveNameFallback(query, scope())).toMatchObject([
       { cik: '0001788348', listedAs: 'Brookfield Infrastructure Corp' },
     ]);
+  });
+
+  it.each([
+    ['Health Net', '0000916085', 'HEALTH NET INC'],
+    ['XL Group', '0000875159', 'XL GROUP LTD'],
+    ['Varian', '0001079028', 'VARIAN INC'],
+  ])(
+    'answers %s with the company listed under that name on nameFallback: true, and defers to the entity index on nameFallback: false (#353)',
+    async (query, cik, name) => {
+      const match = await resolveOne(query);
+      expect(match).toMatchObject({ cik, name, listedAs: name });
+      expect(match.reading).toContain(`'${query}' read as ${name} (CIK ${cik})`);
+      // With nameFallback: false (company_search / resolveFiler), tier-4 former listings defer to
+      // EDGAR's entity index + resolveNameFallback so unlisted namesakes are consulted (#353).
+      expect(
+        await getEdgarApiService().resolveCik(query, scope(), { nameFallback: false }),
+      ).toEqual([]);
+    },
+  );
+
+  it('keeps a listed name the query is but for its tag ahead of a former listed one (#353)', async () => {
+    expect((await resolveOne('Six Flags Entertainment Corp')).cik).toBe('0001999001');
+    expect(
+      await getEdgarApiService().resolveCik('Six Flags Entertainment Corp', scope(), {
+        nameFallback: false,
+      }),
+    ).toMatchObject({ cik: '0001999001' });
+    expect(await resolveCiks('Carnival')).toEqual(['0000815097', '0001125259']);
+  });
+
+  it('recognizes both open and closed /ADR and /FI tags in isForeignShareListing (#353)', () => {
+    for (const listedAs of [
+      'Edenred/ADR',
+      'AIFUL CORP /FI',
+      'AVI Ltd. / ADR',
+      'BROTHER INDUSTRIES LTD/ADR/',
+      'CHINA MOBILE LTD /ADR/',
+      'CORPORACION MAPFRE SA /FI/',
+      'EBARA CORP /ADR/',
+    ]) {
+      expect(isForeignShareListing({ cik: '0000000001', listedAs }), listedAs).toBe(true);
+    }
+    for (const listedAs of [
+      'MACQUARIE/FIRST TRUST GLOBAL INFRASTR/UTIL DIV & INC FUND',
+      'AETNA INC /PA/',
+      undefined,
+    ]) {
+      expect(
+        isForeignShareListing({
+          cik: '0000000001',
+          ...(listedAs !== undefined && { listedAs }),
+        }),
+        String(listedAs),
+      ).toBe(false);
+    }
+  });
+
+  it('defers /ADR and /FI former listings at SUBSTRING_TIER when nameFallback is false (#353)', async () => {
+    const api = getEdgarApiService();
+    // With nameFallback: false (company_search / resolveFiler), foreign-share /ADR and /FI shells
+    // do not intercept before EDGAR's entity index.
+    expect(await api.resolveCik('agc', scope(), { nameFallback: false })).toEqual([]);
+    expect(await api.resolveCik('sharp', scope(), { nameFallback: false })).toEqual([]);
+    // With nameFallback: true, the exact former listing still beats unrelated substring registrants.
+    expect(await resolveOne('sharp')).toMatchObject({
+      cik: '0000800840',
+      listedAs: 'SHARP CORP /FI',
+    });
+    expect(await resolveOne('agc')).toMatchObject({
+      cik: '0000007646',
+      listedAs: 'AGC Inc./ADR',
+    });
+  });
+
+  it('enriches currently listed exactFormer matches via byCik at SUBSTRING_TIER (#353)', async () => {
+    const resolved = await getEdgarApiService().resolveCik('Global Technologies', scope());
+    expect(resolved).toEqual([
+      expect.objectContaining({
+        cik: '0000932021',
+        name: 'GLOBAL TECHNOLOGIES LTD',
+        listedAs: 'GLOBAL TECHNOLOGIES LTD',
+      }),
+      expect.objectContaining({
+        cik: '0001630212',
+        name: 'CHG Global Holdings Corp',
+        ticker: 'CHGA',
+      }),
+    ]);
+  });
+
+  it.each([
+    ['0002115436', 'numeric padded CIK'],
+    ['2115436', 'numeric bare CIK'],
+    ['ExxonMobil Holdings Corp', 'exact company name'],
+    ['Holdings ExxonMobil Corp', 'reordered company name'],
+  ])(
+    'attaches earlierHolderCik and earlierHolderReading without reading for %s (%s) (#359)',
+    async (query) => {
+      const match = await resolveOne(query);
+      expect(match).toEqual({
+        cik: '0002115436',
+        ticker: 'XOM',
+        name: 'ExxonMobil Holdings Corp',
+        earlierHolderCik: '0000034088',
+        earlierHolderReading:
+          "XOM was earlier the ticker of EXXON MOBIL CORP (CIK 0000034088) as late as 2026-04 in SEC's ticker file",
+      });
+      expect(match.reading).toBeUndefined();
+    },
+  );
+
+  it('leaves earlierHolderCik and earlierHolderReading absent on CIK/name lookups with no prior holder (#359)', async () => {
+    for (const query of ['789019', 'MICROSOFT CORP']) {
+      const match = await resolveOne(query);
+      expect(match).toEqual({
+        cik: '0000789019',
+        ticker: 'MSFT',
+        name: 'MICROSOFT CORP',
+      });
+    }
+  });
+
+  it('says a ticker typed as a word is not the company that word names', async () => {
+    expect((await resolveOne('Ross')).reading).toBe(
+      "'Ross' read as the ticker ROSS of BPGC Acquisition Corp., not as the name of ROSS STORES, INC. (ROST, CIK 0000745732)",
+    );
+    // Uppercase is a ticker, and a holder the word also names needs no note.
+    expect((await resolveOne('ROSS')).reading).toBeUndefined();
+    expect((await resolveOne('meta')).reading).toBeUndefined();
   });
 
   it('leaves the name fallback out when asked to, for a caller to run on its own (#352)', async () => {

@@ -15,7 +15,7 @@
  */
 
 import { getServerConfig } from '@/config/server-config.js';
-import { EdgarMirror } from '@/services/edgar/mirror/index.js';
+import { EdgarMirror } from '@/services/edgar/mirror/edgar-mirror.js';
 import { makeScriptContext } from './_mirror-context.js';
 
 async function main(): Promise<void> {

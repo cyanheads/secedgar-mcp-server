@@ -13,9 +13,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildFormerTickerIndex,
+  earlierHolderHint,
   type FormerTickerLookup,
   type FormerTickerRow,
+  newRegistrantCaveat,
   readFormerTicker,
+  withEarlierHolderMeta,
   withEarlierHolders,
 } from '@/services/edgar/former-tickers.js';
 import type { CikMatch } from '@/services/edgar/types.js';
@@ -147,12 +150,46 @@ describe('readFormerTicker', () => {
   });
 });
 
+describe('withEarlierHolderMeta', () => {
+  it('attaches earlierHolderCik and earlierHolderReading without setting reading', () => {
+    const match = withEarlierHolderMeta(EXXON_HOLDINGS, LOOKUP);
+    expect(match).toEqual({
+      ...EXXON_HOLDINGS,
+      earlierHolderCik: '0000034088',
+      earlierHolderReading:
+        "XOM was earlier the ticker of EXXON MOBIL CORP (CIK 0000034088) as late as 2026-04 in SEC's ticker file",
+    });
+    expect(match).not.toHaveProperty('reading');
+  });
+
+  it('orders multiple earlier holders newest first and skips the current CIK', () => {
+    expect(withEarlierHolderMeta(GOLD_COM, LOOKUP)).toEqual({
+      ...GOLD_COM,
+      earlierHolderCik: '0000756894',
+      earlierHolderReading:
+        "GOLD was earlier the ticker of BARRICK MINING CORP (B, CIK 0000756894) as late as 2025-04 and of Randgold Resources Limited (CIK 0001175580) as late as 2019-07 in SEC's ticker file",
+    });
+    expect(withEarlierHolderMeta(FLYTE, LOOKUP).earlierHolderReading).toBe(
+      "VJET was earlier the ticker of voxeljet AG (CIK 0001582581) as late as 2024-04 in SEC's ticker file",
+    );
+  });
+
+  it('returns the match unchanged when ticker is absent or no earlier holder exists', () => {
+    const untickered: CikMatch = { cik: '0009999999', name: 'Untickered LLC' };
+    expect(withEarlierHolderMeta(untickered, LOOKUP)).toBe(untickered);
+    expect(withEarlierHolderMeta(MSFT, LOOKUP)).toBe(MSFT);
+  });
+});
+
 describe('withEarlierHolders', () => {
   it('names a listed symbol’s earlier holder, its CIK, and the month', () => {
+    const earlierHolderReading =
+      "XOM was earlier the ticker of EXXON MOBIL CORP (CIK 0000034088) as late as 2026-04 in SEC's ticker file";
     expect(withEarlierHolders(EXXON_HOLDINGS, LOOKUP)).toEqual({
       ...EXXON_HOLDINGS,
-      reading:
-        "XOM was earlier the ticker of EXXON MOBIL CORP (CIK 0000034088) as late as 2026-04 in SEC's ticker file",
+      earlierHolderCik: '0000034088',
+      earlierHolderReading,
+      reading: earlierHolderReading,
     });
   });
 
@@ -175,5 +212,98 @@ describe('withEarlierHolders', () => {
       [['VJET', '0001716621', '2023-02', 'Flyte Aviation, Inc.']],
     );
     expect(withEarlierHolders(FLYTE, onlyCurrent)).toBe(FLYTE);
+  });
+});
+
+describe('earlierHolderHint and newRegistrantCaveat', () => {
+  it('builds the retry hint from earlierHolderReading even when reading is absent', () => {
+    const match = withEarlierHolderMeta(EXXON_HOLDINGS, LOOKUP);
+    expect(earlierHolderHint(match)).toBe(
+      `XOM was earlier the ticker of EXXON MOBIL CORP (CIK 0000034088) as late as 2026-04 in SEC's ticker file. If that is the same company before a reorganization, its earlier periods are under that CIK: retry with company: "0000034088".`,
+    );
+  });
+
+  it('prefers earlierHolderReading over a distinct reading and falls back to reading when absent', () => {
+    const withBoth: CikMatch = {
+      ...withEarlierHolderMeta(EXXON_HOLDINGS, LOOKUP),
+      reading: 'XOM.N read as XOM (ExxonMobil Holdings Corp)',
+    };
+    expect(earlierHolderHint(withBoth)).toContain('XOM was earlier the ticker of EXXON MOBIL CORP');
+    expect(earlierHolderHint(withBoth)).not.toContain('XOM.N read as');
+
+    const readingOnly: CikMatch = {
+      ...EXXON_HOLDINGS,
+      earlierHolderCik: '0000034088',
+      reading:
+        "XOM was earlier the ticker of EXXON MOBIL CORP (CIK 0000034088) as late as 2026-04 in SEC's ticker file",
+    };
+    expect(earlierHolderHint(readingOnly)).toContain('retry with company: "0000034088"');
+  });
+
+  it('returns undefined when earlierHolderCik or both readings are absent', () => {
+    expect(earlierHolderHint(MSFT)).toBeUndefined();
+    expect(
+      earlierHolderHint({ ...EXXON_HOLDINGS, earlierHolderCik: '0000034088' }),
+    ).toBeUndefined();
+  });
+
+  it('builds newRegistrantCaveat with or without concept and earlier holder', () => {
+    expect(newRegistrantCaveat({ cik: '0009999999', name: 'NewCo' }, 'revenue')).toBe(
+      "This registrant (CIK 0009999999) has no annual report with revenue in SEC's XBRL data, so only the periods its quarterly reports cover are here.",
+    );
+    expect(newRegistrantCaveat(withEarlierHolderMeta(EXXON_HOLDINGS, LOOKUP))).toBe(
+      `This registrant (CIK 0002115436) has no annual report in SEC's XBRL data, so only the periods its quarterly reports cover are here. XOM was earlier the ticker of EXXON MOBIL CORP (CIK 0000034088) as late as 2026-04 in SEC's ticker file. If that is the same company before a reorganization, its earlier periods are under that CIK: retry with company: "0000034088".`,
+    );
+  });
+
+  it('tailors newRegistrantCaveat for periodType annual and preserves wording for other period types (#359)', () => {
+    const newCo: CikMatch = { cik: '0009999999', name: 'NewCo' };
+    const xom = withEarlierHolderMeta(EXXON_HOLDINGS, LOOKUP);
+    const hint = `XOM was earlier the ticker of EXXON MOBIL CORP (CIK 0000034088) as late as 2026-04 in SEC's ticker file. If that is the same company before a reorganization, its earlier periods are under that CIK: retry with company: "0000034088".`;
+
+    // get_snapshot shape: quarterly or both
+    expect(
+      newRegistrantCaveat(newCo, {
+        periodType: 'annual',
+        retryPeriodTypes: ['quarterly', 'both'],
+      }),
+    ).toBe(
+      `This registrant (CIK 0009999999) has no annual report in SEC's XBRL data, so no annual values are here — retry with period_type: "quarterly" or "both".`,
+    );
+    expect(
+      newRegistrantCaveat(xom, {
+        periodType: 'annual',
+        retryPeriodTypes: ['quarterly', 'both'],
+      }),
+    ).toBe(
+      `This registrant (CIK 0002115436) has no annual report in SEC's XBRL data, so no annual values are here — retry with period_type: "quarterly" or "both". ${hint}`,
+    );
+
+    // compare_companies shape: quarterly
+    expect(
+      newRegistrantCaveat(newCo, {
+        periodType: 'annual',
+        retryPeriodTypes: ['quarterly'],
+      }),
+    ).toBe(
+      `This registrant (CIK 0009999999) has no annual report in SEC's XBRL data, so no annual values are here — retry with period_type: "quarterly".`,
+    );
+    expect(
+      newRegistrantCaveat(xom, {
+        periodType: 'annual',
+        retryPeriodTypes: ['quarterly'],
+      }),
+    ).toBe(
+      `This registrant (CIK 0002115436) has no annual report in SEC's XBRL data, so no annual values are here — retry with period_type: "quarterly". ${hint}`,
+    );
+
+    // Non-annual period types keep exact existing wording.
+    for (const periodType of ['quarterly', 'both', 'all'] as const) {
+      expect(
+        newRegistrantCaveat(newCo, { periodType, retryPeriodTypes: ['quarterly', 'both'] }),
+      ).toBe(
+        "This registrant (CIK 0009999999) has no annual report in SEC's XBRL data, so only the periods its quarterly reports cover are here.",
+      );
+    }
   });
 });

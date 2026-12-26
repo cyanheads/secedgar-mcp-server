@@ -1,6 +1,6 @@
 /**
- * @fileoverview `EdgarApiService`'s outbound pacing and its response to SEC's
- * rate-limit block, driven through the public fetch methods with
+ * @fileoverview `SecClient`'s outbound pacing and its response to SEC's
+ * rate-limit block, driven through its fetch methods with
  * `globalThis.fetch` stubbed and the clock faked — nothing reaches sec.gov, and
  * a real 429 would block this IP for ten minutes. Pins the start spacing the
  * configured request rate implies, then the block cycle: a 429 closes a gate
@@ -15,7 +15,7 @@
  * Side reads take a pacer slot only while no primary read is queued, one at a time, and
  * one that leaves while waiting — its signal, a 429, disposal, or the wait bound — sends
  * nothing and costs no slot (#283).
- * @module tests/services/edgar/edgar-api-service.rate-limit-block
+ * @module tests/services/edgar/sec-client.rate-limit-block
  */
 
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
@@ -125,12 +125,12 @@ function hint(error: McpError | undefined): string | undefined {
 
 /** Close the gate: one call answered 429 at the current fake time. */
 async function closeGateWith429(): Promise<McpError | undefined> {
-  return settle(getEdgarApiService().fetchText(DOC(0), scope()));
+  return settle(getEdgarApiService().sec.fetchText(DOC(0), scope()));
 }
 
 const T0 = new Date('2026-01-05T15:00:00.000Z').getTime();
 
-describe('EdgarApiService — outbound pacing and the rate-limit block (#116)', () => {
+describe('SecClient — outbound pacing and the rate-limit block (#116)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.useFakeTimers();
@@ -152,9 +152,9 @@ describe('EdgarApiService — outbound pacing and the rate-limit block (#116)', 
       const api = getEdgarApiService();
 
       const calls = [
-        api.fetchText(DOC(1), scope()),
-        api.fetchText(DOC(2), scope()),
-        api.fetchText(DOC(3), scope()),
+        api.sec.fetchText(DOC(1), scope()),
+        api.sec.fetchText(DOC(2), scope()),
+        api.sec.fetchText(DOC(3), scope()),
       ];
       await vi.advanceTimersByTimeAsync(1_000);
       await Promise.all(calls);
@@ -167,8 +167,8 @@ describe('EdgarApiService — outbound pacing and the rate-limit block (#116)', 
       const { starts } = stubFetch(slow.promise);
       const api = getEdgarApiService();
 
-      const first = api.fetchText(DOC(1), scope());
-      const second = api.fetchText(DOC(2), scope());
+      const first = api.sec.fetchText(DOC(1), scope());
+      const second = api.sec.fetchText(DOC(2), scope());
       await vi.advanceTimersByTimeAsync(150);
 
       // The second request went out at +100ms, before the first response arrived.
@@ -183,7 +183,9 @@ describe('EdgarApiService — outbound pacing and the rate-limit block (#116)', 
       const { fetchMock, starts } = stubFetch();
       const api = getEdgarApiService();
 
-      const burst = Array.from({ length: 30 }, (_, i) => settle(api.fetchText(DOC(i), scope())));
+      const burst = Array.from({ length: 30 }, (_, i) =>
+        settle(api.sec.fetchText(DOC(i), scope())),
+      );
       await vi.advanceTimersByTimeAsync(5_000);
 
       expect(await Promise.all(burst)).toEqual(Array(30).fill(undefined));
@@ -214,7 +216,7 @@ describe('EdgarApiService — outbound pacing and the rate-limit block (#116)', 
       const { fetchMock } = stubFetch(429);
       await closeGateWith429();
 
-      const refused = await settle(getEdgarApiService().fetchText(DOC(1), scope()));
+      const refused = await settle(getEdgarApiService().sec.fetchText(DOC(1), scope()));
 
       expect(fetchMock).toHaveBeenCalledOnce();
       expect(refused).toBeInstanceOf(McpError);
@@ -234,9 +236,9 @@ describe('EdgarApiService — outbound pacing and the rate-limit block (#116)', 
       const api = getEdgarApiService();
 
       await vi.advanceTimersByTimeAsync(4 * 60_000);
-      const atFourMinutes = await settle(api.fetchText(DOC(1), scope()));
+      const atFourMinutes = await settle(api.sec.fetchText(DOC(1), scope()));
       await vi.advanceTimersByTimeAsync(5 * 60_000 + 59_500);
-      const halfSecondLeft = await settle(api.fetchText(DOC(2), scope()));
+      const halfSecondLeft = await settle(api.sec.fetchText(DOC(2), scope()));
 
       expect(data(atFourMinutes).retryAfter).toBe(360);
       expect(hint(atFourMinutes)).toContain('360 seconds');
@@ -249,7 +251,7 @@ describe('EdgarApiService — outbound pacing and the rate-limit block (#116)', 
       const { fetchMock } = stubFetch(429);
       const api = getEdgarApiService();
 
-      const calls = [DOC(0), DOC(1), DOC(2)].map((url) => settle(api.fetchText(url, scope())));
+      const calls = [DOC(0), DOC(1), DOC(2)].map((url) => settle(api.sec.fetchText(url, scope())));
       await vi.advanceTimersByTimeAsync(1_000);
       const [upstream, queued1, queued2] = await Promise.all(calls);
 
@@ -267,8 +269,8 @@ describe('EdgarApiService — outbound pacing and the rate-limit block (#116)', 
       const { fetchMock } = stubFetch(503, 429);
       const api = getEdgarApiService();
 
-      const a = settle(api.fetchText(DOC(1), scope()));
-      const b = settle(api.fetchText(DOC(2), scope()));
+      const a = settle(api.sec.fetchText(DOC(1), scope()));
+      const b = settle(api.sec.fetchText(DOC(2), scope()));
       await vi.advanceTimersByTimeAsync(5_000);
 
       expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -283,8 +285,8 @@ describe('EdgarApiService — outbound pacing and the rate-limit block (#116)', 
       const { fetchMock } = stubFetch(bunConnectionReset(), 429);
       const api = getEdgarApiService();
 
-      const a = settle(api.fetchText(DOC(1), scope()));
-      const b = settle(api.fetchText(DOC(2), scope()));
+      const a = settle(api.sec.fetchText(DOC(1), scope()));
+      const b = settle(api.sec.fetchText(DOC(2), scope()));
       await vi.advanceTimersByTimeAsync(5_000);
 
       expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -308,8 +310,8 @@ describe('EdgarApiService — outbound pacing and the rate-limit block (#116)', 
       const { fetchMock } = stubFetch(Promise.resolve(broken), 429);
       const api = getEdgarApiService();
 
-      const a = settle(api.fetchText(DOC(1), scope()));
-      const b = settle(api.fetchText(DOC(2), scope()));
+      const a = settle(api.sec.fetchText(DOC(1), scope()));
+      const b = settle(api.sec.fetchText(DOC(2), scope()));
       await vi.advanceTimersByTimeAsync(5_000);
 
       expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -330,9 +332,9 @@ describe('EdgarApiService — outbound pacing and the rate-limit block (#116)', 
       const api = getEdgarApiService();
 
       const calls = [
-        api.fetchText(DOC(1), scope()),
-        api.fetchText(DOC(2), scope()),
-        api.fetchText(DOC(3), scope()),
+        api.sec.fetchText(DOC(1), scope()),
+        api.sec.fetchText(DOC(2), scope()),
+        api.sec.fetchText(DOC(3), scope()),
       ];
       await vi.advanceTimersByTimeAsync(10_000);
 
@@ -356,8 +358,8 @@ describe('EdgarApiService — outbound pacing and the rate-limit block (#116)', 
       await vi.advanceTimersByTimeAsync(COOLDOWN_MS);
       const api = getEdgarApiService();
 
-      const probing = settle(api.fetchText(DOC(1), scope()));
-      const waiting = settle(api.fetchText(DOC(2), scope()));
+      const probing = settle(api.sec.fetchText(DOC(1), scope()));
+      const waiting = settle(api.sec.fetchText(DOC(2), scope()));
       await vi.advanceTimersByTimeAsync(2_000);
       probe.resolve(new Response('blocked', { status: 429 }));
 
@@ -368,7 +370,7 @@ describe('EdgarApiService — outbound pacing and the rate-limit block (#116)', 
       expect(fetchMock).toHaveBeenCalledTimes(2);
 
       await vi.advanceTimersByTimeAsync(COOLDOWN_MS - 1_000);
-      expect(data(await settle(api.fetchText(DOC(3), scope()))).retryAfter).toBe(1);
+      expect(data(await settle(api.sec.fetchText(DOC(3), scope()))).retryAfter).toBe(1);
       expect(fetchMock).toHaveBeenCalledTimes(2);
     });
 
@@ -381,9 +383,9 @@ describe('EdgarApiService — outbound pacing and the rate-limit block (#116)', 
       const api = getEdgarApiService();
 
       const calls = [
-        api.fetchText(DOC(1), scope()),
-        api.fetchText(DOC(2), scope()),
-        api.fetchText(DOC(3), scope()),
+        api.sec.fetchText(DOC(1), scope()),
+        api.sec.fetchText(DOC(2), scope()),
+        api.sec.fetchText(DOC(3), scope()),
       ];
       probe.reject(new TypeError('fetch failed'));
       await vi.advanceTimersByTimeAsync(500);
@@ -411,9 +413,9 @@ describe('EdgarApiService — outbound pacing and the rate-limit block (#116)', 
       const api = getEdgarApiService();
 
       const calls = [
-        api.fetchText(DOC(1), scope()),
-        api.fetchText(DOC(2), scope()),
-        api.fetchText(DOC(3), scope()),
+        api.sec.fetchText(DOC(1), scope()),
+        api.sec.fetchText(DOC(2), scope()),
+        api.sec.fetchText(DOC(3), scope()),
       ];
       await vi.advanceTimersByTimeAsync(14_900);
       // Only the silent probe has gone out; the other calls wait on it.
@@ -456,9 +458,9 @@ describe('EdgarApiService — outbound pacing and the rate-limit block (#116)', 
       const api = getEdgarApiService();
 
       const calls = [
-        api.fetchText(DOC(1), scope()),
-        api.fetchText(DOC(2), scope()),
-        api.fetchText(DOC(3), scope()),
+        api.sec.fetchText(DOC(1), scope()),
+        api.sec.fetchText(DOC(2), scope()),
+        api.sec.fetchText(DOC(3), scope()),
       ];
       await vi.advanceTimersByTimeAsync(500);
 
@@ -483,7 +485,7 @@ describe('EdgarApiService — outbound pacing and the rate-limit block (#116)', 
 
       const outcomes: Array<{ error: McpError | undefined; settledAfterMs: number }> = [];
       const calls = [DOC(1), DOC(2), DOC(3)].map((url) =>
-        settle(api.fetchText(url, scope())).then((error) => {
+        settle(api.sec.fetchText(url, scope())).then((error) => {
           outcomes.push({ error, settledAfterMs: Date.now() - t0 });
         }),
       );
@@ -524,24 +526,24 @@ describe('EdgarApiService — outbound pacing and the rate-limit block (#116)', 
       // 429 → the gate closes and refuses locally, retryAfter counting down.
       await closeGateWith429();
       await vi.advanceTimersByTimeAsync(COOLDOWN_MS / 2);
-      expect(data(await settle(api.fetchText(DOC(1), scope()))).retryAfter).toBe(300);
+      expect(data(await settle(api.sec.fetchText(DOC(1), scope()))).retryAfter).toBe(300);
 
       // Reopens → a single probe → it draws a 429 → closed for the full cool-down again.
       await vi.advanceTimersByTimeAsync(COOLDOWN_MS / 2);
-      const probe1 = settle(api.fetchText(DOC(2), scope()));
-      const waiter1 = settle(api.fetchText(DOC(3), scope()));
+      const probe1 = settle(api.sec.fetchText(DOC(2), scope()));
+      const waiter1 = settle(api.sec.fetchText(DOC(3), scope()));
       await vi.advanceTimersByTimeAsync(500);
       expect(fetchMock).toHaveBeenCalledTimes(2);
       firstProbe.resolve(new Response('blocked', { status: 429 }));
       expect(data(await probe1)).toMatchObject({ status: 429, retryAfter: 600 });
       expect(data(await waiter1).retryAfter).toBe(600);
       await vi.advanceTimersByTimeAsync(COOLDOWN_MS / 3);
-      expect(data(await settle(api.fetchText(DOC(4), scope()))).retryAfter).toBe(400);
+      expect(data(await settle(api.sec.fetchText(DOC(4), scope()))).retryAfter).toBe(400);
 
       // Reopens → a single probe → it succeeds.
       await vi.advanceTimersByTimeAsync((2 * COOLDOWN_MS) / 3);
-      const probe2 = api.fetchText(DOC(5), scope());
-      const waiter2 = api.fetchText(DOC(6), scope());
+      const probe2 = api.sec.fetchText(DOC(5), scope());
+      const waiter2 = api.sec.fetchText(DOC(6), scope());
       await vi.advanceTimersByTimeAsync(500);
       expect(fetchMock).toHaveBeenCalledTimes(3);
       secondProbe.resolve(new Response('open', { status: 200 }));
@@ -550,7 +552,7 @@ describe('EdgarApiService — outbound pacing and the rate-limit block (#116)', 
 
       // Ordinary pacing: three slow requests start 100ms apart without waiting on each other.
       const before = starts.length;
-      const paced = [7, 8, 9].map((n) => api.fetchText(DOC(n), scope()));
+      const paced = [7, 8, 9].map((n) => api.sec.fetchText(DOC(n), scope()));
       await vi.advanceTimersByTimeAsync(250);
       const pacedStarts = starts.slice(before);
       expect(pacedStarts).toHaveLength(3);
@@ -575,16 +577,16 @@ describe('EdgarApiService — outbound pacing and the rate-limit block (#116)', 
       vi.stubGlobal('fetch', fetchMock);
       const api = getEdgarApiService();
 
-      const first = api.fetchText(DOC(1), scope());
-      const second = api.fetchText(DOC(2), scope());
+      const first = api.sec.fetchText(DOC(1), scope());
+      const second = api.sec.fetchText(DOC(2), scope());
       let cancelledAt: number | undefined;
-      const cancelled = settle(api.fetchText(DOC(3), new CallScope(caller.signal))).then(
+      const cancelled = settle(api.sec.fetchText(DOC(3), new CallScope(caller.signal))).then(
         (error) => {
           cancelledAt = Date.now();
           return error;
         },
       );
-      const behind = api.fetchText(DOC(5), scope());
+      const behind = api.sec.fetchText(DOC(5), scope());
       await vi.advanceTimersByTimeAsync(1_000);
 
       expect((await cancelled) as unknown).toBe(CANCELLED);
@@ -599,9 +601,9 @@ describe('EdgarApiService — outbound pacing and the rate-limit block (#116)', 
       expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([DOC(1), DOC(2), DOC(5)]);
       expect(starts.map((at) => at - T0)).toEqual([0, 100, 200]);
 
-      expect((await settle(api.fetchText(DOC(4), new CallScope(caller.signal)))) as unknown).toBe(
-        CANCELLED,
-      );
+      expect(
+        (await settle(api.sec.fetchText(DOC(4), new CallScope(caller.signal)))) as unknown,
+      ).toBe(CANCELLED);
       await vi.advanceTimersByTimeAsync(1_000);
       expect(fetchMock).toHaveBeenCalledTimes(3);
     });
@@ -624,8 +626,8 @@ describe('EdgarApiService — outbound pacing and the rate-limit block (#116)', 
       const api = getEdgarApiService();
       const waiterScope = scope();
 
-      const probe = settle(api.fetchText(DOC(1), new CallScope(caller.signal)));
-      const waiter = api.fetchText(DOC(2), waiterScope);
+      const probe = settle(api.sec.fetchText(DOC(1), new CallScope(caller.signal)));
+      const waiter = api.sec.fetchText(DOC(2), waiterScope);
       await vi.advanceTimersByTimeAsync(500);
 
       expect((await probe) as unknown).toBe(CANCELLED);
@@ -636,7 +638,7 @@ describe('EdgarApiService — outbound pacing and the rate-limit block (#116)', 
       expect(waiterScope.spentMs).toBe(0);
 
       // The waiter's answer reopened the gate: ordinary pacing resumes.
-      await expect(api.fetchText(DOC(3), scope())).resolves.toBe('sent doc-3.htm');
+      await expect(api.sec.fetchText(DOC(3), scope())).resolves.toBe('sent doc-3.htm');
     });
 
     it('lets a waiter cancelled on the probe leave without touching the gate', async () => {
@@ -656,13 +658,13 @@ describe('EdgarApiService — outbound pacing and the rate-limit block (#116)', 
       await vi.advanceTimersByTimeAsync(COOLDOWN_MS);
       const api = getEdgarApiService();
 
-      const probing = api.fetchText(DOC(1), scope());
-      const cancelled = settle(api.fetchText(DOC(2), new CallScope(caller.signal)));
+      const probing = api.sec.fetchText(DOC(1), scope());
+      const cancelled = settle(api.sec.fetchText(DOC(2), new CallScope(caller.signal)));
       await vi.advanceTimersByTimeAsync(0);
       expect((await cancelled) as unknown).toBe(CANCELLED);
 
       // The gate is still the probe's: a later call waits on it rather than probing.
-      const later = api.fetchText(DOC(3), scope());
+      const later = api.sec.fetchText(DOC(3), scope());
       await vi.advanceTimersByTimeAsync(5_000);
       expect(fetchMock).toHaveBeenCalledTimes(2);
 
@@ -705,9 +707,9 @@ describe('EdgarApiService — outbound pacing and the rate-limit block (#116)', 
     }
 
     const primary = (name: string, callScope = scope()) =>
-      getEdgarApiService().fetchText(READ(name), callScope);
+      getEdgarApiService().sec.fetchText(READ(name), callScope);
     const side = (name: string, signal?: AbortSignal) =>
-      getEdgarApiService().fetchText(READ(name), sideScope(signal));
+      getEdgarApiService().sec.fetchText(READ(name), sideScope(signal));
 
     /** Settle a call, recording its fake-clock time (ms after T0) beside its rejection. */
     function timed(promise: Promise<unknown>) {
@@ -968,10 +970,10 @@ describe('EdgarApiService — outbound pacing and the rate-limit block (#116)', 
       const { fetchMock } = stubFetch(slow.promise);
       const api = getEdgarApiService();
 
-      const inFlight = api.fetchText(DOC(1), scope());
+      const inFlight = api.sec.fetchText(DOC(1), scope());
       const queued = [
-        settle(api.fetchText(DOC(2), scope())),
-        settle(api.fetchText(DOC(3), scope())),
+        settle(api.sec.fetchText(DOC(2), scope())),
+        settle(api.sec.fetchText(DOC(3), scope())),
       ];
       // The first request goes out at once; the other two wait for their slots.
       await vi.advanceTimersByTimeAsync(50);
@@ -980,7 +982,7 @@ describe('EdgarApiService — outbound pacing and the rate-limit block (#116)', 
       for (const error of await Promise.all(queued)) {
         expect(error?.code).toBe(JsonRpcErrorCode.RequestCancelled);
       }
-      expect((await settle(api.fetchText(DOC(4), scope())))?.code).toBe(
+      expect((await settle(api.sec.fetchText(DOC(4), scope())))?.code).toBe(
         JsonRpcErrorCode.RequestCancelled,
       );
       await vi.advanceTimersByTimeAsync(1_000);

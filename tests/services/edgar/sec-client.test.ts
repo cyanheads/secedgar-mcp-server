@@ -1,6 +1,6 @@
 /**
- * @fileoverview `EdgarApiService`'s private `rawFetch` retry/error loop, exercised
- * through a public fetch method with `globalThis.fetch` stubbed. Pins which statuses
+ * @fileoverview `SecClient`'s retry and error loop, exercised through its fetch methods
+ * with `globalThis.fetch` stubbed. Pins which statuses
  * retry, how many attempts each makes, and what the thrown error carries — in
  * particular that a 429 fails fast with the ten-minute cool-down hint and without
  * SEC's HTML block page (#112), and that a request that gets no HTTP response at
@@ -21,7 +21,7 @@
  * User-Agent that `fetch` refuses before sending is a configuration error at
  * startup instead, never a no-response attempt. No request ever reaches sec.gov:
  * a real 429 would block this IP for ten minutes.
- * @module tests/services/edgar/edgar-api-service.raw-fetch
+ * @module tests/services/edgar/sec-client
  */
 
 import { readFileSync } from 'node:fs';
@@ -547,7 +547,7 @@ function stubTimed(...answers: TimedAnswer[]) {
   return { fetchMock, starts };
 }
 
-describe('EdgarApiService.rawFetch — retry and error classification', () => {
+describe('SecClient — retry and error classification', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.useFakeTimers();
@@ -566,7 +566,9 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
   it('makes exactly one request on a 429 instead of retrying into the block (#112)', async () => {
     const fetchMock = stubStatus(429, SEC_BLOCK_PAGE);
 
-    const error = await rejectionWithTimers(getEdgarApiService().fetchText(DOCUMENT_URL, scope()));
+    const error = await rejectionWithTimers(
+      getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()),
+    );
 
     expect(error).toBeInstanceOf(McpError);
     expect(fetchMock).toHaveBeenCalledOnce();
@@ -575,7 +577,9 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
   it('classifies a 429 as RateLimited with a ten-minute cool-down hint (#112)', async () => {
     stubStatus(429, SEC_BLOCK_PAGE);
 
-    const error = await rejectionWithTimers(getEdgarApiService().fetchText(DOCUMENT_URL, scope()));
+    const error = await rejectionWithTimers(
+      getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()),
+    );
 
     expect(error.code).toBe(JsonRpcErrorCode.RateLimited);
     const hint = (error.data as { recovery?: { hint?: string } }).recovery?.hint;
@@ -586,7 +590,9 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
   it('keeps SEC’s HTML block page out of the error payload (#112)', async () => {
     stubStatus(429, SEC_BLOCK_PAGE);
 
-    const error = await rejectionWithTimers(getEdgarApiService().fetchText(DOCUMENT_URL, scope()));
+    const error = await rejectionWithTimers(
+      getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()),
+    );
 
     const wire = JSON.stringify({ message: error.message, data: error.data });
     expect(wire).not.toContain('<!DOCTYPE');
@@ -601,12 +607,12 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
   // --- 5xx: still retried (#112 regression) ---
 
   it.each([500, 502, 503, 504])(
-    'retries a %i up to MAX_RETRIES, then fails as sec_unavailable (#112, #233)',
+    'retries a %i up to MAX_ATTEMPTS, then fails as sec_unavailable (#112, #233)',
     async (status) => {
       const fetchMock = stubStatus(status);
 
       const error = await rejectionWithTimers(
-        getEdgarApiService().fetchText(DOCUMENT_URL, scope()),
+        getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()),
       );
 
       expect(fetchMock).toHaveBeenCalledTimes(3);
@@ -628,7 +634,9 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       vi.fn(async () => new Response('busy', { status: 503, headers: { 'retry-after': '120' } })),
     );
 
-    const error = await rejectionWithTimers(getEdgarApiService().fetchText(DOCUMENT_URL, scope()));
+    const error = await rejectionWithTimers(
+      getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()),
+    );
 
     expect(error.data).toMatchObject({ status: 503, retryAfter: '120' });
   });
@@ -641,7 +649,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       const fetchMock = stubStatus(503);
 
       const error = await rejectionWithTimers(
-        getEdgarApiService().fetchText(DOCUMENT_URL, singleAttempt()),
+        getEdgarApiService().sec.fetchText(DOCUMENT_URL, singleAttempt()),
       );
 
       expect(fetchMock).toHaveBeenCalledOnce();
@@ -654,7 +662,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       const { fetchMock } = stubSequence(nodeReset);
 
       const error = await rejectionWithTimers(
-        getEdgarApiService().fetchText(DOCUMENT_URL, singleAttempt()),
+        getEdgarApiService().sec.fetchText(DOCUMENT_URL, singleAttempt()),
       );
 
       expect(fetchMock).toHaveBeenCalledOnce();
@@ -668,7 +676,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       const fetchMock = vi.fn(async () => new Response('filing text', { status: 200 }));
       vi.stubGlobal('fetch', fetchMock);
 
-      const text = getEdgarApiService().fetchText(DOCUMENT_URL, singleAttempt());
+      const text = getEdgarApiService().sec.fetchText(DOCUMENT_URL, singleAttempt());
       await vi.advanceTimersByTimeAsync(1000);
 
       await expect(text).resolves.toBe('filing text');
@@ -679,7 +687,9 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
   it('fails a 501 on its one request with its status mapping and no reason', async () => {
     const fetchMock = stubStatus(501);
 
-    const error = await rejectionWithTimers(getEdgarApiService().fetchText(DOCUMENT_URL, scope()));
+    const error = await rejectionWithTimers(
+      getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()),
+    );
 
     expect(fetchMock).toHaveBeenCalledOnce();
     expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
@@ -698,7 +708,9 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
   it('keeps the 403 recovery hint byte-identical (#112)', async () => {
     stubStatus(403, 'forbidden');
 
-    const error = await rejectionWithTimers(getEdgarApiService().fetchText(DOCUMENT_URL, scope()));
+    const error = await rejectionWithTimers(
+      getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()),
+    );
 
     expect(error.code).toBe(JsonRpcErrorCode.Forbidden);
     expect((error.data as { recovery?: { hint?: string } }).recovery?.hint).toBe(
@@ -709,7 +721,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
   it('does not retry a 403', async () => {
     const fetchMock = stubStatus(403, 'forbidden');
 
-    await rejectionWithTimers(getEdgarApiService().fetchText(DOCUMENT_URL, scope()));
+    await rejectionWithTimers(getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()));
 
     expect(fetchMock).toHaveBeenCalledOnce();
   });
@@ -720,7 +732,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
     const fetchMock = vi.fn(async () => new Response('filing text', { status: 200 }));
     vi.stubGlobal('fetch', fetchMock);
 
-    const text = getEdgarApiService().fetchText(DOCUMENT_URL, scope());
+    const text = getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope());
     await vi.advanceTimersByTimeAsync(1000);
 
     await expect(text).resolves.toBe('filing text');
@@ -730,7 +742,9 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
   it('throws NotFound on a 404 without retrying', async () => {
     const fetchMock = stubStatus(404, 'not found');
 
-    const error = await rejectionWithTimers(getEdgarApiService().fetchText(DOCUMENT_URL, scope()));
+    const error = await rejectionWithTimers(
+      getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()),
+    );
 
     expect(error.code).toBe(JsonRpcErrorCode.NotFound);
     expect(fetchMock).toHaveBeenCalledOnce();
@@ -746,7 +760,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
         const t0 = Date.now();
 
         const error = await rejectionWithTimers(
-          getEdgarApiService().fetchText(DOCUMENT_URL, scope()),
+          getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()),
         );
 
         expect(fetchMock).toHaveBeenCalledTimes(3);
@@ -778,7 +792,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
         const { fetchMock } = stubSequence(reject, reject, reject);
 
         const error = await rejectionWithTimers(
-          getEdgarApiService().fetchText(DOCUMENT_URL, scope()),
+          getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()),
         );
 
         expect(fetchMock).toHaveBeenCalledTimes(3);
@@ -807,7 +821,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       stubSequence(reset, refused, reset);
 
       const error = await rejectionWithTimers(
-        getEdgarApiService().fetchText(urlWithQuery, scope()),
+        getEdgarApiService().sec.fetchText(urlWithQuery, scope()),
       );
 
       const wire = JSON.stringify({ message: error.message, data: error.data });
@@ -826,7 +840,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
     it('returns the HTTP answer that follows a network failure', async () => {
       const { fetchMock } = stubSequence(bunReset, 200);
 
-      const text = getEdgarApiService().fetchText(DOCUMENT_URL, scope());
+      const text = getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope());
       await vi.advanceTimersByTimeAsync(5_000);
 
       await expect(text).resolves.toBe('status 200');
@@ -836,14 +850,14 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
     it('reads a 404 after two network failures as null, and as NotFound where a 404 throws', async () => {
       const nullable = stubSequence(nodeNotFound, bunReset, 404);
 
-      const missing = getEdgarApiService().tryFetchText(DOCUMENT_URL, scope());
+      const missing = getEdgarApiService().sec.tryFetchText(DOCUMENT_URL, scope());
       await vi.advanceTimersByTimeAsync(5_000);
       await expect(missing).resolves.toBeNull();
       expect(nullable.fetchMock).toHaveBeenCalledTimes(3);
 
       const throwing = stubSequence(bunReset, nodeNotFound, 404);
       const error = await rejectionWithTimers(
-        getEdgarApiService().fetchText(DOCUMENT_URL, scope()),
+        getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()),
       );
       expect(error.code).toBe(JsonRpcErrorCode.NotFound);
       expect(throwing.fetchMock).toHaveBeenCalledTimes(3);
@@ -852,7 +866,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
     it('fails as the last attempt’s outcome when a ladder mixes no response and 5xx', async () => {
       const endsOn503 = stubSequence(bunReset, nodeReset, 503);
       const httpError = await rejectionWithTimers(
-        getEdgarApiService().fetchText(DOCUMENT_URL, scope()),
+        getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()),
       );
       expect(endsOn503.fetchMock).toHaveBeenCalledTimes(3);
       expect(httpError.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
@@ -865,7 +879,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       // Two of the three attempts got an HTTP answer, so the message claims only the last.
       const endsUnanswered = stubSequence(503, 502, bunReset);
       const unreachable = await rejectionWithTimers(
-        getEdgarApiService().fetchText(DOCUMENT_URL, scope()),
+        getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()),
       );
       expect(endsUnanswered.fetchMock).toHaveBeenCalledTimes(3);
       expect(unreachable.data).toEqual(unreachableData());
@@ -878,7 +892,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       const fetchMock = stubStatus(200);
       disposeEdgarApiService();
 
-      const call = track(getEdgarApiService().fetchText(DOCUMENT_URL, scope()));
+      const call = track(getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()));
       // No clock advance: a retry would be sleeping its 1 s backoff here.
       await vi.advanceTimersByTimeAsync(0);
 
@@ -896,7 +910,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       const { fetchMock, signals, starts } = stubHeadersDelay(null);
       const t0 = Date.now();
 
-      const call = track(getEdgarApiService().fetchText(DOCUMENT_URL, scope()));
+      const call = track(getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()));
 
       await vi.advanceTimersByTimeAsync(14_999);
       expect(fetchMock).toHaveBeenCalledOnce();
@@ -939,7 +953,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       vi.stubGlobal('fetch', fetchMock);
       const t0 = Date.now();
 
-      const text = getEdgarApiService().fetchText(DOCUMENT_URL, scope());
+      const text = getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope());
       await vi.advanceTimersByTimeAsync(17_000);
 
       expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -954,7 +968,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       const { fetchMock, signals, starts } = stubHeadersDelay(14_000);
 
       const calls = Array.from({ length: 20 }, (_, i) =>
-        getEdgarApiService().fetchText(`${DOCUMENT_URL}?n=${i}`, scope()),
+        getEdgarApiService().sec.fetchText(`${DOCUMENT_URL}?n=${i}`, scope()),
       );
       await vi.advanceTimersByTimeAsync(40_000);
 
@@ -995,7 +1009,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       });
       vi.stubGlobal('fetch', fetchMock);
 
-      const text = getEdgarApiService().fetchText(DOCUMENT_URL, scope());
+      const text = getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope());
       await vi.advanceTimersByTimeAsync(21_000);
 
       await expect(text).resolves.toBe('head middle tail');
@@ -1014,7 +1028,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
         const t0 = Date.now();
 
         const error = await rejectionWithTimers(
-          getEdgarApiService().fetchText(DOCUMENT_URL, scope()),
+          getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()),
         );
 
         expect(fetchMock).toHaveBeenCalledTimes(3);
@@ -1034,10 +1048,10 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
     );
 
     it.each([
-      ['fetchJson', (url: string) => getEdgarApiService().fetchJson(url, scope())],
-      ['tryFetchJson', (url: string) => getEdgarApiService().tryFetchJson(url, scope())],
-      ['fetchText', (url: string) => getEdgarApiService().fetchText(url, scope())],
-      ['tryFetchText', (url: string) => getEdgarApiService().tryFetchText(url, scope())],
+      ['fetchJson', (url: string) => getEdgarApiService().sec.fetchJson(url, scope())],
+      ['tryFetchJson', (url: string) => getEdgarApiService().sec.tryFetchJson(url, scope())],
+      ['fetchText', (url: string) => getEdgarApiService().sec.fetchText(url, scope())],
+      ['tryFetchText', (url: string) => getEdgarApiService().sec.tryFetchText(url, scope())],
       [
         'tryGetFilingDocumentHead',
         () =>
@@ -1067,16 +1081,24 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
     });
 
     it.each([
-      ['fetchJson', () => getEdgarApiService().fetchJson(DOCUMENT_URL, scope()), { filings: 2 }],
       [
-        'tryFetchJson',
-        () => getEdgarApiService().tryFetchJson(DOCUMENT_URL, scope()),
+        'fetchJson',
+        () => getEdgarApiService().sec.fetchJson(DOCUMENT_URL, scope()),
         { filings: 2 },
       ],
-      ['fetchText', () => getEdgarApiService().fetchText(DOCUMENT_URL, scope()), '{"filings":2}'],
+      [
+        'tryFetchJson',
+        () => getEdgarApiService().sec.tryFetchJson(DOCUMENT_URL, scope()),
+        { filings: 2 },
+      ],
+      [
+        'fetchText',
+        () => getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()),
+        '{"filings":2}',
+      ],
       [
         'tryFetchText',
-        () => getEdgarApiService().tryFetchText(DOCUMENT_URL, scope()),
+        () => getEdgarApiService().sec.tryFetchText(DOCUMENT_URL, scope()),
         '{"filings":2}',
       ],
       [
@@ -1107,7 +1129,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
     it('fails as the last attempt’s outcome when a ladder mixes body failures, no response, and 5xx', async () => {
       const endsOn503 = stubSequence(() => brokenBody(bunReset()), bunReset, 503);
       const httpError = await rejectionWithTimers(
-        getEdgarApiService().fetchText(DOCUMENT_URL, scope()),
+        getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()),
       );
       expect(endsOn503.fetchMock).toHaveBeenCalledTimes(3);
       expect(httpError.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
@@ -1118,7 +1140,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
 
       const endsOnBody = stubSequence(503, bunReset, () => brokenBody(nodeShortBody()));
       const bodyError = await rejectionWithTimers(
-        getEdgarApiService().fetchText(DOCUMENT_URL, scope()),
+        getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()),
       );
       expect(endsOnBody.fetchMock).toHaveBeenCalledTimes(3);
       expect(bodyError.data).toEqual(bodyFailedData());
@@ -1133,7 +1155,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
         nodeReset,
       );
       const unreachable = await rejectionWithTimers(
-        getEdgarApiService().fetchText(DOCUMENT_URL, scope()),
+        getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()),
       );
       expect(endsUnanswered.fetchMock).toHaveBeenCalledTimes(3);
       expect(unreachable.data).toEqual(unreachableData());
@@ -1158,7 +1180,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       );
 
       const error = await rejectionWithTimers(
-        getEdgarApiService().fetchText(urlWithQuery, scope()),
+        getEdgarApiService().sec.fetchText(urlWithQuery, scope()),
       );
 
       expect(error.message).not.toContain(urlWithQuery);
@@ -1197,15 +1219,15 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
           { status: 404 },
         );
       const nullable = stubSequence(notFoundBody);
-      const missing = getEdgarApiService().tryFetchText(DOCUMENT_URL, scope());
+      const missing = getEdgarApiService().sec.tryFetchText(DOCUMENT_URL, scope());
       await vi.advanceTimersByTimeAsync(5_000);
       await expect(missing).resolves.toBeNull();
       expect(nullable.fetchMock).toHaveBeenCalledOnce();
       expect(cancels).toBe(1);
 
       for (const read of [
-        () => getEdgarApiService().fetchJson(DOCUMENT_URL, scope()),
-        () => getEdgarApiService().fetchText(DOCUMENT_URL, scope()),
+        () => getEdgarApiService().sec.fetchJson(DOCUMENT_URL, scope()),
+        () => getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()),
       ]) {
         const throwing = stubSequence(notFoundBody);
         const error = await rejectionWithTimers(read());
@@ -1233,7 +1255,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
         breakingStatus(503),
       );
       const httpError = await rejectionWithTimers(
-        getEdgarApiService().fetchText(DOCUMENT_URL, scope()),
+        getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()),
       );
       expect(fiveHundreds.fetchMock).toHaveBeenCalledTimes(3);
       expect(httpError.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
@@ -1241,7 +1263,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
 
       const forbidden = stubSequence(breakingStatus(403));
       const forbiddenError = await rejectionWithTimers(
-        getEdgarApiService().fetchText(DOCUMENT_URL, scope()),
+        getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()),
       );
       expect(forbidden.fetchMock).toHaveBeenCalledOnce();
       expect(forbiddenError.code).toBe(JsonRpcErrorCode.Forbidden);
@@ -1259,7 +1281,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       const { fetchMock, starts } = stubSequence(...bodies.map((b) => () => b.response));
       const t0 = Date.now();
 
-      const call = track(getEdgarApiService().fetchText(DOCUMENT_URL, scope()));
+      const call = track(getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()));
 
       await vi.advanceTimersByTimeAsync(14_999);
       expect(fetchMock).toHaveBeenCalledOnce();
@@ -1290,7 +1312,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       const chunks = ['a', 'b', 'c', 'd', 'e', 'f', 'g'];
       const { fetchMock } = stubSequence(() => tricklingBody(chunks, 10_000));
 
-      const call = track(getEdgarApiService().fetchText(DOCUMENT_URL, scope()));
+      const call = track(getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()));
       await vi.advanceTimersByTimeAsync(59_999);
       expect(call.state.settled).toBe(false);
 
@@ -1306,7 +1328,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
         () => new Response('second try', { status: 200 }),
       );
 
-      const text = getEdgarApiService().fetchText(DOCUMENT_URL, scope());
+      const text = getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope());
       await vi.advanceTimersByTimeAsync(17_000);
 
       expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -1325,7 +1347,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       ];
       const { fetchMock } = stubSequence(...bodies.map((b) => () => b.response));
 
-      const call = track(getEdgarApiService().fetchText(DOCUMENT_URL, scope()));
+      const call = track(getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()));
       // Inside the first 1 s backoff: the first 503 is already released.
       await vi.advanceTimersByTimeAsync(500);
       expect(fetchMock).toHaveBeenCalledOnce();
@@ -1352,7 +1374,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
         () => new Response('third try', { status: 200 }),
       );
 
-      const text = getEdgarApiService().fetchText(DOCUMENT_URL, scope());
+      const text = getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope());
       await vi.advanceTimersByTimeAsync(5_000);
 
       await expect(text).resolves.toBe('third try');
@@ -1367,7 +1389,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       const { fetchMock } = stubSequence(() => page.response);
 
       const error = await rejectionWithTimers(
-        getEdgarApiService().fetchText(DOCUMENT_URL, scope()),
+        getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()),
       );
 
       expect(fetchMock).toHaveBeenCalledOnce();
@@ -1389,7 +1411,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       vi.stubGlobal('fetch', fetchMock);
 
       const call = track(
-        getEdgarApiService().fetchText(DOCUMENT_URL, new CallScope(caller.signal)),
+        getEdgarApiService().sec.fetchText(DOCUMENT_URL, new CallScope(caller.signal)),
       );
       await vi.advanceTimersByTimeAsync(0);
 
@@ -1407,7 +1429,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
 
       const notFound = failingCancel(404);
       stubSequence(() => notFound.response);
-      const missing = api.tryFetchText(DOCUMENT_URL, scope());
+      const missing = api.sec.tryFetchText(DOCUMENT_URL, scope());
       await vi.advanceTimersByTimeAsync(1_000);
       await expect(missing).resolves.toBeNull();
       expect(notFound.state).toEqual({ cancelled: true, pulled: 0 });
@@ -1417,7 +1439,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
         () => retried.response,
         () => new Response('second try', { status: 200 }),
       );
-      const recovered = api.fetchText(`${DOCUMENT_URL}?n=2`, scope());
+      const recovered = api.sec.fetchText(`${DOCUMENT_URL}?n=2`, scope());
       await vi.advanceTimersByTimeAsync(2_000);
       await expect(recovered).resolves.toBe('second try');
       expect(retried.state).toEqual({ cancelled: true, pulled: 0 });
@@ -1431,7 +1453,9 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
           return landing.response;
         }),
       );
-      const cancelled = track(api.fetchText(`${DOCUMENT_URL}?n=3`, new CallScope(caller.signal)));
+      const cancelled = track(
+        api.sec.fetchText(`${DOCUMENT_URL}?n=3`, new CallScope(caller.signal)),
+      );
       await vi.advanceTimersByTimeAsync(0);
       expect(cancelled.state.error as unknown).toBe(CANCELLED);
       expect(landing.state).toEqual({ cancelled: true, pulled: 0 });
@@ -1439,7 +1463,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       // The 429 last: it closes the block gate for the rest of the test.
       const blocked = failingCancel(429, [SEC_BLOCK_PAGE]);
       stubSequence(() => blocked.response);
-      const error = await rejectionWithTimers(api.fetchText(`${DOCUMENT_URL}?n=4`, scope()));
+      const error = await rejectionWithTimers(api.sec.fetchText(`${DOCUMENT_URL}?n=4`, scope()));
       expect(error.code).toBe(JsonRpcErrorCode.RateLimited);
       expect(error.data).toMatchObject({ reason: 'rate_limited' });
       expect(blocked.state).toEqual({ cancelled: true, pulled: 0 });
@@ -1450,7 +1474,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       const { fetchMock } = stubSequence(() => busy.response);
       const callScope = scope();
 
-      const call = track(getEdgarApiService().fetchText(DOCUMENT_URL, callScope));
+      const call = track(getEdgarApiService().sec.fetchText(DOCUMENT_URL, callScope));
       await vi.advanceTimersByTimeAsync(500);
       // The call's other requests spend its budget while this one sleeps its backoff.
       callScope.charge(40_000);
@@ -1502,7 +1526,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       stubSequence(() => body.response);
 
       const error = await rejectionWithTimers(
-        getEdgarApiService().fetchText(DOCUMENT_URL, scope()),
+        getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()),
       );
 
       expect(error.code).toBe(JsonRpcErrorCode.Forbidden);
@@ -1520,7 +1544,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       stubStatus(503, 'Service Unavailable');
 
       const error = await rejectionWithTimers(
-        getEdgarApiService().fetchText(DOCUMENT_URL, scope()),
+        getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()),
       );
 
       expect(error.message).toBe(
@@ -1535,7 +1559,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       const { fetchMock } = stubSequence(() => body.response);
       const callScope = scope();
 
-      const call = track(getEdgarApiService().fetchText(DOCUMENT_URL, callScope));
+      const call = track(getEdgarApiService().sec.fetchText(DOCUMENT_URL, callScope));
       await vi.advanceTimersByTimeAsync(14_999);
       expect(call.state.settled).toBe(false);
       await vi.advanceTimersByTimeAsync(1);
@@ -1560,7 +1584,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       const { starts } = stubSequence(503, 503, () => last.response);
       const t0 = Date.now();
 
-      const call = track(getEdgarApiService().fetchText(DOCUMENT_URL, scope()));
+      const call = track(getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()));
       // Attempts at 0, 1 s, and 3 s; the third body's idle limit runs out at 18 s.
       await vi.advanceTimersByTimeAsync(17_999);
       expect(call.state.settled).toBe(false);
@@ -1582,7 +1606,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       const callScope = scope();
       callScope.charge(33_000);
 
-      const call = track(getEdgarApiService().fetchText(DOCUMENT_URL, callScope));
+      const call = track(getEdgarApiService().sec.fetchText(DOCUMENT_URL, callScope));
       await vi.advanceTimersByTimeAsync(6_999);
       expect(call.state.settled).toBe(false);
       await vi.advanceTimersByTimeAsync(1);
@@ -1599,7 +1623,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       const { fetchMock } = stubSequence(() => body.response);
 
       const call = track(
-        getEdgarApiService().fetchText(DOCUMENT_URL, new CallScope(caller.signal)),
+        getEdgarApiService().sec.fetchText(DOCUMENT_URL, new CallScope(caller.signal)),
       );
       await vi.advanceTimersByTimeAsync(2_000);
       expect(call.state.settled).toBe(false);
@@ -1618,8 +1642,8 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
 
   describe('a 200 whose body is not JSON (#181)', () => {
     it.each([
-      ['fetchJson', () => getEdgarApiService().fetchJson(DOCUMENT_URL, scope())],
-      ['tryFetchJson', () => getEdgarApiService().tryFetchJson(DOCUMENT_URL, scope())],
+      ['fetchJson', () => getEdgarApiService().sec.fetchJson(DOCUMENT_URL, scope())],
+      ['tryFetchJson', () => getEdgarApiService().sec.tryFetchJson(DOCUMENT_URL, scope())],
     ] as const)(
       'sends one request in %s and fails as sec_unreachable without the parser’s text',
       async (_method, call) => {
@@ -1655,7 +1679,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
     it('still returns the same body as text where text is asked for', async () => {
       const { fetchMock } = stubSequence(() => new Response('<html>page</html>', { status: 200 }));
 
-      const text = getEdgarApiService().fetchText(DOCUMENT_URL, scope());
+      const text = getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope());
       await vi.advanceTimersByTimeAsync(1_000);
 
       await expect(text).resolves.toBe('<html>page</html>');
@@ -1670,7 +1694,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       const body = { errorType: 'ConnectionError', errorMessage: 'getaddrinfo EBUSY' };
       const { fetchMock } = stubSequence(() => Response.json(body));
 
-      const json = getEdgarApiService().fetchJson(DOCUMENT_URL, scope());
+      const json = getEdgarApiService().sec.fetchJson(DOCUMENT_URL, scope());
       await vi.advanceTimersByTimeAsync(5_000);
 
       await expect(json).resolves.toEqual(body);
@@ -1968,7 +1992,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
 
     async function readText(response: Response): Promise<string> {
       stubSequence(() => response);
-      const text = getEdgarApiService().fetchText(DOCUMENT_URL, scope());
+      const text = getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope());
       await vi.advanceTimersByTimeAsync(1_000);
       return text;
     }
@@ -2103,7 +2127,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
           }),
       );
 
-      const json = getEdgarApiService().fetchJson(DOCUMENT_URL, scope());
+      const json = getEdgarApiService().sec.fetchJson(DOCUMENT_URL, scope());
       await vi.advanceTimersByTimeAsync(1_000);
 
       await expect(json).resolves.toEqual(body);
@@ -2169,7 +2193,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       vi.stubGlobal('fetch', fetchMock);
 
       const call = track(
-        getEdgarApiService().fetchText(DOCUMENT_URL, new CallScope(caller.signal)),
+        getEdgarApiService().sec.fetchText(DOCUMENT_URL, new CallScope(caller.signal)),
       );
       await vi.advanceTimersByTimeAsync(0);
 
@@ -2204,7 +2228,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       vi.stubGlobal('fetch', fetchMock);
 
       const call = track(
-        getEdgarApiService().fetchText(DOCUMENT_URL, new CallScope(caller.signal)),
+        getEdgarApiService().sec.fetchText(DOCUMENT_URL, new CallScope(caller.signal)),
       );
       await vi.advanceTimersByTimeAsync(0);
 
@@ -2220,7 +2244,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       const fetchMock = stubStatus(503);
 
       const call = track(
-        getEdgarApiService().fetchText(DOCUMENT_URL, new CallScope(caller.signal)),
+        getEdgarApiService().sec.fetchText(DOCUMENT_URL, new CallScope(caller.signal)),
       );
       await vi.advanceTimersByTimeAsync(500);
       // The 503 is in, and the call is sleeping its 1 s backoff.
@@ -2291,7 +2315,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       );
       const t0 = Date.now();
 
-      const call = track(getEdgarApiService().fetchText(DOCUMENT_URL, scope()));
+      const call = track(getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()));
       // 14.9 s of headers + 15 s idle = 29.9 s, then 1 s of backoff: the second attempt
       // gets the 9.1 s left, and its headers are not in by then.
       await vi.advanceTimersByTimeAsync(39_999);
@@ -2313,7 +2337,9 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       const callScope = scope();
       const api = getEdgarApiService();
 
-      const calls = [1, 2, 3].map((n) => track(api.fetchText(`${DOCUMENT_URL}?n=${n}`, callScope)));
+      const calls = [1, 2, 3].map((n) =>
+        track(api.sec.fetchText(`${DOCUMENT_URL}?n=${n}`, callScope)),
+      );
       await vi.advanceTimersByTimeAsync(60_000);
 
       // 15 s each: the third to time out finds the budget spent, and the two sleeping
@@ -2340,13 +2366,13 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       const api = getEdgarApiService();
 
       // 15 + 1 + 15 + 2 = 33 s of the budget spent, then answered.
-      const first = api.fetchText(DOCUMENT_URL, callScope);
+      const first = api.sec.fetchText(DOCUMENT_URL, callScope);
       await vi.advanceTimersByTimeAsync(34_000);
       await expect(first).resolves.toBe('first');
 
       // 2 s to a 503 and 1 s of backoff leave 4 s; the second 503 takes 2 s more, and
       // the 2 s backoff no longer fits.
-      const second = track(api.fetchText(`${DOCUMENT_URL}?n=2`, callScope));
+      const second = track(api.sec.fetchText(`${DOCUMENT_URL}?n=2`, callScope));
       await vi.advanceTimersByTimeAsync(10_000);
       await second.done;
 
@@ -2370,12 +2396,12 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       const spent = scope();
       const api = getEdgarApiService();
 
-      const first = track(api.fetchText(DOCUMENT_URL, spent));
+      const first = track(api.sec.fetchText(DOCUMENT_URL, spent));
       await vi.advanceTimersByTimeAsync(40_000);
       await first.done;
       expect(first.state.error?.data).toEqual(unreachableData());
 
-      const next = track(api.fetchText(`${DOCUMENT_URL}?n=2`, spent));
+      const next = track(api.sec.fetchText(`${DOCUMENT_URL}?n=2`, spent));
       await vi.advanceTimersByTimeAsync(0);
       expect(next.state.error?.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
       expect(next.state.error?.message).toBe(
@@ -2391,7 +2417,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       });
       expect(fetchMock).toHaveBeenCalledTimes(3);
 
-      const other = api.fetchText(`${DOCUMENT_URL}?n=3`, scope());
+      const other = api.sec.fetchText(`${DOCUMENT_URL}?n=3`, scope());
       await vi.advanceTimersByTimeAsync(1_000);
       await expect(other).resolves.toBe('other call');
       expect(fetchMock).toHaveBeenCalledTimes(4);
@@ -2413,7 +2439,7 @@ describe('EdgarApiService.rawFetch — retry and error classification', () => {
       // One silent attempt and its backoff spend 16 s; nothing after it is charged.
       const texts: string[] = [];
       for (let n = 0; n < 5; n++) {
-        const text = api.fetchText(`${DOCUMENT_URL}?n=${n}`, callScope);
+        const text = api.sec.fetchText(`${DOCUMENT_URL}?n=${n}`, callScope);
         await vi.advanceTimersByTimeAsync(40_000);
         texts.push(await text);
       }

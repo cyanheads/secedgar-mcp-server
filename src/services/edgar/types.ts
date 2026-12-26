@@ -8,6 +8,19 @@ export interface CikMatch {
   cik: string;
   /** SEC fund class ID (e.g. "C000092055"). Present only for ETF/mutual-fund tickers resolved via company_tickers_mf.json. */
   classId?: string;
+  /**
+   * The CIK that held this listed symbol last before the match did (#237). A company that
+   * reorganizes under a new registrant leaves its older reports there: `XOM`'s annual figures are
+   * EXXON MOBIL CORP's. The holder can as well be an unrelated company, as `earlierHolderReading`
+   * lets a caller see.
+   */
+  earlierHolderCik?: string;
+  /**
+   * Earlier-holder wording for the match's listed symbol (`XOM was earlier the ticker of …`),
+   * carried on CIK and name lookups as well as ticker lookups so `newRegistrantCaveat` can name
+   * the prior CIK without forcing a `resolvedAs` banner on an exact CIK lookup (#359).
+   */
+  earlierHolderReading?: string;
   exchange?: string;
   /**
    * The former listed name the input matched (#352), whatever `name` the company goes by now.

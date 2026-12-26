@@ -35,8 +35,9 @@ vi.mock('@/services/edgar/data/former-tickers.json', () => ({
 }));
 
 import { companySearchTool } from '@/mcp-server/tools/definitions/company-search.tool.js';
+import { getFinancialsTool } from '@/mcp-server/tools/definitions/get-financials.tool.js';
 import { initEdgarApiService } from '@/services/edgar/edgar-api-service.js';
-import { allText, bag } from '../../support/assertions.js';
+import { allText, bag, wireError } from '../../support/assertions.js';
 import { readCommonMark } from '../../support/commonmark.js';
 
 const json = (body: unknown) =>
@@ -68,6 +69,31 @@ const SUBMISSIONS = {
   },
 };
 
+/** Its Revenues: the third quarter of 2026 from its first 10-Q, and no year. */
+const REVENUES = {
+  cik: 2115436,
+  taxonomy: 'us-gaap',
+  tag: 'Revenues',
+  label: 'Revenues',
+  description: null,
+  entityName: 'ExxonMobil Holdings Corp',
+  units: {
+    USD: [
+      {
+        start: '2026-07-01',
+        end: '2026-09-30',
+        val: 113_164_000_000,
+        accn: '0002115436-26-000020',
+        fy: 2026,
+        fp: 'Q3',
+        form: '10-Q',
+        filed: '2026-11-02',
+        frame: 'CY2026Q3',
+      },
+    ],
+  },
+};
+
 describe('a listed symbol with an earlier holder (#237)', () => {
   beforeEach(() => {
     vi.stubGlobal(
@@ -82,6 +108,9 @@ describe('a listed symbol with an earlier holder (#237)', () => {
           });
         }
         if (url.endsWith('/submissions/CIK0002115436.json')) return json(SUBMISSIONS);
+        if (url.endsWith('/companyconcept/CIK0002115436/us-gaap/Revenues.json')) {
+          return json(REVENUES);
+        }
         return new Response('not found', { status: 404 });
       }),
     );
@@ -101,4 +130,21 @@ describe('a listed symbol with an earlier holder (#237)', () => {
       `⟨strong⟩Resolved as:⟨/strong⟩ ⟨code_inline:${READING}⟩`,
     );
   });
+
+  it.each([
+    ['no_period_data', 'Revenues'],
+    ['no_concept_data', 'net_income'],
+  ])(
+    'get_financials sends a %s caller to the CIK holding the earlier periods',
+    async (reason, concept) => {
+      const result = await runToolContract(getFinancialsTool, { company: 'XOM', concept });
+
+      const { data } = wireError(result);
+      expect(data.reason).toBe(reason);
+      const { hint } = bag(data.recovery);
+      expect(hint).toContain(READING);
+      expect(hint).toContain('retry with company: "0000034088"');
+      expect(allText(result)).toContain('0000034088');
+    },
+  );
 });

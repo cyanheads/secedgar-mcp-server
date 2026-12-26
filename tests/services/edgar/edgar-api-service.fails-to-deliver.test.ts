@@ -123,8 +123,8 @@ function lookUp(month = '2026-09', caller = scope()) {
   const settled = getEdgarApiService()
     .findCusip('PG', PG, month, caller)
     .then(
-      (lookup) => {
-        state.outcome = lookup.kind === 'mapped' ? lookup.security.cusip : lookup.miss.reason;
+      ({ own }) => {
+        state.outcome = 'security' in own ? own.security.cusip : own.reason;
       },
       (rejection: unknown) => {
         state.rejection = rejection;

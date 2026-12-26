@@ -108,6 +108,15 @@ export function formerListingMatches(
   });
 }
 
+/**
+ * Whether SEC's ticker file listed the match as a foreign company's receipts or home shares: its
+ * `/ADR` (or `/ADR/`) registrant files only the depositary's F-6, and its `/FI` (or `/FI/`) one
+ * furnished home-country papers. The company's own registrant, if it has one, is another CIK.
+ */
+export function isForeignShareListing({ listedAs }: CikMatch): boolean {
+  return listedAs !== undefined && /[\\/]\s*(?:ADR|FI)(?:\s*[\\/])?\s*$/i.test(listedAs);
+}
+
 /** The name `cik` was last listed by, or `undefined` when none is on record. */
 export function lastListedName(cik: string, { names }: FormerListedNames): string | undefined {
   return names.find((listed) => listed.cik === cik)?.name;

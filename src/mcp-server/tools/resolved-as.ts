@@ -25,15 +25,34 @@ function entityIndexReading(query: string, hit: EntityNameMatch): string {
     : `'${query}' matched ${hit.name} (${hit.ticker}, CIK ${hit.cik}) in EDGAR's entity index`;
 }
 
+/** `match` with its reading naming the companies of `others` that are not it, which `verb` introduces. */
+function withNamesakes(
+  match: CikMatch,
+  verb: string,
+  others: readonly (CikMatch | EntityNameMatch)[],
+): CikMatch {
+  const namesakes = others.filter(({ cik }) => cik !== match.cik);
+  if (namesakes.length === 0) return match;
+  const names = namesakes.map(({ cik, name = 'a company' }) => ({ cik, name }));
+  const note = `${verb} ${namedCompanies(names)} under that name`;
+  return { ...match, reading: match.reading ? `${match.reading}; ${note}` : note };
+}
+
 /**
  * `match` with its reading naming the entity index's other exact hits for the name (#352): the
  * index can hold a registrant SEC's ticker file never listed, such as the adviser beside its parent.
  */
 export function withIndexNamesakes(match: CikMatch, hits: readonly EntityNameMatch[]): CikMatch {
-  const others = hits.filter(({ cik }) => cik !== match.cik);
-  if (others.length === 0) return match;
-  const namesakes = `EDGAR's entity index also holds ${namedCompanies(others)} under that name`;
-  return { ...match, reading: match.reading ? `${match.reading}; ${namesakes}` : namesakes };
+  return withNamesakes(match, "EDGAR's entity index also holds", hits);
+}
+
+/**
+ * `match`, which the entity index made, with its reading naming the other companies SEC's ticker
+ * file listed by the name (#353): the index holds a company's name of today alone, so it answers
+ * `LendingClub` with a subsidiary of the company listed by it until 2026.
+ */
+export function withListedNamesakes(match: CikMatch, listed: readonly CikMatch[]): CikMatch {
+  return withNamesakes(match, "SEC's ticker file listed", listed);
 }
 
 /** Convert an EDGAR entity-index hit into a {@link CikMatch} carrying its `resolvedAs` reading (#236, #309). */

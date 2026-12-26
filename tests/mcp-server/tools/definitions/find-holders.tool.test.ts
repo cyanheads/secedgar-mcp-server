@@ -103,9 +103,10 @@ function eftsPage(hits: EftsHit[], total: number): EftsResponse {
  * here does. The lookup itself runs in `find-holders.cusip.test.ts` (#329).
  */
 const NOT_LISTED = {
-  kind: 'unmapped',
-  miss: { reason: 'not_listed', filesRead: 2, ticker: 'AAPL' },
+  company: { cik: '0000320193', names: ['Apple Inc.'] },
+  earlier: [],
   others: [],
+  own: { reason: 'not_listed', filesRead: 2, ticker: 'AAPL' },
 };
 
 /** The notice every name search carries, for a default-quarter call (#329). */
@@ -114,6 +115,8 @@ const NAME_MATCH =
 
 const mockApi = {
   findCusip: vi.fn(),
+  /** No CIK here had a separate former listed name. */
+  formerListedNameIn: vi.fn(),
   getAllEntries: vi.fn(),
   /** No CIK here was ever listed. */
   lastListedName: vi.fn(),
@@ -612,13 +615,39 @@ describe('findHoldersTool', () => {
   it.each([
     ['2026-Q2', true],
     ['', true],
-    ['2026-q2', false],
+    ['2026-q2', true],
     ['2026Q2', false],
     ['Q2 2026', false],
     ['2026-Q02', false],
     [' 2026-Q2', false],
   ])('takes quarter %j: %s', (quarter, accepted) => {
     expect(findHoldersTool.input.safeParse({ issuer: 'AAPL', quarter }).success).toBe(accepted);
+  });
+
+  it('fails a malformed quarter as invalid_arguments naming the format, before any request', async () => {
+    const result = await runToolContract(findHoldersTool, { issuer: 'AAPL', quarter: '2026Q2' });
+
+    const error = wireError(result);
+    expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+    expect(error.data.reason).toBe('invalid_arguments');
+    expect(blockText(result.content)).toContain('quarter: Expected YYYY-QN, e.g. 2026-Q1');
+    expect(mockApi.resolveCik).not.toHaveBeenCalled();
+  });
+
+  it('writes a lowercase quarter as YYYY-QN, the spelling staged rows join on (#280)', async () => {
+    mockApi.searchFilings.mockResolvedValue(eftsPage([], 0));
+
+    const result = await runToolContract(findHoldersTool, {
+      issuer: 'Apple',
+      cusip: '037833100',
+      quarter: '2026-q2',
+    });
+
+    expect(result.structuredContent).toMatchObject({
+      quarter: '2026-Q2',
+      filed_from: '2026-07-01',
+      filed_to: '2026-09-30',
+    });
   });
 
   it('renders the ordering-bearing counts and every holder into format()', () => {

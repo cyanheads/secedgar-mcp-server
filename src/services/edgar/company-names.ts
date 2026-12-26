@@ -75,7 +75,7 @@ const DROPPABLE_SUFFIXES = new Set([
  * registry names only — never to the query, whose own suffix must still match, so
  * `Toro Co` never meets `TORO CORP.` and `Rio Tinto plc` never meets RIO TINTO LTD (#155).
  */
-function stripCompanySuffix(name: string): string | undefined {
+export function stripCompanySuffix(name: string): string | undefined {
   const cut = name.lastIndexOf(' ');
   if (cut < 0 || !DROPPABLE_SUFFIXES.has(name.slice(cut + 1).replace(/[.,]$/, ''))) return;
   return name.slice(0, cut).replace(/,$/, '').trimEnd();
@@ -218,6 +218,8 @@ export type NameTier = 0 | 1 | 2 | 3 | 4;
 export const NAME_TIERS: readonly NameTier[] = [0, 1, 2, 3, 4];
 /** The loosest exact tier: 0–2 are exact, 3 is prefix, 4 is substring. */
 export const LAST_EXACT_TIER: NameTier = 2;
+/** The query inside the name, starting a word of it: the one tier that need not start the name. */
+export const SUBSTRING_TIER = 4 satisfies NameTier;
 
 /** A name query's comparison forms, computed once per search for {@link nameTier}. */
 export interface NameQuery {

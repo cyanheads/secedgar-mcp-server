@@ -12,7 +12,7 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { ambiguousMatches } from '@/mcp-server/tools/ambiguous-matches.js';
 import { blockquote } from '@/mcp-server/tools/blockquote.js';
@@ -28,7 +28,11 @@ import {
   limitClamp,
   withLimitClamps,
 } from '@/mcp-server/tools/limit-clamp.js';
-import { type FilerCandidates, resolveFiler } from '@/mcp-server/tools/resolve-filer.js';
+import {
+  type FilerCandidates,
+  readFilerFeed,
+  resolveFiler,
+} from '@/mcp-server/tools/resolve-filer.js';
 import { resolvedAsField } from '@/mcp-server/tools/resolved-as.js';
 import {
   EFTS_DEGRADED_ERROR,
@@ -58,11 +62,11 @@ import type { FilingsRecent } from '@/services/edgar/types.js';
 
 /**
  * First filing date on which every beneficial-ownership filing arrived in the structured
- * format. The legacy `SC 13D` / `SC 13G` names stop dead here: EDGAR full-text search counts
- * 37 legacy filings on 2024-12-17 and zero on 2024-12-18, against 44 structured ones the
- * same day. Filings before it are text or HTML documents with no XML to parse. A few keep the
- * legacy name after it, still text, such as a tender offer's combined SC TO-T/A + SC 13D/A
- * amendment: EDGAR's quarterly indexes list 36 SC 13D/A accessions from 2025-Q1 through 2026-Q3.
+ * format: EDGAR full-text search counts 37 legacy `SC 13D` / `SC 13G` filings on 2024-12-17,
+ * and on 2024-12-18 none, against 44 structured ones. Filings before it are text or HTML
+ * documents with no XML to parse. A tender offer's combined SC TO-T/A + SC 13D/A amendment
+ * still files under the legacy name, as text: EDGAR's quarterly indexes list 36 SC 13D/A
+ * accessions from 2025-Q1 through 2026-Q3.
  */
 const STRUCTURED_FROM = '2024-12-18';
 
@@ -490,22 +494,12 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
     }
     if (match.reading) ctx.enrich({ resolvedAs: match.reading });
 
-    // Bare-CIK fallback: convert a non-existent CIK's submissions 404 to issuer_not_found
-    // instead of leaking the raw SEC URL (#296); cache-hit 404s propagate unchanged.
-    const isBareCikFallback = !match.name && !match.ticker;
-    let submissions: Awaited<ReturnType<typeof api.getSubmissions>>;
-    try {
-      submissions = await api.getSubmissions(match.cik, scope);
-    } catch (err) {
-      if (isBareCikFallback && err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
-        ctx.log.debug('CIK has no submissions feed', { cik: match.cik });
-        throw ctx.fail(
-          'issuer_not_found',
-          `No EDGAR filer found for CIK ${match.cik}. If this looks like an accession-number prefix, it's the filing agent, not the issuer — use secedgar_company_search to find the company.`,
-          { ...ctx.recoveryFor('issuer_not_found') },
-        );
-      }
-      throw err;
+    const submissions = await readFilerFeed(api, match, scope);
+    if (!submissions) {
+      throw ctx.fail(
+        'issuer_not_found',
+        `No EDGAR filer found for CIK ${match.cik}. If this looks like an accession-number prefix, it's the filing agent, not the issuer — use secedgar_company_search to find the company.`,
+      );
     }
     const filer = input.role === 'filer';
     const filedAfter = input.filed_after || undefined;
@@ -1002,22 +996,18 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
         }
       }
 
-      // The blank line closes the person list, so nothing below continues its last quote.
-      lines.push('');
+      // 13G has no purpose item. The blank line closes the person list, so the purpose never
+      // continues its last quote.
       if (f.purpose_of_transaction) {
-        lines.push('**Purpose of transaction:**', ...blockquote(f.purpose_of_transaction));
+        lines.push('', '**Purpose of transaction:**', ...blockquote(f.purpose_of_transaction));
         if (f.purpose_truncated) {
           lines.push(
             '',
             `(Item 4 cut after its first ${charCount(PURPOSE_MAX_CHARS)} characters.)`,
           );
         }
-      } else {
-        lines.push(
-          f.schedule === '13G'
-            ? '**Purpose of transaction:** not applicable — 13G is the passive form and has no purpose item.'
-            : '**Purpose of transaction:** not stated in this filing.',
-        );
+      } else if (f.schedule === '13D') {
+        lines.push('', '**Purpose of transaction:** not stated in this filing.');
       }
     }
 

@@ -18,8 +18,7 @@ import { strToU8, zipSync } from 'fflate';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { seriesFromCompanyFacts } from '@/services/edgar/concept-series.js';
 import type { CompanyFactsFile } from '@/services/edgar/mirror/companyfacts-sync.js';
-import { FISCAL_YEAR_END_READ_BUDGET } from '@/services/edgar/mirror/edgar-mirror.js';
-import { EdgarMirror } from '@/services/edgar/mirror/index.js';
+import { EdgarMirror, FISCAL_YEAR_END_READ_BUDGET } from '@/services/edgar/mirror/edgar-mirror.js';
 import type { CompanyConceptUnit } from '@/services/edgar/types.js';
 import { FILE_A, FILE_B, type TickerEntry, tickerFile } from '../../../support/ticker-files.js';
 

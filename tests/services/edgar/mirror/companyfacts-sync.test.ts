@@ -19,7 +19,7 @@ import {
   fileToRows,
   makeCompanyFactsSync,
 } from '@/services/edgar/mirror/companyfacts-sync.js';
-import { EdgarMirror } from '@/services/edgar/mirror/index.js';
+import { EdgarMirror } from '@/services/edgar/mirror/edgar-mirror.js';
 import { lastModifiedToIso } from '@/services/edgar/mirror/types.js';
 import type { CompanyFactsConcept } from '@/services/edgar/types.js';
 

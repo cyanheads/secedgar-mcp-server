@@ -16,10 +16,12 @@ import {
   limitClamp,
   withLimitClamps,
 } from '@/mcp-server/tools/limit-clamp.js';
+import { readFilerFeed } from '@/mcp-server/tools/resolve-filer.js';
 import {
   entityIndexMatch,
   resolvedAsField,
   withIndexNamesakes,
+  withListedNamesakes,
 } from '@/mcp-server/tools/resolved-as.js';
 import {
   EFTS_DEGRADED_ERROR,
@@ -47,6 +49,7 @@ import {
   subsidiaryPhrase,
   suggestCompanies,
 } from '@/services/edgar/edgar-api-service.js';
+import { isForeignShareListing } from '@/services/edgar/former-listed-names.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
 import { SubmissionsArchiveWalk } from '@/services/edgar/submissions-archive.js';
 import type { CikMatch, FilingsRecent } from '@/services/edgar/types.js';
@@ -234,7 +237,7 @@ const filingLimitClamp = limitClamp({
 
 export const companySearchTool = tool('secedgar_company_search', {
   description:
-    "Find companies and retrieve entity info with optional recent filings. Entry point for most EDGAR workflows — resolves tickers, names, or CIKs to entity details, with accession numbers to pass to secedgar_get_filing. A name SEC's ticker file misses is looked up in EDGAR's entity index of every filer, the file's former listings, then 10-K subsidiaries exhibits, whose filers the not-found error names as possible parents. When a date or form filter carries the scan past the recent submissions window, the full filtered filing history is also staged as df_<id> — inspect it with secedgar_dataframe_describe, then analyze it with secedgar_dataframe_query.",
+    "Find companies and retrieve entity info with optional recent filings. Entry point for most EDGAR workflows — resolves tickers, names, or CIKs to entity details, with accession numbers to pass to secedgar_get_filing. A name SEC's ticker file misses is looked up in the file's former listings and EDGAR's entity index of every filer, then 10-K subsidiaries exhibits, whose filers the not-found error names as possible parents. When a date or form filter carries the scan past the recent submissions window, the full filtered filing history is also staged as df_<id> — inspect it with secedgar_dataframe_describe, then analyze it with secedgar_dataframe_query.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   // Agent-facing context — notice for empty filings (e.g. filtered form types with
@@ -434,8 +437,8 @@ export const companySearchTool = tool('secedgar_company_search', {
     if (local.length > 1) throw ambiguous(local);
     let [match] = local;
     if (!match) {
-      // Every ticker and name on file missed: EDGAR's entity index, then the names the ticker
-      // file used to list companies under (#352), then 10-K subsidiaries exhibits (#236). None
+      // Every ticker and name on file missed: the names the ticker file used to list companies
+      // under (#352) beside EDGAR's entity index, then 10-K subsidiaries exhibits (#236). None
       // holds a non-US listing code (`7203.T`), and a query with no letter or digit names nothing,
       // so neither is looked up.
       const listingNote = nonUsListingNote(input.query);
@@ -446,19 +449,28 @@ export const companySearchTool = tool('secedgar_company_search', {
       const best = index && bestTierHits(input.query, index.matches);
       const [hit] = best?.hits ?? [];
       const exact = best && best.tier <= LAST_EXACT_TIER ? best.hits : [];
-      if (hit && exact.length === 1) {
-        match = entityIndexMatch(input.query, hit);
-      } else if (index) {
+      if (index) {
         const formerlyListed = await api.resolveNameFallback(input.query, scope);
-        if (formerlyListed.length > 1) {
+        // Against one company listed by the name, the index's one exact hit is seldom the company
+        // meant (#353): for `Skillz` it is an unlisted namesake, for `Dow Chemical` a second
+        // registrant. Where none was, or several were, that hit answers, as it does against the
+        // registrant of a foreign company's receipts (`AIA Group Ltd/ADR`).
+        const [listed, ...others] = formerlyListed;
+        const [only] = exact;
+        const oneOther =
+          listed &&
+          others.length === 0 &&
+          listed.cik !== only?.cik &&
+          !isForeignShareListing(listed);
+        if (only && exact.length === 1 && !oneOther) {
+          match = withListedNamesakes(entityIndexMatch(input.query, only), formerlyListed);
+        } else if (others.length > 0) {
           throw ambiguous(
             matchesByCik<CikMatch>([...formerlyListed, ...exact]),
             partialIndexTotal(index),
           );
-        }
-        [match] = formerlyListed;
-        if (match) {
-          match = withIndexNamesakes(match, exact);
+        } else if (listed) {
+          match = withIndexNamesakes(listed, exact);
         } else if (best && best.hits.length > 1) {
           throw ambiguous(best.hits, partialIndexTotal(index));
         }
@@ -506,26 +518,8 @@ export const companySearchTool = tool('secedgar_company_search', {
     }
     if (match.reading) ctx.enrich({ resolvedAs: match.reading });
 
-    // Bare-CIK fallback: resolveCik returns { cik } with no name/ticker when a numeric
-    // query missed the ticker cache — getSubmissions 404s for non-existent CIKs (#55).
-    // For cache-hit matches (name or ticker present), a 404 signals an EDGAR-side
-    // problem and must propagate unchanged.
-    const isBareCikFallback = !match.name && !match.ticker;
-    let submissions: Awaited<ReturnType<typeof api.getSubmissions>>;
-    try {
-      submissions = await api.getSubmissions(match.cik, scope);
-    } catch (err) {
-      if (isBareCikFallback && err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
-        ctx.log.debug('CIK not found in EDGAR submissions', {
-          cik: match.cik,
-          query: input.query,
-        });
-        throw ctx.fail('no_match', `No company found for '${input.query}'.`, {
-          ...ctx.recoveryFor('no_match'),
-        });
-      }
-      throw err;
-    }
+    const submissions = await readFilerFeed(api, match, scope);
+    if (!submissions) throw ctx.fail('no_match', `No company found for '${input.query}'.`);
 
     ctx.log.info('Company resolved', {
       query: input.query,

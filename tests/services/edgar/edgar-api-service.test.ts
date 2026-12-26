@@ -128,6 +128,30 @@ describe('suggestCompanies', () => {
     expect(suggestions[0]).toMatchObject({ cik: '0000789019', ticker: 'MSFT' });
   });
 
+  it.each([
+    ['Nvidea', 'NVDA'],
+    ['Phizer', 'PFE'],
+    ['Boing', 'BA'],
+    ['Broadcomm', 'AVGO'],
+  ])(
+    'puts the company %s misspells ahead of short tickers sharing its letters',
+    (typed, ticker) => {
+      const listed: CikMatch[] = [
+        { cik: '0001852551', name: 'Nova Minerals Corp', ticker: 'NVA' },
+        { cik: '0001195737', name: 'Nuveen AMT-Free Quality Municipal Income Fund', ticker: 'NEA' },
+        { cik: '0001412408', name: 'Phreesia, Inc.', ticker: 'PHR' },
+        { cik: '0001039765', name: 'ING GROEP NV', ticker: 'ING' },
+        { cik: '0000079282', name: 'BROWN & BROWN, INC.', ticker: 'BRO' },
+        { cik: '0001045810', name: 'NVIDIA CORP', ticker: 'NVDA' },
+        { cik: '0000078003', name: 'PFIZER INC', ticker: 'PFE' },
+        { cik: '0000012927', name: 'BOEING CO', ticker: 'BA' },
+        { cik: '0001730168', name: 'Broadcom Inc.', ticker: 'AVGO' },
+      ];
+
+      expect(suggestCompanies(typed, listed)[0]?.ticker).toBe(ticker);
+    },
+  );
+
   it('returns an empty array when no entry clears the threshold', () => {
     const suggestions = suggestCompanies('zzzzzzzzz completely unrelated', entries);
     expect(suggestions).toHaveLength(0);

@@ -78,21 +78,82 @@ export function readFormerTicker(input: string, lookup: FormerTickerLookup): Cik
 }
 
 /**
- * A listed symbol's match, with a `reading` naming each earlier holder of the symbol the asset
- * records — the current holder's own CIK never counts (`XOM` keeps ExxonMobil Holdings Corp and
- * names EXXON MOBIL CORP). The match itself when there is none; the indexed entry is never written.
+ * Attach earlier-holder metadata (`earlierHolderCik`, `earlierHolderReading`) for a currently
+ * listed company whose symbol was previously held by another CIK, without setting `reading`
+ * (so exact CIK/name lookups keep `resolvedAs` absent while `newRegistrantCaveat` can still
+ * name the earlier CIK, #359).
  */
-export function withEarlierHolders(listed: CikMatch, lookup: FormerTickerLookup): CikMatch {
+export function withEarlierHolderMeta(listed: CikMatch, lookup: FormerTickerLookup): CikMatch {
   const symbol = listed.ticker;
   if (symbol === undefined) return listed;
   const earlier = (lookup.formerTickers.get(symbol.toUpperCase()) ?? []).filter(
     (holder) => holder.cik !== listed.cik,
   );
-  if (earlier.length === 0) return listed;
+  const [latest] = earlier;
+  if (!latest) return listed;
   return {
     ...listed,
-    reading: `${symbol} was earlier the ticker ${ofEach(earlier.map((h) => held(h, lookup)))} in SEC's ticker file`,
+    earlierHolderCik: latest.cik,
+    earlierHolderReading: `${symbol} was earlier the ticker ${ofEach(earlier.map((h) => held(h, lookup)))} in SEC's ticker file`,
   };
+}
+
+/**
+ * A listed symbol's match, with a `reading` naming each earlier holder of the symbol the asset
+ * records — the current holder's own CIK never counts (`XOM` keeps ExxonMobil Holdings Corp and
+ * names EXXON MOBIL CORP). The match itself when there is none; the indexed entry is never written.
+ */
+export function withEarlierHolders(listed: CikMatch, lookup: FormerTickerLookup): CikMatch {
+  const withMeta = withEarlierHolderMeta(listed, lookup);
+  return withMeta.earlierHolderReading
+    ? { ...withMeta, reading: withMeta.earlierHolderReading }
+    : withMeta;
+}
+
+/**
+ * How to reach data a ticker's current holder lacks, or `undefined` when nobody held it
+ * before: a company that reorganized under a new registrant kept its ticker, and its older
+ * periods stayed under the CIK that held it.
+ */
+export function earlierHolderHint({
+  earlierHolderCik,
+  earlierHolderReading,
+  reading,
+}: CikMatch): string | undefined {
+  if (!earlierHolderCik) return;
+  const intro = earlierHolderReading ?? reading;
+  if (!intro) return;
+  return `${intro}. If that is the same company before a reorganization, its earlier periods are under that CIK: retry with company: "${earlierHolderCik}".`;
+}
+
+/** Options shaping {@link newRegistrantCaveat}'s clause when no annual report exists. */
+export interface NewRegistrantCaveatOptions {
+  /** Concept name (`get_financials`), inserted as `with <concept>`. */
+  readonly concept?: string;
+  /** Requested period filter; `'annual'` states no annual values are here and names retry periods. */
+  readonly periodType?: 'annual' | 'quarterly' | 'both' | 'all';
+  /** Period types suggested on retry when `periodType` is `'annual'` (defaults to `['quarterly']`). */
+  readonly retryPeriodTypes?: readonly ('quarterly' | 'both' | 'all')[];
+}
+
+/**
+ * The caveat for a registrant whose XBRL data holds no annual report (#359), so quarters it
+ * did not file read as such and not as a gap in SEC's tagging. ExxonMobil Holdings took over
+ * the `XOM` ticker in 2026 and holds two years of second and third quarters.
+ */
+export function newRegistrantCaveat(
+  match: CikMatch,
+  conceptOrOptions?: string | NewRegistrantCaveatOptions,
+): string {
+  const options: NewRegistrantCaveatOptions =
+    typeof conceptOrOptions === 'string' ? { concept: conceptOrOptions } : (conceptOrOptions ?? {});
+  const { concept, periodType, retryPeriodTypes = ['quarterly'] } = options;
+  const hint = earlierHolderHint(match);
+  const clause =
+    periodType === 'annual'
+      ? `no annual values are here — retry with period_type: ${retryPeriodTypes.map((p) => `"${p}"`).join(' or ')}.`
+      : 'only the periods its quarterly reports cover are here.';
+  return `This registrant (CIK ${match.cik}) has no annual report ${concept ? `with ${concept} ` : ''}in SEC's XBRL data, so ${clause}${hint ? ` ${hint}` : ''}`;
 }
 
 /** `Name (TICKER, CIK …) as late as YYYY-MM`: the holder's current listing when it has one. */

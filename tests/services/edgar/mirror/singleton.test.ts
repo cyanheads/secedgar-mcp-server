@@ -10,9 +10,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { EdgarMirror } from '@/services/edgar/mirror/edgar-mirror.js';
 import {
   closeEdgarMirror,
-  EdgarMirror,
   getEdgarMirror,
   initEdgarMirror,
 } from '@/services/edgar/mirror/index.js';
