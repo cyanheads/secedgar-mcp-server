@@ -15,8 +15,15 @@
  * | `a NEAR(5) b`, `a NEAR (5) b` | within 5 words, on full-text search alone |
  *
  * EDGAR's side of each rule was read from the compiled query its search response echoes.
+ *
+ * Words beside an OR that look like a phrase left without its quotation marks change nothing in
+ * that reading. {@link phraseSearch} gives the query with them quoted, to offer the caller (#376).
  * @module mcp-server/tools/filing-query
  */
+
+import { escapeMarkdownInline, markdown } from '@cyanheads/mcp-ts-core/utils';
+import { OR } from '@/services/edgar/concept-series.js';
+import { AND } from '@/services/edgar/fiscal-periods.js';
 
 /** One search term; a phrase's `text` is held without its quotes. */
 interface Term {
@@ -44,8 +51,17 @@ type QueryNode = Term | Near | Group;
 const isGroup = <N extends QueryNode>(node: N): node is Extract<N, Group> =>
   node.kind === 'all' || node.kind === 'any';
 
+/** Bare words of a query as typed, from `start` to `end`, and the phrase quoting them would make. */
+interface LoosePhrase {
+  end: number;
+  start: number;
+  text: string;
+}
+
 /** A parsed query. */
 export interface FilingQuery {
+  /** The {@link loosePhrases} of the text, in order. */
+  loose: LoosePhrase[];
   /** The text holds syntax EDGAR full-text search misreads, so it is sent respelled. */
   respelled: boolean;
   /** What to match, or `undefined` when the text holds no term. */
@@ -62,6 +78,8 @@ export interface QueryRefusal {
   hint: string;
   /** The parts of the query {@link problem} quotes. */
   parts: string[];
+  /** The {@link phraseSearch} {@link hint} opens with, apart from {@link searches}, which run together. */
+  phrases: string | undefined;
   /** What cannot be evaluated, and why. */
   problem: string;
   /** Complete `query` values that together answer as much of the query as separate searches can. */
@@ -87,8 +105,19 @@ export function foldDoubleQuotes(text: string): string {
   return text.replace(/[“”„‟]/g, '"');
 }
 
+/** A bare word, and where it stands in the text. */
+interface WordToken {
+  end: number;
+  start: number;
+  text: string;
+  type: 'word';
+}
+
 type Token =
-  { type: 'open' | 'close' | 'or' | 'not' } | { type: 'near' | 'word' | 'phrase'; text: string };
+  { type: 'open' | 'close' | 'or' | 'not' } | { type: 'near' | 'phrase'; text: string } | WordToken;
+
+/** The most words read as one phrase left unquoted; more are a sentence, or a list of terms. */
+const MAX_LOOSE_WORDS = 5;
 
 const WHITESPACE_RE = /\s/;
 /** What makes a run of characters searchable text, `*` included. */
@@ -257,8 +286,9 @@ function tokenize(text: string): { depth: number; respelled: boolean; tokens: To
         at++;
         continue;
       }
+      const start = at;
       const end = wordEnd(at);
-      const word = text.slice(at, end);
+      const word = text.slice(start, end);
       at = end;
       // EDGAR requires a word its index holds nothing of, such as `&`, and so finds no document.
       if (word === 'AND' || !SEARCHABLE_RE.test(word)) respelled = true;
@@ -274,20 +304,91 @@ function tokenize(text: string): { depth: number; respelled: boolean; tokens: To
           tokens.push({ type: 'near', text: `NEAR(${digits})` });
           at = partner + 1;
         } else {
-          tokens.push({ type: 'word', text: word });
+          tokens.push({ type: 'word', text: word, start, end });
         }
+      } else if (NEAR_RE.test(word)) {
+        tokens.push({ type: 'near', text: word });
       } else {
-        tokens.push({ type: NEAR_RE.test(word) ? 'near' : 'word', text: word });
+        tokens.push({ type: 'word', text: word, start, end });
       }
     }
   }
   return { tokens, respelled, depth: deepest };
 }
 
+/** All that stands between two words side by side: space, or a lone `&`, as in `Johnson & Johnson`. */
+const BESIDE_RE = /^\s+(?:&\s+)*$/;
+
+/** Whether `next` carries on from `word`: nothing between them, and no punctuation that parts them. */
+const continues = (text: string, word: WordToken, next: WordToken): boolean =>
+  BESIDE_RE.test(text.slice(word.end, next.start)) &&
+  !/[,;:!?]$/.test(word.text) &&
+  !/^['‘]/.test(next.text);
+
+/**
+ * A term without the single quotes or end punctuation around it, each run of whitespace one space.
+ * EDGAR's index holds none of that: `'net`, `tariffs,`, and `"net sales,"` find what they name.
+ */
+function bareText(text: string): string {
+  let start = 0;
+  let end = text.length;
+  while (/['‘’]/.test(text[start] ?? '')) start++;
+  while (/['’.,;:!?]/.test(text[end - 1] ?? '')) end--;
+  return text.slice(start, end).replace(/\s+/g, ' ');
+}
+
+/**
+ * Each run of two to {@link MAX_LOOSE_WORDS} words side by side whose first or last word an OR
+ * joins: a phrase typed without its quotation marks, or words meant one by one, which the text
+ * cannot tell apart. `AND`, `+`, `-`, `NOT`, a parenthesis, a quote, and punctuation part words, so
+ * this reads the text as typed, before the parse drops them. `joins` holds the tokens beside each
+ * OR. Linear in the text.
+ *
+ * None are given when quoting them would misread the query: an OR joins two words that hold a
+ * digit (`10-K OR 10-Q`), like with like; a run is longer; or a run touches a `NEAR()`.
+ */
+function loosePhrases(
+  text: string,
+  tokens: readonly Token[],
+  joins: ReadonlyArray<readonly [left: number, right: number]>,
+): LoosePhrase[] {
+  const holdsDigit = (token: Token | undefined) => token?.type === 'word' && /\d/.test(token.text);
+  if (joins.some((sides) => sides.every((side) => holdsDigit(tokens[side])))) return [];
+
+  // An OR ends the run before it, so one set serves the last words and the first.
+  const joined = new Set(joins.flat());
+  const phrases: LoosePhrase[] = [];
+  for (let first = 0, last = 0; first < tokens.length; first = last + 1) {
+    last = first;
+    const lead = tokens[first];
+    if (lead?.type !== 'word') continue;
+    // A `+`, `-`, or NOT takes the one word after it.
+    const signed = tokens[first - 1]?.type === 'not' || text[lead.start - 1] === '+';
+    const singleQuoted = /^['‘]/.test(lead.text);
+    let word = lead;
+    while (!signed && !(singleQuoted && /['’]$/.test(word.text))) {
+      const next = tokens[last + 1];
+      if (next?.type !== 'word' || !continues(text, word, next)) break;
+      word = next;
+      last++;
+    }
+    if (last === first || !(joined.has(first) || joined.has(last))) continue;
+    const besideNear = tokens[first - 1]?.type === 'near' || tokens[last + 1]?.type === 'near';
+    if (besideNear || last - first >= MAX_LOOSE_WORDS) return [];
+    const { start } = lead;
+    const { end } = word;
+    phrases.push({ start, end, text: bareText(text.slice(start, end)) });
+  }
+  return phrases;
+}
+
 /** Parse a query's free text, its entity token removed and its double quotes straight. */
 export function parseFilingQuery(typed: string): FilingQuery {
   const { tokens, respelled: spelled, depth } = tokenize(typed);
-  if (depth > MAX_GROUP_DEPTH) return { typed, root: undefined, respelled: true, tooDeep: true };
+  if (depth > MAX_GROUP_DEPTH) {
+    return { typed, root: undefined, loose: [], respelled: true, tooDeep: true };
+  }
+  const joins: Array<[left: number, right: number]> = [];
   let respelled = spelled;
   let at = 0;
 
@@ -328,6 +429,7 @@ export function parseFilingQuery(typed: string): FilingQuery {
     const clauses: QueryNode[][] = [];
     let joined = false;
     let exclusions = 0;
+    let lastRead = -1;
     for (let token = tokens[at]; token && token.type !== 'close'; token = tokens[at]) {
       if (token.type === 'not') {
         at++;
@@ -342,11 +444,17 @@ export function parseFilingQuery(typed: string): FilingQuery {
         joined = clauses.length > 0;
         continue;
       }
+      const first = at;
       const node = nearChain(operand());
       if (node) {
         const read = exclusions > 0 ? { ...node, negated: !node.negated } : node;
-        if (joined) clauses.at(-1)?.push(read);
-        else clauses.push([read]);
+        if (joined) {
+          clauses.at(-1)?.push(read);
+          joins.push([lastRead, first]);
+        } else {
+          clauses.push([read]);
+        }
+        lastRead = at - 1;
       }
       exclusions = 0;
       joined = false;
@@ -357,7 +465,7 @@ export function parseFilingQuery(typed: string): FilingQuery {
   };
 
   const root = sequence();
-  return { typed, root, respelled, tooDeep: false };
+  return { typed, root, loose: loosePhrases(typed, tokens, joins), respelled, tooDeep: false };
 }
 
 /**
@@ -635,6 +743,62 @@ function splitSearches(plan: Plan): string[] | undefined {
   ];
 }
 
+/** The first part of the query a reader of the range does not evaluate as typed. */
+function unreadPart(plan: Plan, readers: QueryReaders): Problem | undefined {
+  const near = readers.archive ? firstNear(plan) : undefined;
+  if (near) return { does: 'alone reads NEAR()', parts: [render(near)] };
+  return readers.fullText ? fullTextProblem(plan) : undefined;
+}
+
+/**
+ * The query with each of its {@link loosePhrases} quoted and `entity` in front, for a caller who
+ * meant phrases, or `undefined` when it has none or the range cannot answer that search either.
+ */
+export function phraseSearch(
+  { loose, typed }: FilingQuery,
+  readers: QueryReaders,
+  entity: string | undefined,
+): string | undefined {
+  if (loose.length === 0) return;
+  let text = '';
+  let at = 0;
+  for (const phrase of loose) {
+    text += `${typed.slice(at, phrase.start)}"${phrase.text}"`;
+    at = phrase.end;
+  }
+  text = `${text}${typed.slice(at)}`.replace(/\s+/g, ' ').trim();
+  const quoted = parseFilingQuery(text);
+  if (!quoted.root || unreadPart(planOf(quoted.root), readers)) return;
+  // The respelled form drops an AND or a + that kept two words apart, and would read as loose itself.
+  const respelled = queryText(quoted);
+  const search = parseFilingQuery(respelled).loose.length > 0 ? text : respelled;
+  return entity ? `${entity} ${search}` : search;
+}
+
+/**
+ * What a query that runs says of its {@link loosePhrases}: which terms OR joined and which stayed
+ * required, then the {@link phraseSearch}. Authored Markdown; `undefined` when that is.
+ */
+export function phraseNotice(
+  query: FilingQuery,
+  readers: QueryReaders,
+  entity: string | undefined,
+): string | undefined {
+  const search = phraseSearch(query, readers, entity);
+  if (!query.root || !search) return;
+  const shown = (node: Plan): string =>
+    escapeMarkdownInline(
+      node.kind === 'word' && !node.negated ? bareText(node.text) : renderMember(node),
+    );
+  const clauses = clausesOf(planOf(query.root));
+  const matched = clauses
+    .filter((clause): clause is PlanGroup => clause.kind === 'any')
+    .map((group) => OR.format(group.nodes.map(shown)));
+  const required = clauses.filter((clause) => clause.kind !== 'any' && !clause.negated).map(shown);
+  if (required.length > 0) matched.push(`required ${AND.format(required)}`);
+  return `OR joins only the word or quoted phrase on each side: this search matched ${matched.join(', and ')}. If you meant phrases, search ${markdown().inlineCode(search).build()}.`;
+}
+
 /**
  * Why the readers a date range uses cannot answer the query, or `undefined` when they can.
  * `entity` is the entity token to lead each replacement search with.
@@ -649,21 +813,19 @@ export function queryRefusal(
       problem: `The query nests groups more than ${MAX_GROUP_DEPTH} deep.`,
       hint: 'Remove the parentheses that only repeat a group.',
       parts: [],
+      phrases: undefined,
       searches: [],
     };
   }
   if (!query.root) return;
   const plan = planOf(query.root);
-  const near = readers.archive ? firstNear(plan) : undefined;
-  const refused = near
-    ? { does: 'alone reads NEAR()', parts: [render(near)] }
-    : readers.fullText
-      ? fullTextProblem(plan)
-      : undefined;
+  const refused = unreadPart(plan, readers);
   if (!refused) return;
 
   const ways: string[] = [];
-  if (near && readers.fullText) ways.push('Start the range at 2001-01-01 to keep NEAR().');
+  if (readers.archive && readers.fullText && firstNear(plan)) {
+    ways.push('Start the range at 2001-01-01 to keep NEAR().');
+  }
   const searchable = searchablePlan(plan, readers);
   if (searchable?.dropped) {
     ways.push('An exclusion takes a whole word or phrase, each after its own NOT.');
@@ -690,10 +852,15 @@ export function queryRefusal(
       'Use whole words, one search per alternative, and one word on each side of a NEAR().',
     );
   }
+  const phrases = phraseSearch(query, readers, entity);
+  const hint = ways.join(' ');
   return {
     problem: `EDGAR full-text search (2001 onward) ${refused.does}: ${refused.parts.join(' and ')}.`,
-    hint: ways.join(' '),
+    hint: phrases
+      ? `OR joins only the word or quoted phrase on each side. If you meant phrases, search ${phrases}. Otherwise, ${hint.charAt(0).toLowerCase()}${hint.slice(1)}`
+      : hint,
     parts: refused.parts,
+    phrases,
     searches,
   };
 }
@@ -723,10 +890,11 @@ const isWordChar = (text: string, at: number): boolean => /\w/.test(text[at] ?? 
 /**
  * Compile one term to a matcher over folded filing text. Words and phrases start and end at word
  * boundaries, so `revenue` does not match `unrevenued`; a `*` ending a word matches the rest of it.
- * Matched as text, since a term has no length limit and a regular expression does.
+ * Matched as text, since a term has no length limit and a regular expression does, but only its
+ * {@link bareText}, as full-text search matches it.
  */
 function termMatcher({ text }: Term): (document: string) => boolean {
-  const term = foldForScan(text);
+  const term = foldForScan(bareText(text));
   const openEnded = term.endsWith('*');
   // The pieces between words left open by a `*`; a `*` standing alone in a phrase is text.
   const [first = '', ...rest] = (openEnded ? term.slice(0, -1) : term).split(/(?<=[^ ])\*(?= )/);

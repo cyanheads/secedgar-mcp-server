@@ -11,6 +11,7 @@ import { describe, expect, it } from 'vitest';
 import {
   calendarDateString,
   checkFilingDates,
+  dateWindowCheck,
   filingDateField,
   isCalendarDate,
 } from '@/mcp-server/tools/filing-dates.js';
@@ -80,6 +81,24 @@ describe('checkFilingDates', () => {
     ],
   ])('reports %o as %j', (value, expected) => {
     expect(issues(value)).toEqual(expected);
+  });
+
+  it('names the fields of the pair it checks', () => {
+    const traded = z
+      .object({
+        traded_after: filingDateField('Lower bound.'),
+        traded_before: filingDateField('Upper bound.'),
+      })
+      .superRefine(dateWindowCheck('traded_after', 'traded_before'));
+    const reported = (value: Record<string, string>) =>
+      traded.safeParse(value).error?.issues.map((i) => `${i.path.join('.')}: ${i.message}`);
+
+    expect(reported({ traded_after: '2026-11-01', traded_before: '2026-10-01' })).toEqual([
+      'traded_after: 2026-11-01 is after traded_before 2026-10-01; swap the bounds',
+    ]);
+    expect(reported({ traded_after: '', traded_before: '2026-02-30' })).toEqual([
+      'traded_before: 2026-02-30 is not a calendar date',
+    ]);
   });
 
   it('leaves a malformed bound to its pattern and judges no window with it', () => {

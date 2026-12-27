@@ -20,6 +20,7 @@ import { checkFilingDates, filingDateField } from '@/mcp-server/tools/filing-dat
 import {
   foldDoubleQuotes,
   parseFilingQuery,
+  phraseNotice,
   queryRefusal,
   queryText,
   textMatcher,
@@ -288,7 +289,7 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
       .string()
       .optional()
       .describe(
-        'Why nothing matched, how to reach filings past this page, or that offset passed the filings available.',
+        'Why nothing matched, how to reach filings past this page, that offset passed the filings available, or how OR read words that look like unquoted phrases.',
       ),
     truncated: z
       .boolean()
@@ -383,7 +384,7 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
             .trim()
             .min(1, 'Query cannot be blank')
             .describe(
-              'Full-text search query. Terms are AND\'d. Supports: exact phrases ("material weakness"), one OR group (a OR b c needs c), exclusion (-preliminary, NOT preliminary), wildcard suffix (account*), NEAR(5) from 2001 on, entity targeting (one ticker:AAPL or cik:320193 term, never led by - or NOT).',
+              'Terms are AND\'d. Supports exact phrases ("material weakness"), one OR group (OR joins only the word or quoted phrase on each side: a OR "b c"), exclusion (-preliminary, NOT preliminary), wildcard suffix (account*), NEAR(5) from 2001 on, and one ticker:AAPL or cik:320193 term, never led by - or NOT.',
             ),
         ])
         .optional()
@@ -627,22 +628,20 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
 
     // Syntax a side of the range cannot evaluate fails here, before any request, rather
     // than answering a different query with an exact count (#333).
-    const refusal = queryRefusal(
-      parsed,
-      {
-        archive: dates !== undefined && dates.startDate < EFTS_FULLTEXT_FLOOR,
-        fullText: !dates || dates.endDate >= EFTS_FULLTEXT_FLOOR,
-      },
-      token && `${token.kind}:${token.value}`,
-    );
+    const readers = {
+      archive: dates !== undefined && dates.startDate < EFTS_FULLTEXT_FLOOR,
+      fullText: !dates || dates.endDate >= EFTS_FULLTEXT_FLOOR,
+    };
+    const entity = token && `${token.kind}:${token.value}`;
+    const refusal = queryRefusal(parsed, readers, entity);
     if (refusal) {
-      const { problem, hint, parts, searches } = refusal;
+      const { problem, hint, parts, phrases, searches } = refusal;
       throw ctx.fail(
         'unsupported_query_syntax',
         `${problem} ${hint}`,
         { recovery: { hint }, searches },
         // content[] prints each search as code, unescaped, to be sent back as written.
-        { literals: [...parts, ...searches] },
+        { literals: [...parts, ...searches, ...(phrases ? [phrases] : [])] },
       );
     }
     const query = queryText(parsed);
@@ -658,6 +657,9 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
 
     // Every notice below goes through this, which opens it with a respelled form's reading (#335).
     const notices = formNotices(ctx, input.forms);
+    // ...and with how OR read words that may be phrases left unquoted, whatever else it says (#376).
+    const unquoted = phraseNotice(parsed, readers, entity);
+    if (unquoted) notices.open(unquoted);
 
     const hasFreeText = query !== '';
     if (dates && dates.startDate < EFTS_FULLTEXT_FLOOR) {

@@ -2,6 +2,7 @@
  * @fileoverview How `secedgar_search_filings` reads boolean syntax on both sides of 2001-01-01
  * (#333): the pre-2001 local scan evaluates the query, the 2001-onward search is sent text EDGAR
  * full-text search reads the same way, and a range neither can answer fails before any request.
+ * An OR between words that may be phrases left unquoted is answered as typed, and says so (#376).
  * The grammar itself is tabled in `tests/mcp-server/tools/filing-query.test.ts`.
  * @module tests/mcp-server/tools/definitions/search-filings.query-syntax
  */
@@ -22,9 +23,10 @@ vi.mock('@/services/canvas-bridge/canvas-bridge.js', async (importOriginal) => (
   getCanvasBridge: vi.fn(),
 }));
 
+import { getCanvasBridge } from '@/services/canvas-bridge/canvas-bridge.js';
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 import { allText, bag, records, wireError } from '../../../support/assertions.js';
-import { readCommonMark } from '../../../support/commonmark.js';
+import { codeSpansIn, readCommonMark } from '../../../support/commonmark.js';
 
 const APPLE = { cik: '0000320193', name: 'Apple Inc.', ticker: 'AAPL' };
 
@@ -320,6 +322,171 @@ describe('searchFilingsTool — one reading across a range spanning 2001-01-01 (
       searches: ['cik:320193 Macintosh', 'cik:320193 zebrafish unicorn'],
     });
     noRequestSent();
+  });
+});
+
+describe('searchFilingsTool — phrases typed without quotation marks beside an OR (#376)', () => {
+  /** `count` 10-K full-text hits filed from 2003 on, one per filing. */
+  const serveFullText = (count: number) =>
+    mockApi.searchFilings.mockResolvedValue({
+      hits: {
+        total: { value: count, relation: 'eq' },
+        hits: Array.from({ length: count }, (_, i) => ({
+          _id: `0000320193-03-${String(i).padStart(6, '0')}:a.htm`,
+          _score: 1,
+          _source: {
+            form: '10-K',
+            file_date: `2003-01-0${i + 1}`,
+            display_names: ['APPLE COMPUTER INC'],
+            ciks: [APPLE.cik],
+          },
+        })),
+      },
+      query: { from: 0, size: 100, query: '' },
+    });
+  const serveCanvas = () =>
+    vi.mocked(getCanvasBridge).mockReturnValue({
+      registerDataframe: vi.fn(async (_ctx: unknown, { rows }: { rows: unknown[] }) => ({
+        tableName: 'df_ABCDE_FGHIJ',
+        rowCount: rows.length,
+        expiresAt: '2027-01-01T00:00:00.000Z',
+        columnSchema: [],
+      })),
+    } as never);
+
+  beforeEach(() => {
+    vi.mocked(getCanvasBridge).mockReturnValue(undefined);
+  });
+
+  it('answers a query it can run as typed, and says how OR read it', async () => {
+    serveFullText(3);
+    const result = await run({ query: 'ticker:WFC data breach OR ransomware attack' });
+
+    const search = 'ticker:WFC "data breach" OR "ransomware attack"';
+    expect(bag(result.structuredContent)).toMatchObject({
+      total: 3,
+      effectiveQuery: 'data breach OR ransomware attack (entity scope: CIK 0000320193)',
+      notice: `OR joins only the word or quoted phrase on each side: this search matched breach or ransomware, and required data and attack. If you meant phrases, search \`${search}\`.`,
+    });
+    expect(sentQueries()).toEqual(['data breach OR ransomware attack']);
+    expect(codeSpansIn(allText(result))).toContain(search);
+  });
+
+  it('opens the hint of a query it refuses with the phrases, before the split searches', async () => {
+    const result = await run({
+      query: 'ticker:WFC asset cap OR consent order OR enforcement action',
+    });
+
+    const search = 'ticker:WFC "asset cap" OR "consent order" OR "enforcement action"';
+    const searches = [
+      'ticker:WFC asset cap OR consent order action',
+      'ticker:WFC asset cap OR consent enforcement action',
+    ];
+    const hint = `OR joins only the word or quoted phrase on each side. If you meant phrases, search ${search}. Otherwise, run these searches and combine their rows: ${searches.join(' ; ')}`;
+    const error = wireError(result);
+    expect(error.data).toMatchObject({
+      reason: 'unsupported_query_syntax',
+      recovery: { hint },
+      searches,
+    });
+    expect(error.message).toBe(
+      `EDGAR full-text search (2001 onward) takes one OR group per search, not 2: cap OR consent and order OR enforcement. ${hint}`,
+    );
+    expect(codeSpansIn(allText(result))).toEqual(expect.arrayContaining([search, ...searches]));
+    noRequestSent();
+  });
+
+  it.each([
+    ['lawsuit OR class action', 'lawsuit OR "class action"'],
+    ['Johnson & Johnson OR Procter & Gamble', '"Johnson & Johnson" OR "Procter & Gamble"'],
+    [
+      '(poison pill OR shareholder rights plan) -redeemed',
+      '"poison pill" OR "shareholder rights plan" NOT redeemed',
+    ],
+    [
+      'sales practices OR fake accounts cik:72971',
+      'cik:72971 "sales practices" OR "fake accounts"',
+    ],
+    ["'asset cap' OR 'consent order'", '"asset cap" OR "consent order"'],
+    ['asset AND cap OR consent order', 'asset AND cap OR "consent order"'],
+    ['risks & <i>gains</i> OR `net` loss', '"risks & <i>gains</i>" OR "`net` loss"'],
+  ])('prints the phrases of %j so they can be sent back', async (query, expected) => {
+    const first = await run({ query, ...FROM_2001 });
+    expect(first.isError).toBeFalsy();
+    // The notice and content[] both hold it as code.
+    expect(codeSpansIn(String(bag(first.structuredContent).notice))).toEqual([expected]);
+    expect(codeSpansIn(allText(first))).toContain(expected);
+
+    const again = await run({ query: expected, ...FROM_2001 });
+    expect(again.isError).toBeFalsy();
+    expect(allText(again)).not.toContain('OR joins only');
+  });
+
+  it.each([
+    ['before 2001', PRE_2001, '"ransom* attack" OR "data breach"'],
+    ['from 2001 on', FROM_2001, undefined],
+    ['across 2001', STRADDLING, undefined],
+  ])('offers a phrase holding * on a range %s only if it can run', async (_l, window, search) => {
+    const result = await run({ query: 'cik:320193 ransom* attack OR data breach', ...window });
+
+    expect(result.isError).toBeFalsy();
+    const spans = codeSpansIn(allText(result));
+    if (search) expect(spans).toContain(`cik:320193 ${search}`);
+    else expect(allText(result)).not.toContain('OR joins only');
+  });
+
+  /**
+   * The same query twice: AND parts the words, so the second reads as the first does and holds no
+   * phrase. What the two answers differ by is the notice alone.
+   */
+  const LOOSE = 'cik:320193 net sales OR Macintosh unit';
+  const PARTED = 'cik:320193 net AND sales OR Macintosh AND unit';
+  const READING =
+    'OR joins only the word or quoted phrase on each side: this search matched sales or Macintosh, and required net and unit. If you meant phrases, search `cik:320193 "net sales" OR "Macintosh unit"`.';
+  const RESPELLED = 'Read forms "10K" as 10-K.';
+
+  describe.each([
+    ['before 2001', PRE_2001],
+    ['from 2001 on', FROM_2001],
+    ['across 2001', STRADDLING],
+  ])('on a range %s', (_range, window) => {
+    it.each([
+      ['a page holding every match', {}, () => serveFullText(5), undefined],
+      ['a second page', { limit: 2, offset: 2 }, () => serveFullText(5), /Page on with offset 4\./],
+      ['an offset past the matches', { offset: 90 }, () => serveFullText(5), /^Offset \(90\)/],
+      [
+        'a staged dataframe',
+        { limit: 2 },
+        () => {
+          serveFullText(5);
+          serveCanvas();
+        },
+        /df_ABCDE_FGHIJ/,
+      ],
+      [
+        'a search with no match',
+        {},
+        () => mockApi.tryGetFilingDocument.mockResolvedValue('<html><body>Net.</body></html>'),
+        /^No filings matched/,
+      ],
+    ] as const)('opens the notice of %s', async (_label, page, serve, today) => {
+      serve();
+      for (const [forms, respelled] of [
+        [['10-K'], []],
+        [['10K'], [RESPELLED]],
+      ] as const) {
+        const call = async (query: string) =>
+          bag((await run({ query, forms, ...window, ...page })).structuredContent);
+        const { notice: plain, ...rest } = await call(PARTED);
+        const { notice, ...answer } = await call(LOOSE);
+
+        const said = respelled.length > 0 ? String(plain).slice(RESPELLED.length + 1) : plain;
+        if (today) expect(said).toMatch(today);
+        else expect(said || undefined).toBeUndefined();
+        expect(notice).toBe([...respelled, READING, ...(said ? [said] : [])].join(' '));
+        expect(answer).toEqual(rest);
+      }
+    });
   });
 });
 

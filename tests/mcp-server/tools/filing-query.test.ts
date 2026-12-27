@@ -1,7 +1,8 @@
 /**
  * @fileoverview The grammar of `secedgar_search_filings`' free text (#333): what a query is sent as
  * from 2001 on, what a pre-2001 filing's text matches, what neither side can answer, and that the
- * three agree on random queries with evaluators written apart from the parser.
+ * three agree on random queries with evaluators written apart from the parser. Then which words
+ * beside an OR are offered back as quoted phrases (#376).
  * @module tests/mcp-server/tools/filing-query
  */
 
@@ -9,6 +10,8 @@ import { describe, expect, it } from 'vitest';
 import {
   foldDoubleQuotes,
   parseFilingQuery,
+  phraseNotice,
+  phraseSearch,
   type QueryReaders,
   queryRefusal,
   queryText,
@@ -170,6 +173,14 @@ describe('textMatcher', () => {
     ['', true],
     ['*', true],
     ['"* sales"', false],
+    // Punctuation around a term is no part of it, as on full-text search (#376).
+    ["'net sales'", true],
+    ['‘net sales’', true],
+    ['plan, sales; net: discussion.', true],
+    ['"net sales,"', true],
+    ["'unrev*'", true],
+    ["'revenue'", false],
+    ["'net 'sal'", false],
   ])('reads %s over a filing as %s', (typed, expected) => {
     expect(matches(typed, REPORT)).toBe(expected);
   });
@@ -315,6 +326,213 @@ describe('queryRefusal', () => {
   });
 });
 
+describe('phraseSearch (#376)', () => {
+  const RANGES: Array<[string, QueryReaders]> = [
+    ['from 2001 on', FULL_TEXT],
+    ['before 2001', ARCHIVE],
+    ['across 2001', BOTH],
+  ];
+  const quoted = (typed: string, readers = FULL_TEXT, entity?: string) =>
+    phraseSearch(parseFilingQuery(foldDoubleQuotes(typed)), readers, entity);
+  const notice = (typed: string, readers = FULL_TEXT, entity?: string) =>
+    phraseNotice(parseFilingQuery(foldDoubleQuotes(typed)), readers, entity);
+
+  it.each([
+    ['asset cap OR consent order', '"asset cap" OR "consent order"'],
+    ['asset cap OR consent order OR fines', '"asset cap" OR "consent order" OR fines'],
+    ['lawsuit OR class action', 'lawsuit OR "class action"'],
+    ['"asset cap" OR consent order', '"asset cap" OR "consent order"'],
+    [
+      'foreign corrupt practices act bribes OR FCPA',
+      '"foreign corrupt practices act bribes" OR FCPA',
+    ],
+    ['(poison pill OR rights plan) -redeemed', '"poison pill" OR "rights plan" NOT redeemed'],
+    ['net sales OR total revenue -preliminary', '"net sales" OR "total revenue" -preliminary'],
+    ['x NOT (data breach OR hack)', 'x NOT "data breach" NOT hack'],
+    ['401(k) plan OR S&P downgrade', '"401(k) plan" OR "S&P downgrade"'],
+    ['trade war OR tariffs "supply chain"', '"trade war" OR tariffs "supply chain"'],
+    // A digit in one of the two words an OR joins, never in both.
+    ['Form 4 OR Form 5', '"Form 4" OR "Form 5"'],
+    ['Boeing 737 MAX OR 787 Dreamliner', '"Boeing 737 MAX" OR "787 Dreamliner"'],
+    // A lone & keeps a name whole; nothing else standing alone does.
+    ['Johnson & Johnson OR Procter & Gamble', '"Johnson & Johnson" OR "Procter & Gamble"'],
+    ['fraud / asset sale OR abuse', 'fraud "asset sale" OR abuse'],
+    ['fraud && asset sale OR abuse', 'fraud "asset sale" OR abuse'],
+    // Only the words beside the OR are quoted, whatever parts them from the others.
+    ['merger AND asset sale OR abuse', 'merger "asset sale" OR abuse'],
+    ['+tariffs supply chain OR trade war', 'tariffs "supply chain" OR "trade war"'],
+    ['-tariffs supply chain OR trade war', '-tariffs "supply chain" OR "trade war"'],
+    ['tariffs, supply chain OR trade war', 'tariffs, "supply chain" OR "trade war"'],
+    ['risks: supply chain OR trade war', 'risks: "supply chain" OR "trade war"'],
+    // Single quotes mark a phrase too, and an apostrophe inside one stays.
+    ["'asset cap' OR 'consent order'", '"asset cap" OR "consent order"'],
+    ['‘asset cap’ OR ‘consent order’', '"asset cap" OR "consent order"'],
+    ["bank 'asset cap' OR fines", 'bank "asset cap" OR fines'],
+    ["shareholders' rights plan OR poison pill", '"shareholders\' rights plan" OR "poison pill"'],
+    // Punctuation that ends a clause stays out of the phrase, and so does extra space.
+    ['asset  cap, OR\n consent order.', '"asset cap" OR "consent order"'],
+    ['Smith v. Jones OR Apple Inc.', '"Smith v. Jones" OR "Apple Inc"'],
+  ])('quotes %j as %s on either side of 2001', (typed, expected) => {
+    for (const [range, readers] of RANGES) {
+      expect(quoted(typed, readers), range).toBe(expected);
+      expect(quoted(typed, readers, 'ticker:WFC'), range).toBe(`ticker:WFC ${expected}`);
+    }
+  });
+
+  it.each([
+    ['breach OR ransomware'],
+    ['"data breach" OR "ransomware attack"'],
+    ['(breach OR ransomware) incident'],
+    ['data AND breach OR ransomware'],
+    ['breach OR ransomware AND attack'],
+    ['+data breach OR ransomware'],
+    ['data +breach OR ransomware'],
+    ['breach OR ransomware -insurance'],
+    ['breach OR ransomware NOT insurance'],
+    ['NOT data breach OR ransomware'],
+    ['-data breach OR ransomware'],
+    ['"supply chain" disruption OR shortage'],
+    ['tariffs, sanctions OR embargo'],
+    ['tariffs; sanctions OR embargo'],
+    ['fraud / misconduct OR abuse'],
+    ["'supply chain' disruption OR shortage"],
+    // Lowercase is a word, not an operator.
+    ['data breach or ransomware attack'],
+    ['data breach ransomware attack'],
+    // Like is joined with like, whatever else the query holds.
+    ['NVIDIA 10-K OR 10-Q'],
+    ['revenue 2023 OR 2024'],
+    ['Boeing 737 OR 787 deliveries'],
+    ['asset cap OR consent order 2023 OR 2024'],
+    // An OR with nothing on one side of it joins nothing.
+    ['OR data breach'],
+    ['data breach OR'],
+    ['data breach OR OR'],
+    ['data breach OR ()'],
+    ['data breach OR -'],
+    ['(OR data breach) hack'],
+    // Six words are no phrase, and one such run speaks for the whole query.
+    ['companies that disclosed a data breach OR ransomware'],
+    ['asset cap OR consent order in the 2024 annual report'],
+    ['lawsuit OR class action AND the bank said that it would OR could'],
+    // Words a NEAR() reads are not a phrase.
+    ['iPod NEAR(5) nano shuffle OR Newton'],
+    ['Newton OR iPod shuffle NEAR (5) nano'],
+    ['Newton OR music player NEAR(5) nano shuffle OR iPod'],
+    ['revenue'],
+    [''],
+    [`${'('.repeat(101)}data breach OR hack${')'.repeat(101)}`],
+  ])('says nothing of %j', (typed) => {
+    for (const [range, readers] of RANGES) {
+      expect(quoted(typed, readers), range).toBeUndefined();
+      expect(notice(typed, readers), range).toBeUndefined();
+      expect(refusal(typed, readers)?.phrases, range).toBeUndefined();
+      expect(refusal(typed, readers)?.hint ?? '', range).not.toContain('If you meant phrases');
+    }
+  });
+
+  it.each([
+    // EDGAR full-text search reads a * inside a phrase as text.
+    ['ransom* attack OR data breach', '"ransom* attack" OR "data breach"'],
+    // It takes one OR group, and none around a group of required terms.
+    ['(data breach OR hack) (fines OR fees)', '("data breach" OR hack) (fines OR fees)'],
+    ['data breach OR (ransomware attack)', '"data breach" OR (ransomware attack)'],
+    ['data breach OR NOT hack', '"data breach" OR NOT hack'],
+  ])('offers phrases for %s only where the range can run them', (typed, expected) => {
+    expect(quoted(typed, ARCHIVE)).toBe(expected);
+    expect(notice(typed, ARCHIVE)).toContain(`search \`${expected}\``);
+    for (const readers of [FULL_TEXT, BOTH]) {
+      expect(quoted(typed, readers)).toBeUndefined();
+      expect(notice(typed, readers)).toBeUndefined();
+      expect(refusal(typed, readers)?.phrases).toBeUndefined();
+    }
+  });
+
+  it('keeps the AND or + that parts two words when dropping it would join them', () => {
+    // Without the AND, `asset cap` would read as a phrase left unquoted itself.
+    expect(quoted('asset AND cap OR consent order')).toBe('asset AND cap OR "consent order"');
+    expect(quoted('asset +cap OR consent order')).toBe('asset +cap OR "consent order"');
+    expect(quoted('asset AND cap OR "consent order" OR civil money penalty')).toBe(
+      'asset AND cap OR "consent order" OR "civil money penalty"',
+    );
+  });
+
+  it('says how a query that runs was read, then gives the phrases', () => {
+    const LEAD = 'OR joins only the word or quoted phrase on each side: this search matched';
+    expect(notice('data breach OR ransomware attack', FULL_TEXT, 'ticker:WFC')).toBe(
+      `${LEAD} breach or ransomware, and required data and attack. If you meant phrases, search \`ticker:WFC "data breach" OR "ransomware attack"\`.`,
+    );
+    // Three or more of either, the excluded terms left out, and the caller's text escaped.
+    expect(notice('a* OR "b *c*" OR big data set <i> -x', ARCHIVE)).toBe(
+      `${LEAD} a\\*, "b \\*c\\*", or big, and required data, set, and \\<i>. If you meant phrases, search \`a* OR "b *c*" OR "big data set <i>" -x\`.`,
+    );
+    // Punctuation around a word is no part of the term.
+    expect(notice("tariffs, 'asset cap' OR fines.")).toBe(
+      `${LEAD} cap or fines, and required tariffs and asset. If you meant phrases, search \`tariffs, "asset cap" OR fines.\`.`,
+    );
+    // Only a range before 2001 runs two OR groups, and here nothing else is required.
+    expect(notice('asset OR cap consent OR order', ARCHIVE)).toBe(
+      `${LEAD} asset or cap, and consent or order. If you meant phrases, search \`asset OR "cap consent" OR order\`.`,
+    );
+    expect(notice('asset cap OR consent order OR fines', ARCHIVE)).toBe(
+      `${LEAD} cap or consent, and order or fines, and required asset. If you meant phrases, search \`"asset cap" OR "consent order" OR fines\`.`,
+    );
+  });
+
+  it('opens the hint of a refused query with the phrases, the searches unchanged', () => {
+    const typed = 'asset cap OR consent order OR enforcement action';
+    expect(refusal(typed, FULL_TEXT, 'ticker:WFC')).toMatchObject({
+      hint: 'OR joins only the word or quoted phrase on each side. If you meant phrases, search ticker:WFC "asset cap" OR "consent order" OR "enforcement action". Otherwise, run these searches and combine their rows: ticker:WFC asset cap OR consent order action ; ticker:WFC asset cap OR consent enforcement action',
+      phrases: 'ticker:WFC "asset cap" OR "consent order" OR "enforcement action"',
+      searches: [
+        'ticker:WFC asset cap OR consent order action',
+        'ticker:WFC asset cap OR consent enforcement action',
+      ],
+    });
+    // More combinations than a hint lists, and a split that comes to one search.
+    const many = refusal('a b OR c d OR e f OR g h OR i j OR k');
+    expect(many?.hint).toMatch(
+      /^OR joins only .+ search "a b" OR "c d" OR "e f" OR "g h" OR "i j" OR k\. Otherwise, run one search per combination/,
+    );
+    expect(refusal('a b OR c c OR b')?.hint).toMatch(/Otherwise, [a-z]/);
+  });
+
+  it('offers only searches the range accepts and says nothing more about, over 4,000 random queries', () => {
+    const PARTS = [
+      ...['alpha', 'beta', 'gamma', 'delta', 'Q1', '10-K', 'S&P', 'item,', 'wild*'],
+      ...["'net", "sales'", '"big bank"', '&', '/', '+', '-', '(', ')', 'AND', 'NOT', 'NEAR(5)'],
+      ...['OR', 'OR', 'OR', 'OR', 'OR'],
+    ];
+    const random = randomSource(376);
+    const wrong: string[] = [];
+    let offered = 0;
+    for (let round = 0; round < 4_000; round++) {
+      const typed = Array.from(
+        { length: 3 + Math.floor(random() * 9) },
+        () => PARTS[Math.floor(random() * PARTS.length)] ?? '',
+      )
+        .join(' ')
+        .replace(/([+(-]) /g, (gap, sign: string) => (random() < 0.5 ? sign : gap));
+      for (const [range, readers] of RANGES) {
+        const search = quoted(typed, readers);
+        if (!search) continue;
+        offered++;
+        const again = quoted(search, readers) ?? refusal(search, readers)?.problem;
+        if (again) wrong.push(`${range}: ${typed} → ${search} → ${again}`);
+        // What is sent for it reads as it does.
+        if (sent(search) !== sent(sent(search)))
+          wrong.push(`${range}: ${search} is respelled twice`);
+        // The query's own reading is untouched: a notice when it runs, a hint when it does not.
+        const refused = refusal(typed, readers);
+        const text = refused ? refused.hint : (notice(typed, readers) ?? '');
+        if (!text.includes(search)) wrong.push(`${range}: ${typed} never prints ${search}`);
+      }
+    }
+    expect(wrong).toEqual([]);
+    expect(offered).toBeGreaterThan(1_000);
+  });
+});
+
 /** Seeded so a failure repeats (mulberry32). */
 function randomSource(seed: number): () => number {
   let state = seed;
@@ -455,6 +673,8 @@ describe('reads a query in time linear in its length', () => {
     const query = parseFilingQuery(foldDoubleQuotes(typed));
     queryRefusal(query, FULL_TEXT, 'cik:1');
     queryRefusal(query, BOTH, 'cik:1');
+    phraseNotice(query, FULL_TEXT, 'cik:1');
+    phraseNotice(query, ARCHIVE, 'cik:1');
     return queryText(query);
   };
 
@@ -485,6 +705,18 @@ describe('reads a query in time linear in its length', () => {
     ['nested NEAR ( runs', (n: number) => `${'NEAR ( '.repeat(n / 9)}5${' )'.repeat(n / 9)}`],
     ['NEAR with many spaces before (', (n: number) => `NEAR${' '.repeat(n - 7)}(5)`],
     ['NEAR with spaces inside (', (n: number) => `NEAR(${' '.repeat(n - 7)}5)`],
+    ['loose phrases in one OR group each', fill('a b OR ')],
+    ['a loose phrase before many terms', (n: number) => `a b OR c ${fill('"d" ')(n)}`],
+    ['a loose phrase before many alternatives', (n: number) => `a b ${fill('OR c ')(n)}`],
+    ['one run of words beside an OR', (n: number) => `a OR ${fill('b ')(n)}`],
+    ['loose phrases of names', fill('a & b OR ')],
+    ['& and a break inside a loose phrase', (n: number) => `a OR b ${fill(' &\n')(n)} c`],
+    ['space inside a loose phrase', (n: number) => `a OR b${' '.repeat(n)}c`],
+    [
+      'single quotes in a loose phrase',
+      (n: number) => `a OR ${"'".repeat(n / 2)}b c${"'".repeat(n / 2)}`,
+    ],
+    ['end punctuation inside a word', (n: number) => `a OR b c${fill('.,')(n)}d`],
     ['one long line ending in a break', (n: number) => `${fill('§1 x')(n)}\ny`],
     ['breaks throughout', fill('  \r\n')],
   ])(

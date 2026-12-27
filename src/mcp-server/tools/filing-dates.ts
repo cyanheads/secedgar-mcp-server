@@ -1,9 +1,10 @@
 /**
- * @fileoverview The date rules a filing-date input is held to (#272). The pattern alone
+ * @fileoverview The date rules a date input is held to (#272). The pattern alone
  * admits a date no calendar has (`2026-13-01`, `2026-02-30`), and no field sees the other
  * bound, so an impossible date or a `filed_after` later than `filed_before` used to reach the
  * handler and come back as an empty success or an upstream error. The checks here are an
- * object `.superRefine()` alone for the `filed_after` / `filed_before` pair and a field
+ * object `.superRefine()` alone for a window's pair (`filed_after` / `filed_before`, and
+ * `traded_after` / `traded_before`) and a field
  * `.refine()` for `report_date` (`calendarDateString`). Neither emits anything to JSON
  * Schema, so every advertised `inputSchema` stays as it was; a failure is the argument
  * parser's `invalid_arguments`, naming the field (an alias the caller sent included),
@@ -59,9 +60,9 @@ export function calendarDateString(patternMessage: string) {
 }
 
 /**
- * A `filed_after` or `filed_before` field: optional, `""` read as absent by every handler.
- * Its calendar and window checks are {@link checkFilingDates}, on the object, since a tool
- * can ignore its dates (`company_search` with `include_filings: false`).
+ * One bound of a date window, `filed_after` or `traded_before`: optional, `""` read as absent
+ * by every handler. Its calendar and window checks are {@link dateWindowCheck}, on the object,
+ * since a tool can ignore its dates (`company_search` with `include_filings: false`).
  */
 export function filingDateField(description: string) {
   return z
@@ -73,11 +74,8 @@ export function filingDateField(description: string) {
     .describe(description);
 }
 
-/** The inclusive filing-date bounds a tool's input carries, as the caller sent them. */
-interface FilingDateBounds {
-  filed_after?: string | undefined;
-  filed_before?: string | undefined;
-}
+/** The inclusive date bounds a tool's input carries, as the caller sent them. */
+type DateBounds<Key extends string> = { [Bound in Key]?: string | undefined };
 
 /** "between A and B" / "on or after A" / "on or before B" for notices; at least one bound is set. */
 export function describeWindow(
@@ -89,30 +87,33 @@ export function describeWindow(
 }
 
 /**
- * Object check for a filing-date pair: each bound the caller sent names a real day, and
- * `filed_after` is not later than `filed_before`. The window is judged only when both
+ * Object check for the pair of date inputs named: each bound the caller sent names a real
+ * day, and `afterKey`'s is not later than `beforeKey`'s. The window is judged only when both
  * bounds are present and real, so an impossible bound is reported once and never
  * compared as a string, and a bound a tool fills itself (`search_filings`' lone-bound
  * window, #185) is never seen here. Equal bounds are a one-day window.
  */
-export function checkFilingDates(
-  bounds: FilingDateBounds,
-  ctx: z.core.$RefinementCtx<FilingDateBounds>,
-): void {
-  const { filed_after: after, filed_before: before } = bounds;
-  for (const [key, value] of [
-    ['filed_after', after],
-    ['filed_before', before],
-  ] as const) {
-    if (value && isImpossibleDate(value)) {
-      ctx.addIssue({ code: 'custom', path: [key], message: notACalendarDate(value) });
+export function dateWindowCheck<Key extends string>(afterKey: Key, beforeKey: Key) {
+  type Bounds = DateBounds<Key>;
+  return (bounds: Bounds, ctx: z.core.$RefinementCtx<Bounds>): void => {
+    const [after, before] = [bounds[afterKey], bounds[beforeKey]];
+    for (const [key, value] of [
+      [afterKey, after],
+      [beforeKey, before],
+    ] as const) {
+      if (value && isImpossibleDate(value)) {
+        ctx.addIssue({ code: 'custom', path: [key], message: notACalendarDate(value) });
+      }
     }
-  }
-  if (after && before && isCalendarDate(after) && isCalendarDate(before) && after > before) {
-    ctx.addIssue({
-      code: 'custom',
-      path: ['filed_after'],
-      message: `${after} is after filed_before ${before}; swap the bounds`,
-    });
-  }
+    if (after && before && isCalendarDate(after) && isCalendarDate(before) && after > before) {
+      ctx.addIssue({
+        code: 'custom',
+        path: [afterKey],
+        message: `${after} is after ${beforeKey} ${before}; swap the bounds`,
+      });
+    }
+  };
 }
+
+/** The {@link dateWindowCheck} of `filed_after` and `filed_before`. */
+export const checkFilingDates = dateWindowCheck('filed_after', 'filed_before');
