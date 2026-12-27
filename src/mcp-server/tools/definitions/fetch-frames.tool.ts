@@ -43,6 +43,7 @@ import {
   checkProxyHeldRows,
   PROXY_REPEATED_TAGS,
 } from '@/services/edgar/proxy-held-frames.js';
+import { SIC_CODES, sicCodeTyped, similarSicCodes } from '@/services/edgar/sic-codes.js';
 import type { FramesResponse } from '@/services/edgar/types.js';
 
 /**
@@ -149,6 +150,91 @@ function proxyCaveat(
   return `For many companies SEC's annual ${tag} frame holds the net income repeated in a proxy statement (DEF 14A) under the pay-versus-performance rule, at times in the wrong scale or sign. Ranks 1 to ${Math.min(through, total)} were checked against each company's own filings. A row with frame_value shows its annual report's value in place of the frame's.${notRead}${unchecked}`;
 }
 
+/**
+ * How long after its start a call may still wait for the files that give filers' industry codes.
+ * The check of an annual net income ranking follows it, and the two together stay under the MCP
+ * SDK client's 60 s default request timeout.
+ */
+const INDUSTRY_DEADLINE_MS = 45_000;
+
+/** Similar SIC codes an unlisted one's hint names before it counts the rest. */
+const SIMILAR_CODES_NAMED = 12;
+
+/** What to send in place of a code SEC does not list. */
+function sicHint(typed: string): string {
+  const own = "secedgar_company_search returns a company's own code.";
+  const similar = similarSicCodes(typed);
+  if (!similar) return `No listed code begins with ${typed.slice(0, 2)}. ${own}`;
+  const { codes, prefix } = similar;
+  const named = codes.slice(0, SIMILAR_CODES_NAMED).map(([code, title]) => `${code} (${title})`);
+  const rest = codes.length - named.length;
+  return `Listed codes beginning with ${prefix}: ${named.join(', ')}${rest > 0 ? `, and ${rest} more` : ''}. ${own}`;
+}
+
+/** The industry a frame was cut to, and the filers of the whole frame that could not be placed. */
+interface Industry {
+  readonly code: string;
+  /** Companies in the whole frame. */
+  readonly framed: number;
+  /** Framed companies SEC has assigned no code. */
+  readonly noCode: number;
+  /** The last day of the newest data set the codes come from. */
+  readonly through: string;
+  readonly title: string;
+  /** Framed companies no data set read lists, the largest value first. */
+  readonly unknown: readonly string[];
+}
+
+/** Companies of unknown industry a caveat names, since one can be a giant that only just registered. */
+const UNKNOWN_NAMED = 5;
+
+/** The rows of `frame` whose filers have the SIC code `code`, as a frame of its own. */
+async function industryFrame(
+  frame: FramesResponse,
+  { code, title, within }: { code: string; title: string; within: number },
+  ctx: Context,
+): Promise<{ frame: FramesResponse; industry: Industry }> {
+  const { codeOf, through } = await getEdgarApiService().getFilerSicCodes(frame.data, {
+    signal: ctx.signal,
+    within,
+  });
+  let noCode = 0;
+  const unplaced: FramesResponse['data'] = [];
+  const data = frame.data.filter((row) => {
+    const own = codeOf(row.cik);
+    if (own === null) noCode++;
+    else if (own === undefined) unplaced.push(row);
+    return own === code;
+  });
+  const unknown = unplaced.sort((a, b) => b.val - a.val).map(({ entityName }) => entityName);
+  return {
+    frame: { ...frame, data, pts: data.length },
+    industry: { code, framed: frame.data.length, noCode, through, title, unknown },
+  };
+}
+
+const companies = (count: number) => `${count} ${count === 1 ? 'company' : 'companies'}`;
+
+/** What an industry's ranking leaves out. */
+function industryCaveat(
+  { code, framed, noCode, through, title, unknown }: Industry,
+  ranked: number,
+  unqueriedTags: readonly string[],
+): string {
+  const otherTags =
+    unqueriedTags.length > 0
+      ? ` Companies in this industry that report under another of the concept's tags are missing too: call again with each of ${unqueriedTags.join(', ')} as concept and the same sic.`
+      : '';
+  const largest = unknown.slice(0, UNKNOWN_NAMED).join('; ');
+  const names =
+    unknown.length > UNKNOWN_NAMED
+      ? `, the largest being ${largest}`
+      : unknown.length > 0
+        ? ` (${largest})`
+        : '';
+  return `Only SIC ${code} (${title}) is ranked: ${companies(ranked)} of the ${framed} in the frame. A company's code is the one SEC had for it at its newest XBRL filing through ${through}, and close competitors can be under another code. Left out because they cannot be placed: ${companies(noCode)} SEC has given no code and ${companies(unknown.length)} whose code is unknown here${names}.${otherTags}`;
+}
+
 /** `limit`: a page holds at most 100 companies (#197). */
 const frameLimit = limitClamp({
   tool: 'secedgar_fetch_frames',
@@ -185,9 +271,15 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
     {
       reason: 'no_data',
       code: JsonRpcErrorCode.NotFound,
-      when: 'Concept resolves but no companies report the tag this call read for the requested period and unit',
+      when: 'Concept resolves but no companies report the tag this call read for the requested period and unit, or none with the sic code does',
       recovery:
         'Check duration vs. instant period and the unit, then query each tag the error lists in unqueried_tags — a tag has frames only for the periods filers reported it in, so another tag the concept maps to can cover a period this one lacks.',
+    },
+    {
+      reason: 'unknown_sic',
+      code: JsonRpcErrorCode.NotFound,
+      when: "The sic input is not on SEC's list of industry codes, so no request is sent",
+      recovery: 'Use a listed four-digit code; secedgar_company_search returns a company’s own.',
     },
     ...SEC_UPSTREAM_ERRORS,
   ],
@@ -233,6 +325,13 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
       .describe(
         'Sort direction. "desc" for highest values first (typical for revenue, assets). "asc" for lowest values.',
       ),
+    sic: z
+      .string()
+      .regex(/^\d{3,4}$/, 'Expected one SIC code of four digits, such as "3674"')
+      .optional()
+      .describe(
+        'One industry: a four-digit SIC code ("3674" semiconductors, "2834" pharmaceuticals; secedgar_company_search returns a company\'s). Ranks, totals, and the dataset then cover its filers alone.',
+      ),
   }),
 
   output: z.object({
@@ -245,7 +344,11 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
     period: z.string().describe('Calendar period read (a balance reads its instant form).'),
     unit: z.string().describe('Unit of measure, in dashed form (e.g., "USD-per-shares").'),
     label: z.string().describe('Human-readable concept label.'),
-    total_companies: z.number().describe('Total companies reporting this metric for this period.'),
+    sic: z.string().optional().describe('The SIC code ranked. Absent without sic.'),
+    sic_description: z.string().optional().describe("SEC's title for sic."),
+    total_companies: z
+      .number()
+      .describe('Total companies reporting this metric for this period, in the industry with sic.'),
     offset: z.number().describe('Rank the returned page starts at, 0-based.'),
     next_offset: z
       .number()
@@ -279,7 +382,7 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
     dataset: datasetSchema
       .optional()
       .describe(
-        'Dataframe of the full frame, every reporter. Absent when canvas is unavailable or staging failed.',
+        'Dataframe of the full frame, every reporter, or every one in the industry with sic. Absent when canvas is unavailable or staging failed.',
       ),
     unqueried_tags: z
       .array(z.string())
@@ -300,7 +403,7 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
       ),
     value_distribution: z
       .object({
-        median: z.number().describe('Median reported value across all reporters in the frame.'),
+        median: z.number().describe('Median reported value across every company ranked.'),
         p95: z.number().describe('95th-percentile reported value.'),
         max: z.number().describe('Maximum reported value.'),
         max_to_p95_ratio: z
@@ -309,7 +412,9 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
             "Max ÷ p95. Heavy-tail frames sit near 10–50×; above ~200× usually means a filer-side scale-factor error, so check data's top rows before trusting rankings.",
           ),
       })
-      .describe('Distribution across the full frame; max_to_p95_ratio is the outlier signal.'),
+      .describe(
+        'Distribution across every company ranked; max_to_p95_ratio is the outlier signal, a weak one in a small industry.',
+      ),
     period_end_range: z
       .object({
         min: z.string().describe('Earliest period_end across all rows (YYYY-MM-DD).'),
@@ -321,7 +426,7 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
     caveats: z
       .array(z.string())
       .describe(
-        'Completeness warnings, else empty: fiscal-Q4 filers missing from quarterly frames (CY####Q#), which ranks of an annual net income frame were checked against annual reports, 10-Q trailing-twelve-month figures in an annual frame through October of the next year, split or scale artifacts in top rows.',
+        'Completeness warnings, else empty: what a sic ranking leaves out, fiscal-Q4 filers missing from quarterly frames, which ranks of annual net income were checked against annual reports, 10-Q trailing-year figures in an annual frame through the next October, split or scale artifacts in top rows.',
       ),
   }),
 
@@ -343,6 +448,16 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
       });
     }
 
+    const sic = input.sic && sicCodeTyped(input.sic);
+    const sicTitle = sic && SIC_CODES.get(sic);
+    if (input.sic && sicTitle === undefined) {
+      throw ctx.fail('unknown_sic', `SIC code ${input.sic} is not one SEC lists.`, {
+        recovery: { hint: sicHint(input.sic) },
+        sic: input.sic,
+      });
+    }
+
+    const startedAt = Date.now();
     const api = getEdgarApiService();
     const scope = new CallScope(ctx.signal);
 
@@ -434,6 +549,34 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
       );
     }
 
+    // Cut to the industry before anything is ranked, so ranks, totals, the distribution, the
+    // check below, and the staged table all describe the same companies (#372).
+    let industry: Industry | undefined;
+    if (sic && sicTitle) {
+      const within = Math.max(0, startedAt + INDUSTRY_DEADLINE_MS - Date.now());
+      const cut = await industryFrame(framesResponse, { code: sic, title: sicTitle, within }, ctx);
+      if (cut.frame.data.length === 0) {
+        const { framed, noCode, unknown } = cut.industry;
+        throw ctx.fail(
+          'no_data',
+          `None of the ${companies(framed)} in the ${tag}/${unit}/${period} frame has SIC code ${sic} (${sicTitle}). The code of ${unknown.length} of them is unknown here, and ${noCode} have none at SEC.${unqueriedTags.length > 0 ? ` These other tags '${concept}' maps to were not queried: ${unqueriedTags.join(', ')}.` : ''}`,
+          {
+            recovery: {
+              hint: `Omit sic for the whole frame.${unqueriedTags.length > 0 ? ' Query each unqueried tag as concept with the same sic, since an industry can report under one of them.' : ''} secedgar_company_search returns the code of a company you expect here.`,
+            },
+            concept: tag,
+            taxonomy,
+            period,
+            unit,
+            sic,
+            unqueried_tags: unqueriedTags,
+          },
+        );
+      }
+      framesResponse = cut.frame;
+      industry = cut.industry;
+    }
+
     // Offset paging over the whole sorted frame — the retrieval path for ranks past
     // `limit` when no canvas is available to hold the full set (#89). The frame is
     // fetched whole, so slicing it is contiguous and stable across pages.
@@ -507,6 +650,7 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
           taxonomy,
           period,
           unit,
+          ...(sic && { sic }),
         },
       });
       if (registered) dataset = toDatasetField(registered);
@@ -518,7 +662,7 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
     // each arm composes one string.
     if (sliced.length === 0 && input.offset > 0) {
       ctx.enrich.notice(
-        `Offset (${input.offset}) is at or past the ${sorted.length} companies reporting this concept for this period. Lower the offset to page back into the ranking.` +
+        `Offset (${input.offset}) is at or past the ${sorted.length} companies${sic ? ` in SIC ${sic}` : ''} reporting this concept for this period. Lower the offset to page back into the ranking.` +
           (dataset ? ` ${dataframeGuidance(dataset)}` : ''),
       );
     } else if (nextOffset !== undefined) {
@@ -552,6 +696,7 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
     // us-gaap elements: none is named for a read under ifrs-full or dei (#258).
     const relatedTags = [...relatedTagsFor(effectiveConcept, input.taxonomy)];
     const caveats = [
+      ...(industry ? [industryCaveat(industry, ranked.length, unqueriedTags)] : []),
       ...(period === input.period
         ? []
         : [
@@ -616,6 +761,7 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
       period,
       unit,
       label: framesResponse.label || label,
+      ...(industry && { sic: industry.code, sic_description: industry.title }),
       total_companies: totalCompanies,
       offset: input.offset,
       next_offset: nextOffset,
@@ -635,6 +781,11 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
     const lines = [
       `**${escapeMarkdownInline(result.label)}** [XBRL: ${result.taxonomy}:${result.concept}] — ${result.period} (${result.unit}, ${result.total_companies} companies)`,
     ];
+    if (result.sic) {
+      lines.push(
+        `Industry: SIC ${result.sic}, ${escapeMarkdownInline(result.sic_description ?? '')}`,
+      );
+    }
     lines.push(`Page offset: ${result.offset} (${result.data.length} shown)`);
     if (result.next_offset !== undefined) {
       lines.push(`Next offset: ${result.next_offset} — pass as offset to read the next page.`);

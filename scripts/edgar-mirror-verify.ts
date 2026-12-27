@@ -1,6 +1,6 @@
 /**
  * @fileoverview Operability check for the EDGAR local mirror. Prints the sync
- * status of both layers and runs a couple of sample reads so an operator can
+ * status of every layer and runs a few sample reads so an operator can
  * confirm the mirror is populated and queryable after an init or refresh.
  *
  * Usage:
@@ -39,6 +39,24 @@ async function main(): Promise<void> {
     } else {
       console.log('company-facts: not ready (run `bun run mirror:init`)');
     }
+
+    const newest = await mirror.newestThirteenFPeriod();
+    if (newest) {
+      const coverage = await mirror.thirteenFCoverage(newest);
+      // Apple Inc.'s common stock, which most managers hold.
+      const holders = await mirror.holdersOf('037833100', newest);
+      console.log(
+        `13f probe (${newest}, filed through ${coverage?.filedThrough}): ${coverage?.managers} managers, ${holders?.rows.filter((r) => r.kind === 'shares').length} holding AAPL shares`,
+      );
+    } else {
+      console.log('13f: covers no quarter (run `bun run mirror:init 13f`)');
+    }
+
+    console.log(
+      status.insiders.ready
+        ? `insiders: ${status.insiders.total} data sets`
+        : 'insiders: not ready (run `bun run mirror:init insiders`)',
+    );
 
     await mirror.close();
   } catch (err) {

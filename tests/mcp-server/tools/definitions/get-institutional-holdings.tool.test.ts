@@ -67,6 +67,7 @@ import {
   wireError,
 } from '../../../support/assertions.js';
 import { readCommonMark } from '../../../support/commonmark.js';
+import { EVERY_TICKER, tickersFrom } from '../../../support/cusip-tickers.js';
 import { expectLinearTime } from '../../../support/linear-time.js';
 
 /** A canvas bridge stub whose registerDataframe echoes the row count it received. */
@@ -244,6 +245,7 @@ const mockApi = {
   tryGetFilingIndex: vi.fn(),
   tryGetFilingDocument: vi.fn(),
   fetchArchivePage: vi.fn(),
+  getCusipTickers: vi.fn(),
 };
 
 beforeEach(() => {
@@ -256,6 +258,7 @@ beforeEach(() => {
   vi.mocked(getEdgarApiService).mockReturnValue(mockApi as any);
   // An archive read nobody arranged is a bug in the walk, not a fixture gap.
   mockApi.fetchArchivePage.mockRejectedValue(new Error('unexpected archive page read'));
+  mockApi.getCusipTickers.mockResolvedValue(EVERY_TICKER);
   mockApi.resolveCik.mockResolvedValue({
     cik: '0000102909',
     name: 'Vanguard Group Inc',
@@ -553,9 +556,9 @@ describe('getInstitutionalHoldingsTool', () => {
         ],
       }),
     );
-    const added = SUBLINE_INFO_TABLE_XML.replace(
-      '<cusip>037833100</cusip>',
-      '<cusip>67066G104</cusip>',
+    const added = SUBLINE_INFO_TABLE_XML.replaceAll('037833100', '67066G104').replace(
+      '594918104',
+      '02079K305',
     );
     mockApi.tryGetFilingDocument.mockImplementation(async (_cik, accession, document) =>
       accession === 'amend'
@@ -574,7 +577,7 @@ describe('getInstitutionalHoldingsTool', () => {
       accession_number: 'original',
       total_holdings_in_filing: 2,
       total_holdings_composed: 5,
-      total_positions: 3,
+      total_positions: 4,
       next_offset: 1,
       amendments: [
         {
@@ -1253,6 +1256,7 @@ describe('quarter parameter handling', () => {
       'shares_or_principal_amount',
       'shares_or_principal_type',
       'source_accession_numbers',
+      'ticker',
       'title_of_class',
     ]);
   });
@@ -3034,6 +3038,7 @@ describe('getInstitutionalHoldingsTool — the newest report, and whether it is 
       getSubmissions: 1,
       tryGetFilingIndex: 1,
       tryGetFilingDocument: 2,
+      getCusipTickers: 1,
     });
   });
 
@@ -3527,11 +3532,12 @@ describe('getInstitutionalHoldingsTool — share amounts in content[]', () => {
 
 /**
  * SEC strings in content[] read back under CommonMark as structuredContent carries them (#221):
- * the filer name after the bold heading, the issuer name in bold, and the title of class in
- * parentheses.
+ * the filer name after the bold heading, the issuer name in bold, the title of class in
+ * parentheses, and the ticker after the CUSIP.
  */
 describe('getInstitutionalHoldingsTool — SEC strings read back from content[] (#221)', () => {
-  it('renders the filer name, issuer name, and title of class so a CommonMark parse reads each back', async () => {
+  it('renders the filer name, issuer name, title of class, and ticker so a CommonMark parse reads each back', async () => {
+    mockApi.getCusipTickers.mockResolvedValue(tickersFrom(() => '*T*'));
     const filer = 'ACME *x* _y_ `z` [a](b) &amp; \\DE\\';
     const issuer = '# ISSUER *x* _y_ `z` [a](b) &amp; \\DE\\';
     const title = 'CL _A_ *x* `w` [l](u) &amp; \\';
@@ -3565,8 +3571,9 @@ describe('getInstitutionalHoldingsTool — SEC strings read back from content[] 
       `⟨strong⟩13F-HR Holdings⟨/strong⟩ — ${output.filer_name} (CIK 0000102909)`,
     );
     expect(lines).toContain(
-      `⟨strong⟩${holding.issuer_name}⟨/strong⟩ (${holding.title_of_class}) CUSIP 037833100`,
+      `⟨strong⟩${holding.issuer_name}⟨/strong⟩ (${holding.title_of_class}) CUSIP 037833100 ticker *T*`,
     );
+    expect(holding.ticker).toBe('*T*');
   });
 });
 
@@ -3848,11 +3855,31 @@ describe('getInstitutionalHoldingsTool — amendment composition (#198)', () => 
     ]);
   });
 
-  it('appends a NEW HOLDINGS table that repeats a composed row fewer times than it appears', async () => {
-    submissionsOf([hra('nh', '2026-09-01'), hr('orig', '2026-08-14')]);
+  it('applies a NEW HOLDINGS amendment that repeats half the positions as a restatement (#369)', async () => {
+    // Cantor Fitzgerald Investment Advisors, 2026-Q3 (0001710477-26-000005): every security of
+    // the original, some at new amounts, under the type meant for additions.
+    submissionsOf([hra('nh', '2026-10-21'), hr('orig', '2026-10-16')]);
     serve({
-      orig: { cover: cover(), table: table([A, A]) },
-      nh: { cover: cover('NEW HOLDINGS'), table: table([A, C]) },
+      orig: { cover: cover(), table: table([A, B]) },
+      nh: { cover: cover('NEW HOLDINGS'), table: table([{ ...A, shares: 101, value: 1010 }, C]) },
+    });
+    const result = await runToolContract(getInstitutionalHoldingsTool, { company: '0000102909' });
+    expect(result.structuredContent).toMatchObject({
+      total_market_value_usd: 4010,
+      composed_accessions: ['nh'],
+      amendments: [{ accession_number: 'nh', applied_as: 'restatement' }],
+    });
+    expect(contentOf(result)).toContain('applied as restatement');
+  });
+
+  it('adds a NEW HOLDINGS amendment that repeats less, without the positions it lists unchanged (#369)', async () => {
+    submissionsOf([hra('nh', '2026-10-21'), hr('orig', '2026-10-16')]);
+    serve({
+      orig: { cover: cover(), table: table([A, B, C]) },
+      nh: {
+        cover: cover('NEW HOLDINGS'),
+        table: table([A, { cusip: 'DDDDDDDD4', shares: 400, value: 4000 }]),
+      },
     });
     const result = await runToolContract(getInstitutionalHoldingsTool, {
       company: '0000102909',
@@ -3860,39 +3887,156 @@ describe('getInstitutionalHoldingsTool — amendment composition (#198)', () => 
     });
     expect(result.structuredContent).toMatchObject({
       total_holdings_composed: 4,
+      total_market_value_usd: 10_000,
       composed_accessions: ['orig', 'nh'],
-      amendments: [{ applied_as: 'new_holdings' }],
+      amendments: [{ accession_number: 'nh', applied_as: 'new_holdings' }],
     });
   });
 
-  // A row matches only on every identity field; one that differs in any of them is a
-  // new row, so the amendment appends instead of restating.
-  it.each<[string, Row]>([
-    ['CUSIP', { ...A, cusip: 'AAAAAAAA9' }],
-    ['title of class', { ...A, title: 'CL B' }],
-    ['put/call', { ...A, putCall: 'Put' }],
-    ['investment discretion', { ...A, discretion: 'OTR' }],
-    ['share amount', { ...A, shares: 101 }],
-    ['share type', { ...A, shareType: 'PRN' }],
-  ])(
-    'appends a NEW HOLDINGS table whose copy of a composed row differs in %s',
-    async (_field, changed) => {
-      submissionsOf([hra('nh', '2026-09-01'), hr('orig', '2026-08-14')]);
+  describe('a filing that kept to thousands of dollars after 2023 (#369)', () => {
+    /** Rows of T. Rowe Price's 2026-Q3 table (0000080255-26-000736), a $993.7 billion portfolio. */
+    const IN_THOUSANDS: Row[] = [
+      { cusip: '156431108', value: 3067, shares: 85_239 },
+      { cusip: '156492100', value: 82, shares: 77_933 },
+      { cusip: '156504300', value: 2139, shares: 35_487 },
+      { cusip: '156944100', value: 213_044, shares: 3_005_268 },
+      { cusip: '67066G104', value: 76_183_696, shares: 333_583_045 },
+      { cusip: '67066G104', value: 8_187_080, shares: 35_848_498 },
+    ];
+    const NOTICE =
+      "Values read as thousands of dollars and scaled to whole dollars: trowe (median $0.060 a share). The form has required whole dollars since 2023-01-03, but as filed these would price most of the filing's shares under a dollar.";
+    const Q3 = '2026-09-30';
+    const Q2 = '2026-06-30';
+
+    it('scales its values and says so, with the price that shows it, on both surfaces', async () => {
+      submissionsOf([hr('trowe', '2026-11-16', Q3)]);
+      serve({ trowe: { cover: cover(undefined, '09-30-2026'), table: table(IN_THOUSANDS) } });
+      const result = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0000102909',
+        quarter: '2026-Q3',
+      });
+      expect(result.structuredContent).toMatchObject({ total_market_value_usd: 84_589_108_000 });
+      expect(holdingsOf(result)[0]).toMatchObject({
+        cusip: '67066G104',
+        shares_or_principal_amount: 369_431_543,
+        market_value_usd: 84_370_776_000,
+      });
+      expect(noticeText(result)).toContain(NOTICE);
+      expect(contentOf(result)).toContain(NOTICE);
+    });
+
+    it('leaves a penny-stock portfolio filed in dollars alone, and says nothing', async () => {
+      // BIOS Capital Management, 2026-Q3 (0001813845-26-000009).
+      const pennies: Row[] = [
+        { cusip: '005083100', value: 6_703_430, shares: 8_594_141 },
+        { cusip: '00887A204', value: 1_413_734, shares: 1_758_375 },
+        { cusip: '19243B102', value: 5_279_909, shares: 5_499_905 },
+        { cusip: '45674E208', value: 107_673, shares: 80_957 },
+        { cusip: '51654W101', value: 238_254, shares: 235_895 },
+        { cusip: '67577R102', value: 17_827_796, shares: 3_683_429 },
+      ];
+      submissionsOf([hr('bios', '2026-11-13', Q3)]);
+      serve({ bios: { cover: cover(undefined, '09-30-2026'), table: table(pennies) } });
+      const result = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0000102909',
+        quarter: '2026-Q3',
+      });
+      expect(result.structuredContent).toMatchObject({ total_market_value_usd: 31_570_796 });
+      expect(noticeText(result)).not.toContain('thousands');
+    });
+
+    it('names the comparison quarter when that is the filing in thousands', async () => {
+      submissionsOf([hr('dollars', '2026-11-16', Q3), hr('trowe', '2026-08-14', Q2)]);
       serve({
-        orig: { cover: cover(), table: table([A, B]) },
-        nh: { cover: cover('NEW HOLDINGS'), table: table([changed, B, C]) },
+        dollars: {
+          cover: cover(undefined, '09-30-2026'),
+          table: table(IN_THOUSANDS.map((r) => ({ ...r, value: r.value * 1000 }))),
+        },
+        trowe: { cover: cover(undefined, '06-30-2026'), table: table(IN_THOUSANDS) },
       });
       const result = await runToolContract(getInstitutionalHoldingsTool, {
         company: '0000102909',
-        consolidate: false,
+        quarter: '2026-Q3',
+        compare_to: '2026-Q2',
       });
       expect(result.structuredContent).toMatchObject({
-        total_holdings_composed: 5,
-        composed_accessions: ['orig', 'nh'],
-        amendments: [{ accession_number: 'nh', applied_as: 'new_holdings' }],
+        total_market_value_usd: 84_589_108_000,
+        compared_total_market_value_usd: 84_589_108_000,
       });
-    },
-  );
+      expect(noticeText(result)).toContain(`Comparison quarter 2026-Q2: ${NOTICE}`);
+      expect(noticeText(result).split('Values read as thousands')).toHaveLength(2);
+    });
+
+    it('scales a one-row amendment with the table it amends, and names both', async () => {
+      // Greenwich Wealth Management's 2026-Q2 amendment (0001439805-26-000006), whole.
+      const energyFuels = { cusip: '292671708', value: 4353, shares: 300_000 };
+      submissionsOf([hra('added', '2026-12-01', Q3), hr('trowe', '2026-11-16', Q3)]);
+      serve({
+        trowe: { cover: cover(undefined, '09-30-2026'), table: table(IN_THOUSANDS) },
+        added: { cover: cover('NEW HOLDINGS', '09-30-2026'), table: table([energyFuels]) },
+      });
+      const result = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0000102909',
+        quarter: '2026-Q3',
+      });
+      expect(result.structuredContent).toMatchObject({
+        total_market_value_usd: 84_589_108_000 + 4_353_000,
+        composed_accessions: ['trowe', 'added'],
+      });
+      expect(holdingsOf(result).find((h) => h.cusip === '292671708')).toMatchObject({
+        market_value_usd: 4_353_000,
+      });
+      const notice = NOTICE.replace('a share).', 'a share), added (median $0.015 a share).');
+      expect(noticeText(result)).toContain(notice);
+      expect(contentOf(result)).toContain(notice);
+    });
+  });
+
+  describe('a filing in whole dollars from before 2023', () => {
+    /** Rows of AIG's 2015-Q4 table (0000950123-16-014138), a $24.3 billion portfolio. */
+    const IN_DOLLARS: Row[] = [
+      { cusip: '004006508', value: 130_000, shares: 5850 },
+      { cusip: '00404A109', value: 80_000, shares: 1284 },
+      { cusip: '004225108', value: 1_664_000, shares: 46_681 },
+      { cusip: '004239109', value: 1_643_000, shares: 49_561 },
+      { cusip: '00430H102', value: 271_000, shares: 12_600 },
+    ];
+    const NOTICE =
+      "Values read as whole dollars and left as filed: aig (median $33.15 a share). The form asked for thousands of dollars before 2023-01-03, but in thousands these would price at least half of the filing's shares at $3,000 or more.";
+    const Q4 = '2015-12-31';
+
+    it('is left as it is, with the price that shows it, on both surfaces', async () => {
+      submissionsOf([hr('aig', '2016-02-11', Q4)]);
+      serve({ aig: { cover: cover(undefined, '12-31-2015'), table: table(IN_DOLLARS) } });
+      const result = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0000005272',
+        quarter: '2015-Q4',
+      });
+      expect(result.structuredContent).toMatchObject({ total_market_value_usd: 3_788_000 });
+      expect(noticeText(result)).toContain(NOTICE);
+      expect(contentOf(result)).toContain(NOTICE);
+    });
+
+    it('is named as the comparison quarter, beside a report in thousands that needs no word', async () => {
+      const thousands = IN_DOLLARS.map((r) => ({ ...r, value: r.value / 1000 }));
+      submissionsOf([hr('next', '2016-05-12', '2016-03-31'), hr('aig', '2016-02-11', Q4)]);
+      serve({
+        next: { cover: cover(undefined, '03-31-2016'), table: table(thousands) },
+        aig: { cover: cover(undefined, '12-31-2015'), table: table(IN_DOLLARS) },
+      });
+      const result = await runToolContract(getInstitutionalHoldingsTool, {
+        company: '0000005272',
+        quarter: '2016-Q1',
+        compare_to: '2015-Q4',
+      });
+      expect(result.structuredContent).toMatchObject({
+        total_market_value_usd: 3_788_000,
+        compared_total_market_value_usd: 3_788_000,
+      });
+      expect(noticeText(result)).toContain(`Comparison quarter 2015-Q4: ${NOTICE}`);
+      expect(noticeText(result).split('Values read as')).toHaveLength(2);
+    });
+  });
 
   it('keeps only the last restatement and reads no superseded table (Corient shape)', async () => {
     submissionsOf([hra('r2', '2026-09-20'), hra('r1', '2026-09-10'), hr('orig', '2026-08-14')]);
@@ -4259,6 +4403,7 @@ describe('getInstitutionalHoldingsTool — amendment composition (#198)', () => 
         getSubmissions: 1,
         tryGetFilingIndex: 1,
         tryGetFilingDocument: 2,
+        getCusipTickers: 1,
       });
     });
 

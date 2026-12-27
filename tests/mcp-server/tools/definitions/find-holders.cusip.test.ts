@@ -1665,8 +1665,7 @@ describe('findHoldersTool — no CUSIP for the issuer (#329)', () => {
   const HTML = '<!DOCTYPE html><html><body>Page unavailable</body></html>';
   const UNREAD =
     "SEC's fails-to-deliver files for 2026-09 could not all be read, so a retry in a minute may find the CUSIP.";
-  const ABSENT =
-    'SEC serves no fails-to-deliver file for 2026-09 at the address this server reads.';
+  const ABSENT = "No half-month fails-to-deliver file for 2026-09 was found on SEC's site.";
 
   it.each<[string, FileAnswer, string]>([
     ['404', 404, ABSENT],
@@ -1768,7 +1767,7 @@ describe('findHoldersTool — no CUSIP for the issuer (#329)', () => {
 describe('findHoldersTool — a name SEC’s ticker file used to list (#352)', () => {
   // The stub serves no file for these quarters.
   const noFile = (month: string) =>
-    `SEC serves no fails-to-deliver file for ${month} at the address this server reads. ${NAME_MATCH}`;
+    `No half-month fails-to-deliver file for ${month} was found on SEC's site. ${NAME_MATCH}`;
 
   it('searches a delisted company by its name when no file gives its CUSIP, on both surfaces', async () => {
     const result = await holders({ issuer: 'Twitter', quarter: '2022-Q1' });

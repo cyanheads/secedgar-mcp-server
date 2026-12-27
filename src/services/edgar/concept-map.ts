@@ -977,6 +977,23 @@ export function resolveTitleCaseFallback(
   return { friendlyName, target };
 }
 
+/**
+ * Every tag a catalog name covers, the preferred one first, those of both taxonomies alike: for
+ * a reader of one filing, which holds only its filer's own. `undefined` for any other input, a
+ * single TitleCase word included ({@link resolveConcept}).
+ */
+export function conceptTags(
+  input: string,
+): Array<{ tag: string; taxonomy: ConceptTaxonomy }> | undefined {
+  const mapping = resolveConcept(input);
+  return (
+    mapping && [
+      ...mapping.tags.map((tag) => ({ tag, taxonomy: mapping.taxonomy })),
+      ...(mapping.ifrsTags ?? []).map((tag) => ({ tag, taxonomy: 'ifrs-full' as const })),
+    ]
+  );
+}
+
 /** The catalog as written, name to mapping. */
 export function getAllConcepts(): Record<string, ConceptMapping> {
   return CONCEPT_MAP;

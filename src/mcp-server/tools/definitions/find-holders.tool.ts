@@ -1,10 +1,10 @@
 /**
- * @fileoverview Reverse 13F lookup — which institutions reported holding an issuer.
- * Searches the EDGAR full-text index scoped to 13F-HR within one quarter's filing
- * window and returns the filer list, each row chaining into
- * secedgar_get_institutional_holdings for the actual position. The search key is a CUSIP: the
- * caller's, or the one the issuer's ticker carried at the quarter's end (#329). The issuer's
- * name is searched only when neither exists.
+ * @fileoverview Reverse 13F lookup — which institutions reported holding an issuer. The key is a
+ * CUSIP: the caller's, or the one the issuer's ticker carried at the quarter's end (#329). Where
+ * the mirror stores the quarter's 13F data sets, every manager that lists the CUSIP comes back
+ * ranked by position size (#369, `ranked-holders.ts`). Otherwise the EDGAR full-text index is
+ * searched for 13F-HRs within the quarter's filing window, by the issuer's name when no CUSIP is
+ * known, and each row chains into secedgar_get_institutional_holdings for the actual position.
  * @module mcp-server/tools/definitions/find-holders
  */
 
@@ -20,11 +20,23 @@ import {
 } from '@/mcp-server/tools/calendar-quarter.js';
 import { datasetSchema } from '@/mcp-server/tools/dataset-schema.js';
 import { MAX_RELEVANCE_OFFSET } from '@/mcp-server/tools/definitions/search-filings.tool.js';
+import { groupedDigits } from '@/mcp-server/tools/format-usd.js';
 import {
   type LimitClampOptions,
   limitClamp,
   withLimitClamps,
 } from '@/mcp-server/tools/limit-clamp.js';
+import {
+  emptyRankingText,
+  lookUpStoredHolders,
+  RANKED_COLUMN_TYPES,
+  type RankedBy,
+  rankedColumns,
+  rankedTable,
+  rankHolders,
+  unitLabel,
+  unrankedNotice,
+} from '@/mcp-server/tools/ranked-holders.js';
 import { resolvedAsField } from '@/mcp-server/tools/resolved-as.js';
 import {
   EFTS_DEGRADED_ERROR,
@@ -33,10 +45,12 @@ import {
 import {
   dataframeGuidance,
   getCanvasBridge,
+  type RegisterDataframeOptions,
   toDatasetField,
 } from '@/services/canvas-bridge/canvas-bridge.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
 import { withoutTrailingTag } from '@/services/edgar/company-names.js';
+import { OR } from '@/services/edgar/concept-series.js';
 import {
   type CusipHolder,
   type CusipLookup,
@@ -146,8 +160,6 @@ function holderText(holder: CusipHolder, current: string): string {
   }
 }
 
-const OR = new Intl.ListFormat('en', { type: 'disjunction' });
-
 /** The notice for a typed ticker whose CUSIP nothing ties to a company on record for it. */
 function unknownIssuerText(
   { security, ticker, unchecked }: Extract<CusipLookup, { kind: 'mapped' }>,
@@ -217,7 +229,7 @@ function cusipMissText(miss: CusipMiss, month: string): string {
     case 'not_listed':
       return `${miss.filesRead === 1 ? 'The one fails-to-deliver file' : 'The two fails-to-deliver files'} SEC serves for ${month} ${miss.filesRead === 1 ? 'does' : 'do'} not list ${miss.ticker}`;
     case 'no_files':
-      return `SEC serves no fails-to-deliver file for ${month} at the address this server reads`;
+      return `No half-month fails-to-deliver file for ${month} was found on SEC's site`;
     case 'unread':
       return `SEC's fails-to-deliver files for ${month} could not all be read, so a retry in a minute may find the CUSIP`;
     default: {
@@ -239,7 +251,14 @@ function otherSecuritiesText(others: readonly OtherSecurity[]): string {
   return `The issuer's other securities in SEC's data, by CUSIP: ${shown.join(', ')}${rest > 0 ? `, and ${rest} more` : ''}. Pass one as issuer or cusip to search it.`;
 }
 
-/** One filer row as returned inline and materialized on the canvas. */
+/** Why no 13F filing may list a CUSIP: the one looked up, or the caller's own. */
+function unlistedCause(mapped: Extract<CusipLookup, { kind: 'mapped' }> | undefined): string {
+  return mapped
+    ? `SEC's data listed ${mapped.ticker} under that CUSIP on ${mapped.security.settled}, but managers report only securities on SEC's 13(f) list, and this one may not be on it.`
+    : 'Verify the CUSIP identifies a 13(f)-reportable security and covers the intended share class, or drop cusip to look the issuer up instead.';
+}
+
+/** One filer row a search found. */
 interface HolderRow {
   accession_number: string;
   filer_cik: string;
@@ -280,13 +299,13 @@ const holdersLimit = limitClamp({
   bound: 1000,
   shape: (n) => n.default(20),
   description:
-    'Filer rows returned inline. The full fetched set (up to 500 rows) is materialized as a dataframe when a canvas is available. Default 20.',
+    'Filer rows returned inline. The full fetched set is materialized as a dataframe when a canvas is available. Default 20.',
 });
 
 export const findHoldersTool = tool('secedgar_find_holders', {
   title: 'Find Holders',
   description:
-    'Find which institutional managers reported holding an issuer, by searching 13F-HR information tables for one reporting quarter. This is the reverse of secedgar_get_institutional_holdings: that tool takes a manager and returns its portfolio, this one takes an issuer and returns its managers — pass a returned filer_cik plus the same quarter to read the actual position. Information tables identify a security by CUSIP: without cusip, the ticker the issuer had then is looked up in SEC fails-to-deliver files for the last month of the quarter, and SCHEDULE 13D and 13G filings on that CUSIP, or its later listing, settle whose it was. When they give the issuer no CUSIP, its name is matched as a phrase against the filing text, which over-matches (unrelated issuers sharing a word) and under-matches (managers writing the name differently). The list is unranked: the search index scores by text relevance, which carries no signal about position size, and no ordering by shares or market value is available without opening each filing. Managers holding under $100M in 13(f) securities are exempt from filing at all. When more managers match than fit inline, the full fetched set is staged as df_<id> — inspect it with secedgar_dataframe_describe, then analyze it with secedgar_dataframe_query.',
+    "Find which institutional managers reported holding an issuer in one quarter, from their 13F-HR information tables. This is the reverse of secedgar_get_institutional_holdings: that tool takes a manager and returns its portfolio, this one takes an issuer and returns its managers. The answer is one of two kinds. Where this server has SEC's 13F data sets for the quarter and the CUSIP is known, ranked_by is given, and every manager is ranked by position size, with its market value and the change from the quarter before. Otherwise it is a search of at most 500 filings, in an order that carries no signal about position size: pass a returned filer_cik plus the same quarter to that other tool to read the actual position. Information tables identify a security by CUSIP: without cusip, the ticker the issuer had then is looked up in SEC fails-to-deliver files for the last month of the quarter, and SCHEDULE 13D and 13G filings on that CUSIP, or its later listing, settle whose it was. When they give the issuer no CUSIP, its name is matched as a phrase against the filing text, which over-matches (unrelated issuers sharing a word) and under-matches (managers writing the name differently). Managers holding under $100M in 13(f) securities are exempt from filing at all. When more managers are found than fit inline, all of them are staged as df_<id> — inspect it with secedgar_dataframe_describe, then analyze it with secedgar_dataframe_query.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   errors: [
@@ -366,22 +385,32 @@ export const findHoldersTool = tool('secedgar_find_holders', {
       .string()
       .describe('Reporting quarter searched, "YYYY-QN": the requested one or the default.'),
     filed_from: z.string().describe('Start of the filing window searched (YYYY-MM-DD).'),
-    filed_to: z.string().describe('End of the filing window searched (YYYY-MM-DD).'),
+    filed_to: z
+      .string()
+      .describe(
+        'End of the filing window searched (YYYY-MM-DD). With ranked_by, the last filing date stored.',
+      ),
     total_filings: z
       .number()
       .describe(
-        'Matching documents in the filing window, including amendments; holders_in_quarter deduplicates managers and filters period.',
+        'Filings that match, amendments included. A search counts every document in the filing window, whatever its period; with ranked_by, 13F-HR filings for the quarter alone, replaced ones too.',
       ),
     total_is_exact: z
       .boolean()
       .describe('False when total_filings is a lower bound (the index capped the count).'),
     fetched: z
       .number()
-      .describe('Filings retrieved, at most 500; equals total_filings when the window fit.'),
+      .describe('Filings read: at most 500 of a search, and all of them with ranked_by.'),
     holders_in_quarter: z
       .number()
       .describe(
-        'Distinct in-quarter managers in the fetched sample and dataframe; latest filing per CIK wins, other periods excluded.',
+        'Distinct managers reporting the quarter in the filings read, limit aside. With ranked_by, every manager whose position is above zero.',
+      ),
+    ranked_by: z
+      .enum(['shares', 'principal_amount'])
+      .optional()
+      .describe(
+        "What every holder is ranked by, from SEC's 13F data sets: the unit most managers report the security in. Absent on a search, which ranks nothing and gives no position sizes.",
       ),
     holders: z
       .array(
@@ -405,10 +434,36 @@ export const findHoldersTool = tool('secedgar_find_holders', {
               .describe(
                 '"13F-HR", or "13F-HR/A" for an amendment. Absent when the index carries no form tag.',
               ),
+            shares_or_principal_amount: z
+              .number()
+              .optional()
+              .describe(
+                'Size of the position in the unit ranked_by names, amendments applied and options left out. On a ranked answer only.',
+              ),
+            market_value_usd: z
+              .number()
+              .optional()
+              .describe(
+                'Market value of that position in whole USD, scaled up when the filing was read as giving thousands. Absent on a search, and when the filing gives 0.',
+              ),
+            amount_change: z
+              .number()
+              .optional()
+              .describe(
+                'Change in size from the quarter before; the whole position when the manager filed then and held none. Absent when what it held then is unknown: no 13F-HR filed, the other unit reported, or that quarter not stored. Splits are not adjusted for.',
+              ),
+            figures_disagree: z
+              .boolean()
+              .optional()
+              .describe(
+                'True when value over size is more than twice or less than half the median of five or more managers, so one of the two is likely misfiled. Absent otherwise.',
+              ),
           })
           .describe('One institutional manager reporting a position in this issuer.'),
       )
-      .describe('One page of filers, capped at limit; order says nothing about position size.'),
+      .describe(
+        'Filers, one row each with the latest filing that lists the issuer, capped at limit. With ranked_by, largest position first; without it, order says nothing about position size.',
+      ),
     dataset: datasetSchema
       .extend({
         truncated: z
@@ -417,7 +472,7 @@ export const findHoldersTool = tool('secedgar_find_holders', {
       })
       .optional()
       .describe(
-        'Fetched managers keyed by issuer and quarter for joins. Absent if inline fits, canvas is unavailable or staging fails.',
+        'Every manager found, keyed by issuer and quarter for joins. Absent if inline fits, canvas is unavailable or staging fails.',
       ),
   }),
 
@@ -429,7 +484,7 @@ export const findHoldersTool = tool('secedgar_find_holders', {
       .string()
       .optional()
       .describe(
-        'Continuation, search coverage, shared names, empty results, and dataframe guidance.',
+        'What the answer covers and leaves out, how its changes read, shared names, empty results, continuation, and dataframe guidance.',
       ),
     truncated: z.boolean().optional().describe('True when the inline holders list was capped.'),
     shown: z.number().optional().describe('Number of filers shown inline.'),
@@ -595,6 +650,121 @@ export const findHoldersTool = tool('secedgar_find_holders', {
     const searchKey = cusip ?? `"${phrase}"`;
     const searchMode = cusip ? ('cusip' as const) : ('name' as const);
 
+    /** What either answer returns of the issuer, the key, and the quarter. */
+    const searched = {
+      issuer: input.issuer,
+      resolved_issuer_name: resolvedName,
+      resolved_issuer_cik: resolvedCik,
+      search_mode: searchMode,
+      search_key: searchKey,
+      quarter,
+      filed_from: filedFrom,
+    };
+    /** What the CUSIP lookup says of itself, however its holders are then found. */
+    const lookupNotices = [
+      unknownIssuer,
+      lookup?.unchecked ? UNCHECKED_ISSUER : undefined,
+      uncompared,
+      lookup && lookup.others.length > 0 ? otherSecuritiesText(lookup.others) : undefined,
+    ].filter((text) => text !== undefined);
+    /** The issuer, quarter, and filing columns every staged row has. */
+    const stagedRow = (row: Omit<HolderRow, 'period_ending'>) => ({
+      issuer: input.issuer,
+      issuer_cusip: cusip ?? null,
+      issuer_cik: resolvedCik ?? null,
+      quarter,
+      reporting_period: quarterEnd,
+      filer_name: row.filer_name,
+      filer_cik: row.filer_cik,
+      accession_number: row.accession_number,
+      filing_date: row.filing_date,
+      form: row.form ?? null,
+    });
+    const stage = async (
+      staged: Pick<RegisterDataframeOptions, 'rows' | 'typeWhenAllNull'> & { truncated: boolean },
+      window: { filed_to: string; ranked_by?: RankedBy },
+    ) => {
+      const registered = await getCanvasBridge()?.registerDataframe(ctx, {
+        ...staged,
+        sourceTool: 'secedgar_find_holders',
+        queryParams: {
+          issuer: input.issuer,
+          cusip,
+          quarter,
+          filed_from: filedFrom,
+          ...window,
+          search_mode: searchMode,
+        },
+      });
+      return registered && { ...toDatasetField(registered), truncated: staged.truncated };
+    };
+    /** Joined into one string, since a call's last notice replaces any before it. */
+    const disclose = (found: number, notices: readonly string[]) => {
+      if (found > limit) {
+        ctx.enrich.truncated({ shown: limit, cap: limit, guidance: notices.join(' ') });
+      } else if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
+    };
+
+    const store = await lookUpStoredHolders(cusip, quarterEnd, ctx);
+    if (store.kind === 'covered') {
+      const { coverage, filings } = store.stored;
+      const { caveats, holders, ordering, rankedBy } = rankHolders(store.stored, {
+        cusipGiven: callerCusip !== undefined,
+        shown: limit,
+      });
+      const filedThrough = coverage.filedThrough;
+      const rest = holders.length - limit;
+      const dataset =
+        rest > 0
+          ? await stage(
+              {
+                rows: holders.map((h) => ({ ...stagedRow(h), ...rankedColumns(h, rankedBy) })),
+                typeWhenAllNull: RANKED_COLUMN_TYPES,
+                truncated: false,
+              },
+              { filed_to: filedThrough, ranked_by: rankedBy },
+            )
+          : undefined;
+      const lead: string[] = [];
+      if (holders.length === 0) {
+        lead.push(emptyRankingText(store.stored, searchKey));
+        if (filings === 0) lead.push(unlistedCause(mapped));
+      } else if (dataset) {
+        lead.push(dataframeGuidance(dataset));
+      } else if (rest > 0) {
+        lead.push(
+          limit < INLINE_HOLDER_CAP
+            ? 'Raise limit to see more inline.'
+            : `${rest} more managers hold no more than the last one shown, and this server has no dataframe to list them in. Read one with secedgar_get_institutional_holdings, by its CIK and quarter "${quarter}".`,
+        );
+      }
+      ctx.enrich({ ordering });
+      disclose(holders.length, [...lead, ...caveats, ...lookupNotices]);
+      ctx.log.info('Holders ranked', {
+        issuer: input.issuer,
+        cusip,
+        quarter,
+        rankedBy,
+        filings,
+        ranked: holders.length,
+        datasetName: dataset?.name,
+      });
+      return {
+        ...searched,
+        filed_to: filedThrough,
+        total_filings: filings,
+        total_is_exact: true,
+        fetched: filings,
+        holders_in_quarter: holders.length,
+        ranked_by: rankedBy,
+        holders: holders.slice(0, limit).map(({ figures_disagree, ...holder }) => ({
+          ...holder,
+          ...(figures_disagree && { figures_disagree }),
+        })),
+        dataset,
+      };
+    }
+
     // EFTS answers with a full page regardless of the requested size, so the
     // budget is expressed in pages and `from` walks the window.
     /**
@@ -651,37 +821,10 @@ export const findHoldersTool = tool('secedgar_find_holders', {
 
     const truncated = hitsFetched < total || !totalIsExact;
 
-    let dataset:
-      | { name: string; row_count: number; expires_at: string; truncated: boolean }
-      | undefined;
-    const bridge = getCanvasBridge();
-    if (bridge && rows.length > limit) {
-      const registered = await bridge.registerDataframe(ctx, {
-        rows: rows.map((row) => ({
-          issuer: input.issuer,
-          issuer_cusip: cusip ?? null,
-          issuer_cik: resolvedCik ?? null,
-          quarter,
-          reporting_period: quarterEnd,
-          filer_name: row.filer_name,
-          filer_cik: row.filer_cik,
-          accession_number: row.accession_number,
-          filing_date: row.filing_date,
-          form: row.form ?? null,
-        })),
-        sourceTool: 'secedgar_find_holders',
-        queryParams: {
-          issuer: input.issuer,
-          cusip,
-          quarter,
-          filed_from: filedFrom,
-          filed_to: filedTo,
-          search_mode: searchMode,
-        },
-        truncated,
-      });
-      if (registered) dataset = { ...toDatasetField(registered), truncated };
-    }
+    const dataset =
+      rows.length > limit
+        ? await stage({ rows: rows.map(stagedRow), truncated }, { filed_to: filedTo })
+        : undefined;
 
     /**
      * The budget slices the window in relevance order, so once it binds the
@@ -701,6 +844,8 @@ export const findHoldersTool = tool('secedgar_find_holders', {
         ? `CUSIP ${searchKey}`
         : `the phrase ${escapeMarkdownInline(searchKey)}`;
     const notices: string[] = [];
+    const storeNotice = unrankedNotice(store, { cusip, quarter });
+    if (storeNotice) notices.push(storeNotice);
     // A zero-hit search has no holders to mix, so only a search that matched reads the
     // in-memory registry for another registrant the phrase names (#224).
     const others =
@@ -721,11 +866,9 @@ export const findHoldersTool = tool('secedgar_find_holders', {
       const cause =
         deadline > new Date().toISOString().slice(0, 10)
           ? ` 13F-HR filings for ${quarter} are not due until ${deadline}, so few or none exist yet — search an earlier quarter.`
-          : mapped
-            ? ` SEC's data listed ${mapped.ticker} under that CUSIP on ${mapped.security.settled}, but managers report only securities on SEC's 13(f) list, and this one may not be on it.`
-            : searchMode === 'cusip'
-              ? ' Verify the CUSIP identifies a 13(f)-reportable security and covers the intended share class, or drop cusip to look the issuer up instead.'
-              : '';
+          : searchMode === 'cusip'
+            ? ` ${unlistedCause(mapped)}`
+            : '';
       notices.push(
         `No 13F-HR filings matched ${searchedTerm} filed ${filedFrom} to ${filedTo}.${cause}`,
       );
@@ -750,10 +893,7 @@ export const findHoldersTool = tool('secedgar_find_holders', {
         `${cusipMissText(lookup.miss, quarterEnd.slice(0, 7))}. Holders were matched by name instead, which misses managers that write the name differently, so this count is not the holder count; pass cusip for an exact match (secedgar_get_beneficial_owners can return the issuer's in cusips).`,
       );
     }
-    if (unknownIssuer) notices.push(unknownIssuer);
-    if (lookup?.unchecked) notices.push(UNCHECKED_ISSUER);
-    if (uncompared) notices.push(uncompared);
-    if (lookup && lookup.others.length > 0) notices.push(otherSecuritiesText(lookup.others));
+    notices.push(...lookupNotices);
     if (truncated) {
       const reachable = Math.min(total, 10_000);
       const recipe =
@@ -764,9 +904,7 @@ export const findHoldersTool = tool('secedgar_find_holders', {
         `${totalIsExact ? `${total} matching documents` : `At least ${total} matching documents (lower bound)`}; ${reachable} reported documents are reachable within EDGAR's 10000-document paging ceiling.${!totalIsExact || total > 10_000 ? ' Documents beyond that window are unreachable by paging.' : ''}${recipe}`,
       );
     }
-    if (rows.length > limit) {
-      ctx.enrich.truncated({ shown: limit, cap: limit, guidance: notices.join(' ') });
-    } else if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
+    disclose(rows.length, notices);
 
     ctx.log.info('Holder search completed', {
       issuer: input.issuer,
@@ -779,13 +917,7 @@ export const findHoldersTool = tool('secedgar_find_holders', {
     });
 
     return {
-      issuer: input.issuer,
-      resolved_issuer_name: resolvedName,
-      resolved_issuer_cik: resolvedCik,
-      search_mode: searchMode,
-      search_key: searchKey,
-      quarter,
-      filed_from: filedFrom,
+      ...searched,
       filed_to: filedTo,
       total_filings: total,
       total_is_exact: totalIsExact,
@@ -810,15 +942,25 @@ export const findHoldersTool = tool('secedgar_find_holders', {
           : `Resolved issuer: CIK ${result.resolved_issuer_cik}`,
       );
     }
-    lines.push(
-      `Matched by ${result.search_mode}: ${escapeMarkdownInline(result.search_key)}`,
-      `${result.total_filings} filings in the window (${result.total_is_exact ? 'exact count' : 'lower bound'}); ${result.fetched} fetched, ${result.holders_in_quarter} managers reporting ${result.quarter}, ${result.holders.length} shown`,
-    );
-
-    for (const h of result.holders) {
+    lines.push(`Matched by ${result.search_mode}: ${escapeMarkdownInline(result.search_key)}`);
+    const exactness = result.total_is_exact ? 'exact count' : 'lower bound';
+    if (result.ranked_by) {
       lines.push(
-        `- ${escapeMarkdownInline(h.filer_name)} (CIK ${h.filer_cik}) — ${h.form ?? '13F-HR'} ${h.filing_date} [${h.accession_number}]`,
+        `Ranked by: ${unitLabel(result.ranked_by)} | Managers: ${groupedDigits(result.holders_in_quarter)}, ${result.holders.length} shown`,
+        `Filings for the quarter that list it: ${groupedDigits(result.total_filings)} (${exactness}), ${groupedDigits(result.fetched)} read`,
       );
+      if (result.holders.length > 0) {
+        lines.push('', ...rankedTable(result.holders, result.ranked_by));
+      }
+    } else {
+      lines.push(
+        `${result.total_filings} filings in the window (${exactness}); ${result.fetched} fetched, ${result.holders_in_quarter} managers reporting ${result.quarter}, ${result.holders.length} shown`,
+      );
+      for (const h of result.holders) {
+        lines.push(
+          `- ${escapeMarkdownInline(h.filer_name)} (CIK ${h.filer_cik}) — ${h.form ?? '13F-HR'} ${h.filing_date} [${h.accession_number}]`,
+        );
+      }
     }
 
     if (result.dataset) {

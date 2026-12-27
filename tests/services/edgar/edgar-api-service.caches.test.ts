@@ -130,10 +130,11 @@ describe('EdgarApiService — per-key document caches', () => {
     vi.unstubAllGlobals();
   });
 
-  // The fails-to-deliver months are the fourth: `edgar-api-service.fails-to-deliver.test.ts`.
-  it('shares 480 MiB across the four caches', () => {
+  // The fails-to-deliver months are the fourth: `edgar-api-service.fails-to-deliver.test.ts`. The
+  // quarters of SIC codes are the fifth: `filer-sic-codes.test.ts`.
+  it('shares 512 MiB across the five caches', () => {
     const total = Object.values(CACHE_BYTE_LIMITS).reduce((sum, limit) => sum + limit, 0);
-    expect(total).toBe(480 * 1024 * 1024);
+    expect(total).toBe(512 * 1024 * 1024);
   });
 
   it('holds the heaviest eight consecutive full-index quarters by weight', () => {

@@ -589,20 +589,27 @@ describe('EdgarApiService — mirror routing', () => {
       expect(sec.requested).toEqual([submissionsUrl(APPLE)]);
     });
 
-    it('holds off a filer for the Retry-After a 5xx carries when it is longer than 60 s', async () => {
-      useStore();
-      const fetchMock = vi.fn(
-        async () => new Response('busy', { status: 503, headers: { 'retry-after': '120' } }),
-      );
-      vi.stubGlobal('fetch', fetchMock);
+    it.each([
+      ['seconds', () => '120'],
+      ['an HTTP-date', () => new Date(Date.now() + 120_000).toUTCString()],
+    ])(
+      'holds off a filer for the Retry-After a 5xx carries, given as %s, when it is longer than 60 s',
+      async (_form, retryAfter) => {
+        useStore();
+        const fetchMock = vi.fn(
+          async () =>
+            new Response('busy', { status: 503, headers: { 'retry-after': retryAfter() } }),
+        );
+        vi.stubGlobal('fetch', fetchMock);
 
-      expect(entityOf(await run(concept(), 5_000))).toBe('Apple Inc. (mirror)');
-      expect(fetchMock).toHaveBeenCalledTimes(3);
+        expect(entityOf(await run(concept(), 5_000))).toBe('Apple Inc. (mirror)');
+        expect(fetchMock).toHaveBeenCalledTimes(3);
 
-      await vi.advanceTimersByTimeAsync(70_000);
-      expect(entityOf(await run(concept(), 5_000))).toBe('Apple Inc. (mirror)');
-      expect(fetchMock).toHaveBeenCalledTimes(3);
-    });
+        await vi.advanceTimersByTimeAsync(70_000);
+        expect(entityOf(await run(concept(), 5_000))).toBe('Apple Inc. (mirror)');
+        expect(fetchMock).toHaveBeenCalledTimes(3);
+      },
+    );
 
     it('settles from the mirror inside the call’s 40 s budget when SEC never answers', async () => {
       useStore();

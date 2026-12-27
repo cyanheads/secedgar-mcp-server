@@ -3,6 +3,8 @@
  * @module config/server-config
  */
 
+import { homedir } from 'node:os';
+import { isAbsolute, join, resolve } from 'node:path';
 import { z } from '@cyanheads/mcp-ts-core';
 import { normalizeEnv, parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
 import { runtimeCaps } from '@cyanheads/mcp-ts-core/utils';
@@ -16,7 +18,7 @@ const isFieldValueControl = (unit: number) => (unit < 0x20 && unit !== 0x09) || 
  * standard's `Headers` refuses — NUL, CR, or LF inside the value and anything past
  * U+00FF — so constructing one decides that part exactly, Latin-1 included. Node's
  * undici also refuses, at dispatch, the other controls RFC 9110 bars from the
- * value `Headers` normalized; Bun 1.4 sends those, so they pass there.
+ * value `Headers` normalized; Bun sends those, so they pass there.
  */
 function fetchSendsUserAgent(value: string): boolean {
   let normalized: string | null;
@@ -96,19 +98,19 @@ const ServerConfigSchema = z.object({
     .stringbool()
     .default(false)
     .describe(
-      'Set to "true" to enable the local SQLite mirror of company_tickers + XBRL company-facts. Off by default — when off, every CIK resolution and financials lookup hits the live SEC API. Node/Bun only; ignored on Cloudflare Workers (no SQLite/filesystem).',
+      'Set to "true" to enable the local SQLite mirror of company_tickers, XBRL company-facts, and the SEC 13F and insider data sets. Off by default — when off, every CIK resolution and financials lookup hits the live SEC API, and secedgar_screen_insider_trades is off, since only the mirror can answer it. Node/Bun only; ignored on Cloudflare Workers (no SQLite/filesystem).',
     ),
   mirrorPath: z
     .string()
     .default('./data/edgar-mirror')
     .describe(
-      'Directory holding the mirror SQLite databases (tickers.sqlite + companyfacts.sqlite). Created if absent.',
+      'Directory holding the mirror SQLite databases (tickers.sqlite, companyfacts.sqlite, thirteenf.sqlite, insiders.sqlite) and a data-set download while it loads. Created if absent.',
     ),
   mirrorRefreshCron: z
     .string()
     .optional()
     .describe(
-      'Cron expression for the in-process refresh of both mirror stores (HTTP transport only): each run re-downloads the ticker file and, whenever SEC has rebuilt it, the companyfacts.zip bulk archive. With EDGAR_MIRROR_FALLBACK_LIVE on, an older store sends more reads live rather than answering stale; in strict mode the schedule is how current answers are. Omit to disable scheduled refresh and run `bun run mirror:refresh` out-of-band instead. Recommended "0 9 * * *" (≈04:00–05:00 ET, after SEC rebuilds the bulk files ~03:00 ET).',
+      'Cron expression for the in-process refresh of the ticker and company-facts stores (HTTP transport only): each run re-downloads the ticker file and, whenever SEC has rebuilt it, the companyfacts.zip bulk archive. Setting it also starts an hourly job that loads new 13F and insider data sets. With EDGAR_MIRROR_FALLBACK_LIVE on, an older store sends more reads live rather than answering stale; in strict mode the schedule is how current answers are. Omit to disable scheduled refresh and run `bun run mirror:refresh` out-of-band instead. Recommended "0 9 * * *" (≈04:00–05:00 ET, after SEC rebuilds the bulk files ~03:00 ET).',
     ),
   mirrorFallbackLive: z
     .stringbool()
@@ -121,6 +123,18 @@ const ServerConfigSchema = z.object({
     .default(true)
     .describe(
       'Serve a count or size input above the cap its tool applies (a limit, content_limit, periods, preview, or row_limit) at that cap, and answer an ID list longer than its cap (compare_companies\' companies or concepts) up to the cap with the rest returned unread, each up to the field\'s rejection bound, instead of rejecting it. Default true. Set "false" to advertise each cap as the maximum and reject anything larger.',
+    ),
+  saveDir: z
+    .string()
+    .transform((value) => (value.startsWith('~/') ? join(homedir(), value.slice(2)) : value))
+    .refine(isAbsolute, {
+      message:
+        'Must be an absolute path, or start with ~/ for the home folder, so that it names the same folder wherever the server is started.',
+    })
+    .transform((value) => resolve(value))
+    .optional()
+    .describe(
+      'Existing folder secedgar_save_document downloads filing documents into: an absolute path, or one that starts with ~/. Unset by default, which leaves the tool off, as HTTP transport does whatever this holds. The folder is never created, and no file in it is replaced or deleted.',
     ),
 });
 
@@ -138,6 +152,7 @@ const ENV_VARS = {
   mirrorRefreshCron: 'EDGAR_MIRROR_REFRESH_CRON',
   mirrorFallbackLive: 'EDGAR_MIRROR_FALLBACK_LIVE',
   clampOversizedLimits: 'EDGAR_CLAMP_OVERSIZED_LIMITS',
+  saveDir: 'EDGAR_SAVE_DIR',
 } as const satisfies Record<keyof ServerConfig, string>;
 
 let _config: ServerConfig | undefined;
@@ -150,14 +165,16 @@ export function getServerConfig(): ServerConfig {
 const ToolGatesSchema = ServerConfigSchema.pick({
   dataframeDropEnabled: true,
   clampOversizedLimits: true,
+  mirrorEnabled: true,
+  saveDir: true,
 });
 
 /**
- * The switches that shape the tool list, read before `createApp()` by parsing
+ * The settings that shape the tool list, read before `createApp()` by parsing
  * only their own variables (blank or unset takes the default). Every other
  * server variable is left to `getServerConfig()` in `setup()`, so an invalid one
  * fails startup through the framework's configuration banner rather than as an
- * uncaught throw here. An invalid value of a switch itself reads as its default
+ * uncaught throw here. An invalid value of one of these reads as its default
  * here and fails there the same way.
  */
 export function readToolGates(): z.infer<typeof ToolGatesSchema> {
@@ -165,6 +182,8 @@ export function readToolGates(): z.infer<typeof ToolGatesSchema> {
     normalizeEnv({
       dataframeDropEnabled: process.env[ENV_VARS.dataframeDropEnabled],
       clampOversizedLimits: process.env[ENV_VARS.clampOversizedLimits],
+      mirrorEnabled: process.env[ENV_VARS.mirrorEnabled],
+      saveDir: process.env[ENV_VARS.saveDir],
     }),
   );
   return parsed.success ? parsed.data : ToolGatesSchema.parse({});

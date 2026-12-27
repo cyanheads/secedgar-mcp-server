@@ -29,10 +29,10 @@ import { CallScope } from '@/services/edgar/call-scope.js';
 import {
   CACHE_BYTE_LIMITS,
   disposeEdgarApiService,
-  FAILS_SECURITY_BYTES,
   getEdgarApiService,
   initEdgarApiService,
 } from '@/services/edgar/edgar-api-service.js';
+import { FAILS_SECURITY_BYTES } from '@/services/edgar/fails-files.js';
 import { SecClient } from '@/services/edgar/sec-client.js';
 
 const PG = { cik: '0000080424', name: 'PROCTER & GAMBLE Co', ticker: 'PG' };
@@ -79,10 +79,33 @@ const trickle: Answer = () => {
   );
 };
 
+const FAILS_PAGE = 'https://www.sec.gov/data-research/sec-markets-data/fails-deliver-data';
+const USUAL_DIRECTORY = '/files/data/fails-deliver-data';
+
+/** SEC's page as it links files, each a path on www.sec.gov. */
+const linking =
+  (...paths: string[]): Answer =>
+  () =>
+    new Response(
+      `<table>${paths.map((path) => `<tr><td><a href="${path}" download>File</a></td></tr>`).join('')}</table>`,
+      { headers: { 'content-type': 'text/html; charset=UTF-8' } },
+    );
+/** SEC's page linking each half at the address it is served at, and a file no test asks for. */
+const linkingAnswered: Answer = (signal) =>
+  linking(...Object.keys(answers).map(pathOf), pathOf('200907a'))(signal);
+
 /** What each file answers, by month and half; a queue's last answer repeats. */
 let answers: Record<string, Answer[]>;
+/** The path a half is served at when it is not the usual one. */
+let moved: Record<string, string>;
+/** What SEC's page of links answers. */
+let page: Answer;
+const pathOf = (half: string) => moved[half] ?? `${USUAL_DIRECTORY}/cnsfails${half}.zip`;
 /** The files requested, in order. */
 let requested: string[];
+/** Requests for the page, and for a file at an address SEC does not serve it at. */
+let pageReads: number;
+let misses: string[];
 /** Rows served by `company_tickers_mf.json`. */
 let mfTickers: [number, string, string, string][];
 /** Total `fetch` calls made. */
@@ -93,6 +116,10 @@ beforeEach(() => {
   vi.setSystemTime(new Date('2026-12-21T12:00:00.000Z'));
   vi.spyOn(logger, 'warning').mockImplementation(() => {});
   requested = [];
+  pageReads = 0;
+  misses = [];
+  moved = {};
+  page = linkingAnswered;
   mfTickers = [];
   fetchCount = 0;
   answers = { '202609a': [bytes(WITHOUT_PG)], '202609b': [bytes(WITH_PG)] };
@@ -106,8 +133,16 @@ beforeEach(() => {
       if (url.endsWith('/company_tickers_mf.json')) {
         return Response.json({ fields: ['cik', 'seriesId', 'classId', 'symbol'], data: mfTickers });
       }
-      const half = /cnsfails(\w+)\.zip$/.exec(url)?.[1];
+      if (url === FAILS_PAGE) {
+        pageReads++;
+        return page(init.signal as AbortSignal);
+      }
+      const half = /cnsfails(\d{6}[ab])\w*\.zip$/.exec(url)?.[1];
       if (half === undefined) throw new Error(`unrouted fetch: ${url}`);
+      if (url !== `https://www.sec.gov${pathOf(half)}`) {
+        misses.push(half);
+        return new Response('Not Found', { status: 404 });
+      }
       requested.push(half);
       const queue = answers[half] ?? [status(404)];
       const answer = (queue.length > 1 ? queue.shift() : queue[0]) as Answer;
@@ -338,6 +373,91 @@ describe('findCusip — SEC’s rate-limit block', () => {
     await vi.advanceTimersByTimeAsync(61_000);
     expect(await outcomeOf()).toBe('unread');
     expect(requested).toEqual([]);
+  });
+});
+
+describe('findCusip — files SEC serves at another address (#373)', () => {
+  const NODE_ADD = '/files/node/add/data_distribution';
+
+  it('follows SEC’s page to a half-month the usual address does not serve', async () => {
+    moved = { '202003b': `${NODE_ADD}/cnsfails202003b.zip` };
+    answers = { '202003a': [bytes(WITHOUT_PG)], '202003b': [bytes(WITH_PG)] };
+    expect(await outcomeOf(100, '2020-03')).toBe('742718109');
+    expect(requested).toEqual(['202003a', '202003b']);
+    expect(misses).toEqual(['202003b']);
+    expect(pageReads).toBe(1);
+  });
+
+  it('reads the page once for every month, and goes straight to an address it knows', async () => {
+    moved = {
+      '202002b': `${NODE_ADD}/cnsfails202002b.zip`,
+      '202003a': `${NODE_ADD}/cnsfails202003a.zip`,
+      '202003b': `${USUAL_DIRECTORY}/cnsfails202003b_0.zip`,
+    };
+    answers = {
+      '202002a': [bytes(WITHOUT_PG)],
+      '202002b': [bytes(WITH_PG)],
+      '202003a': [bytes(WITHOUT_PG)],
+      '202003b': [bytes(WITH_PG)],
+    };
+    expect(await outcomeOf(100, '2020-02')).toBe('742718109');
+    expect(await outcomeOf(100, '2020-03')).toBe('742718109');
+    expect(misses).toEqual(['202002b']);
+    expect(pageReads).toBe(1);
+  });
+
+  it.each<[string, Answer]>([
+    ['never answers', silent],
+    ['answers 503', status(503)],
+    ['links no file', linking('/about')],
+  ])('leaves a lookup the usual address serves alone when the page %s', async (_label, answer) => {
+    page = answer;
+    expect(await outcomeOf(100)).toBe('742718109');
+    expect(pageReads).toBe(0);
+  });
+
+  it.each<[string, Answer]>([
+    ['never answers', silent],
+    ['answers 503', status(503)],
+    ['answers 404', status(404)],
+    ['links no file', linking('/about')],
+    [
+      'links the address that failed',
+      linking(`${USUAL_DIRECTORY}/cnsfails202609a.zip`, `${USUAL_DIRECTORY}/cnsfails202609b.zip`),
+    ],
+  ])(
+    'takes a 404 as no file while the page %s, and asks again after 60 seconds',
+    async (_label, answer) => {
+      page = answer;
+      answers = {
+        '202609a': [status(404), bytes(WITHOUT_PG)],
+        '202609b': [status(404), bytes(WITH_PG)],
+      };
+      const call = lookUp();
+      await vi.advanceTimersByTimeAsync(4_500);
+      expect(call.state.outcome).toBe('no_files');
+      expect(await outcomeOf(50_000)).toBe('no_files');
+      expect(requested).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await outcomeOf()).toBe('742718109');
+    },
+  );
+
+  it('still asks the usual address for a file posted since the page was read', async () => {
+    // Nothing is out for June when the page is read.
+    expect(await outcomeOf(100, '2026-06')).toBe('no_files');
+    answers['202611b'] = [bytes(WITH_PG)];
+    expect(await outcomeOf(100, '2026-11')).toBe('742718109');
+    expect(pageReads).toBe(1);
+  });
+
+  it('logs a page it cannot read', async () => {
+    page = status(503);
+    await outcomeOf(100, '2026-06');
+    expect(vi.mocked(logger.warning)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(logger.warning).mock.calls[0]?.[1]).toMatchObject({
+      extra: { endpoint: FAILS_PAGE, status: 503, reason: 'sec_unavailable' },
+    });
   });
 });
 

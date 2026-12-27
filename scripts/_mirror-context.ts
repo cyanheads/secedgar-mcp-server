@@ -7,6 +7,8 @@
  * @module scripts/_mirror-context
  */
 
+import { MIRROR_LAYERS, type MirrorLayer } from '@/services/edgar/mirror/edgar-mirror.js';
+
 type LogLevel = 'debug' | 'info' | 'notice' | 'warning' | 'error';
 
 function makeLogger(prefix: string) {
@@ -40,4 +42,19 @@ export function makeScriptContext(prefix: string): {
   process.once('SIGINT', onSignal('SIGINT'));
   process.once('SIGTERM', onSignal('SIGTERM'));
   return { log: makeLogger(prefix), signal: controller.signal };
+}
+
+/**
+ * The layers a script's arguments name (`mirror:init 13f insiders`), or `undefined` for every
+ * layer when there are none. Throws on a name no layer has.
+ */
+export function layersFromArgs(args: readonly string[]): readonly MirrorLayer[] | undefined {
+  if (args.length === 0) return;
+  const unknown = args.filter((arg) => !MIRROR_LAYERS.some((layer) => layer === arg));
+  if (unknown.length > 0) {
+    throw new Error(
+      `Unknown mirror layer ${unknown.join(', ')}. Name one or more of ${MIRROR_LAYERS.join(', ')}, or none for all of them.`,
+    );
+  }
+  return MIRROR_LAYERS.filter((layer) => args.includes(layer));
 }

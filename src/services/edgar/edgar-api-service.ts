@@ -29,6 +29,8 @@ import {
   withoutTrailingTag,
   wordOrderQueryKey,
 } from './company-names.js';
+import { type CusipTickers, cusipTickers, monthsThrough } from './cusip-tickers.js';
+import { DailyForm4s } from './daily-form4s.js';
 import formerNamesData from './data/former-names.json' with { type: 'json' };
 import formerTickersData from './data/former-tickers.json' with { type: 'json' };
 import {
@@ -37,13 +39,9 @@ import {
   eftsBackendFailure,
   transientEftsError,
 } from './efts-errors.js';
-import {
-  type FailsFileState,
-  type FailsMonth,
-  type FailsSecurities,
-  mergeFailsFiles,
-  parseFailsFile,
-} from './fails-to-deliver.js';
+import { FailsFiles, NO_FAILS_MONTH } from './fails-files.js';
+import { type FailsMonth, listedSpellings } from './fails-to-deliver.js';
+import { type FilerSicCodes, FinancialDataSets } from './filer-sic-codes.js';
 import {
   type FilingHeaders,
   parseFilingHeaders,
@@ -68,8 +66,10 @@ import {
 } from './former-tickers.js';
 import { cusipQuery, type ListedCusips, lookUpCusip, readsFails } from './issuer-cusip.js';
 import { listedSymbol, readTickerSpelling } from './listing-codes.js';
+import { failureFields } from './load-failure.js';
+import { LruMap } from './lru-map.js';
 import { MF_TICKERS_URL, parseTickerFile, TICKERS_URL } from './mirror/types.js';
-import type { HeadCutoff } from './response-body.js';
+import type { HeadCutoff, StreamedBody, TakeChunk } from './response-body.js';
 import { unexpectedShape } from './sec-attempt.js';
 import { isBudgetEnded, SecClient } from './sec-client.js';
 import { trigramScorer } from './trigram-similarity.js';
@@ -127,33 +127,6 @@ const FILER_RETRY_MS = 60_000;
 const FILER_FAILURE_LIMIT = 4_096;
 
 /**
- * How long one call waits for a month's fails-to-deliver files before it goes on with what has
- * come (#329). The wait is outside the call's failure budget, and the two together stay under the
- * MCP SDK client's 60 s default request timeout.
- */
-const FAILS_WAIT_MS = 10_000;
-
-/**
- * The longest one load of a month's fails-to-deliver files may run, for the calls that ask after
- * the one that started it. The idle limit alone never ends a body that keeps trickling in.
- */
-const FAILS_LOAD_LIMIT_MS = 60_000;
-
-/** How long a month stands with a file unread before a call loads both again (#329). */
-const FAILS_RETRY_MS = 60_000;
-
-/** A half-month fails-to-deliver file, as far as it has come. */
-interface FailsFile {
-  readonly securities: FailsSecurities;
-  readonly state: FailsFileState;
-}
-
-const UNREAD_FAILS_FILE: FailsFile = { securities: new Map(), state: 'unread' };
-
-/** Months a search for the newest fails-to-deliver files tries, from the last whole one back. */
-const NEWEST_FAILS_MONTHS_TRIED = 3;
-
-/**
  * The forms that show a company registered with the SEC: periodic reports of operating companies
  * and funds, registrations of a class of securities, and a successor's notice that it took one over.
  */
@@ -180,31 +153,19 @@ const REGISTRANT_FORMS = [
   '8-K12G3',
 ];
 
-/** A month's two files as one. */
-const failsMonthOf = (files: readonly FailsFile[]): FailsMonth => ({
-  files: files.map((file) => file.state),
-  securities: mergeFailsFiles(files.map((file) => file.securities)),
-});
-
-/** A fails-to-deliver month being loaded. */
-interface FailsLoad {
-  readonly month: Promise<FailsMonth>;
-  readonly sideRead: boolean;
-  /** The month as it stands, a file still on its way counting as `unread`. */
-  readonly soFar: () => FailsMonth;
-}
-
 const MIB = 1_048_576;
 
 /**
  * Most bytes each per-key cache of parsed SEC documents holds, by the estimates below —
- * 480 MiB across the four; past its limit a cache drops the entries used longest ago.
+ * 512 MiB across the five; past its limit a cache drops the entries used longest ago.
  * Every company-scoped read and every mirror point read (#234) goes through the submissions
  * cache. The full-index share holds the heaviest run of quarters one pre-2001 browse reads
  * (`FULL_INDEX_QUARTER_SCAN_CAP` in `search-filings.tool.ts`, 8: 1999Q1–2000Q4, about
  * 221 MiB by `FULL_INDEX_ROW_BYTES`), so the next page of a browse reads no quarter again:
  * a share smaller than one scan drops each quarter before the repeat reaches it. A month of
- * fails-to-deliver files is about 15,000 symbols, so its share holds seven (#329).
+ * fails-to-deliver files is about 15,000 symbols, so its share holds nine by
+ * `FAILS_SECURITY_BYTES`, and one holdings comparison reads six (#329, #373). A quarter of filers'
+ * SIC codes is about 6,500 entries, so its share holds 35, and one frame reads 20 at most (#372).
  * Exported for the cache tests.
  */
 export const CACHE_BYTE_LIMITS = {
@@ -212,6 +173,7 @@ export const CACHE_BYTE_LIMITS = {
   archivePages: 32 * MIB,
   fullIndex: 256 * MIB,
   failsToDeliver: 32 * MIB,
+  filerSicCodes: 32 * MIB,
 } as const;
 
 /**
@@ -233,66 +195,10 @@ export const SUBMISSIONS_DOC_BYTES = 4_096;
  */
 export const FULL_INDEX_ROW_BYTES = 352;
 
-/**
- * Estimated heap one symbol of a parsed fails-to-deliver month retains, at least the most
- * measured under Bun or Node. Exported for the cache tests.
- */
-export const FAILS_SECURITY_BYTES = 320;
-
 /** A cached SEC document and when it was read. */
 interface Cached<T> {
   at: number;
   data: T;
-}
-
-/**
- * A string-keyed map keeping the entries used most recently — a read or a write is a use —
- * whose weights sum to at most `limit`: a write past it drops the entries used longest ago,
- * and an entry heavier than `limit` on its own is not kept. The one eviction mechanism for
- * the per-key document caches (weighed in estimated bytes) and the filer failure marks (one
- * apiece).
- */
-class LruMap<V> {
-  private readonly entries = new Map<string, { value: V; weight: number }>();
-  private readonly limit: number;
-  private total = 0;
-
-  constructor(limit: number) {
-    this.limit = limit;
-  }
-
-  /** The value under `key`, which becomes the entry used most recently. */
-  get(key: string): V | undefined {
-    const entry = this.entries.get(key);
-    if (entry === undefined) return undefined;
-    this.entries.delete(key);
-    this.entries.set(key, entry);
-    return entry.value;
-  }
-
-  /**
-   * Write `value` as the entry used most recently, then drop the least recently used until
-   * the weights fit. A value heavier than the limit is not kept and drops only its own key's
-   * earlier entry.
-   */
-  set(key: string, value: V, weight: number): void {
-    this.delete(key);
-    if (weight > this.limit) return;
-    this.entries.set(key, { value, weight });
-    this.total += weight;
-    for (const [oldest, entry] of this.entries) {
-      if (this.total <= this.limit) break;
-      this.entries.delete(oldest);
-      this.total -= entry.weight;
-    }
-  }
-
-  delete(key: string): void {
-    const entry = this.entries.get(key);
-    if (entry === undefined) return;
-    this.entries.delete(key);
-    this.total -= entry.weight;
-  }
 }
 
 /** Estimated heap a parsed filings column set retains: each column value at {@link FILING_VALUE_BYTES}. */
@@ -566,16 +472,12 @@ class EdgarApiService {
   private readonly fullIndexCache = new LruMap<Cached<FullIndexEntry[]>>(
     CACHE_BYTE_LIMITS.fullIndex,
   );
-  /**
-   * Fails-to-deliver months, keyed by `YYYY-MM`, each standing until `until`: the ticker-cache
-   * TTL, or {@link FAILS_RETRY_MS} with a file unread. Holds at most
-   * `CACHE_BYTE_LIMITS.failsToDeliver` (#329).
-   */
-  private readonly failsCache = new LruMap<{ data: FailsMonth; until: number }>(
-    CACHE_BYTE_LIMITS.failsToDeliver,
-  );
-  /** Each fails-to-deliver month being loaded, which the calls asking meanwhile share. */
-  private readonly failsLoads = new Map<string, FailsLoad>();
+  /** SEC's fails-to-deliver files, at most `CACHE_BYTE_LIMITS.failsToDeliver` of them (#329). */
+  private readonly fails = new FailsFiles(this.sec, CACHE_BYTE_LIMITS.failsToDeliver);
+  /** SEC's data sets of filers' SIC codes, which no mirror holds (#372). */
+  private readonly dataSets = new FinancialDataSets(this.sec, CACHE_BYTE_LIMITS.filerSicCodes);
+  /** The Form 4s of each day, which the mirror's insider layer catches up from (#371). */
+  readonly dailyForm4s = new DailyForm4s(this.sec);
 
   /** Stop the SEC client's pacer ({@link SecClient.dispose}). */
   dispose(): void {
@@ -1133,35 +1035,35 @@ class EdgarApiService {
     const query = cusipQuery(input, match, month, await this.getTickerCache(scope));
     return lookUpCusip(
       query,
-      readsFails(query) ? await this.getFailsMonth(month, scope) : failsMonthOf([]),
+      readsFails(query) ? await this.fails.month(month, scope) : NO_FAILS_MONTH,
     );
   }
 
-  /**
-   * The newest fails-to-deliver files SEC serves for a month after `month` (YYYY-MM) that
-   * `settles` accepts, else the failing month when an unread file ends the walk (#365), else the
-   * newest of any, or `null` while none is out (#362). SEC posts a month's first half about when
-   * it ends and the second about two weeks later, and a ticker with no fails has no row, so the
-   * search starts at the last whole month and steps back over ones that settle nothing.
-   */
-  async getFailsMonthAfter(
+  /** The newest fails-to-deliver files for a month after `month` ({@link FailsFiles.monthAfter}). */
+  getFailsMonthAfter(
     month: string,
     settles: (fails: FailsMonth) => boolean,
     scope: CallScope,
   ): Promise<FailsMonth | null> {
-    const now = new Date();
-    let newest: FailsMonth | null = null;
-    for (let back = 1; back <= NEWEST_FAILS_MONTHS_TRIED; back++) {
-      const candidate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - back, 1))
-        .toISOString()
-        .slice(0, 7);
-      if (candidate <= month) break;
-      const fails = await this.getFailsMonth(candidate, scope);
-      if (settles(fails)) return fails;
-      if (fails.files.includes('unread')) return fails;
-      if (fails.files.some((state) => state !== 'absent')) newest ??= fails;
-    }
-    return newest;
+    return this.fails.monthAfter(month, settles, scope);
+  }
+
+  /**
+   * The tickers CUSIPs had in the three months ending with the one `date` (YYYY-MM-DD) is in
+   * (#373), from the fails-to-deliver files, spelled as SEC's ticker file lists them. Every
+   * request is a side read. It settles within ten seconds with what has come, an unread file
+   * being part of the answer, and rejects only with the caller's cancel. It asks SEC for no
+   * ticker file: the one that resolved the caller's company is in memory.
+   */
+  async getCusipTickers(date: string, { signal }: CallScope): Promise<CusipTickers> {
+    const scope = new CallScope(signal, { singleAttempt: true, sideRead: true });
+    const months = await Promise.all(
+      monthsThrough(date).map(async (month) => ({
+        month,
+        ...(await this.fails.monthAsListed(month, scope)),
+      })),
+    );
+    return cusipTickers(months, listedSpellings(this.tickerCache?.byTicker ?? new Map()));
   }
 
   /**
@@ -1175,109 +1077,6 @@ class EdgarApiService {
       scope,
     );
     return found.hits.total.value > 0;
-  }
-
-  /**
-   * A month's fails-to-deliver files, from the cache or a load every call asking meanwhile
-   * shares. The load belongs to no caller, so a call that is cancelled, or waits out
-   * {@link FAILS_WAIT_MS} and reads what has come, ends only its own wait. The load's failures
-   * are not charged to the callers. A primary read never joins an in-flight side-read load — it
-   * starts a primary load and replaces the shared slot, while side reads may still join a primary
-   * load (matching `#288`).
-   */
-  private async getFailsMonth(month: string, waiter: CallScope): Promise<FailsMonth> {
-    waiter.signal.throwIfAborted();
-    const cached = this.failsCache.get(month);
-    if (cached !== undefined && Date.now() < cached.until) return cached.data;
-
-    let load = this.failsLoads.get(month);
-    if (load === undefined || (load.sideRead && !waiter.sideRead)) {
-      const files = [UNREAD_FAILS_FILE, UNREAD_FAILS_FILE];
-      const sideRead = waiter.sideRead;
-      const entry: FailsLoad = {
-        month: this.loadFailsMonth(month, files, sideRead).finally(() => {
-          if (this.failsLoads.get(month) === entry) this.failsLoads.delete(month);
-        }),
-        sideRead,
-        soFar: () => failsMonthOf(files),
-      };
-      this.failsLoads.set(month, entry);
-      load = entry;
-    }
-    const { month: loaded, soFar } = load;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const waitedOut = new Promise<FailsMonth>((resolve) => {
-      timer = setTimeout(() => resolve(soFar()), FAILS_WAIT_MS);
-    });
-    try {
-      return await untilAborted(Promise.race([loaded, waitedOut]), waiter.signal);
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  /**
-   * Read both halves of a month into `files` as they come, one attempt each, and cache the
-   * month. Never rejects. A side-read load forwards `sideRead` to {@link SecClient} and never
-   * caches an `'unread'` outcome, so a {@link SideReadTier} timeout cannot suppress a subsequent
-   * primary lookup (matching `#288`).
-   */
-  private async loadFailsMonth(
-    month: string,
-    files: FailsFile[],
-    sideRead: boolean,
-  ): Promise<FailsMonth> {
-    const limit = new AbortController();
-    const timer = setTimeout(
-      () => limit.abort(new DOMException('The load ran out of time.', 'TimeoutError')),
-      FAILS_LOAD_LIMIT_MS,
-    );
-    const scope = new CallScope(limit.signal, { singleAttempt: true, sideRead });
-    await Promise.all(
-      ['a', 'b'].map(async (half, i) => {
-        files[i] = await this.readFailsFile(`${month.replace('-', '')}${half}`, scope);
-      }),
-    );
-    clearTimeout(timer);
-
-    const data = failsMonthOf(files);
-    const unread = data.files.includes('unread');
-    if (unread && sideRead) return data;
-    const now = Date.now();
-    const existing = this.failsCache.get(month);
-    const hasCleanFresh =
-      existing !== undefined && now < existing.until && !existing.data.files.includes('unread');
-    if (hasCleanFresh && (unread || sideRead)) return data;
-    const standsMs = unread ? FAILS_RETRY_MS : getServerConfig().tickerCacheTtl * 1000;
-    this.failsCache.set(
-      month,
-      { data, until: now + standsMs },
-      data.securities.size * FAILS_SECURITY_BYTES,
-    );
-    return data;
-  }
-
-  /** One half-month file (`202609a`). A failure of any kind is the file's `unread` state, logged. */
-  private async readFailsFile(half: string, scope: CallScope): Promise<FailsFile> {
-    const url = `https://www.sec.gov/files/data/fails-deliver-data/cnsfails${half}.zip`;
-    try {
-      const zip = await this.sec.tryFetchBytes(url, scope);
-      return zip === null
-        ? { securities: new Map(), state: 'absent' }
-        : { securities: parseFailsFile(zip), state: 'read' };
-    } catch (error) {
-      // The load is shared and has no request of its own to attach to, so the global logger
-      // carries it (#43).
-      logger.warning(
-        'A fails-to-deliver file failed to load; tickers only it lists have no CUSIP until it is retried.',
-        withExtra(requestContextService.createRequestContext({ operation: 'readFailsFile' }), {
-          endpoint: `cnsfails${half}`,
-          retryInSeconds: FAILS_RETRY_MS / 1000,
-          ...failureFields(error),
-        }),
-      );
-      return UNREAD_FAILS_FILE;
-    }
   }
 
   /** The document cached under `key` while within the ticker-cache TTL; an expired entry is dropped. */
@@ -1476,6 +1275,18 @@ class EdgarApiService {
     return this.sec.tryFetchText(filingArchiveUrl(cik, accessionNumber, document), scope);
   }
 
+  /** Hand over a filing document as SEC's bytes arrive ({@link SecClient.tryStreamBytes}), or answer `null` on 404. */
+  tryStreamFilingDocument(
+    cik: string,
+    accessionNumber: string,
+    document: string,
+    scope: CallScope,
+    begin: () => TakeChunk | Promise<TakeChunk>,
+  ): Promise<StreamedBody | null> {
+    const url = filingArchiveUrl(cik, accessionNumber, document);
+    return this.sec.tryStreamBytes(url, scope, begin);
+  }
+
   /**
    * Fetch the leading bytes of a filing document, stopping as soon as `stopAt` appears in
    * the decoded text or `maxBytes` have arrived. Returns `null` on 404, and the whole
@@ -1560,6 +1371,11 @@ class EdgarApiService {
     );
     if (concept) concept.units = arrayUnits(concept.units);
     return concept;
+  }
+
+  /** The SIC codes of the filers of a frame's rows ({@link FinancialDataSets.sicCodesOf}). */
+  getFilerSicCodes(...args: Parameters<FinancialDataSets['sicCodesOf']>): Promise<FilerSicCodes> {
+    return this.dataSets.sicCodesOf(...args);
   }
 
   /**
@@ -2043,25 +1859,13 @@ export function frameWindowClosesMs(period: string): number {
 
 /**
  * The wait a failure's `data.retryAfter` asks for, in ms, at most the rate-limit
- * cool-down; 0 when it names none. A rate-limit refusal carries whole seconds; a 5xx
- * carries SEC's `Retry-After` header as sent, read when it gives seconds (an HTTP-date
- * reads as none).
+ * cool-down; 0 when it names none. It is whole seconds on a rate-limit refusal and on a
+ * 5xx that came with a `Retry-After`, which SEC can give as seconds or an HTTP-date.
  */
 function retryAfterMs(error: unknown): number {
-  const retryAfter = error instanceof McpError ? error.data?.retryAfter : undefined;
-  const seconds = typeof retryAfter === 'string' ? Number(retryAfter) : retryAfter;
-  if (typeof seconds !== 'number' || !(seconds > 0)) return 0;
+  const seconds = error instanceof McpError ? error.data?.retryAfter : undefined;
+  if (typeof seconds !== 'number') return 0;
   return Math.min(seconds, getServerConfig().rateLimitCooldownSeconds) * 1000;
-}
-
-/** A failed ticker-file load's log fields: its HTTP status and `data.reason` when it carries them, and its message. */
-function failureFields(error: unknown): Record<string, unknown> {
-  const data = error instanceof McpError ? error.data : undefined;
-  return {
-    ...(typeof data?.status === 'number' && { status: data.status }),
-    ...(typeof data?.reason === 'string' && { reason: data.reason }),
-    error: error instanceof Error ? error.message : String(error),
-  };
 }
 
 /** Strict mirror mode's failure while the company-facts layer has never completed a sync. */

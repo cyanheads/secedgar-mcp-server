@@ -21,6 +21,8 @@ export interface HoldingOut {
   shares_or_principal_type: 'SH' | 'PRN' | undefined;
   /** Accessions the row came from, in application order — several once consolidated. */
   source_accession_numbers: string[];
+  /** The ticker its CUSIP had in the quarter, once looked up: a 13F table states none (#373). */
+  ticker?: string;
   title_of_class: string | undefined;
 }
 
@@ -206,20 +208,108 @@ export async function readInfoTable(
   return { kind: 'ok', holdings: parseInfoTableXml(xml).holdings };
 }
 
+/** The day Form 13F's values changed from thousands of dollars to whole dollars. */
+const WHOLE_DOLLARS_FROM = '2023-01-03';
+
 /**
- * Normalize one accession's parsed rows to whole USD and tag them with their source. SEC's
- * 2022 Form 13F amendments (effective 2023-01-03) switched Information Table Column 4 from
- * thousands of dollars to whole dollars, and an amendment filed after that date reports whole
- * dollars even for a pre-2023 quarter, so the unit follows each accession's own filing date —
- * the literal compliance boundary, and always present (unlike the cover-page period).
+ * A class that is no share: a warrant or right, as titles abbreviate them (`*W EXP 07/31/202`, `WTS`,
+ * `RIGHT`), or an option named here instead of in the put/call column.
+ */
+const NOT_A_SHARE = /\*W|\bW EXP|\bW(?:ARRAN)?TS?\b|\bRIGHTS?\b|\bRTS?\b|^(?:PUT|CALL)S?$/i;
+
+/** The figures of one information table row that say what unit its value is in. */
+export type FiledFigures = Pick<
+  HoldingRow,
+  | 'put_call'
+  | 'shares_or_principal_amount'
+  | 'shares_or_principal_type'
+  | 'title_of_class'
+  | 'value_reported'
+>;
+
+/**
+ * The price a row puts on one share, as filed. `undefined` for a row that prices none: options,
+ * principal, a missing or zero figure, and warrants and rights, which trade for cents. A dealer
+ * holding little else (Clear Street Derivatives, 2025-Q2) prices most of its table under a
+ * dollar and files in dollars.
+ */
+export function filedSharePrice(row: FiledFigures): number | undefined {
+  const { shares_or_principal_amount: shares, value_reported: value } = row;
+  if (row.shares_or_principal_type !== 'SH' || row.put_call || !shares || !value) return;
+  return NOT_A_SHARE.test(row.title_of_class ?? '') ? undefined : value / shares;
+}
+
+/** The fewest share prices a table's unit is read from. */
+const MIN_PRICES = 5;
+
+/** The price `share` of the way up `prices`, by nearest rank. */
+function percentile(prices: readonly number[], share: number): number {
+  const sorted = Float64Array.from(prices).sort();
+  return sorted[Math.ceil(sorted.length * share) - 1] as number;
+}
+
+/**
+ * Whether a filing's values are in thousands of dollars. The form asked for thousands before
+ * 2023-01-03 and asks for whole dollars since. Some filings give the other unit, which shows in
+ * `sharePrices` ({@link filedSharePrice}) once there are five.
+ *
+ * Since 2023 (19% of filings in its first quarter, about 4% by 2026): a portfolio whose median share
+ * is under $0.75 and whose 90th percentile is under $1.50 is not one filed in dollars. Against market
+ * prices in eight data sets from 2023 to 2026, this finds 94 to 96% of the filings in thousands and
+ * reads none of the 65,672 in dollars as one. It misses tables with fewer than five prices, small
+ * ones where a tenth of the rows are shares worth over $1,500, and tables that mix units. It also
+ * catches the rare table with its value and share columns swapped, whose figures are wrong either way.
+ *
+ * Before 2023 (2% of filings): in thousands, a median of $3 would put half the rows at $3,000 a share
+ * or more. In four quarters of 2016 and 2019 this finds all 309 filings in dollars with five prices
+ * and none of the 19,056 in thousands, where even holders of Berkshire's class A come no closer than a
+ * quarter of their rows. It also takes five that fit neither unit and are nearer dollars. Four of the
+ * 309 give share counts in thousands as well, which no price shows; each filer replaced its own.
+ *
+ * One price is enough for an amendment when `amendsThousands`, the reading of the table it amends, is
+ * the unit the form didn't ask for. Its own prices still decide, since a filer can change units in
+ * between: of 15 such amendments, 6 are in dollars beside a table in thousands.
+ */
+export function filedInThousands(
+  sharePrices: readonly number[],
+  filingDate: string,
+  amendsThousands?: boolean,
+): boolean {
+  const owesThousands = filingDate < WHOLE_DOLLARS_FROM;
+  const amendsOtherUnit = amendsThousands === !owesThousands;
+  if (sharePrices.length < (amendsOtherUnit ? 1 : MIN_PRICES)) return owesThousands;
+  const median = percentile(sharePrices, 0.5);
+  return owesThousands ? median < 3 : median < 0.75 && percentile(sharePrices, 0.9) < 1.5;
+}
+
+/** One filing's information table in whole USD. */
+export interface FiledTable {
+  /** The median price of a share as filed, when that is why a filing that owed thousands was read as whole dollars. */
+  dollarsPrice?: number;
+  rows: HoldingOut[];
+  /** Whether the values were read as thousands of dollars, and scaled. */
+  thousands: boolean;
+  /** The same as `dollarsPrice`, when that is why a filing that owed whole dollars was read as thousands of them. */
+  thousandsPrice?: number;
+}
+
+/**
+ * Normalize one accession's parsed rows to whole USD and tag them with their source. The unit
+ * follows each accession's own filing date, which is always present (unlike the cover-page
+ * period), unless its prices show it gave the other one ({@link filedInThousands}): an amendment
+ * filed since 2023-01-03 reports whole dollars even for an older quarter. `amends` is the table a NEW
+ * HOLDINGS amendment adds to.
  */
 export function toHoldingRows(
   holdings: HoldingRow[],
   accession: string,
   filingDate: string,
-): HoldingOut[] {
-  const scale = filingDate < '2023-01-03' ? 1000 : 1;
-  return holdings.map((h) => ({
+  amends?: FiledTable,
+): FiledTable {
+  const prices = holdings.map(filedSharePrice).filter((price) => price !== undefined);
+  const thousands = filedInThousands(prices, filingDate, amends?.thousands);
+  const scale = thousands ? 1000 : 1;
+  const rows = holdings.map((h) => ({
     issuer_name: h.issuer_name,
     title_of_class: h.title_of_class,
     cusip: h.cusip,
@@ -230,32 +320,46 @@ export function toHoldingRows(
     investment_discretion: h.investment_discretion,
     source_accession_numbers: [accession],
   }));
+  if (thousands === filingDate < WHOLE_DOLLARS_FROM) return { rows, thousands };
+  const median = percentile(prices, 0.5);
+  return {
+    rows,
+    thousands,
+    ...(thousands ? { thousandsPrice: median } : { dollarsPrice: median }),
+  };
 }
 
 /**
- * Identity of a raw row for the NEW HOLDINGS containment test. Value is left out: its unit
- * changed at 2023-01-03, so a resubmitted row filed across that date differs only in scale.
+ * Whether a NEW HOLDINGS amendment repeats the holdings it amends, so that it replaces them. One
+ * should list only the added securities, but about half resubmit the whole table under that type,
+ * and appending those doubles the portfolio. A repeat shares at least half of the composed
+ * positions, by security and kind whatever the amounts, or has the same total value to the
+ * dollar: GFS Advisors' 2026-Q1 amendment moved every value to its right CUSIP, so it shares only
+ * 62 of 159 positions. In the 266 such amendments of four data sets from 2025 and 2026, additions
+ * share at most 42% and every other repeat at least 51%. The line is less clean in older ones: three
+ * from early 2019 share 9 to 22% and are added, though they look like replacements.
  */
-const rowIdentity = (r: HoldingOut) =>
-  `${r.cusip ?? r.issuer_name}|${r.title_of_class ?? ''}|${r.put_call ?? ''}|${r.investment_discretion ?? ''}|${r.shares_or_principal_amount ?? ''}|${r.shares_or_principal_type ?? ''}`;
+export function repeatsTable(table: {
+  composedPositions: number;
+  sameTotalValue: boolean;
+  sharedPositions: number;
+}): boolean {
+  if (table.composedPositions === 0) return false;
+  return table.sameTotalValue || table.sharedPositions * 2 >= table.composedPositions;
+}
 
-/**
- * True when `table` repeats every row of `composed`, counting duplicates. A NEW HOLDINGS
- * amendment should list only the added securities, but some filers resubmit the whole table
- * under that type (First Eagle's 2026-Q2 amendment repeats all 614 original rows plus 2);
- * appending it would double the portfolio, so it is applied as the restatement it is.
- */
-function repeatsEveryRow(table: HoldingOut[], composed: HoldingOut[]): boolean {
-  if (composed.length === 0) return false;
-  const counts = new Map<string, number>();
-  for (const r of table) counts.set(rowIdentity(r), (counts.get(rowIdentity(r)) ?? 0) + 1);
-  for (const r of composed) {
-    const left = counts.get(rowIdentity(r)) ?? 0;
-    if (left === 0) return false;
-    counts.set(rowIdentity(r), left - 1);
+/** A position for {@link repeatsTable}: the security, whether shares or principal, and any option on it. */
+const amendedPosition = (r: HoldingOut) =>
+  `${(r.cusip ?? r.issuer_name).toUpperCase()}|${r.shares_or_principal_type ?? ''}|${r.put_call ?? ''}`;
+
+const amountsByPosition = (rows: readonly HoldingOut[]) => {
+  const amounts = new Map<string, number>();
+  for (const r of rows) {
+    const key = amendedPosition(r);
+    amounts.set(key, (amounts.get(key) ?? 0) + (r.shares_or_principal_amount ?? 0));
   }
-  return true;
-}
+  return amounts;
+};
 
 /** How a same-period amendment entered the composed holdings. */
 type AppliedAs = 'restatement' | 'new_holdings' | 'superseded' | 'not_applied';
@@ -269,22 +373,38 @@ export interface CompositionStep {
   status: AppliedAs;
 }
 
+/** A composed filing whose values were read in the unit its filing date didn't ask for, and its median share price as filed. */
+type UnexpectedUnit = { accession: string; price: number };
+
+/** A quarter's holdings from every filing that counts towards them. */
+export interface ComposedHoldings {
+  /** The filings the rows come from, in the order applied. */
+  accessions: string[];
+  /** Those from before 2023 read as whole dollars. */
+  inDollars: UnexpectedUnit[];
+  /** Those since read as thousands of dollars. */
+  inThousands: UnexpectedUnit[];
+  rows: HoldingOut[];
+}
+
 /**
  * Compose a quarter's holdings from its original 13F-HR and same-period amendments, in
  * acceptance order. A RESTATEMENT replaces everything composed before it (earlier NEW
  * HOLDINGS included), and the original counts as one: the base is the last restatement whose
  * table reads, walking back to the original, and nothing before it is read (`superseded`).
  * Each NEW HOLDINGS after the base is read and appended — or applied as a restatement when
- * its table repeats every composed row. An amendment whose type or table cannot be read is
- * `not_applied`; `readTable` returns undefined for it.
+ * its table repeats the composed one ({@link repeatsTable}). Appending leaves out a position
+ * whose amount equals the composed one: a filer that lists an unchanged holding again adds
+ * nothing to it. An amendment whose type or table cannot be read is `not_applied`; `readTable`
+ * returns undefined for it. For a NEW HOLDINGS it is given the table amended, for `toHoldingRows`.
  */
 export async function composeHoldings(
   steps: CompositionStep[],
-  originalRows: HoldingOut[],
-  readTable: (step: CompositionStep) => Promise<HoldingOut[] | undefined>,
-): Promise<{ accessions: string[]; rows: HoldingOut[] }> {
+  original: FiledTable,
+  readTable: (step: CompositionStep, amends?: FiledTable) => Promise<FiledTable | undefined>,
+): Promise<ComposedHoldings> {
   let base = 0;
-  let rows = originalRows;
+  let baseTable = original;
   for (let i = steps.length - 1; i >= 0; i--) {
     const step = steps[i] as CompositionStep;
     if (step.kind === 'original') {
@@ -295,34 +415,62 @@ export async function composeHoldings(
     const table = await readTable(step);
     if (table) {
       base = i;
-      rows = table;
+      baseTable = table;
       step.status = 'restatement';
       break;
     }
     step.status = 'not_applied';
   }
   for (const step of steps.slice(0, base)) if (!step.kind) step.status = 'not_applied';
-  let applied = [steps[base] as CompositionStep];
+  let { rows } = baseTable;
+  let applied = [{ step: steps[base] as CompositionStep, table: baseTable }];
   for (const step of steps.slice(base + 1)) {
     // A restatement past the base was tried in the backward pass and did not read.
     if (step.kind !== 'NEW HOLDINGS') {
       step.status = 'not_applied';
       continue;
     }
-    const table = await readTable(step);
-    if (!table) step.status = 'not_applied';
-    else if (repeatsEveryRow(table, rows)) {
-      for (const earlier of applied) if (earlier.kind !== 'original') earlier.status = 'superseded';
-      applied = [step];
-      rows = table;
+    const table = await readTable(step, baseTable);
+    if (!table) {
+      step.status = 'not_applied';
+      continue;
+    }
+    const composed = amountsByPosition(rows);
+    const amended = amountsByPosition(table.rows);
+    const total = totalValue(table.rows);
+    const repeats = repeatsTable({
+      composedPositions: composed.size,
+      sharedPositions: [...amended.keys()].filter((key) => composed.has(key)).length,
+      sameTotalValue: !!total && total === totalValue(rows),
+    });
+    if (repeats) {
+      for (const { step: earlier } of applied) {
+        if (earlier.kind !== 'original') earlier.status = 'superseded';
+      }
+      baseTable = table;
+      applied = [{ step, table }];
+      rows = table.rows;
       step.status = 'restatement';
     } else {
-      applied.push(step);
-      rows = [...rows, ...table];
+      applied.push({ step, table });
+      const unchanged = (r: HoldingOut) => {
+        const key = amendedPosition(r);
+        return amended.get(key) === composed.get(key);
+      };
+      rows = [...rows, ...table.rows.filter((r) => !unchanged(r))];
       step.status = 'new_holdings';
     }
   }
-  return { accessions: applied.map((s) => s.accession), rows };
+  const priced = (key: 'dollarsPrice' | 'thousandsPrice') =>
+    applied.flatMap(({ step: { accession }, table: { [key]: price } }) =>
+      price === undefined ? [] : [{ accession, price }],
+    );
+  return {
+    accessions: applied.map(({ step }) => step.accession),
+    rows,
+    inDollars: priced('dollarsPrice'),
+    inThousands: priced('thousandsPrice'),
+  };
 }
 
 /** The holdings report, and the notice a manager files instead when others report its holdings. */

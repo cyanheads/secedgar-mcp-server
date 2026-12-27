@@ -22,6 +22,7 @@ import {
   limitClamp,
   withLimitClamps,
 } from '@/mcp-server/tools/limit-clamp.js';
+import { readTickers, tickerField } from '@/mcp-server/tools/position-tickers.js';
 import { resolvedAsField } from '@/mcp-server/tools/resolved-as.js';
 import { SEC_UPSTREAM_ERRORS } from '@/mcp-server/tools/sec-upstream-errors.js';
 import {
@@ -576,7 +577,7 @@ const positionsLimit = limitClamp({
 export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
   title: 'Get Fund Holdings',
   description:
-    "List what an ETF or mutual fund holds, parsed from the NPORT-P portfolio report it files with the SEC every quarter. The input is the fund — a ticker like VOO, a fund series ID, or the registrant trust — which is the opposite direction from the ownership tools: secedgar_get_institutional_holdings and secedgar_find_holders answer who owns a company, this answers what a fund owns. Each position carries the security name, CUSIP/ISIN/LEI where the filer reports them, share balance, market value in USD, percent of the fund's net assets, and any debt or derivative terms, alongside fund-level net assets and total assets. Positions are returned largest-first by percent of net assets, one page of limit rows starting at offset; the full report registers as df_<id> when a canvas is available — inspect it with secedgar_dataframe_describe, then analyze it with secedgar_dataframe_query, which is how a fund running to thousands of positions is aggregated or joined against the 13F and insider dataframes. An NPORT-P covers exactly one fund series and a registrant trust files one report per series, so a trust with several funds needs the specific fund named — pass its ticker or series_id. Reports publish roughly two months after the period they cover, so every result is dated: the holdings are the portfolio as of report_period_date, not as of today.",
+    "List what an ETF or mutual fund holds, parsed from the NPORT-P portfolio report it files with the SEC every quarter. The input is the fund — a ticker like VOO, a fund series ID, or the registrant trust — which is the opposite direction from the ownership tools: secedgar_get_institutional_holdings and secedgar_find_holders answer who owns a company, this answers what a fund owns. Each position carries the security name, CUSIP/ISIN/LEI where the filer reports them, ticker, share balance, market value in USD, percent of the fund's net assets, and any debt or derivative terms, alongside fund-level net assets and total assets. Positions are returned largest-first by percent of net assets, one page of limit rows starting at offset; the full report registers as df_<id> when a canvas is available — inspect it with secedgar_dataframe_describe, then analyze it with secedgar_dataframe_query, which is how a fund running to thousands of positions is aggregated or joined against the 13F and insider dataframes. An NPORT-P covers exactly one fund series and a registrant trust files one report per series, so a trust with several funds needs the specific fund named — pass its ticker or series_id. Reports publish roughly two months after the period they cover, so every result is dated: the holdings are the portfolio as of report_period_date, not as of today.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   errors: [
@@ -730,6 +731,7 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
               .string()
               .optional()
               .describe('9-character CUSIP. Absent when the filer omits it.'),
+            ticker: tickerField,
             isin: z
               .string()
               .optional()
@@ -864,7 +866,7 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
     dataset: datasetSchema
       .optional()
       .describe(
-        'Dataframe of every position, each row carrying the fund keys; joins 13F and 13D/G dataframes on cusip. Absent when canvas is unavailable or the report had no positions.',
+        'Dataframe of every position, each row carrying the fund keys; joins 13F and 13D/G dataframes on cusip, secedgar_fetch_frames ones on ticker. Absent when canvas is unavailable or the report had no positions.',
       ),
   }),
 
@@ -878,7 +880,7 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
       .string()
       .optional()
       .describe(
-        'Derivatives in the report by kind; guidance when it carried no positions or the page fell past the end.',
+        'Derivatives in the report by kind; positions without a ticker; guidance when it carried no positions or the page fell past the end.',
       ),
     truncated: z
       .boolean()
@@ -1138,7 +1140,9 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
       );
     }
 
-    // Phase 4 — read the report itself.
+    // Phase 4 — read the report itself, and beside it the files its positions' tickers come from.
+    // A report nothing has dated yet waits for the period it states.
+    const datedTickers = target.reportDate ? readTickers(api, target.reportDate, scope) : undefined;
     const xml = await api.tryGetFilingDocument(
       registrantCik,
       target.accessionNumber,
@@ -1154,11 +1158,13 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
     const report = parseNportXml(xml);
 
     // Largest position first, so a small limit returns the positions that carry the fund.
-    const positions = [...report.holdings].sort(
+    const sorted = [...report.holdings].sort(
       (a, b) =>
         descendingMissingLast(a.percent_of_net_assets, b.percent_of_net_assets) ||
         descendingMissingLast(a.value_usd, b.value_usd),
     );
+    const tickerRead = datedTickers ?? readTickers(api, report.report_period_date, scope);
+    const { notice: tickerNotice, rows: positions } = await tickerRead.applyTo(sorted, 'positions');
 
     let dataset: { name: string; row_count: number; expires_at: string } | undefined;
     const bridge = getCanvasBridge();
@@ -1175,6 +1181,7 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
           name: p.name,
           title: p.title ?? null,
           cusip: p.cusip ?? null,
+          ticker: p.ticker ?? null,
           isin: p.isin ?? null,
           lei: p.lei ?? null,
           balance: p.balance ?? null,
@@ -1234,15 +1241,15 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
     });
 
     // One chain, because `notice` is last-wins across notice/truncated: each arm
-    // composes the derivative count (#338) and the staged-dataframe pointer into its
-    // own string rather than emitting a second notice that would clobber the first (#104).
-    const derivatives = derivativeNotice(positions);
+    // composes what the positions leave out (#338, #373) and the staged-dataframe pointer into
+    // its own string rather than emitting a second notice that would clobber the first (#104).
+    const aboutPositions = [derivativeNotice(positions), tickerNotice].filter(Boolean).join(' ');
     const staged = dataset && dataframeGuidance(dataset);
     if (holdings.length === 0 && input.offset > 0) {
       ctx.enrich.notice(
         [
           `Offset (${input.offset}) is at or past the ${positions.length} positions in this report. Lower the offset to page back into the portfolio.`,
-          derivatives,
+          aboutPositions,
           staged,
         ]
           .filter(Boolean)
@@ -1256,12 +1263,12 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
       ctx.enrich.truncated({
         shown: holdings.length,
         cap: limit,
-        guidance: [derivatives, staged ?? `Continue with offset=${nextOffset}.`]
+        guidance: [aboutPositions, staged ?? `Continue with offset=${nextOffset}.`]
           .filter(Boolean)
           .join(' '),
       });
-    } else if (derivatives || staged) {
-      ctx.enrich.notice([derivatives, staged].filter(Boolean).join(' '));
+    } else if (aboutPositions || staged) {
+      ctx.enrich.notice([aboutPositions, staged].filter(Boolean).join(' '));
     }
 
     ctx.log.info('Fund holdings retrieved', {
@@ -1345,6 +1352,7 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
       lines.push('');
       const ids = [
         h.cusip && `CUSIP ${h.cusip}`,
+        h.ticker && `ticker ${escapeMarkdownInline(h.ticker)}`,
         h.isin && `ISIN ${h.isin}`,
         h.lei && `LEI ${h.lei}`,
       ]

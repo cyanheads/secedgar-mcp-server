@@ -1,13 +1,15 @@
 /**
- * @fileoverview `EdgarMirror` — owns the two framework `Mirror` instances (the
- * ticker/CIK layer and the XBRL company-facts layer) and the read helpers that
- * reconstruct the live API's `companyconcept` and `frames` response shapes off
- * the local SQLite stores. The service routes through these when the mirror is
- * ready; callers gate on `tickersReady()` / `companyFactsReady()`.
+ * @fileoverview `EdgarMirror` — owns the framework `Mirror` instance of each layer
+ * (tickers, XBRL company facts, 13F holdings, insider trades), runs their syncs, and
+ * reads them. The ticker and company-facts readers rebuild the live API's
+ * `companyconcept` and `frames` response shapes; callers gate those on
+ * `tickersReady()` / `companyFactsReady()`. The two layers built from SEC's quarterly
+ * data sets answer only here, and say for each quarter whether they cover it.
  * @module services/edgar/mirror/edgar-mirror
  */
 
 import { join } from 'node:path';
+import { McpError } from '@cyanheads/mcp-ts-core/errors';
 import {
   defineMirror,
   type Mirror,
@@ -18,7 +20,14 @@ import {
   sqliteMirrorStore,
 } from '@cyanheads/mcp-ts-core/mirror';
 import { frameHolderFact } from '../concept-series.js';
+import type { DailyForm4Source } from '../daily-form4s.js';
 import { fiscalYearEnds } from '../fact-periods.js';
+import type {
+  InsiderCoverage,
+  InsiderTrade,
+  InsiderTradeQuery,
+  InsiderTradeSource,
+} from '../insider-trade.js';
 import type {
   CompanyConceptResponse,
   CompanyConceptUnit,
@@ -28,6 +37,16 @@ import type {
   FramesResponse,
 } from '../types.js';
 import { makeCompanyFactsSync } from './companyfacts-sync.js';
+import { defineInsiderMirror } from './insider-layer.js';
+import { readInsiderCoverage, readInsiderTrades } from './insider-store.js';
+import {
+  defineThirteenFMirror,
+  readHolders,
+  readNewestThirteenFPeriod,
+  readThirteenFCoverage,
+  type StoredHolders,
+  type ThirteenFCoverage,
+} from './thirteen-f-layer.js';
 import { makeTickersSync } from './tickers-sync.js';
 import {
   COMPANY_CONCEPTS_TABLE,
@@ -38,6 +57,8 @@ import {
 } from './types.js';
 
 export interface EdgarMirrorOptions {
+  /** Reads the Form 4s filed since SEC's newest insider data set. Without it the insider layer ends there. */
+  dailyForm4s?: DailyForm4Source;
   /** Directory holding the SQLite databases (`EDGAR_MIRROR_PATH`). */
   dir: string;
   /** Logger for ingester warnings (per-file skips, refresh no-ops). */
@@ -46,12 +67,23 @@ export interface EdgarMirrorOptions {
   userAgent: string;
 }
 
-type MirrorLayer = 'tickers' | 'companyfacts';
+/** Every layer, in the order a run syncs them. The `mirror:*` scripts take these names. */
+export const MIRROR_LAYERS = ['tickers', 'companyfacts', '13f', 'insiders'] as const;
+export type MirrorLayer = (typeof MIRROR_LAYERS)[number];
 
 export interface MirrorRunArgs {
+  /** Which layers to sync; every layer when absent. */
+  layers?: readonly MirrorLayer[];
   onProgress?: (layer: MirrorLayer, info: Parameters<SyncProgress>[0]) => void;
   signal: AbortSignal;
 }
+
+/** What each layer a run synced reported. */
+export type MirrorRunResult = Partial<Record<MirrorLayer, SyncResult>>;
+
+/** Whether a layer was skipped because another run holds its store's sync lease. */
+export const isLocked = (err: unknown) =>
+  err instanceof McpError && err.data?.reason === 'sync_locked';
 
 /** A subset of `company_concepts` columns selected for the frames scan. */
 interface FrameScanRow {
@@ -100,9 +132,14 @@ function storedLabel(label: unknown, tag: string): string | undefined {
   return text === tag && COMPOUND_TAG.test(tag) ? undefined : text;
 }
 
-export class EdgarMirror {
+export class EdgarMirror implements InsiderTradeSource {
   readonly tickers: Mirror;
   readonly companyFacts: Mirror;
+  readonly thirteenF: Mirror;
+  readonly insiders: Mirror;
+  /** Aborted by {@link close}, so no sync is left writing to a store it closed. */
+  private readonly closing = new AbortController();
+  private readonly runs = new Set<Promise<unknown>>();
   private _tickersReady = false;
   private _companyFactsReady = false;
 
@@ -150,6 +187,8 @@ export class EdgarMirror {
       }),
       ...(opts.log ? { logger: opts.log } : {}),
     });
+    this.thirteenF = defineThirteenFMirror(opts);
+    this.insiders = defineInsiderMirror(opts);
   }
 
   /** Memoized readiness — the durable completion marker only flips false→true. */
@@ -374,53 +413,107 @@ export class EdgarMirror {
     };
   }
 
-  /** Full init (bootstrap) of both layers — tickers first (fast), then company-facts. */
-  runInit(args: MirrorRunArgs): Promise<{ tickers: SyncResult; companyFacts: SyncResult }> {
-    return this.runBothLayers('init', args);
+  /**
+   * What the 13F layer holds of the quarter ending `periodEnd` (`2026-09-30`), or `undefined`
+   * when it does not cover it. Needs no readiness check: a layer never synced covers nothing.
+   */
+  async thirteenFCoverage(periodEnd: string): Promise<ThirteenFCoverage | undefined> {
+    return readThirteenFCoverage(await this.thirteenF.raw(), periodEnd);
   }
 
-  /** Incremental refresh of both layers. */
-  runRefresh(args: MirrorRunArgs): Promise<{ tickers: SyncResult; companyFacts: SyncResult }> {
-    return this.runBothLayers('refresh', args);
+  /** The newest quarter end the 13F layer covers, or `undefined` when it covers none. */
+  async newestThirteenFPeriod(): Promise<string | undefined> {
+    return readNewestThirteenFPeriod(await this.thirteenF.raw());
   }
 
   /**
-   * Sync the ticker layer, then the company-facts layer whatever the ticker sync's
-   * outcome, and reject with the first failure once both have run (#247): a failed ticker
-   * download no longer costs that run's company-facts refresh. A run the caller stopped
-   * starts no company-facts sync, which on an aborted signal would only record a stop over
-   * that layer's last completed state.
+   * Every manager's position in one CUSIP for the quarter ending `periodEnd`, with the quarter
+   * before it to compare, or `undefined` when the quarter is not covered.
    */
-  private async runBothLayers(
-    mode: SyncMode,
-    args: MirrorRunArgs,
-  ): Promise<{ tickers: SyncResult; companyFacts: SyncResult }> {
-    const sync = (mirror: Mirror, layer: MirrorLayer) =>
-      mirror.runSync({
-        mode,
-        signal: args.signal,
-        ...(args.onProgress ? { onProgress: (i) => args.onProgress?.(layer, i) } : {}),
-      });
-    const [tickers] = await Promise.allSettled([sync(this.tickers, 'tickers')]);
-    if (args.signal.aborted) {
-      throw tickers.status === 'rejected' ? tickers.reason : args.signal.reason;
-    }
-    const [companyFacts] = await Promise.allSettled([sync(this.companyFacts, 'companyfacts')]);
-    if (tickers.status === 'rejected') throw tickers.reason;
-    if (companyFacts.status === 'rejected') throw companyFacts.reason;
-    return { tickers: tickers.value, companyFacts: companyFacts.value };
+  async holdersOf(cusip: string, periodEnd: string): Promise<StoredHolders | undefined> {
+    return readHolders(await this.thirteenF.raw(), cusip, periodEnd);
   }
 
-  /** Combined status of both layers, for the verify script and operability checks. */
+  /** Full init (bootstrap) of the layers named, or of every layer. */
+  runInit(args: MirrorRunArgs): Promise<MirrorRunResult> {
+    return this.runLayers('init', args);
+  }
+
+  /** Incremental refresh of the layers named, or of every layer. */
+  runRefresh(args: MirrorRunArgs): Promise<MirrorRunResult> {
+    return this.runLayers('refresh', args);
+  }
+
+  /**
+   * Sync the layers one after another, each whatever became of the one before, and reject
+   * with the first failure once all have run (#247): a failed ticker download costs no other
+   * layer its refresh. A layer another process is syncing counts as a failure only when
+   * nothing else failed, so it never hides one. A run the caller stopped starts no further
+   * layer, since a sync on an aborted signal would only record a stop over that layer's last
+   * completed state.
+   */
+  private async runLayers(mode: SyncMode, args: MirrorRunArgs): Promise<MirrorRunResult> {
+    const mirrors = {
+      tickers: this.tickers,
+      companyfacts: this.companyFacts,
+      '13f': this.thirteenF,
+      insiders: this.insiders,
+    } satisfies Record<MirrorLayer, Mirror>;
+    const signal = AbortSignal.any([args.signal, this.closing.signal]);
+    const wanted = args.layers ?? MIRROR_LAYERS;
+    const result: MirrorRunResult = {};
+    const failures: unknown[] = [];
+    for (const layer of MIRROR_LAYERS) {
+      if (!wanted.includes(layer)) continue;
+      const run = mirrors[layer].runSync({
+        mode,
+        signal,
+        ...(args.onProgress ? { onProgress: (i) => args.onProgress?.(layer, i) } : {}),
+      });
+      this.runs.add(run);
+      try {
+        result[layer] = await run;
+      } catch (err) {
+        failures.push(err);
+      } finally {
+        this.runs.delete(run);
+      }
+      if (signal.aborted) throw failures[0] ?? signal.reason;
+    }
+    if (failures.length > 0) throw failures.find((err) => !isLocked(err)) ?? failures[0];
+    return result;
+  }
+
+  /** Combined status of every layer, for the verify script and operability checks. */
   async status() {
     return {
       tickers: await this.tickers.status(),
       companyFacts: await this.companyFacts.status(),
+      thirteenF: await this.thirteenF.status(),
+      insiders: await this.insiders.status(),
     };
   }
 
+  /** Stop any sync in flight, wait for it to record that, and close every store. */
   async close(): Promise<void> {
+    this.closing.abort(new Error('The EDGAR mirror is closing.'));
+    await Promise.allSettled(this.runs);
     await this.tickers.close();
     await this.companyFacts.close();
+    await this.thirteenF.close();
+    await this.insiders.close();
+  }
+
+  /**
+   * The filing dates the insider layer covers, or `undefined` when it holds none. Needs no
+   * readiness check: a layer never synced covers nothing.
+   */
+  async insiderCoverage(): Promise<InsiderCoverage | undefined> {
+    return readInsiderCoverage(await this.insiders.raw());
+  }
+
+  /** The open-market trades `query` matches, one array per issuer. */
+  async *insiderTrades(query: InsiderTradeQuery): AsyncGenerator<InsiderTrade[]> {
+    yield* readInsiderTrades(await this.insiders.raw(), query);
   }
 }

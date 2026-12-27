@@ -24,6 +24,9 @@ import { FILE_A, FILE_B, type TickerEntry, tickerFile } from '../../../support/t
 
 const LM = 'Sat, 31 May 2026 03:00:00 GMT';
 
+/** The layers these tests serve files for; the two built from data sets have tests of their own. */
+const BULK_LAYERS = ['tickers', 'companyfacts'] as const;
+
 const FX_TAG =
   'EffectOfExchangeRateOnCashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents';
 
@@ -405,7 +408,7 @@ describe('EdgarMirror — init + read helpers', () => {
     dir = mkdtempSync(join(tmpdir(), 'edgar-mirror-test-'));
     vi.stubGlobal('fetch', makeFetchMock());
     mirror = new EdgarMirror({ dir, userAgent: 'test test@example.com' });
-    await mirror.runInit({ signal: new AbortController().signal });
+    await mirror.runInit({ layers: BULK_LAYERS, signal: new AbortController().signal });
   });
 
   afterAll(async () => {
@@ -779,9 +782,9 @@ describe('EdgarMirror — both layers sync on every run (#247)', () => {
     async (run) => {
       serveSec({ tickersStatus: 503 });
 
-      await expect(mirror[run]({ signal: new AbortController().signal })).rejects.toThrow(
-        'SEC company_tickers.json download failed (HTTP 503)',
-      );
+      await expect(
+        mirror[run]({ layers: BULK_LAYERS, signal: new AbortController().signal }),
+      ).rejects.toThrow('SEC company_tickers.json download failed (HTTP 503)');
 
       const status = await mirror.status();
       expect(status.tickers.status).toBe('error');
@@ -793,9 +796,9 @@ describe('EdgarMirror — both layers sync on every run (#247)', () => {
   it('rejects with the company-facts failure when only that layer fails, the ticker layer synced', async () => {
     serveSec({ factsStatus: 503 });
 
-    await expect(mirror.runRefresh({ signal: new AbortController().signal })).rejects.toThrow(
-      'SEC companyfacts.zip download failed (HTTP 503)',
-    );
+    await expect(
+      mirror.runRefresh({ layers: BULK_LAYERS, signal: new AbortController().signal }),
+    ).rejects.toThrow('SEC companyfacts.zip download failed (HTTP 503)');
 
     const status = await mirror.status();
     expect(status.tickers.status).toBe('complete');
@@ -807,9 +810,9 @@ describe('EdgarMirror — both layers sync on every run (#247)', () => {
     async (run) => {
       serveSec({ tickersStatus: 503, factsStatus: 503 });
 
-      await expect(mirror[run]({ signal: new AbortController().signal })).rejects.toThrow(
-        'SEC company_tickers.json download failed (HTTP 503)',
-      );
+      await expect(
+        mirror[run]({ layers: BULK_LAYERS, signal: new AbortController().signal }),
+      ).rejects.toThrow('SEC company_tickers.json download failed (HTTP 503)');
 
       const status = await mirror.status();
       expect(status.tickers.status).toBe('error');
@@ -822,7 +825,9 @@ describe('EdgarMirror — both layers sync on every run (#247)', () => {
     const controller = new AbortController();
     controller.abort();
 
-    await expect(mirror.runRefresh({ signal: controller.signal })).rejects.toThrow();
+    await expect(
+      mirror.runRefresh({ layers: BULK_LAYERS, signal: controller.signal }),
+    ).rejects.toThrow();
 
     expect(requested.some((url) => url.includes('companyfacts.zip'))).toBe(false);
     expect((await mirror.status()).companyFacts.status).toBe('pending');

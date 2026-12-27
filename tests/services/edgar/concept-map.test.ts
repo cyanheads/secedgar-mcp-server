@@ -5,6 +5,7 @@
 
 import { describe, expect, it } from 'vitest';
 import {
+  conceptTags,
   describeUnknownConcepts,
   findUnknownConcept,
   getAllConcepts,
@@ -1347,5 +1348,20 @@ describe('single-word TitleCase raw XBRL tags (#293)', () => {
   it('returns undefined fallback for TitleCase tags not matching any catalog concept', () => {
     expect(resolveTitleCaseFallback('Revenues', 'us-gaap')).toBeUndefined();
     expect(resolveTitleCaseFallback('NetIncomeLoss', 'us-gaap')).toBeUndefined();
+  });
+});
+
+describe('conceptTags', () => {
+  it('gives the tags of a name in both taxonomies, the preferred one first', () => {
+    const tags = conceptTags('Net-Income') ?? [];
+    expect(tags[0]).toEqual({ tag: 'NetIncomeLoss', taxonomy: 'us-gaap' });
+    expect(tags).toContainEqual({ tag: 'ProfitLoss', taxonomy: 'ifrs-full' });
+    expect(conceptTags('shares_outstanding')?.[0]?.taxonomy).toBe('dei');
+  });
+
+  it('gives none for a tag, a bare word a tag could be, or an unknown name', () => {
+    for (const input of ['NetIncomeLoss', 'Revenue', 'free_cash_flow', 'constructor', '']) {
+      expect(conceptTags(input), input).toBeUndefined();
+    }
   });
 });

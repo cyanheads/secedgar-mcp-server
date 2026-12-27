@@ -468,5 +468,5 @@ function uncomparedReason(listed: boolean, later: FailsMonth | null | undefined)
   if (later === null) return 'not_out';
   if (later.files.includes('unread')) return 'file_failed';
   if (!later.files.includes('read')) return 'not_out';
-  return later.files.includes('absent') ? 'half_posted' : 'no_later_fails';
+  return later.files.every((state) => state === 'read') ? 'no_later_fails' : 'half_posted';
 }

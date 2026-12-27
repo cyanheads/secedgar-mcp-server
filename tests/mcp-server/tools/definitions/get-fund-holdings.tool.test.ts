@@ -52,6 +52,7 @@ import {
   wireError,
 } from '../../../support/assertions.js';
 import { readCommonMark } from '../../../support/commonmark.js';
+import { EVERY_TICKER, tickersFrom } from '../../../support/cusip-tickers.js';
 
 interface FilingRow {
   accessionNumber: string;
@@ -145,6 +146,7 @@ const mockApi = {
   searchFilings: vi.fn(),
   tryGetFilingDocument: vi.fn(),
   tryGetFilingDocumentHead: vi.fn(),
+  getCusipTickers: vi.fn(),
 };
 
 beforeEach(() => {
@@ -190,6 +192,7 @@ beforeEach(() => {
     query: { from: 0, size: 100, query: '' },
   });
   mockApi.tryGetFilingDocument.mockResolvedValue(VOO_REPORT);
+  mockApi.getCusipTickers.mockResolvedValue(EVERY_TICKER);
 });
 
 describe('getFundHoldingsTool — routing', () => {
@@ -2315,6 +2318,7 @@ describe('getFundHoldingsTool — filer and caller strings read back from conten
         ]),
       },
     });
+    mockApi.getCusipTickers.mockResolvedValue(tickersFrom(() => '*T*'));
     mockApi.tryGetFilingDocument.mockResolvedValue(
       report({
         seriesId: 'S000002839',
@@ -2343,8 +2347,9 @@ describe('getFundHoldingsTool — filer and caller strings read back from conten
       `Registrant: ${output.registrant_name} (CIK ${output.registrant_cik}) | series ${output.series_id} | classes ${output.class_ids.join(', ')}`,
     );
     expect(lines).toContain(
-      `⟨strong⟩${holding?.name}⟨/strong⟩ (${holding?.title}) — CUSIP 037833100`,
+      `⟨strong⟩${holding?.name}⟨/strong⟩ (${holding?.title}) — CUSIP 037833100 ticker *T*`,
     );
+    expect(holding?.ticker).toBe('*T*');
   });
 });
 
@@ -2706,6 +2711,7 @@ describe('getFundHoldingsTool — debt and derivative terms (#338)', () => {
 
   it('renders every term, each number to its last digit, and names an unnamed row by its terms', async () => {
     serve(...ALL);
+    mockApi.getCusipTickers.mockResolvedValue(tickersFrom(({ cusip }) => cusip && 'AAPL'));
     const lines = (await call()).text.split('\n');
 
     // The unnamed swap's heading says what it is on and with whom, so its terms line does not.
