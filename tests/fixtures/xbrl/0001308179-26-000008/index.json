@@ -1,0 +1,104 @@
+{
+  "directory": {
+    "item": [
+      {
+        "last-modified": "2026-01-08 16:31:36",
+        "name": "0001308179-26-000008-index-headers.html",
+        "type": "text.gif",
+        "size": ""
+      },
+      {
+        "last-modified": "2026-01-08 16:31:36",
+        "name": "0001308179-26-000008-index.html",
+        "type": "text.gif",
+        "size": ""
+      },
+      {
+        "last-modified": "2026-01-08 16:31:36",
+        "name": "0001308179-26-000008.txt",
+        "type": "text.gif",
+        "size": ""
+      },
+      {
+        "last-modified": "2026-01-08 16:31:36",
+        "name": "0001308179-26-000008.zip",
+        "type": "compressed.gif",
+        "size": ""
+      },
+      {
+        "last-modified": "2026-01-08 16:31:36",
+        "name": "0001308179-26-000008-index.json",
+        "type": "text.gif",
+        "size": ""
+      },
+      {
+        "last-modified": "2026-01-08 16:31:36",
+        "name": "0001308179-26-000008-xbrl.zip",
+        "type": "compressed.gif",
+        "size": "2910290"
+      },
+      {
+        "last-modified": "2026-01-08 16:31:36",
+        "name": "aapl-20260224.xsd",
+        "type": "text.gif",
+        "size": "6337"
+      },
+      {
+        "last-modified": "2026-01-08 16:31:36",
+        "name": "aapl-20260224_def.xml",
+        "type": "text.gif",
+        "size": "10874"
+      },
+      {
+        "last-modified": "2026-01-08 16:31:36",
+        "name": "aapl-20260224_lab.xml",
+        "type": "text.gif",
+        "size": "62477"
+      },
+      {
+        "last-modified": "2026-01-08 16:31:36",
+        "name": "aapl-20260224_pre.xml",
+        "type": "text.gif",
+        "size": "47569"
+      },
+      {
+        "last-modified": "2026-01-08 16:31:36",
+        "name": "aapl014016-def14a.htm",
+        "type": "text.gif",
+        "size": "1248425"
+      },
+      {
+        "last-modified": "2026-01-08 16:31:36",
+        "name": "aapl014016-def14a_htm.xml",
+        "type": "text.gif",
+        "size": "180817"
+      },
+      {
+        "last-modified": "2026-01-08 16:31:36",
+        "name": "aapl_courtesy-pdf.pdf",
+        "type": "",
+        "size": "2376475"
+      },
+      {
+        "last-modified": "2026-01-08 16:31:36",
+        "name": "FilingSummary.xml",
+        "type": "text.gif",
+        "size": "5530"
+      },
+      {
+        "last-modified": "2026-01-08 16:31:36",
+        "name": "MetaLinks.json",
+        "type": "text.gif",
+        "size": "97645"
+      },
+      {
+        "last-modified": "2026-01-08 16:31:36",
+        "name": "R1.htm",
+        "type": "text.gif",
+        "size": "8898"
+      }
+    ],
+    "name": "/Archives/edgar/data/320193/000130817926000008",
+    "parent-dir": "/Archives/edgar/data/320193"
+  }
+}

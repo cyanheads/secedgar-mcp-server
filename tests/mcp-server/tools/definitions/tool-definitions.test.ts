@@ -1,6 +1,6 @@
 /**
  * @fileoverview Pins the registration list `createApp()` receives, and what the
- *   `EDGAR_DATAFRAME_DROP_ENABLED` gate does to it (#103). The list is the input
+ *   `EDGAR_DATAFRAME_DROP_ENABLED` gate (#103) and the save folder do to it. The list is the input
  *   to both discovery paths: `ToolRegistry.registerAll` skips every entry
  *   carrying the disabled marker (so it never reaches `tools/list` or
  *   `tools/call`), while `buildServerManifest()` includes every entry passed to
@@ -44,10 +44,42 @@ describe('buildToolDefinitions', () => {
     const off = buildToolDefinitions({ dropEnabled: false, clampOversizedLimits: true });
     const on = buildToolDefinitions({ dropEnabled: true, clampOversizedLimits: true });
 
-    expect(off).toHaveLength(17);
-    expect(on).toHaveLength(17);
-    expect(off.map((def) => def.name)).toEqual(on.map((def) => def.name));
-    expect(off.map((def) => def.name)).toContain('secedgar_dataframe_drop');
+    const saving = buildToolDefinitions({
+      dropEnabled: true,
+      clampOversizedLimits: true,
+      saveDir: '/filings',
+    });
+    const mirrored = buildToolDefinitions({
+      dropEnabled: true,
+      clampOversizedLimits: true,
+      mirrorEnabled: true,
+    });
+
+    expect(off).toHaveLength(20);
+    for (const defs of [on, saving, mirrored]) {
+      expect(defs.map((def) => def.name)).toEqual(off.map((def) => def.name));
+    }
+    expect(off.map((def) => def.name)).toEqual(
+      expect.arrayContaining([
+        'secedgar_dataframe_drop',
+        'secedgar_save_document',
+        'secedgar_screen_insider_trades',
+      ]),
+    );
+  });
+
+  it('registers secedgar_screen_insider_trades with the mirror alone (#371)', () => {
+    const screen = (mirrorEnabled?: boolean) =>
+      buildToolDefinitions({ dropEnabled: true, clampOversizedLimits: true, mirrorEnabled }).find(
+        (def) => def.name === 'secedgar_screen_insider_trades',
+      );
+
+    expect(disabledMarkerOf(screen(true))).toBeUndefined();
+    for (const off of [false, undefined]) {
+      const marker = disabledMarkerOf(screen(off));
+      expect(marker?.reason).toContain('mirror:init insiders');
+      expect(marker?.hint).toBe('EDGAR_MIRROR_ENABLED=true');
+    }
   });
 
   it('registers no duplicate tool names', () => {
@@ -65,9 +97,9 @@ describe('buildToolDefinitions', () => {
     it('keeps secedgar_dataframe_drop out of the registered set', () => {
       const registered = registeredNames(defs);
 
-      expect(registered).toHaveLength(16);
+      expect(registered).toHaveLength(17);
       expect(registered).not.toContain('secedgar_dataframe_drop');
-      // Every other tool stays live.
+      // The other dataframe tools stay live.
       expect(registered).toContain('secedgar_dataframe_query');
       expect(registered).toContain('secedgar_dataframe_describe');
     });
@@ -88,6 +120,34 @@ describe('buildToolDefinitions', () => {
     });
   });
 
+  // `src/index.ts` passes the folder over stdio alone; tests/index.test.ts covers that.
+  describe('secedgar_save_document (#375)', () => {
+    const saveTool = (saveDir?: string) =>
+      buildToolDefinitions({ dropEnabled: true, clampOversizedLimits: true, saveDir }).find(
+        (def) => def.name === 'secedgar_save_document',
+      );
+
+    it('is live with a save folder, and marked as a write that destroys nothing', () => {
+      expect(disabledMarkerOf(saveTool('/filings'))).toBeUndefined();
+      expect(saveTool('/filings')?.annotations).toEqual({
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      });
+    });
+
+    it('is off without one, naming both the transport and the folder it takes', () => {
+      const marker = disabledMarkerOf(saveTool());
+
+      expect(marker?.reason).toContain('stdio');
+      expect(marker?.reason).toContain('EDGAR_SAVE_DIR');
+      expect(marker?.hint).toBe(
+        'MCP_TRANSPORT_TYPE=stdio\nEDGAR_SAVE_DIR=/absolute/path/to/folder',
+      );
+    });
+  });
+
   // Every #197 row as registered: the switch picks the advertised maximum, so a
   // tool listed through its plain definition instead of its factory fails here.
   describe('EDGAR_CLAMP_OVERSIZED_LIMITS maxima (#197)', () => {
@@ -95,9 +155,11 @@ describe('buildToolDefinitions', () => {
       ['secedgar_company_search', 'filing_limit', 50, 1000],
       ['secedgar_search_filings', 'limit', 100, 1000],
       ['secedgar_get_filing', 'content_limit', 200_000, 1_000_000],
+      ['secedgar_get_filing_facts', 'limit', 200, 2000],
       ['secedgar_get_financials', 'limit', 100, 1000],
       ['secedgar_get_material_events', 'limit', 100, 1000],
       ['secedgar_get_insider_transactions', 'limit', 100, 1000],
+      ['secedgar_screen_insider_trades', 'limit', 100, 1000],
       ['secedgar_get_institutional_holdings', 'limit', 500, 1000],
       ['secedgar_find_holders', 'limit', 100, 1000],
       ['secedgar_get_beneficial_owners', 'limit', 20, 1000],
@@ -157,7 +219,7 @@ describe('buildToolDefinitions', () => {
 
       expect(drop).toBe(dataframeDropTool);
       expect(disabledMarkerOf(drop)).toBeUndefined();
-      expect(registeredNames(defs)).toHaveLength(17);
+      expect(registeredNames(defs)).toHaveLength(18);
     });
   });
 });

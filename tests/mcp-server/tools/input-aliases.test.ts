@@ -25,6 +25,8 @@ const ALIASES_BY_KEY: Record<string, string[]> = {
   filed_after: ['start_date', 'date_from'],
   filed_before: ['end_date', 'date_to'],
   forms: ['form_types', 'form_type'],
+  traded_after: ['start_date', 'date_from'],
+  traded_before: ['end_date', 'date_to'],
 };
 
 const RETIRED_KEYS = ['ticker_or_cik', 'start_date', 'end_date', 'form_types', 'form_type'];
@@ -95,6 +97,8 @@ describe('parameter names across tools (#115)', () => {
       'secedgar_get_material_events.filed_after',
       'secedgar_get_material_events.filed_before',
       'secedgar_get_snapshot.company',
+      'secedgar_screen_insider_trades.traded_after',
+      'secedgar_screen_insider_trades.traded_before',
       'secedgar_search_concepts.company',
       'secedgar_search_filings.filed_after',
       'secedgar_search_filings.filed_before',
@@ -137,6 +141,11 @@ describe('parameter names across tools (#115)', () => {
     // On a company search, `limit` would read as a count of companies.
     const companySearch = tools.find((tool) => tool.name === 'secedgar_company_search');
     expect(companySearch?.aliases).not.toHaveProperty('limit');
+  });
+
+  it('aliases accession alike on both tools that open a filing by its number', () => {
+    const facts = tools.find((tool) => tool.name === 'secedgar_get_filing_facts');
+    expect(facts?.aliases).toEqual({ accession: 'accession_number' });
   });
 
   it('aliases accession and max_chars on secedgar_get_filing, leaving ambiguous keys out (#317)', () => {

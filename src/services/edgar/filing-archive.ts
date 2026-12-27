@@ -1,29 +1,27 @@
 /**
- * @fileoverview Reads one document of a filing from SEC's archive: which filer's directory serves
- * it, under which name, and what stands in when SEC does not serve the primary.
+ * @fileoverview Reads one document of a filing as text, and keeps the last eight: what stands in for a
+ * primary SEC does not serve or that holds no text, and which documents are refused as binary.
  * @module services/edgar/filing-archive
  */
 
-import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import type { CallScope } from './call-scope.js';
+import { type DocumentMiss, DocumentSearch, type OpenDirectory } from './document-search.js';
 import type { getEdgarApiService } from './edgar-api-service.js';
+import { unlessSecUnavailable } from './filing-directories.js';
 import {
   archiveSpellings,
   binaryType,
   type CategorizedDocuments,
   categorizeDocuments,
-  documentNamed,
   type FilingIndexItem,
-  type FilingRecords,
-  findPrimaryDocument,
   findReadableDocument,
   type ReadableDocument,
   renderingToRead,
-  requestedReadNames,
   textExtractNames,
 } from './filing-documents.js';
 import type { FilingHeaders, SubmissionHeader } from './filing-headers.js';
 import { type FilingText, readFilingText } from './filing-to-text.js';
+import { LruMap } from './lru-map.js';
 import { encodedDocumentNames, isBlankDocument } from './sgml-submission.js';
 import type { SubmissionsResponse } from './types.js';
 
@@ -80,46 +78,11 @@ interface ServedDocument extends Omit<FilingDocument, keyof FilingText | 'submis
 }
 
 /** Why {@link readFiling} has no document to give. */
-export type ReadMiss =
-  | {
-      ok: false;
-      kind: 'document_not_found';
-      requestedDocument: string;
-      /** True when the index lists the document but the archive answered 404 for it. */
-      notServed: boolean;
-      /** Filing documents grouped by category, typed as on the success path. */
-      documents: CategorizedDocuments;
-      readable: ReadableDocument | undefined;
-      /** True when SEC was unavailable for a lookup of the filing's filers (#215). */
-      filerLookupFailed: boolean;
-    }
-  | {
-      ok: false;
-      kind: 'no_documents';
-      /** Filing documents grouped by category, typed as on the success path. */
-      documents: CategorizedDocuments;
-      readable: ReadableDocument | undefined;
-      /** The document the default call tried and the archive did not serve. */
-      unserved: UnservedDocument;
-      filerLookupFailed: boolean;
-    }
-  | BinaryOutcome
-  | {
-      ok: false;
-      kind: 'filing_not_served';
-      /** The CIKs whose directory answered 404 for the filing's listing, in the order tried. */
-      ciksTried: string[];
-      evidence: FilingEvidence;
-      filerLookupFailed: boolean;
-    }
-  | {
-      ok: false;
-      kind: 'filing_not_found';
-      providedCik: string | undefined;
-      filerLookupFailed: boolean;
-    };
+export type ReadMiss = BinaryOutcome | DocumentMiss;
 
 interface BinaryOutcome {
+  /** The CIK whose directory listed the filing, padded to 10 digits. */
+  cik: string;
   /** Filing documents grouped by category, typed as on the success path. */
   documents: CategorizedDocuments;
   /** Type label of the rejected entry — GRAPHIC, PDF, or BINARY. */
@@ -136,56 +99,19 @@ interface BinaryOutcome {
   requestedDocument: string;
 }
 
-/** A document a directory's listing names and the archive answered 404 for. */
-interface UnservedDocument {
-  name: string;
-  /** Whether it is the primary, or the text extract read in place of a binary one (#343). */
-  role: 'extract' | 'primary';
-}
-
-/**
- * What shows EDGAR holds a filing whose directory listing every CIK tried answered
- * 404 for (#256): full-text search listing the accession, or SEC serving the
- * filing's index page, which it does for any accession that exists (#203).
- */
-type FilingEvidence = 'full_text_search' | 'index_page';
-
-/**
- * At most this many filers are tried past the candidate CIKs: the parties the
- * filing's index page names (#203), or, with `cik`, the filers full-text search
- * records (#256). A filing lives under every party's directory, so the first
- * untried one almost always serves it; a group filing can name dozens.
- */
-const FALLBACK_FILER_CAP = 3;
-
-/** What an archive search has learned so far, across the candidate CIKs and the index page's parties. */
-interface ArchiveSearch {
-  /** The last archive path whose index exists, with its records, for the error catalog. */
-  lastIndexed?: { items: FilingIndexItem[]; records: FilingRecords } | undefined;
-  /** True once a directory listed the requested document and the archive answered 404 for it. */
-  requestedNotServed: boolean;
-  /** CIKs whose directory has been asked for the filing's index, padded to 10 digits. */
-  tried: Set<string>;
-  /**
-   * What the default call reads, once a directory listed it and the archive served
-   * neither it nor, for a primary, the full submission.
-   */
-  unserved?: UnservedDocument | undefined;
-}
-
 /** Filings kept as read. A text runs to millions of characters, so the bound is tight. */
 const MAX_CACHED_DOCUMENTS = 8;
 
-/** The documents last read, by the accession, `cik`, and `document` asked for, the least recent first. */
-const cachedDocuments = new Map<string, FilingDocument>();
+/** The documents last read, by the accession, `cik`, and `document` asked for. */
+let cachedDocuments = new LruMap<FilingDocument>(MAX_CACHED_DOCUMENTS);
 
 /** Forget every document read, so the next read of each goes to SEC. */
 export function clearFilingCache(): void {
-  cachedDocuments.clear();
+  cachedDocuments = new LruMap(MAX_CACHED_DOCUMENTS);
 }
 
 /**
- * Read one document of a filing: the one `document` means ({@link documentNamed}),
+ * Read one document of a filing: the one `document` means ({@link DocumentSearch}),
  * else the primary. The filer's feed comes with it, since it changes as the filer
  * files and the service keeps it current.
  *
@@ -204,19 +130,14 @@ export async function readFiling(
   const key = `${accessionNumber}:${providedCik?.padStart(10, '0') ?? ''}:${document ?? ''}`;
   const cached = cachedDocuments.get(key);
   if (cached) {
-    cachedDocuments.delete(key);
-    cachedDocuments.set(key, cached);
     return { ok: true, filing: cached, submissions: await api.getSubmissions(cached.cik, scope) };
   }
-  const served = await findServedDocument(api, scope, accessionNumber, providedCik, document);
+  const search = new DocumentSearch(api, scope, accessionNumber, providedCik, document);
+  const served = await search.run((ciks) => searchArchive(search, ciks));
   if (!served.ok) return served;
   const { html, ok: _, submissions, ...rest } = served;
   const filing: FilingDocument = { ...rest, ...readFilingText(html) };
-  if (cachedDocuments.size >= MAX_CACHED_DOCUMENTS) {
-    const [oldest] = cachedDocuments.keys();
-    if (oldest !== undefined) cachedDocuments.delete(oldest);
-  }
-  cachedDocuments.set(key, filing);
+  cachedDocuments.set(key, filing, 1);
   return { ok: true, filing, submissions };
 }
 
@@ -239,129 +160,6 @@ export async function readSubmissionHeader(
 }
 
 /**
- * Find the archive directory that serves the document, and its markup.
- *
- * When no candidate directory serves the filing, the filing's index page names its
- * parties, and up to {@link FALLBACK_FILER_CAP} of them not yet tried are
- * searched the same way (#203). A pre-2001 accession filed through an agent needs
- * it: full-text search has no record before 2001, and the agent's directory, the
- * only other candidate, holds no copy the archive serves. The page costs one
- * request, sent only after every candidate failed, and only when a directory's
- * listing named the target but the archive did not serve it, or no directory
- * answered at all — a document no listing names is missing from every party's
- * directory alike.
- *
- * SEC's archive also answers 404 for an existing filing's listing at times, and
- * caches that answer for minutes, longer than the call's failure budget, so a
- * filing no directory serves is told apart from one that does not exist by what
- * shows EDGAR holds it (#256): the full-text search hit already in hand, or the
- * index page answering.
- * With `cik`, which skips the search, one full-text search is sent when neither the
- * directories nor the page answered, and the filers it names are tried like the
- * page's parties. A filing shown to exist fails `filing_not_served`; the success
- * path sends no request for any of this.
- */
-async function findServedDocument(
-  api: EdgarApiService,
-  scope: CallScope,
-  accessionNumber: string,
-  providedCik: string | undefined,
-  requestedDocument: string | undefined,
-): Promise<ServedDocument | ReadMiss> {
-  const candidates = await resolveCandidateCiks(api, scope, accessionNumber, providedCik);
-  let filerLookupFailed = candidates.filerLookupFailed;
-  let evidence: FilingEvidence | undefined = candidates.listed ? 'full_text_search' : undefined;
-  const search: ArchiveSearch = { tried: new Set(), requestedNotServed: false };
-
-  const found = await searchArchive(
-    api,
-    scope,
-    accessionNumber,
-    candidates.ciks,
-    requestedDocument,
-    search,
-  );
-  if (found) return found;
-
-  if (!search.lastIndexed?.items.length || search.requestedNotServed || search.unserved) {
-    const parties = await readFilingParties(api, scope, accessionNumber);
-    filerLookupFailed ||= parties === undefined;
-    // The page answering at all shows the filing exists, whatever parties it names.
-    if (parties) evidence ??= 'index_page';
-    let others = parties ?? [];
-    if (providedCik && !parties && !search.lastIndexed) {
-      const listed = await lookUpFilingCiks(api, scope, accessionNumber);
-      filerLookupFailed ||= listed === undefined;
-      if (listed?.length) evidence ??= 'full_text_search';
-      others = listed ?? [];
-    }
-    const untried = others.filter((cik) => !search.tried.has(cik)).slice(0, FALLBACK_FILER_CAP);
-    if (untried.length > 0) {
-      const refound = await searchArchive(
-        api,
-        scope,
-        accessionNumber,
-        untried,
-        requestedDocument,
-        search,
-      );
-      if (refound) return refound;
-    }
-  }
-
-  const { lastIndexed } = search;
-  if (!lastIndexed?.items.length) {
-    // Every directory tried answered 404 for the listing, while a source shows the filing.
-    if (evidence && !lastIndexed) {
-      return {
-        ok: false,
-        kind: 'filing_not_served',
-        ciksTried: [...search.tried],
-        evidence,
-        filerLookupFailed,
-      };
-    }
-    return { ok: false, kind: 'filing_not_found', providedCik, filerLookupFailed };
-  }
-
-  // Categorize as the success path does: the same primary, the header page's types.
-  const errorPrimaryName =
-    findPrimaryDocument(lastIndexed.items, accessionNumber, lastIndexed.records) ?? '';
-  const documents = categorizeDocuments(
-    lastIndexed.items,
-    accessionNumber,
-    errorPrimaryName,
-    lastIndexed.records.headers?.documents ?? null,
-    false,
-  );
-  const extracts = textExtractNames(lastIndexed.items, lastIndexed.records.headers);
-  const readableExcept = (failed: string) =>
-    findReadableDocument(documents, extracts, accessionNumber, [failed]);
-
-  if (requestedDocument) {
-    return {
-      ok: false,
-      kind: 'document_not_found',
-      requestedDocument,
-      notServed: search.requestedNotServed,
-      documents,
-      readable: readableExcept(requestedDocument),
-      filerLookupFailed,
-    };
-  }
-  // Any listing yields a primary, so a default call that got here was not served one.
-  const unserved = search.unserved ?? { name: errorPrimaryName, role: 'primary' };
-  return {
-    ok: false,
-    kind: 'no_documents',
-    documents,
-    readable: readableExcept(unserved.name),
-    unserved,
-    filerLookupFailed,
-  };
-}
-
-/**
  * Search the archive directories of `ciks` in order for the filing, recording what
  * each taught in `search`: the filing's outcome once a directory serves its target
  * or holds it as a binary entry, else `undefined`. Each directory reads the target
@@ -372,39 +170,17 @@ async function findServedDocument(
  * is then read from the full submission (#158).
  */
 async function searchArchive(
-  api: EdgarApiService,
-  scope: CallScope,
-  accessionNumber: string,
+  search: DocumentSearch,
   ciks: string[],
-  requestedDocument: string | undefined,
-  search: ArchiveSearch,
-): Promise<ServedDocument | ReadMiss | undefined> {
+): Promise<ServedDocument | BinaryOutcome | undefined> {
+  const { accessionNumber, api, scope, submission } = search;
   /** First archive path whose index named a primary the archive answered 404 for. */
-  let unserved:
-    | { cik: string; items: FilingIndexItem[]; primary: string; records: FilingRecords }
-    | undefined;
-  const submission = `${accessionNumber}.txt`;
+  let unserved: OpenDirectory | undefined;
 
   for (const cik of ciks) {
-    search.tried.add(cik);
-    const index = await api.tryGetFilingIndex(cik, accessionNumber, scope);
-    if (!index) continue;
-
-    // Records name the primary every outcome below reports, error catalogs included.
-    const items = index.directory.item;
-    const records = await readFilingRecords(api, scope, cik, accessionNumber);
-    search.lastIndexed = { items, records };
-    const requested =
-      requestedDocument &&
-      documentNamed(requestedDocument, accessionNumber, items, records.headers);
-    const requestedNames = requested
-      ? requestedReadNames(requested, accessionNumber, items, records)
-      : undefined;
-    if (requested && !requestedNames) continue;
-
-    const primary = findPrimaryDocument(items, accessionNumber, records);
-    if (!primary) continue;
-
+    const directory = await search.open(cik);
+    if (!directory) continue;
+    const { items, primary, records, requested, requestedNames } = directory;
     const targetName = requested ?? primary;
     const headerDocuments = records.headers?.documents ?? null;
     const { headers, submissions } = records;
@@ -459,6 +235,7 @@ async function searchArchive(
       return {
         ok: false,
         kind: 'binary_document',
+        cik,
         requestedDocument: targetName,
         documentType,
         documents,
@@ -487,14 +264,14 @@ async function searchArchive(
       if (html) {
         const encoded =
           name === submission &&
-          encodedSubmissionOutcome(html, accessionNumber, items, headers, requested);
+          encodedSubmissionOutcome(html, cik, accessionNumber, items, headers, requested);
         return (
           encoded || { ok: true, cik, headers, html, items, name, primary, requested, submissions }
         );
       }
     }
     if (requested) search.requestedNotServed = true;
-    else unserved ??= { cik, items, primary: targetName, records };
+    else unserved ??= directory;
   }
 
   /**
@@ -512,7 +289,7 @@ async function searchArchive(
   if (!html) return;
   const { cik, items, records } = unserved;
   return (
-    encodedSubmissionOutcome(html, accessionNumber, items, records.headers, undefined) ?? {
+    encodedSubmissionOutcome(html, cik, accessionNumber, items, records.headers, undefined) ?? {
       ok: true,
       cik,
       headers: records.headers,
@@ -559,6 +336,7 @@ async function readTextExtract(
  */
 function encodedSubmissionOutcome(
   html: string,
+  cik: string,
   accessionNumber: string,
   items: FilingIndexItem[],
   headers: FilingHeaders | null,
@@ -582,123 +360,11 @@ function encodedSubmissionOutcome(
   return {
     ok: false,
     kind: 'binary_document',
+    cik,
     requestedDocument: failed,
     documentType: binaryType(failed, headers?.documents.get(failed)?.type) ?? 'BINARY',
     documents,
     readable: undefined,
     noTextIn: 'submission',
   };
-}
-
-/**
- * Read a filing's header page and its filer's submissions feed together. A
- * missing header page is `null`; the feed is required for the response metadata,
- * so its failure fails the call as it always has.
- */
-async function readFilingRecords(
-  api: EdgarApiService,
-  scope: CallScope,
-  cik: string,
-  accessionNumber: string,
-): Promise<FilingRecords> {
-  const [submissions, headers] = await Promise.all([
-    api.getSubmissions(cik, scope),
-    api.tryGetFilingHeaders(cik, accessionNumber, scope),
-  ]);
-  return { headers, submissions };
-}
-
-/**
- * The CIKs whose archive directories are searched first, in order: the caller's
- * `cik` alone, or the filers EDGAR full-text search records for the accession, then
- * the CIK the accession number opens with — the filer's own, or a filing agent's.
- * When SEC cannot answer the search (#215), the prefix alone is searched and
- * `filerLookupFailed` says so; the caller's cancellation and a rate-limit refusal
- * still end the call. `listed` says the search found the accession, which shows
- * EDGAR holds the filing (#256).
- */
-async function resolveCandidateCiks(
-  api: EdgarApiService,
-  scope: CallScope,
-  accessionNumber: string,
-  providedCik: string | undefined,
-): Promise<{ ciks: string[]; filerLookupFailed: boolean; listed: boolean }> {
-  if (providedCik) {
-    return { ciks: [providedCik.padStart(10, '0')], filerLookupFailed: false, listed: false };
-  }
-
-  const searched = await lookUpFilingCiks(api, scope, accessionNumber);
-  return {
-    ciks: [...new Set([...(searched ?? []), accessionPrefixCik(accessionNumber)])],
-    filerLookupFailed: searched === undefined,
-    listed: Boolean(searched?.length),
-  };
-}
-
-/**
- * The filers EDGAR full-text search records for the accession, in SEC's order, or
- * `undefined` when SEC could not answer the search: unavailable as
- * {@link unlessSecUnavailable} reads it, or the search endpoint answering 404, which
- * it never does for a search it ran — one matching nothing answers 200 (#256).
- */
-function lookUpFilingCiks(
-  api: EdgarApiService,
-  scope: CallScope,
-  accessionNumber: string,
-): Promise<string[] | undefined> {
-  return unlessSecUnavailable(scope, async () => {
-    try {
-      return await api.findFilingCiks(accessionNumber, scope);
-    } catch (error) {
-      if (error instanceof McpError && error.code === JsonRpcErrorCode.NotFound) return;
-      throw error;
-    }
-  });
-}
-
-/**
- * The parties the filing's index page names, read under the accession number's
- * own prefix CIK: SEC serves the page there for any filing that exists, a filing
- * agent's prefix included, even when that directory holds no `index.json` (#203).
- * `null` when the page is missing; `undefined` when SEC could not serve it.
- */
-function readFilingParties(
-  api: EdgarApiService,
-  scope: CallScope,
-  accessionNumber: string,
-): Promise<string[] | null | undefined> {
-  return unlessSecUnavailable(scope, () =>
-    api.tryGetFilingPartyCiks(accessionPrefixCik(accessionNumber), accessionNumber, scope),
-  );
-}
-
-/** The CIK an accession number opens with, padded to 10 digits: the submitter's, filer or agent. */
-function accessionPrefixCik(accessionNumber: string): string {
-  return accessionNumber.slice(0, 10);
-}
-
-/**
- * Run an optional SEC lookup, answering `undefined` when SEC is unavailable for it:
- * no response or an unreadable body (`sec_unreachable`), a 500, 502, 503, or 504
- * once its retries are spent (`sec_unavailable`, #233), or a full-text search
- * backend failure or refusal (`efts_degraded_response`), all
- * `ServiceUnavailable`, or a 408 or 425, which map to `Timeout`. Everything else is
- * rethrown untouched — the caller's cancellation, a rate-limit refusal (SEC's block
- * covers every request the call would send next), and any other failure that says
- * the request itself is wrong.
- */
-async function unlessSecUnavailable<T>(
-  scope: CallScope,
-  lookup: () => Promise<T>,
-): Promise<T | undefined> {
-  try {
-    return await lookup();
-  } catch (error) {
-    const unavailable =
-      error instanceof McpError &&
-      (error.code === JsonRpcErrorCode.ServiceUnavailable ||
-        error.code === JsonRpcErrorCode.Timeout);
-    if (!unavailable || scope.signal.aborted) throw error;
-    return;
-  }
 }

@@ -1,0 +1,1061 @@
+{
+  "version": "2.2",
+  "instance": {
+    "aapl-20260926.htm": {
+      "nsprefix": "aapl",
+      "nsuri": "http://www.apple.com/20260926",
+      "keyStandard": 379,
+      "keyCustom": 48,
+      "axisStandard": 26,
+      "axisCustom": 0,
+      "memberStandard": 41,
+      "memberCustom": 29,
+      "hidden": {
+        "total": 24,
+        "http://fasb.org/us-gaap/2026": 19,
+        "http://xbrl.sec.gov/dei/2026": 4,
+        "http://xbrl.sec.gov/ecd/2026": 1
+      },
+      "contextCount": 181,
+      "entityCount": 1,
+      "segmentCount": 72,
+      "elementCount": 740,
+      "unitCount": 7,
+      "baseTaxonomies": {
+        "http://fasb.org/us-gaap/2026": 1072,
+        "http://xbrl.sec.gov/dei/2026": 57,
+        "http://xbrl.sec.gov/cyd/2026": 15,
+        "http://xbrl.sec.gov/ecd/2026": 11
+      },
+      "tag": {
+        "aapl_A0.500Notesdue2031Member": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://www.apple.com/20260926",
+          "localname": "A0.500Notesdue2031Member",
+          "presentation": ["http://www.apple.com/role/CoverPage"],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "0.500% Notes due 2031",
+                "label": "0.500% Notes due 2031 [Member]",
+                "documentation": "0.500% Notes due 2031 [Member]"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "aapl_A1.375NotesDue2029Member": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://www.apple.com/20260926",
+          "localname": "A1.375NotesDue2029Member",
+          "presentation": ["http://www.apple.com/role/CoverPage"],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "1.375% Notes due 2029",
+                "label": "1.375% Notes Due 2029 [Member]",
+                "documentation": "1.375% Notes Due 2029 [Member]"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "aapl_A1.625NotesDue2026Member": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://www.apple.com/20260926",
+          "localname": "A1.625NotesDue2026Member",
+          "presentation": ["http://www.apple.com/role/CoverPage"],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "1.625% Notes due 2026",
+                "label": "1.625% Notes Due 2026 [Member]",
+                "documentation": "1.625% Notes Due 2026 [Member]"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "aapl_A2.000NotesDue2027Member": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://www.apple.com/20260926",
+          "localname": "A2.000NotesDue2027Member",
+          "presentation": ["http://www.apple.com/role/CoverPage"],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "2.000% Notes due 2027",
+                "label": "2.000% Notes Due 2027 [Member]",
+                "documentation": "2.000% Notes Due 2027 [Member]"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "aapl_A3.050NotesDue2029Member": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://www.apple.com/20260926",
+          "localname": "A3.050NotesDue2029Member",
+          "presentation": ["http://www.apple.com/role/CoverPage"],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "3.050% Notes due 2029",
+                "label": "3.050% Notes Due 2029 [Member]",
+                "documentation": "3.050% Notes Due 2029 [Member]"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "aapl_A3.600NotesDue2042Member": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://www.apple.com/20260926",
+          "localname": "A3.600NotesDue2042Member",
+          "presentation": ["http://www.apple.com/role/CoverPage"],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "3.600% Notes due 2042",
+                "label": "3.600% Notes Due 2042 [Member]",
+                "documentation": "3.600% Notes Due 2042 [Member]"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "dei_AmendmentFlag": {
+          "xbrltype": "booleanItemType",
+          "nsuri": "http://xbrl.sec.gov/dei/2026",
+          "localname": "AmendmentFlag",
+          "presentation": ["http://www.apple.com/role/CoverPage"],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Amendment Flag",
+                "label": "Amendment Flag",
+                "documentation": "Boolean flag that is true when the XBRL content amends previously-filed or accepted submission."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "aapl_AmericasSegmentMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://www.apple.com/20260926",
+          "localname": "AmericasSegmentMember",
+          "presentation": [
+            "http://www.apple.com/role/SegmentInformationandGeographicDataInformationbyReportableSegmentDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Americas",
+                "label": "Americas Segment [Member]",
+                "documentation": "Americas Segment [Member]"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "country_CN": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://xbrl.sec.gov/country/2026",
+          "localname": "CN",
+          "presentation": [
+            "http://www.apple.com/role/SegmentInformationandGeographicDataLongLivedAssetsforCountriesthatIndividuallyAccountedforMorethan10oftheTotalDetails",
+            "http://www.apple.com/role/SegmentInformationandGeographicDataNetSalesforCountriesthatIndividuallyAccountedforMorethan10oftheTotalDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "China",
+                "label": "CHINA"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "us-gaap_CommitmentsAndContingencies": {
+          "xbrltype": "monetaryItemType",
+          "nsuri": "http://fasb.org/us-gaap/2026",
+          "localname": "CommitmentsAndContingencies",
+          "crdr": "credit",
+          "calculation": {
+            "http://www.apple.com/role/CONSOLIDATEDBALANCESHEETS": {
+              "parentTag": "us-gaap_LiabilitiesAndStockholdersEquity",
+              "weight": 1,
+              "order": 2
+            }
+          },
+          "presentation": ["http://www.apple.com/role/CONSOLIDATEDBALANCESHEETS"],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Commitments and contingencies",
+                "label": "Commitments and Contingencies",
+                "documentation": "Represents the caption on the face of the balance sheet to indicate that the entity has entered into (1) purchase or supply arrangements that will require expending a portion of its resources to meet the terms thereof, and (2) is exposed to potential losses or, less frequently, gains, arising from (a) possible claims against a company's resources due to future performance under contract terms, and (b) possible losses or likely gains from uncertainties that will ultimately be resolved when one or more future events that are deemed likely to occur do occur or fail to occur."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "us-gaap_CommonStockMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://fasb.org/us-gaap/2026",
+          "localname": "CommonStockMember",
+          "presentation": [
+            "http://www.apple.com/role/CoverPage",
+            "http://www.apple.com/role/ShareholdersEquitySharesofCommonStockDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "verboseLabel": "Common Stock, $0.00001 par value per share",
+                "terseLabel": "Common stock",
+                "label": "Common Stock [Member]",
+                "documentation": "Stock that is subordinate to all other stock of the issuer."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "us-gaap_ConcentrationRiskByBenchmarkAxis": {
+          "xbrltype": "stringItemType",
+          "nsuri": "http://fasb.org/us-gaap/2026",
+          "localname": "ConcentrationRiskByBenchmarkAxis",
+          "presentation": [
+            "http://www.apple.com/role/FinancialInstrumentsAdditionalInformationDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Concentration Risk Benchmark [Axis]",
+                "label": "Concentration Risk Benchmark [Axis]",
+                "documentation": "Information by benchmark of concentration risk."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "us-gaap_ConcentrationRiskByTypeAxis": {
+          "xbrltype": "stringItemType",
+          "nsuri": "http://fasb.org/us-gaap/2026",
+          "localname": "ConcentrationRiskByTypeAxis",
+          "presentation": [
+            "http://www.apple.com/role/FinancialInstrumentsAdditionalInformationDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Concentration Risk Type [Axis]",
+                "label": "Concentration Risk Type [Axis]",
+                "documentation": "Information by type of concentration risk, for example, but not limited to, asset, liability, net assets, geographic, customer, employees, supplier, lender."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "srt_ConsolidationItemsAxis": {
+          "xbrltype": "stringItemType",
+          "nsuri": "http://fasb.org/srt/2026",
+          "localname": "ConsolidationItemsAxis",
+          "presentation": [
+            "http://www.apple.com/role/SegmentInformationandGeographicDataInformationbyReportableSegmentDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Consolidation Items [Axis]",
+                "label": "Consolidation Items [Axis]"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "us-gaap_CorporateNonSegmentMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://fasb.org/us-gaap/2026",
+          "localname": "CorporateNonSegmentMember",
+          "presentation": [
+            "http://www.apple.com/role/SegmentInformationandGeographicDataInformationbyReportableSegmentDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Corporate non-segment",
+                "label": "Segment Reporting, Reconciling Item, Corporate Nonsegment [Member]",
+                "documentation": "Corporate headquarters or functional department that may not earn revenues or may earn revenues that are only incidental to the activities of the entity and is not considered an operating segment."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "us-gaap_CreditConcentrationRiskMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://fasb.org/us-gaap/2026",
+          "localname": "CreditConcentrationRiskMember",
+          "presentation": [
+            "http://www.apple.com/role/FinancialInstrumentsAdditionalInformationDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Credit concentration risk",
+                "label": "Credit Concentration Risk [Member]",
+                "documentation": "Reflects the percentage that a specified receivable or amount at risk from a counterparty under a contractual arrangement is to a specified benchmark, such as total receivables, net revenues, pretax results. Risk is the materially adverse effects of loss attributable to (a) the failure to collect a significant receivable from a major customer or group of homogeneous accounts, or (b) a failure by a counterparty to perform under terms of a contractual arrangement."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "cyd_CybersecurityRiskManagementProcessesForAssessingIdentifyingAndManagingThreatsTextBlock": {
+          "xbrltype": "textBlockItemType",
+          "nsuri": "http://xbrl.sec.gov/cyd/2026",
+          "localname": "CybersecurityRiskManagementProcessesForAssessingIdentifyingAndManagingThreatsTextBlock",
+          "presentation": [
+            "http://xbrl.sec.gov/cyd/role/CybersecurityRiskManagementAndStrategyDisclosure"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "label": "Cybersecurity Risk Management Processes for Assessing, Identifying, and Managing Threats [Text Block]"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "cyd_CybersecurityRiskRoleOfManagementTextBlock": {
+          "xbrltype": "textBlockItemType",
+          "nsuri": "http://xbrl.sec.gov/cyd/2026",
+          "localname": "CybersecurityRiskRoleOfManagementTextBlock",
+          "presentation": [
+            "http://xbrl.sec.gov/cyd/role/CybersecurityRiskManagementAndStrategyDisclosure"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "label": "Cybersecurity Risk Role of Management [Text Block]"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "dei_DocumentAnnualReport": {
+          "xbrltype": "booleanItemType",
+          "nsuri": "http://xbrl.sec.gov/dei/2026",
+          "localname": "DocumentAnnualReport",
+          "presentation": ["http://www.apple.com/role/CoverPage"],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Document Annual Report",
+                "label": "Document Annual Report",
+                "documentation": "Boolean flag that is true only for a form used as an annual report."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "dei_DocumentFinStmtErrorCorrectionFlag": {
+          "xbrltype": "booleanItemType",
+          "nsuri": "http://xbrl.sec.gov/dei/2026",
+          "localname": "DocumentFinStmtErrorCorrectionFlag",
+          "presentation": ["http://www.apple.com/role/CoverPage"],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Document Financial Statement Error Correction Flag",
+                "label": "Document Financial Statement Error Correction [Flag]",
+                "documentation": "Indicates whether any of the financial statement period in the filing include a restatement due to error correction."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "dei_DocumentFiscalPeriodFocus": {
+          "xbrltype": "fiscalPeriodItemType",
+          "nsuri": "http://xbrl.sec.gov/dei/2026",
+          "localname": "DocumentFiscalPeriodFocus",
+          "presentation": ["http://www.apple.com/role/CoverPage"],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Document Fiscal Period Focus",
+                "label": "Document Fiscal Period Focus",
+                "documentation": "Fiscal period values are FY, Q1, Q2, and Q3. 1st, 2nd and 3rd quarter 10-Q or 10-QT statements have value Q1, Q2, and Q3 respectively, with 10-K, 10-KT or other fiscal year statements having FY."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "dei_DocumentFiscalYearFocus": {
+          "xbrltype": "gYearItemType",
+          "nsuri": "http://xbrl.sec.gov/dei/2026",
+          "localname": "DocumentFiscalYearFocus",
+          "presentation": ["http://www.apple.com/role/CoverPage"],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Document Fiscal Year Focus",
+                "label": "Document Fiscal Year Focus",
+                "documentation": "This is focus fiscal year of the document report in YYYY format. For a 2006 annual report, which may also provide financial information from prior periods, fiscal 2006 should be given as the fiscal year focus. Example: 2006."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "dei_DocumentPeriodEndDate": {
+          "xbrltype": "dateItemType",
+          "nsuri": "http://xbrl.sec.gov/dei/2026",
+          "localname": "DocumentPeriodEndDate",
+          "presentation": ["http://www.apple.com/role/CoverPage"],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Document Period End Date",
+                "label": "Document Period End Date",
+                "documentation": "For the EDGAR submission types of Form 8-K: the date of the report, the date of the earliest event reported; for the EDGAR submission types of Form N-1A: the filing date; for all other submission types: the end of the reporting or transition period. The format of the date is YYYY-MM-DD."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "dei_DocumentTransitionReport": {
+          "xbrltype": "booleanItemType",
+          "nsuri": "http://xbrl.sec.gov/dei/2026",
+          "localname": "DocumentTransitionReport",
+          "presentation": ["http://www.apple.com/role/CoverPage"],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Document Transition Report",
+                "label": "Document Transition Report",
+                "documentation": "Boolean flag that is true only for a form used as a transition report."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "dei_DocumentType": {
+          "xbrltype": "submissionTypeItemType",
+          "nsuri": "http://xbrl.sec.gov/dei/2026",
+          "localname": "DocumentType",
+          "presentation": ["http://www.apple.com/role/CoverPage"],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Document Type",
+                "label": "Document Type",
+                "documentation": "The type of document being provided (such as 10-K, 10-Q, 485BPOS, etc). The document type is limited to the same value as the supporting SEC submission type, or the word 'Other'."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "dei_DocumentsIncorporatedByReferenceTextBlock": {
+          "xbrltype": "textBlockItemType",
+          "nsuri": "http://xbrl.sec.gov/dei/2026",
+          "localname": "DocumentsIncorporatedByReferenceTextBlock",
+          "presentation": ["http://www.apple.com/role/CoverPage"],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Documents Incorporated by Reference",
+                "label": "Documents Incorporated by Reference [Text Block]",
+                "documentation": "Documents incorporated by reference."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "us-gaap_EarningsPerShareDiluted": {
+          "xbrltype": "perShareItemType",
+          "nsuri": "http://fasb.org/us-gaap/2026",
+          "localname": "EarningsPerShareDiluted",
+          "presentation": [
+            "http://www.apple.com/role/CONSOLIDATEDSTATEMENTSOFOPERATIONS",
+            "http://www.apple.com/role/EarningsPerShareComputationofBasicandDilutedEarningsPerShareDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Diluted (in dollars per share)",
+                "verboseLabel": "Diluted earnings per share (in dollars per share)",
+                "label": "Earnings Per Share, Diluted",
+                "documentation": "The amount of net income (loss) for the period available to each share of common stock or common unit outstanding during the reporting period and to each share or unit that would have been outstanding assuming the issuance of common shares or units for all dilutive potential common shares or units outstanding during the reporting period."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "dei_EntityCentralIndexKey": {
+          "xbrltype": "centralIndexKeyItemType",
+          "nsuri": "http://xbrl.sec.gov/dei/2026",
+          "localname": "EntityCentralIndexKey",
+          "presentation": ["http://www.apple.com/role/CoverPage"],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Entity Central Index Key",
+                "label": "Entity Central Index Key",
+                "documentation": "A unique 10-digit SEC-issued value to identify entities that have filed disclosures with the SEC. It is commonly abbreviated as CIK."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "dei_EntityRegistrantName": {
+          "xbrltype": "normalizedStringItemType",
+          "nsuri": "http://xbrl.sec.gov/dei/2026",
+          "localname": "EntityRegistrantName",
+          "presentation": ["http://www.apple.com/role/CoverPage"],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Entity Registrant Name",
+                "label": "Entity Registrant Name",
+                "documentation": "The exact name of the entity filing the report as specified in its charter, which is required by forms filed with the SEC."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "aapl_EuropeSegmentMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://www.apple.com/20260926",
+          "localname": "EuropeSegmentMember",
+          "presentation": [
+            "http://www.apple.com/role/SegmentInformationandGeographicDataInformationbyReportableSegmentDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Europe",
+                "label": "Europe Segment [Member]",
+                "documentation": "Europe Segment [Member]"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "aapl_GreaterChinaSegmentMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://www.apple.com/20260926",
+          "localname": "GreaterChinaSegmentMember",
+          "presentation": [
+            "http://www.apple.com/role/SegmentInformationandGeographicDataInformationbyReportableSegmentDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Greater China",
+                "label": "Greater China Segment [Member]",
+                "documentation": "Greater China Segment [Member]"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "aapl_IPadMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://www.apple.com/20260926",
+          "localname": "IPadMember",
+          "presentation": [
+            "http://www.apple.com/role/RevenueDisaggregatedNetSalesandPortionofNetSalesThatWasPreviouslyDeferredDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "iPad",
+                "label": "iPad [Member]",
+                "documentation": "iPad [Member]"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "aapl_IPhoneMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://www.apple.com/20260926",
+          "localname": "IPhoneMember",
+          "presentation": [
+            "http://www.apple.com/role/RevenueDisaggregatedNetSalesandPortionofNetSalesThatWasPreviouslyDeferredDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "iPhone",
+                "label": "iPhone [Member]",
+                "documentation": "iPhone [Member]"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "aapl_JapanSegmentMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://www.apple.com/20260926",
+          "localname": "JapanSegmentMember",
+          "presentation": [
+            "http://www.apple.com/role/SegmentInformationandGeographicDataInformationbyReportableSegmentDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Japan",
+                "label": "Japan Segment [Member]",
+                "documentation": "Japan Segment [Member]"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "aapl_MacMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://www.apple.com/20260926",
+          "localname": "MacMember",
+          "presentation": [
+            "http://www.apple.com/role/RevenueDisaggregatedNetSalesandPortionofNetSalesThatWasPreviouslyDeferredDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Mac",
+                "label": "Mac [Member]",
+                "documentation": "Mac [Member]"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "aapl_NonTradeReceivableMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://www.apple.com/20260926",
+          "localname": "NonTradeReceivableMember",
+          "presentation": [
+            "http://www.apple.com/role/FinancialInstrumentsAdditionalInformationDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Non-trade receivables",
+                "label": "Non-Trade Receivable [Member]",
+                "documentation": "Receivables resulting from the sale of components to manufacturing vendors who manufacture sub-assemblies or assemble final products for the Company."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "aapl_NumberOfCustomersWithSignificantAccountsReceivableBalance": {
+          "xbrltype": "integerItemType",
+          "nsuri": "http://www.apple.com/20260926",
+          "localname": "NumberOfCustomersWithSignificantAccountsReceivableBalance",
+          "presentation": [
+            "http://www.apple.com/role/FinancialInstrumentsAdditionalInformationDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Number of customers that individually represented 10% or more of total trade receivables",
+                "label": "Number Of Customers With Significant Accounts Receivable Balance",
+                "documentation": "Number Of Customers With Significant Accounts Receivable Balance"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "aapl_NumberOfSignificantVendors": {
+          "xbrltype": "integerItemType",
+          "nsuri": "http://www.apple.com/20260926",
+          "localname": "NumberOfSignificantVendors",
+          "presentation": [
+            "http://www.apple.com/role/FinancialInstrumentsAdditionalInformationDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Number of vendors that individually represented 10% or more of total vendor non-trade receivables",
+                "label": "Number of Significant Vendors",
+                "documentation": "The number of vendors representing a significant portion of non-trade receivables."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "us-gaap_OperatingIncomeLoss": {
+          "xbrltype": "monetaryItemType",
+          "nsuri": "http://fasb.org/us-gaap/2026",
+          "localname": "OperatingIncomeLoss",
+          "crdr": "credit",
+          "calculation": {
+            "http://www.apple.com/role/CONSOLIDATEDSTATEMENTSOFOPERATIONS": {
+              "parentTag": "us-gaap_IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
+              "weight": 1,
+              "order": 1
+            },
+            "http://www.apple.com/role/SegmentInformationandGeographicDataInformationbyReportableSegmentDetails": {
+              "parentTag": null,
+              "weight": null,
+              "order": null,
+              "root": true
+            }
+          },
+          "presentation": [
+            "http://www.apple.com/role/CONSOLIDATEDSTATEMENTSOFOPERATIONS",
+            "http://www.apple.com/role/SegmentInformationandGeographicDataInformationbyReportableSegmentDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "totalLabel": "Operating income",
+                "label": "Operating Income (Loss)",
+                "documentation": "The net result for the period of deducting operating expenses from operating revenues."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "us-gaap_OperatingSegmentsMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://fasb.org/us-gaap/2026",
+          "localname": "OperatingSegmentsMember",
+          "presentation": [
+            "http://www.apple.com/role/SegmentInformationandGeographicDataInformationbyReportableSegmentDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Operating segments",
+                "label": "Operating Segments [Member]",
+                "documentation": "Identifies components of an entity that engage in business activities from which they may earn revenue and incur expenses, including transactions with other components of the same entity."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "aapl_OtherCountriesMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://www.apple.com/20260926",
+          "localname": "OtherCountriesMember",
+          "presentation": [
+            "http://www.apple.com/role/SegmentInformationandGeographicDataLongLivedAssetsforCountriesthatIndividuallyAccountedforMorethan10oftheTotalDetails",
+            "http://www.apple.com/role/SegmentInformationandGeographicDataNetSalesforCountriesthatIndividuallyAccountedforMorethan10oftheTotalDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Other countries",
+                "label": "Other countries [Member]",
+                "documentation": "Other countries"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "us-gaap_ProductMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://fasb.org/us-gaap/2026",
+          "localname": "ProductMember",
+          "presentation": ["http://www.apple.com/role/CONSOLIDATEDSTATEMENTSOFOPERATIONS"],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Products",
+                "label": "Product [Member]",
+                "documentation": "Article or substance produced by nature, labor or machinery."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "srt_ProductOrServiceAxis": {
+          "xbrltype": "stringItemType",
+          "nsuri": "http://fasb.org/srt/2026",
+          "localname": "ProductOrServiceAxis",
+          "presentation": [
+            "http://www.apple.com/role/CONSOLIDATEDSTATEMENTSOFOPERATIONS",
+            "http://www.apple.com/role/RevenueDisaggregatedNetSalesandPortionofNetSalesThatWasPreviouslyDeferredDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Product and Service [Axis]",
+                "label": "Product and Service [Axis]"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "aapl_RestOfAsiaPacificSegmentMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://www.apple.com/20260926",
+          "localname": "RestOfAsiaPacificSegmentMember",
+          "presentation": [
+            "http://www.apple.com/role/SegmentInformationandGeographicDataInformationbyReportableSegmentDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Rest of Asia Pacific",
+                "label": "Rest of Asia Pacific Segment [Member]",
+                "documentation": "Rest of Asia Pacific Segment [Member]"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "us-gaap_RevenueFromContractWithCustomerExcludingAssessedTax": {
+          "xbrltype": "monetaryItemType",
+          "nsuri": "http://fasb.org/us-gaap/2026",
+          "localname": "RevenueFromContractWithCustomerExcludingAssessedTax",
+          "crdr": "credit",
+          "calculation": {
+            "http://www.apple.com/role/CONSOLIDATEDSTATEMENTSOFOPERATIONS": {
+              "parentTag": "us-gaap_GrossProfit",
+              "weight": 1,
+              "order": 1
+            },
+            "http://www.apple.com/role/SegmentInformationandGeographicDataInformationbyReportableSegmentDetails": {
+              "parentTag": "us-gaap_OperatingIncomeLoss",
+              "weight": 1,
+              "order": 1
+            }
+          },
+          "presentation": [
+            "http://www.apple.com/role/CONSOLIDATEDSTATEMENTSOFOPERATIONS",
+            "http://www.apple.com/role/RevenueDisaggregatedNetSalesandPortionofNetSalesThatWasPreviouslyDeferredDetails",
+            "http://www.apple.com/role/SegmentInformationandGeographicDataInformationbyReportableSegmentDetails",
+            "http://www.apple.com/role/SegmentInformationandGeographicDataNetSalesforCountriesthatIndividuallyAccountedforMorethan10oftheTotalDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Net sales",
+                "label": "Revenue from Contract with Customer, Excluding Assessed Tax",
+                "documentation": "Amount, excluding tax collected from customer, of revenue from satisfaction of performance obligation by transferring promised good or service to customer. Tax collected from customer is tax assessed by governmental authority that is both imposed on and concurrent with specific revenue-producing transaction, including, but not limited to, sales, use, value added and excise."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "us-gaap_RevenueRemainingPerformanceObligationExpectedTimingOfSatisfactionStartDateAxis": {
+          "xbrltype": "stringItemType",
+          "nsuri": "http://fasb.org/us-gaap/2026",
+          "localname": "RevenueRemainingPerformanceObligationExpectedTimingOfSatisfactionStartDateAxis",
+          "presentation": [
+            "http://www.apple.com/role/RevenueDeferredRevenueExpectedTimingofRealizationDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Revenue, Remaining Performance Obligation, Expected Timing of Satisfaction, Start Date [Axis]",
+                "label": "Revenue, Remaining Performance Obligation, Expected Timing of Satisfaction, Start Date [Axis]",
+                "documentation": "Start date of time band for expected timing of satisfaction of remaining performance obligation, in YYYY-MM-DD format."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "us-gaap_RevenueRemainingPerformanceObligationPercentage": {
+          "xbrltype": "percentItemType",
+          "nsuri": "http://fasb.org/us-gaap/2026",
+          "localname": "RevenueRemainingPerformanceObligationPercentage",
+          "presentation": [
+            "http://www.apple.com/role/RevenueDeferredRevenueExpectedTimingofRealizationDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Deferred revenue, expected timing of realization, percentage",
+                "label": "Revenue, Remaining Performance Obligation, Percentage",
+                "documentation": "Percentage of remaining performance obligation to total remaining performance obligation not recognized as revenue."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "dei_Security12bTitle": {
+          "xbrltype": "securityTitleItemType",
+          "nsuri": "http://xbrl.sec.gov/dei/2026",
+          "localname": "Security12bTitle",
+          "presentation": ["http://www.apple.com/role/CoverPage"],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Title of 12(b) Security",
+                "label": "Title of 12(b) Security",
+                "documentation": "Title of a 12(b) registered security."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "us-gaap_ServiceMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://fasb.org/us-gaap/2026",
+          "localname": "ServiceMember",
+          "presentation": [
+            "http://www.apple.com/role/CONSOLIDATEDSTATEMENTSOFOPERATIONS",
+            "http://www.apple.com/role/RevenueDisaggregatedNetSalesandPortionofNetSalesThatWasPreviouslyDeferredDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Services",
+                "label": "Service [Member]",
+                "documentation": "Assistance, including, but not limited to, technology, license and maintenance, license and service, maintenance, oil and gas, and financial service."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "us-gaap_StatementBusinessSegmentsAxis": {
+          "xbrltype": "stringItemType",
+          "nsuri": "http://fasb.org/us-gaap/2026",
+          "localname": "StatementBusinessSegmentsAxis",
+          "presentation": [
+            "http://www.apple.com/role/SegmentInformationandGeographicDataInformationbyReportableSegmentDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Segments [Axis]",
+                "label": "Segments [Axis]",
+                "documentation": "Information by business segments."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "us-gaap_StatementClassOfStockAxis": {
+          "xbrltype": "stringItemType",
+          "nsuri": "http://fasb.org/us-gaap/2026",
+          "localname": "StatementClassOfStockAxis",
+          "presentation": ["http://www.apple.com/role/CoverPage"],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Class of Stock [Axis]",
+                "label": "Class of Stock [Axis]",
+                "documentation": "Information by the different classes of stock of the entity."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "srt_StatementGeographicalAxis": {
+          "xbrltype": "stringItemType",
+          "nsuri": "http://fasb.org/srt/2026",
+          "localname": "StatementGeographicalAxis",
+          "presentation": [
+            "http://www.apple.com/role/SegmentInformationandGeographicDataLongLivedAssetsforCountriesthatIndividuallyAccountedforMorethan10oftheTotalDetails",
+            "http://www.apple.com/role/SegmentInformationandGeographicDataNetSalesforCountriesthatIndividuallyAccountedforMorethan10oftheTotalDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Geographical [Axis]",
+                "label": "Geographical [Axis]"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "us-gaap_TradeAccountsReceivableMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://fasb.org/us-gaap/2026",
+          "localname": "TradeAccountsReceivableMember",
+          "presentation": [
+            "http://www.apple.com/role/FinancialInstrumentsAdditionalInformationDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Trade receivables",
+                "label": "Trade Accounts Receivable [Member]",
+                "documentation": "Amount due from customers or clients for goods or services that have been delivered or sold in the normal course of business."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "dei_TradingSymbol": {
+          "xbrltype": "tradingSymbolItemType",
+          "nsuri": "http://xbrl.sec.gov/dei/2026",
+          "localname": "TradingSymbol",
+          "presentation": ["http://www.apple.com/role/CoverPage"],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Trading Symbol",
+                "label": "Trading Symbol",
+                "documentation": "Trading symbol of an instrument as listed on an exchange."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "country_US": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://xbrl.sec.gov/country/2026",
+          "localname": "US",
+          "presentation": [
+            "http://www.apple.com/role/SegmentInformationandGeographicDataLongLivedAssetsforCountriesthatIndividuallyAccountedforMorethan10oftheTotalDetails",
+            "http://www.apple.com/role/SegmentInformationandGeographicDataNetSalesforCountriesthatIndividuallyAccountedforMorethan10oftheTotalDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "U.S.",
+                "label": "UNITED STATES"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "us-gaap_UnrecognizedTaxBenefits": {
+          "xbrltype": "monetaryItemType",
+          "nsuri": "http://fasb.org/us-gaap/2026",
+          "localname": "UnrecognizedTaxBenefits",
+          "crdr": "credit",
+          "presentation": [
+            "http://www.apple.com/role/IncomeTaxesAdditionalInformationDetails",
+            "http://www.apple.com/role/IncomeTaxesAggregateChangesinGrossUnrecognizedTaxBenefitsDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Gross unrecognized tax benefits",
+                "periodStartLabel": "Beginning balances",
+                "periodEndLabel": "Ending balances",
+                "label": "Unrecognized Tax Benefits",
+                "documentation": "Amount of unrecognized tax benefits."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "aapl_WearablesHomeandAccessoriesMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://www.apple.com/20260926",
+          "localname": "WearablesHomeandAccessoriesMember",
+          "presentation": [
+            "http://www.apple.com/role/RevenueDisaggregatedNetSalesandPortionofNetSalesThatWasPreviouslyDeferredDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Wearables, Home and Accessories",
+                "label": "Wearables, Home and Accessories [Member]",
+                "documentation": "Wearables, Home and Accessories [Member]"
+              }
+            }
+          },
+          "auth_ref": []
+        }
+      }
+    }
+  },
+  "std_ref": {}
+}

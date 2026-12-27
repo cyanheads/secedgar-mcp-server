@@ -34,7 +34,12 @@ const documentEntrySchema = z
       .string()
       .optional()
       .describe('SEC description, e.g. "Subsidiaries of the Registrant".'),
-    size: z.number().optional().describe('File size in bytes.'),
+    size: z
+      .number()
+      .optional()
+      .describe(
+        'Size SEC lists, in bytes. For an image in a filing from about 2001, that is its larger encoded size.',
+      ),
     binary: z
       .boolean()
       .optional()
@@ -155,7 +160,12 @@ export const filingResultSchema = z.object({
     .number()
     .optional()
     .describe('With find: occurrences in the whole document.'),
-  filing_url: z.string().describe('Direct URL to the filing on SEC.gov.'),
+  filing_url: z.string().describe('SEC.gov link to the document read.'),
+  documents_url: z
+    .string()
+    .describe(
+      "The filing's folder on SEC.gov. Append a name from documents for its direct link; SEC serves a name such as 0001.txt as <accession>-0001.txt.",
+    ),
 });
 
 /** A filing page as the `content[]` text, which reads back the same values. */
@@ -204,7 +214,7 @@ export function formatFilingResult(result: z.infer<typeof filingResultSchema>): 
         .join('\n')}`
     : '';
 
-  const url = `\nURL: ${result.filing_url}`;
+  const url = `\nURL: ${result.filing_url}\nDocuments URL: ${result.documents_url}`;
   const body = markdown().codeBlock(result.content, 'text').build();
   return `${header}\n${dateLine}${laterLine}\n${meta}${docs}${outlineText}${occurrencesText}${url}\n\n${FILING_CONTENT_BEGIN}\n${body}\n${FILING_CONTENT_END}`;
 }

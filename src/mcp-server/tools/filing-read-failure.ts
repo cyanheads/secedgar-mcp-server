@@ -6,12 +6,17 @@
 
 import type { HandlerContext } from '@cyanheads/mcp-ts-core';
 import type { McpError } from '@cyanheads/mcp-ts-core/errors';
+import type { DocumentMiss } from '@/services/edgar/document-search.js';
+import { filingArchiveUrl } from '@/services/edgar/edgar-api-service.js';
 import type { ReadMiss } from '@/services/edgar/filing-archive.js';
-import type {
-  CategorizedDocuments,
-  DocumentEntry,
-  ReadableDocument,
+import type { FilingMiss } from '@/services/edgar/filing-directories.js';
+import {
+  type CategorizedDocuments,
+  type DocumentEntry,
+  linkedName,
+  type ReadableDocument,
 } from '@/services/edgar/filing-documents.js';
+import { type FactsMiss, MAX_INSTANCE_BYTES } from '@/services/edgar/filing-facts.js';
 
 /**
  * Per-category cap on the catalog rendered into an error message. Distinct from
@@ -71,18 +76,7 @@ export function filingReadFailure(
               : ' Call secedgar_get_filing again with the same accession_number and no document argument for the complete catalog.'
           }`
         : noReadableDocument(primary?.name === submission);
-    const problem = resolved.notServed
-      ? "is listed in this filing's index, but the SEC archive does not serve it."
-      : 'not found in this filing.';
-    return ctx.fail(
-      'document_not_found',
-      `Document '${resolved.requestedDocument}' ${problem}${catalogBlock}`,
-      {
-        requested_document: resolved.requestedDocument,
-        documents: resolved.documents,
-        recovery: { hint },
-      },
-    );
+    return documentNotFound(ctx, resolved, catalogBlock, hint);
   }
   if (resolved.kind === 'binary_document') {
     const catalogBlock = renderDocumentCatalog(resolved.documents);
@@ -94,15 +88,18 @@ export function filingReadFailure(
         : noTextIn === 'extract'
           ? "This filing holds no readable text: its primary document is binary, and EDGAR's text extract is blank."
           : noReadableDocument(resolved.documents.primary[0]?.name === `${accn}.txt`);
+    const url = filingArchiveUrl(resolved.cik, accn, linkedName(resolved.requestedDocument, accn));
     return ctx.fail(
       'binary_document',
-      `Document '${resolved.requestedDocument}' is a ${resolved.documentType} entry and holds no readable text.${catalogBlock}`,
+      `Document '${resolved.requestedDocument}' is a ${resolved.documentType} entry and holds no readable text. Open it at ${url}${catalogBlock}`,
       {
         requested_document: resolved.requestedDocument,
         document_type: resolved.documentType,
+        document_url: url,
         documents: resolved.documents,
         recovery: { hint },
       },
+      { literals: [url] },
     );
   }
   if (resolved.kind === 'no_documents') {
@@ -125,19 +122,50 @@ export function filingReadFailure(
       },
     });
   }
-  if (resolved.kind === 'filing_not_served') {
+  return filingMissFailure(ctx, accn, resolved);
+}
+
+/** The `document_not_found` error of a read or a save, which differ in the way out alone. */
+function documentNotFound(
+  ctx: Pick<HandlerContext<'document_not_found'>, 'fail' | 'recoveryFor'>,
+  {
+    documents,
+    notServed,
+    requestedDocument,
+  }: Extract<DocumentMiss, { kind: 'document_not_found' }>,
+  catalogBlock: string,
+  hint: string,
+): McpError {
+  const problem = notServed
+    ? "is listed in this filing's index, but the SEC archive does not serve it."
+    : 'not found in this filing.';
+  return ctx.fail(
+    'document_not_found',
+    `Document '${requestedDocument}' ${problem}${catalogBlock}`,
+    { requested_document: requestedDocument, documents, recovery: { hint } },
+  );
+}
+
+/** The error a call fails with when no archive directory gave a listing of the filing. */
+function filingMissFailure(
+  ctx: Pick<HandlerContext<FilingMiss['kind']>, 'fail' | 'recoveryFor'>,
+  accn: string,
+  miss: FilingMiss,
+): McpError {
+  const lookupNote = miss.filerLookupFailed ? `${FILER_LOOKUP_UNAVAILABLE} ` : '';
+  if (miss.kind === 'filing_not_served') {
     const source =
-      resolved.evidence === 'full_text_search'
+      miss.evidence === 'full_text_search'
         ? 'EDGAR full-text search lists it'
         : 'SEC serves its index page';
-    const { ciksTried } = resolved;
+    const { ciksTried } = miss;
     return ctx.fail(
       'filing_not_served',
       `Filing '${accn}' exists — ${source} — but the SEC archive answered 404 for its directory listing under ${ciksTried.length === 1 ? 'CIK' : 'CIKs'} ${ciksTried.join(', ')}.`,
       {
         accession_number: accn,
         ciks_tried: ciksTried,
-        ...(resolved.filerLookupFailed && {
+        ...(miss.filerLookupFailed && {
           recovery: {
             hint: `${lookupNote}${ctx.recoveryFor('filing_not_served').recovery.hint}`,
           },
@@ -145,21 +173,111 @@ export function filingReadFailure(
       },
     );
   }
-  const cikSuffix = resolved.providedCik ? ` (CIK ${resolved.providedCik.padStart(10, '0')})` : '';
+  const cikSuffix = miss.providedCik ? ` (CIK ${miss.providedCik.padStart(10, '0')})` : '';
   // A lookup that could have shown the filing exists was unavailable, so a retry
   // can reach what this call could not (#215, #256).
-  const recoveryHint = resolved.providedCik
-    ? resolved.filerLookupFailed
+  const recoveryHint = miss.providedCik
+    ? miss.filerLookupFailed
       ? `${lookupNote}Verify the accession number and CIK are correct, or retry in a minute.`
       : 'Verify the accession number and CIK are correct.'
-    : resolved.filerLookupFailed
+    : miss.filerLookupFailed
       ? `${lookupNote}Pass ${FILER_CIK}, or retry in a minute.`
       : 'Verify the accession number and pass the company CIK explicitly.';
   return ctx.fail('filing_not_found', `Filing '${accn}' not found${cikSuffix}.`, {
     accession_number: accn,
-    cik: resolved.providedCik,
+    cik: miss.providedCik,
     recovery: { hint: recoveryHint },
   });
+}
+
+/**
+ * The error a save fails with when {@link DocumentMiss} left it no document. A save takes a
+ * document of any kind, so where a read's hint names something readable, this one offers every
+ * name the filing lists.
+ */
+export function filingSaveFailure(
+  ctx: Pick<HandlerContext<DocumentMiss['kind']>, 'fail' | 'recoveryFor'>,
+  accn: string,
+  miss: DocumentMiss,
+): McpError {
+  if (miss.kind === 'filing_not_found' || miss.kind === 'filing_not_served') {
+    return filingMissFailure(ctx, accn, miss);
+  }
+  const { documents } = miss;
+  const lookupNote = miss.filerLookupFailed ? `${FILER_LOOKUP_UNAVAILABLE} ` : '';
+  const catalogBlock = renderDocumentCatalog(documents);
+  const submission = `${accn}.txt`;
+  if (miss.kind === 'no_documents') {
+    const others = [...documents.exhibits, ...documents.auxiliary];
+    const another = others.some(({ name }) => name !== submission)
+      ? ', or set document to another filename listed above'
+      : '';
+    return ctx.fail(
+      'no_documents',
+      `The SEC archive does not serve the primary document of filing ${accn}, ${miss.unserved.name}, under the CIKs tried.${catalogBlock}`,
+      {
+        accession_number: accn,
+        documents,
+        recovery: { hint: `${lookupNote}Pass ${FILER_CIK}${another}.` },
+      },
+    );
+  }
+  const { notServed, readable, requestedDocument } = miss;
+  const primary = documents.primary[0]?.name;
+  const whole =
+    requestedDocument === submission
+      ? ''
+      : `, or save document="${submission}", the full submission file, which holds every document of this filing, PDFs and images in encoded form`;
+  // The list above is cut and leaves XBRL files out; a read that answers gives all of it.
+  const complete =
+    readable && readable.role !== 'other'
+      ? ' secedgar_get_filing with include_xbrl=true lists every document of the filing.'
+      : '';
+  const hint = notServed
+    ? `${lookupNote}Pass ${FILER_CIK}${whole}.`
+    : `Set document to a filename listed above, or leave it out to save the primary document, ${primary}.${complete}`;
+  return documentNotFound(ctx, miss, catalogBlock, hint);
+}
+
+/** The reasons a read of a filing's XBRL facts fails with, each declared by the tool. */
+type FactsFailure = FilingMiss['kind'] | 'document_not_found' | 'instance_too_large' | 'no_xbrl';
+
+/** The error a call fails with when the filing gave no XBRL facts. `document` is the caller's own. */
+export function factsReadFailure(
+  ctx: Pick<HandlerContext<FactsFailure>, 'fail' | 'recoveryFor'>,
+  accn: string,
+  miss: FactsMiss,
+  document: string | undefined,
+): McpError {
+  switch (miss.kind) {
+    case 'filing_not_found':
+    case 'filing_not_served':
+      return filingMissFailure(ctx, accn, miss);
+    case 'instance_not_served':
+      return ctx.fail(
+        'filing_not_served',
+        `Filing '${accn}' lists ${miss.instance}, but the SEC archive answered 404 for it under CIK ${miss.cik}.`,
+        { accession_number: accn, ciks_tried: [miss.cik] },
+      );
+    case 'no_xbrl':
+      return ctx.fail(
+        'no_xbrl',
+        `Filing '${accn}' holds no XBRL: none of its files is an instance of tagged facts.`,
+        { accession_number: accn, cik: miss.cik },
+      );
+    case 'instance_not_found':
+      return ctx.fail(
+        'document_not_found',
+        `Document '${document}' is not an XBRL instance of this filing. Its instances: ${miss.instances.join(', ')}.`,
+        { instances: miss.instances, requested_document: document },
+      );
+    case 'instance_too_large':
+      return ctx.fail(
+        'instance_too_large',
+        `The XBRL instance ${miss.instance} is listed at ${miss.bytes} bytes, past the ${MAX_INSTANCE_BYTES} this tool reads.`,
+        { bytes: miss.bytes, document: miss.instance },
+      );
+  }
 }
 
 /**

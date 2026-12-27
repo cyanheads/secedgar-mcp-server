@@ -5,6 +5,7 @@
 
 import type { HtmlToTextOptions } from 'html-to-text';
 import { convert } from 'html-to-text';
+import { formatImage, formatInput } from './form-controls.js';
 import { type InDocumentLink, markInDocumentLinks, stripSentinels } from './link-markers.js';
 import { preservePlainTextBodies } from './sgml-submission.js';
 import { formatTableRows } from './table-rows.js';
@@ -29,14 +30,16 @@ import { formatTableRows } from './table-rows.js';
  * break before and after.
  *
  * A table prints one row per line, its cells tab-separated
- * ({@link formatTableRows}, #257).
+ * ({@link formatTableRows}, #257). A ticked box prints `[x]` and an unticked one `[ ]`
+ * ({@link formatImage}, {@link formatInput}, #368); no other image prints anything.
  */
 const CONVERT_OPTIONS: HtmlToTextOptions = {
   wordwrap: false,
-  formatters: { tableRows: formatTableRows },
+  formatters: { controlImage: formatImage, input: formatInput, tableRows: formatTableRows },
   selectors: [
     { selector: 'a', options: { ignoreHref: true } },
-    { selector: 'img', format: 'skip' },
+    { selector: 'img', format: 'controlImage' },
+    { selector: 'input', format: 'input' },
     { selector: 'table', format: 'tableRows' },
     {
       selector: 'div.largetext',
@@ -104,9 +107,51 @@ function stripUnprintedMarkup(html: string): string {
     .replace(/(<[a-z][^<>]*?)\sstyle="[^"]*"/gi, '$1');
 }
 
+/** A tag that closes a document's body, or one that opens a document or ends its `<TEXT>` wrapper. */
+const DOCUMENT_EDGE_RE = /<\/(?:body|html)\s*>|<(?:body|head|html)\b|<\/TEXT>/gi;
+const DOCUMENT_CLOSER_RE = /^<\/(?:body|html)/i;
+
+/**
+ * Drop each `</body>` or `</html>` that more of the same document follows (#368). SEC's renderings
+ * of Forms N-MFP3, SBSE, and SBSE-A close both after a title block and put the whole report behind
+ * them, where the parser, which converts only what `<body>` holds, read none of it. Browsers show
+ * such markup as part of the body. What follows a closer belongs to its document up to the next `<html>`,
+ * `<head>`, or `<body>`, or the end of the `<TEXT>` it sits in; when that is nothing but
+ * whitespace and closers, every closer stays. One forward pass: closers wait until the first
+ * character of either kind settles them.
+ */
+function reopenClosedBodies(html: string): string {
+  const visible = /\S/g;
+  const kept: string[] = [];
+  let copied = 0;
+  let waiting: Array<{ end: number; start: number }> = [];
+  /** Drop the waiting closers when something stands between `from` and the edge at `to`. */
+  const settle = (from: number, to: number) => {
+    if (waiting.length === 0) return;
+    visible.lastIndex = from;
+    if ((visible.exec(html)?.index ?? to) >= to) return;
+    for (const { end, start } of waiting) {
+      kept.push(html.slice(copied, start));
+      copied = end;
+    }
+    waiting = [];
+  };
+  let from = 0;
+  for (const { 0: tag, index } of html.matchAll(DOCUMENT_EDGE_RE)) {
+    settle(from, index);
+    from = index + tag.length;
+    if (DOCUMENT_CLOSER_RE.test(tag)) waiting.push({ end: from, start: index });
+    else waiting = [];
+  }
+  settle(from, html.length);
+  return copied === 0 ? html : kept.join('') + html.slice(copied);
+}
+
 /** The markup `convert()` receives: an SGML submission's readable documents, or the HTML as filed. */
 function convertibleMarkup(html: string): string {
-  return preservePlainTextBodies(neutralizePageMarkers(stripUnprintedMarkup(html)));
+  return preservePlainTextBodies(
+    neutralizePageMarkers(reopenClosedBodies(stripUnprintedMarkup(html))),
+  );
 }
 
 /**

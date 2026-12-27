@@ -26,9 +26,12 @@ import { buildToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
  * `derived_from` on a computed quarter, `frame_value`, `open_market_by_month` and its totals,
  * the 13F `total_market_value_usd`, and the notices of `secedgar_dataframe_describe`
  * and `secedgar_get_filing`, then for the 13F cross-quarter comparison fields
- * (`compared_*`, `exited_positions*`, #360).
+ * (`compared_*`, `exited_positions*`, #360), then for `secedgar_get_filing_facts` (#370),
+ * `secedgar_screen_insider_trades` (#371), `secedgar_save_document` (#375), the ranked answer of
+ * `secedgar_find_holders` (#369), and the `sic` (#372), `ticker` (#373), and `documents_url`
+ * (#374) fields.
  */
-const TOTAL_BYTE_BUDGET = 49_874;
+const TOTAL_BYTE_BUDGET = 56_523;
 /**
  * Combined UTF-8 bytes, across every definition, of the tool description plus the
  * serialized `z.toJSONSchema` of its input schema (as clients see it, `io: 'input'`)
@@ -43,11 +46,12 @@ const TOTAL_BYTE_BUDGET = 49_874;
  * fields of #331, #336, #337, #338, and #339 and the `search_filings` `query` syntax (#333),
  * then for the output fields `TOTAL_BYTE_BUDGET` last names and the `get_filing` `document`
  * and `section` wordings, then for `get_institutional_holdings` `compare_to` and its
- * comparison output fields (#360).
+ * comparison output fields (#360), then for the three tools and the fields
+ * `TOTAL_BYTE_BUDGET` last names.
  * A change that adds bytes pays for itself in the same change: trim elsewhere, or raise this
  * constant deliberately.
  */
-const SURFACE_BYTE_BUDGET = 143_754;
+const SURFACE_BYTE_BUDGET = 162_652;
 /** UTF-8 bytes any one description may take, input and output alike. */
 const DESCRIPTION_BYTE_LIMIT = 300;
 /** Sentences at least this long may appear in only one description string per tool. */

@@ -1,0 +1,513 @@
+{
+  "version": "2.2",
+  "instance": {
+    "c-20251231.htm c-20251231_d2.htm": {
+      "nsprefix": "c",
+      "nsuri": "http://www.citigroup.com/20251231",
+      "keyStandard": 913,
+      "keyCustom": 403,
+      "axisStandard": 76,
+      "axisCustom": 4,
+      "memberStandard": 201,
+      "memberCustom": 272,
+      "hidden": {
+        "total": 41,
+        "http://fasb.org/us-gaap/2025": 22,
+        "http://www.citigroup.com/20251231": 15,
+        "http://xbrl.sec.gov/dei/2025": 4
+      },
+      "contextCount": 3039,
+      "entityCount": 1,
+      "segmentCount": 516,
+      "elementCount": 2359,
+      "unitCount": 14,
+      "baseTaxonomies": {
+        "http://fasb.org/us-gaap/2025": 7815,
+        "http://xbrl.sec.gov/dei/2025": 62,
+        "http://xbrl.sec.gov/cyd/2025": 15,
+        "http://fasb.org/srt/2025": 8,
+        "http://xbrl.sec.gov/ecd/2025": 5
+      },
+      "tag": {
+        "c_BankingSegmentMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://www.citigroup.com/20251231",
+          "localname": "BankingSegmentMember",
+          "presentation": [
+            "http://www.citigroup.com/role/DISCONTINUEDOPERATIONSSIGNIFICANTDISPOSALSANDOTHERBUSINESSEXITSScheduleofIncomeBeforeTaxesDetails",
+            "http://www.citigroup.com/role/GOODWILLANDINTANGIBLEASSETSChangesinGoodwillbySegmentDetails",
+            "http://www.citigroup.com/role/REPORTABLEBUSINESSSEGMENTSANDALLOTHERSegmentInformationDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Banking",
+                "label": "Banking Segment [Member]",
+                "documentation": "Banking Segment"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "srt_ConsolidatedEntitiesAxis": {
+          "xbrltype": "stringItemType",
+          "nsuri": "http://fasb.org/srt/2025",
+          "localname": "ConsolidatedEntitiesAxis",
+          "presentation": [
+            "http://www.citigroup.com/role/CONDENSEDPARENTCOMPANYFINANCIALSTATEMENTSCondensedConsolidatingBalanceSheetsDetails",
+            "http://www.citigroup.com/role/CONDENSEDPARENTCOMPANYFINANCIALSTATEMENTSCondensedConsolidatingStatementofCashFlowsDetails",
+            "http://www.citigroup.com/role/CONDENSEDPARENTCOMPANYFINANCIALSTATEMENTSCondensedConsolidatingStatementsofIncomeandComprehensiveIncomeDetails",
+            "http://www.citigroup.com/role/DEBTLongTermDebtDetails",
+            "http://www.citigroup.com/role/DEBTMaturitiesofLongtermDebtDetails",
+            "http://www.citigroup.com/role/REGULATORYCAPITALDetails",
+            "http://www.citigroup.com/role/SECURITIZATIONSANDVARIABLEINTERESTENTITIESAssetsandLiabilitiesofVIEsDetails",
+            "http://www.citigroup.com/role/SECURITIZATIONSANDVARIABLEINTERESTENTITIESCarryingAmountsandClassificationsofConsolidatedAssetsDetails",
+            "http://www.citigroup.com/role/SUBSIDIARYGURANTEESCondensedConsolidatingBalanceSheetsDetails",
+            "http://www.citigroup.com/role/SUBSIDIARYGURANTEESCondensedConsolidatingStatementsofIncomeandComprehensiveIncomeDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Consolidated Entities [Axis]",
+                "label": "Consolidated Entities [Axis]",
+                "documentation": "Information by consolidated entity or group of entities."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "srt_ConsolidationItemsAxis": {
+          "xbrltype": "stringItemType",
+          "nsuri": "http://fasb.org/srt/2025",
+          "localname": "ConsolidationItemsAxis",
+          "presentation": [
+            "http://www.citigroup.com/role/DISCONTINUEDOPERATIONSSIGNIFICANTDISPOSALSANDOTHERBUSINESSEXITSScheduleofIncomeBeforeTaxesDetails",
+            "http://www.citigroup.com/role/GOODWILLANDINTANGIBLEASSETSChangesinGoodwillbySegmentDetails",
+            "http://www.citigroup.com/role/REPORTABLEBUSINESSSEGMENTSANDALLOTHERSegmentInformationDetails",
+            "http://www.citigroup.com/role/SUBSIDIARYGURANTEESCondensedConsolidatingBalanceSheetsDetails",
+            "http://www.citigroup.com/role/SUBSIDIARYGURANTEESCondensedConsolidatingStatementsofIncomeandComprehensiveIncomeDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Consolidation Items [Axis]",
+                "label": "Consolidation Items [Axis]",
+                "documentation": "Information by components, eliminations, non-segment corporate-level activity and reconciling items used in consolidating a parent entity and its subsidiaries or its operating segments."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "c_CorporateAndOtherGeographicalMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://www.citigroup.com/20251231",
+          "localname": "CorporateAndOtherGeographicalMember",
+          "presentation": [
+            "http://www.citigroup.com/role/REPORTABLEBUSINESSSEGMENTSANDALLOTHERSegmentInformationDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Corporate/Other",
+                "label": "Corporate And Other Geographical [Member]",
+                "documentation": "Corporate And Other Geographical"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "us-gaap_CorporateNonSegmentMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://fasb.org/us-gaap/2025",
+          "localname": "CorporateNonSegmentMember",
+          "presentation": [
+            "http://www.citigroup.com/role/DISCONTINUEDOPERATIONSSIGNIFICANTDISPOSALSANDOTHERBUSINESSEXITSScheduleofIncomeBeforeTaxesDetails",
+            "http://www.citigroup.com/role/GOODWILLANDINTANGIBLEASSETSChangesinGoodwillbySegmentDetails",
+            "http://www.citigroup.com/role/REPORTABLEBUSINESSSEGMENTSANDALLOTHERSegmentInformationDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "All Other",
+                "label": "Segment Reporting, Reconciling Item, Corporate Nonsegment [Member]",
+                "documentation": "Corporate headquarters or functional department that may not earn revenues or may earn revenues that are only incidental to the activities of the entity and is not considered an operating segment."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "dei_DocumentType": {
+          "xbrltype": "submissionTypeItemType",
+          "nsuri": "http://xbrl.sec.gov/dei/2025",
+          "localname": "DocumentType",
+          "presentation": ["http://www.citigroup.com/role/CoverPage"],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Document Type",
+                "label": "Document Type",
+                "documentation": "The type of document being provided (such as 10-K, 10-Q, 485BPOS, etc). The document type is limited to the same value as the supporting SEC submission type, or the word 'Other'."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "dei_EntityRegistrantName": {
+          "xbrltype": "normalizedStringItemType",
+          "nsuri": "http://xbrl.sec.gov/dei/2025",
+          "localname": "EntityRegistrantName",
+          "presentation": ["http://www.citigroup.com/role/CoverPage"],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Entity Registrant Name",
+                "label": "Entity Registrant Name",
+                "documentation": "The exact name of the entity filing the report as specified in its charter, which is required by forms filed with the SEC."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "country_GB": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://xbrl.sec.gov/country/2025",
+          "localname": "GB",
+          "presentation": [
+            "http://www.citigroup.com/role/INCOMETAXESIncomeTaxesPaidDetails",
+            "http://www.citigroup.com/role/REPORTABLEBUSINESSSEGMENTSANDALLOTHERSegmentInformationDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "United Kingdom",
+                "label": "UNITED KINGDOM"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "c_InternationalMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://www.citigroup.com/20251231",
+          "localname": "InternationalMember",
+          "presentation": [
+            "http://www.citigroup.com/role/REPORTABLEBUSINESSSEGMENTSANDALLOTHERSegmentInformationDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "International",
+                "label": "International [Member]",
+                "documentation": "International"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "c_MarketsMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://www.citigroup.com/20251231",
+          "localname": "MarketsMember",
+          "presentation": [
+            "http://www.citigroup.com/role/DISCONTINUEDOPERATIONSSIGNIFICANTDISPOSALSANDOTHERBUSINESSEXITSScheduleofIncomeBeforeTaxesDetails",
+            "http://www.citigroup.com/role/GOODWILLANDINTANGIBLEASSETSChangesinGoodwillbySegmentDetails",
+            "http://www.citigroup.com/role/REPORTABLEBUSINESSSEGMENTSANDALLOTHERSegmentInformationDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Markets",
+                "label": "Markets [Member]",
+                "documentation": "Markets"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "us-gaap_MaterialReconcilingItemsMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://fasb.org/us-gaap/2025",
+          "localname": "MaterialReconcilingItemsMember",
+          "presentation": [
+            "http://www.citigroup.com/role/DISCONTINUEDOPERATIONSSIGNIFICANTDISPOSALSANDOTHERBUSINESSEXITSScheduleofIncomeBeforeTaxesDetails",
+            "http://www.citigroup.com/role/REPORTABLEBUSINESSSEGMENTSANDALLOTHERSegmentInformationDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Reconciling Items",
+                "label": "Segment Reporting, Reconciling Item, Excluding Corporate Nonsegment [Member]",
+                "documentation": "Items used in reconciling reportable segments' amounts to consolidated amount. Excludes corporate-level activity."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "srt_NorthAmericaMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://fasb.org/srt/2025",
+          "localname": "NorthAmericaMember",
+          "presentation": [
+            "http://www.citigroup.com/role/LOANSConsumerLoanDelinquencyandNonAccrualsDetails",
+            "http://www.citigroup.com/role/LOANSConsumerTroubledDebtRestructuringsDetails",
+            "http://www.citigroup.com/role/LOANSCreditQualityIndicatorsDetails",
+            "http://www.citigroup.com/role/LOANSDefaultsofModifiedConsumerLoansDetails",
+            "http://www.citigroup.com/role/LOANSPerformanceofModifiedConsumerLoansDetails",
+            "http://www.citigroup.com/role/LOANSResidentialMortgagesDetails",
+            "http://www.citigroup.com/role/LOANSScheduleofInterestIncomeRecognizedforNonAccrualConsumerLoansDetails",
+            "http://www.citigroup.com/role/LOANSTypesofConsumerLoanModificationsandTheirFinancialEffectDetails",
+            "http://www.citigroup.com/role/REPORTABLEBUSINESSSEGMENTSANDALLOTHERSegmentInformationDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "verboseLabel": "North America",
+                "terseLabel": "In North America offices",
+                "label": "North America [Member]",
+                "documentation": "Continent of North America."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "us-gaap_OperatingSegmentsMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://fasb.org/us-gaap/2025",
+          "localname": "OperatingSegmentsMember",
+          "presentation": [
+            "http://www.citigroup.com/role/DISCONTINUEDOPERATIONSSIGNIFICANTDISPOSALSANDOTHERBUSINESSEXITSScheduleofIncomeBeforeTaxesDetails",
+            "http://www.citigroup.com/role/GOODWILLANDINTANGIBLEASSETSChangesinGoodwillbySegmentDetails",
+            "http://www.citigroup.com/role/REPORTABLEBUSINESSSEGMENTSANDALLOTHERSegmentInformationDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Operating Segments",
+                "label": "Operating Segments [Member]",
+                "documentation": "Identifies components of an entity that engage in business activities from which they may earn revenue and incur expenses, including transactions with other components of the same entity."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "srt_ParentCompanyMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://fasb.org/srt/2025",
+          "localname": "ParentCompanyMember",
+          "presentation": [
+            "http://www.citigroup.com/role/CONDENSEDPARENTCOMPANYFINANCIALSTATEMENTSCondensedConsolidatingBalanceSheetsDetails",
+            "http://www.citigroup.com/role/CONDENSEDPARENTCOMPANYFINANCIALSTATEMENTSCondensedConsolidatingStatementofCashFlowsDetails",
+            "http://www.citigroup.com/role/CONDENSEDPARENTCOMPANYFINANCIALSTATEMENTSCondensedConsolidatingStatementsofIncomeandComprehensiveIncomeDetails",
+            "http://www.citigroup.com/role/DEBTLongTermDebtDetails",
+            "http://www.citigroup.com/role/DEBTMaturitiesofLongtermDebtDetails",
+            "http://www.citigroup.com/role/REGULATORYCAPITALDetails",
+            "http://www.citigroup.com/role/SUBSIDIARYGURANTEESCondensedConsolidatingBalanceSheetsDetails",
+            "http://www.citigroup.com/role/SUBSIDIARYGURANTEESCondensedConsolidatingStatementsofIncomeandComprehensiveIncomeDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Citigroup Inc.",
+                "verboseLabel": "Parent Company",
+                "label": "Parent Company [Member]",
+                "documentation": "Registrant with controlling financial interest in one or more subsidiaries. Controlling interest in subsidiary includes, but is not limited to, primary beneficiary of variable interest entity (VIE). Controlling interest in subsidiary excludes broker-dealer with controlling financial interest in subsidiary but control is likely to be temporary."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "srt_ReportableLegalEntitiesMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://fasb.org/srt/2025",
+          "localname": "ReportableLegalEntitiesMember",
+          "presentation": [
+            "http://www.citigroup.com/role/SUBSIDIARYGURANTEESCondensedConsolidatingBalanceSheetsDetails",
+            "http://www.citigroup.com/role/SUBSIDIARYGURANTEESCondensedConsolidatingStatementsofIncomeandComprehensiveIncomeDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Reportable legal entities",
+                "label": "Reportable Legal Entities [Member]",
+                "documentation": "Legal entities of the consolidated entity reporting separate financial information in the entity's financial statements."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "us-gaap_Revenues": {
+          "xbrltype": "monetaryItemType",
+          "nsuri": "http://fasb.org/us-gaap/2025",
+          "localname": "Revenues",
+          "crdr": "credit",
+          "calculation": {
+            "http://www.citigroup.com/role/CONDENSEDPARENTCOMPANYFINANCIALSTATEMENTSCondensedConsolidatingStatementsofIncomeandComprehensiveIncomeDetails": {
+              "parentTag": "us-gaap_IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
+              "weight": 1,
+              "order": 1
+            },
+            "http://www.citigroup.com/role/SUBSIDIARYGURANTEESCondensedConsolidatingStatementsofIncomeandComprehensiveIncomeDetails": {
+              "parentTag": "us-gaap_IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
+              "weight": 1,
+              "order": 3
+            }
+          },
+          "presentation": [
+            "http://www.citigroup.com/role/CONDENSEDPARENTCOMPANYFINANCIALSTATEMENTSCondensedConsolidatingStatementsofIncomeandComprehensiveIncomeDetails",
+            "http://www.citigroup.com/role/CONSOLIDATEDSTATEMENTOFINCOME",
+            "http://www.citigroup.com/role/REPORTABLEBUSINESSSEGMENTSANDALLOTHERSegmentInformationDetails",
+            "http://www.citigroup.com/role/SUBSIDIARYGURANTEESCondensedConsolidatingStatementsofIncomeandComprehensiveIncomeDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "totalLabel": "Total revenues, net of interest expense",
+                "verboseLabel": "Total revenues, net of interest expense",
+                "label": "Revenues",
+                "documentation": "Amount of revenue recognized from goods sold, services rendered, insurance premiums, or other activities that constitute an earning process. Includes, but is not limited to, investment and interest income before deduction of interest expense when recognized as a component of revenue, and sales and trading gain (loss)."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "c_ServicesMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://www.citigroup.com/20251231",
+          "localname": "ServicesMember",
+          "presentation": [
+            "http://www.citigroup.com/role/DISCONTINUEDOPERATIONSSIGNIFICANTDISPOSALSANDOTHERBUSINESSEXITSScheduleofIncomeBeforeTaxesDetails",
+            "http://www.citigroup.com/role/GOODWILLANDINTANGIBLEASSETSChangesinGoodwillbySegmentDetails",
+            "http://www.citigroup.com/role/REPORTABLEBUSINESSSEGMENTSANDALLOTHERSegmentInformationDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Services",
+                "label": "Services [Member]",
+                "documentation": "Services"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "us-gaap_StatementBusinessSegmentsAxis": {
+          "xbrltype": "stringItemType",
+          "nsuri": "http://fasb.org/us-gaap/2025",
+          "localname": "StatementBusinessSegmentsAxis",
+          "presentation": [
+            "http://www.citigroup.com/role/DISCONTINUEDOPERATIONSSIGNIFICANTDISPOSALSANDOTHERBUSINESSEXITSScheduleofIncomeBeforeTaxesDetails",
+            "http://www.citigroup.com/role/GOODWILLANDINTANGIBLEASSETSChangesinGoodwillbySegmentDetails",
+            "http://www.citigroup.com/role/LOANSConsumerLoanDelinquencyandNonAccrualsDetails",
+            "http://www.citigroup.com/role/LOANSConsumerLoansOutsideofNorthAmericaDetails",
+            "http://www.citigroup.com/role/LOANSCreditQualityIndicatorsDetails",
+            "http://www.citigroup.com/role/REPORTABLEBUSINESSSEGMENTSANDALLOTHERSegmentInformationDetails",
+            "http://www.citigroup.com/role/SECURITIZATIONSANDVARIABLEINTERESTENTITIESMortgageSecuritizationsDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Segments [Axis]",
+                "label": "Segments [Axis]",
+                "documentation": "Information by business segments."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "srt_StatementGeographicalAxis": {
+          "xbrltype": "stringItemType",
+          "nsuri": "http://fasb.org/srt/2025",
+          "localname": "StatementGeographicalAxis",
+          "presentation": [
+            "http://www.citigroup.com/role/CHANGESINACCUMULATEDOTHERCOMPREHENSIVEINCOMELOSSAOCIChangeinEachComponentofAOCIDetails",
+            "http://www.citigroup.com/role/CONCENTRATIONSOFCREDITRISKDetails",
+            "http://www.citigroup.com/role/DEPOSITSMaturitiesofTimeDepositsDetails",
+            "http://www.citigroup.com/role/DEPOSITSScheduleofDepositsDetails",
+            "http://www.citigroup.com/role/DISCONTINUEDOPERATIONSSIGNIFICANTDISPOSALSANDOTHERBUSINESSEXITSScheduleofAssetsandLiabilitiesDetails",
+            "http://www.citigroup.com/role/DISCONTINUEDOPERATIONSSIGNIFICANTDISPOSALSANDOTHERBUSINESSEXITSScheduleofIncomeBeforeTaxesDetails",
+            "http://www.citigroup.com/role/LOANSConsumerLoanDelinquencyandNonAccrualsDetails",
+            "http://www.citigroup.com/role/LOANSConsumerLoansOutsideofNorthAmericaDetails",
+            "http://www.citigroup.com/role/LOANSConsumerTroubledDebtRestructuringsDetails",
+            "http://www.citigroup.com/role/LOANSCorporateLoansDetails",
+            "http://www.citigroup.com/role/LOANSCreditQualityIndicatorsDetails",
+            "http://www.citigroup.com/role/LOANSDefaultsofModifiedConsumerLoansDetails",
+            "http://www.citigroup.com/role/LOANSPerformanceofModifiedConsumerLoansDetails",
+            "http://www.citigroup.com/role/LOANSResidentialMortgagesDetails",
+            "http://www.citigroup.com/role/LOANSScheduleofInterestIncomeRecognizedforNonAccrualConsumerLoansDetails",
+            "http://www.citigroup.com/role/LOANSTypesofConsumerLoanModificationsandTheirFinancialEffectDetails",
+            "http://www.citigroup.com/role/PLEDGEDASSETSRESTRICTEDCASHCOLLATERALGUARANTEESANDCOMMITMENTSCreditCommitmentsandLinesofCreditDetails",
+            "http://www.citigroup.com/role/REPORTABLEBUSINESSSEGMENTSANDALLOTHERSegmentInformationDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Geographical [Axis]",
+                "label": "Geographical [Axis]",
+                "documentation": "Information by geographical components."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "srt_SubsidiaryIssuerMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://fasb.org/srt/2025",
+          "localname": "SubsidiaryIssuerMember",
+          "presentation": [
+            "http://www.citigroup.com/role/SUBSIDIARYGURANTEESCondensedConsolidatingBalanceSheetsDetails",
+            "http://www.citigroup.com/role/SUBSIDIARYGURANTEESCondensedConsolidatingStatementsofIncomeandComprehensiveIncomeDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "CGMHI",
+                "label": "Subsidiary Issuer [Member]",
+                "documentation": "Entity in which controlling financial interest is held guaranteeing issuance of security by another subsidiary or parent. Includes, but is not limited to, variable interest entity (VIE) consolidated by primary beneficiary. Excludes entity in which broker-dealer holds controlling financial interest but control is likely to be temporary."
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "c_USPersonalBankingMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://www.citigroup.com/20251231",
+          "localname": "USPersonalBankingMember",
+          "presentation": [
+            "http://www.citigroup.com/role/GOODWILLANDINTANGIBLEASSETSChangesinGoodwillbySegmentDetails",
+            "http://www.citigroup.com/role/REPORTABLEBUSINESSSEGMENTSANDALLOTHERSegmentInformationDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "USPB",
+                "label": "U.S. Personal Banking [Member]",
+                "documentation": "U.S. Personal Banking"
+              }
+            }
+          },
+          "auth_ref": []
+        },
+        "c_WealthMember": {
+          "xbrltype": "domainItemType",
+          "nsuri": "http://www.citigroup.com/20251231",
+          "localname": "WealthMember",
+          "presentation": [
+            "http://www.citigroup.com/role/GOODWILLANDINTANGIBLEASSETSChangesinGoodwillbySegmentDetails",
+            "http://www.citigroup.com/role/REPORTABLEBUSINESSSEGMENTSANDALLOTHERSegmentInformationDetails"
+          ],
+          "lang": {
+            "en-us": {
+              "role": {
+                "terseLabel": "Wealth",
+                "label": "Wealth [Member]",
+                "documentation": "Wealth"
+              }
+            }
+          },
+          "auth_ref": []
+        }
+      }
+    }
+  },
+  "std_ref": {}
+}

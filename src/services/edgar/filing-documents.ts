@@ -66,6 +66,44 @@ export function findReadableDocument(
 /** SEC's XBRL viewer pages (`R1.htm`, `R2.htm`, …), which can outweigh a filing's own documents. */
 const RENDERER_PAGE = /^R\d+\.html?$/;
 
+/** SEC writes the instance of an inline filing beside it, under the document's name and this. */
+const INLINE_INSTANCE = /_htm\.xml$/i;
+
+/** A filing's XBRL instance: the file holding its tagged values. */
+export interface XbrlInstanceFile {
+  /** The size the listing gives, absent when it gives none. */
+  bytes: number | undefined;
+  /** The listed file its labels are read from: SEC's `MetaLinks.json` for an inline filing, the label linkbase for an older one. */
+  labels: string | undefined;
+  name: string;
+}
+
+/**
+ * The filing's XBRL instances, largest first. An inline filing's end `_htm.xml`, one for each
+ * inline document SEC took as its own report. An older filing's is the `.xml` with a schema of
+ * the same name (`adm-20100630.xml`, `adm-20100630.xsd`), which no other file has.
+ */
+export function xbrlInstances(items: FilingIndexItem[]): XbrlInstanceFile[] {
+  const listed = new Map(items.map(({ name }) => [name.toLowerCase(), name]));
+  const inline = items.filter(({ name }) => INLINE_INSTANCE.test(name));
+  const stemOf = (name: string) => name.slice(0, -'.xml'.length).toLowerCase();
+  const instances = inline.length
+    ? inline
+    : items.filter(({ name }) => /\.xml$/i.test(name) && listed.has(`${stemOf(name)}.xsd`));
+  return instances
+    .map(({ name, size }) => ({
+      bytes: listedBytes(size),
+      labels: listed.get(inline.length ? 'metalinks.json' : `${stemOf(name)}_lab.xml`),
+      name,
+    }))
+    .sort((a, b) => (b.bytes ?? 0) - (a.bytes ?? 0));
+}
+
+/** A listing's size in bytes, absent where it is blank or zero. */
+export function listedBytes(size: string | undefined): number | undefined {
+  return Number.parseInt(size ?? '', 10) || undefined;
+}
+
 /** The `<TYPE>` EDGAR gives the text copy it files beside a PDF letter (#343). */
 const TEXT_EXTRACT_TYPE = 'TEXT-EXTRACT';
 
@@ -133,11 +171,12 @@ export function findPrimaryDocument(
   );
   if (htmlDocs.length > 0) return getLargestDocument(htmlDocs)?.name;
 
+  const instances = instanceNames(items);
   const xmlDocs = items.filter(
     (item) =>
       !isArchiveFile(item.name, accessionNumber) &&
       item.name.endsWith('.xml') &&
-      !isXbrlSupportFile(item.name),
+      !isXbrlArtifact(item.name, undefined, instances),
   );
   if (xmlDocs.length > 0) return getLargestDocument(xmlDocs)?.name;
 
@@ -194,12 +233,21 @@ const RENDERING_PATH = /^xsl[^/]+\/[^/]+$/;
 const MAX_RENDERED_RAW_BYTES = 600_000;
 
 /**
- * `name`, then — for a 2000–2001 sequence-numbered name the archive may not serve
- * as listed — its accession-prefixed spelling (`<accession>-0001.htm`), under
- * which SEC serves the same document (#213).
+ * The name a link to a listed document takes when no read has shown which one SEC serves (#374):
+ * the accession-prefixed spelling (`<accession>-0001.htm`) of a sequence-numbered name, which
+ * answered for all 22 such primaries of 62 filings read from 2001, else `name` as listed.
+ */
+export function linkedName(name: string, accessionNumber: string): string {
+  return SEQUENCE_NUMBERED_NAME.test(name) ? `${accessionNumber}-${name}` : name;
+}
+
+/**
+ * The names to read a listed document under, in order: `name`, then — for a 2000–2001
+ * sequence-numbered name the archive may not serve as listed — its accession-prefixed
+ * spelling, under which SEC serves the same document (#213).
  */
 export function archiveSpellings(name: string, accessionNumber: string): string[] {
-  return SEQUENCE_NUMBERED_NAME.test(name) ? [name, `${accessionNumber}-${name}`] : [name];
+  return [...new Set([name, linkedName(name, accessionNumber)])];
 }
 
 /**
@@ -306,10 +354,6 @@ function isArchiveFile(name: string, accessionNumber: string): boolean {
   return name.startsWith(`${accessionNumber}-index`) || name === `${accessionNumber}.zip`;
 }
 
-function isXbrlSupportFile(name: string): boolean {
-  return /(?:_cal|_def|_lab|_pre|_sch)\.xml$/i.test(name);
-}
-
 /**
  * Categorize filing documents into primary / exhibits / auxiliary / xbrl buckets.
  * Uses canonical SEC TYPE values from the submission header when present, falling
@@ -328,24 +372,27 @@ export function categorizeDocuments(
   const exhibits: DocumentEntry[] = [];
   const auxiliary: DocumentEntry[] = [];
   const xbrl: DocumentEntry[] = [];
+  const instances = instanceNames(items);
 
   for (const item of items) {
     if (item.name !== primaryName && isArchiveFile(item.name, accessionNumber)) continue;
     const header = headers?.get(item.name);
     const type =
       header?.type ??
-      (item.name === `${accessionNumber}.txt` ? 'FULL-SUBMISSION' : inferTypeFromName(item.name));
+      (item.name === `${accessionNumber}.txt`
+        ? 'FULL-SUBMISSION'
+        : inferTypeFromName(item.name, instances));
     const entry: DocumentEntry = {
       name: item.name,
       type,
       description: header?.description,
-      size: item.size ? Number.parseInt(item.size, 10) || undefined : undefined,
+      size: listedBytes(item.size),
       ...(binaryType(item.name, type) ? { binary: true } : {}),
     };
 
     if (item.name === primaryName) {
       primary.push(entry);
-    } else if (isXbrlArtifact(item.name, type)) {
+    } else if (isXbrlArtifact(item.name, type, instances)) {
       xbrl.push(entry);
     } else if (/^EX-/i.test(type) || type === 'exhibit') {
       exhibits.push(entry);
@@ -357,22 +404,38 @@ export function categorizeDocuments(
   return includeXbrl ? { primary, exhibits, auxiliary, xbrl } : { primary, exhibits, auxiliary };
 }
 
-const XBRL_VIEWER_ASSETS = new Set([
-  'MetaLinks.json',
-  'Show.js',
-  'report.css',
-  'Financial_Report.xlsx',
-  'FilingSummary.xml',
+/** The files SEC's XBRL viewer adds to a filing, and the type each is given. */
+const XBRL_VIEWER_ASSETS: ReadonlyMap<string, string> = new Map([
+  ['MetaLinks.json', 'XBRL-METADATA'],
+  ['FilingSummary.xml', 'FILING-SUMMARY'],
+  ['Show.js', 'XBRL-VIEWER-ASSET'],
+  ['report.css', 'XBRL-VIEWER-ASSET'],
+  ['defnref.xml', 'XBRL-VIEWER-ASSET'],
+  ['Financial_Report.xlsx', 'FINANCIAL-REPORT'],
+  ['Financial_Report.xls', 'FINANCIAL-REPORT'],
 ]);
 
-function isXbrlArtifact(name: string, type: string): boolean {
-  if (/^R\d+\.htm$/i.test(name)) return true; // viewer fragments
-  if (/_(?:cal|def|lab|pre|sch)\.xml$/i.test(name)) return true; // linkbases
-  if (/_htm\.xml$/i.test(name)) return true; // inline XBRL instance
-  if (/\.xsd$/i.test(name)) return true; // taxonomy schema
-  if (/-xbrl\.zip$/i.test(name)) return true; // packaged XBRL bundle
-  if (XBRL_VIEWER_ASSETS.has(name)) return true;
-  return /^EX-101/i.test(type); // EX-101.INS / .CAL / .DEF / .LAB / .PRE / .SCH
+function instanceNames(items: FilingIndexItem[]): ReadonlySet<string> {
+  return new Set(xbrlInstances(items).map(({ name }) => name));
+}
+
+/** The type of an XBRL file by its name, `undefined` for any other. `instances` names the filing's own. */
+function xbrlTypeFromName(name: string, instances: ReadonlySet<string>): string | undefined {
+  if (/^R\d+\.(?:htm|xml)$/i.test(name)) return 'XBRL-VIEWER'; // .xml in 2010 and early 2011
+  if (/_(?:cal|def|lab|pre|sch)\.xml$/i.test(name)) return 'XBRL-LINKBASE';
+  if (instances.has(name)) return 'XBRL-INSTANCE';
+  if (/\.xsd$/i.test(name)) return 'XBRL-SCHEMA';
+  if (/-xbrl\.zip$/i.test(name)) return 'XBRL-BUNDLE';
+  return XBRL_VIEWER_ASSETS.get(name);
+}
+
+/** `type` is the header page's when it gives one: EX-101.INS, .CAL, .DEF, .LAB, .PRE, or .SCH. */
+function isXbrlArtifact(
+  name: string,
+  type: string | undefined,
+  instances: ReadonlySet<string>,
+): boolean {
+  return xbrlTypeFromName(name, instances) !== undefined || /^EX-101/i.test(type ?? '');
 }
 
 /**
@@ -416,16 +479,9 @@ export function binaryType(name: string, type: string | undefined): string | und
 }
 
 /** Fallback type label when the submission header is unavailable. */
-function inferTypeFromName(name: string): string {
-  if (/^R\d+\.htm$/i.test(name)) return 'XBRL-VIEWER';
-  if (/_(?:cal|def|lab|pre|sch)\.xml$/i.test(name)) return 'XBRL-LINKBASE';
-  if (/_htm\.xml$/i.test(name)) return 'XBRL-INSTANCE';
-  if (/\.xsd$/i.test(name)) return 'XBRL-SCHEMA';
-  if (/-xbrl\.zip$/i.test(name)) return 'XBRL-BUNDLE';
-  if (name === 'MetaLinks.json') return 'XBRL-METADATA';
-  if (name === 'FilingSummary.xml') return 'FILING-SUMMARY';
-  if (name === 'Show.js' || name === 'report.css') return 'XBRL-VIEWER-ASSET';
-  if (name === 'Financial_Report.xlsx') return 'FINANCIAL-REPORT';
+function inferTypeFromName(name: string, instances: ReadonlySet<string>): string {
+  const xbrl = xbrlTypeFromName(name, instances);
+  if (xbrl) return xbrl;
   if (EXHIBIT_NAME_PATTERN.test(name)) return 'exhibit';
   // Last, so the named XBRL artifacts and exhibit filename patterns above keep
   // their more specific labels. An entry's `binary` flag is derived separately,

@@ -46,11 +46,12 @@ import { initEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 import { blockText } from '../../support/assertions.js';
 import { readCommonMark } from '../../support/commonmark.js';
 
-/** Tools that never reach SEC: the canvas tools. */
+/** Tools that never reach SEC: the canvas tools, and the one that reads the mirror alone. */
 const OFFLINE_TOOLS = new Set([
   'secedgar_dataframe_describe',
   'secedgar_dataframe_query',
   'secedgar_dataframe_drop',
+  'secedgar_screen_insider_trades',
 ]);
 
 type ErrorEnvelope = { code: number; data?: Record<string, unknown> };
@@ -104,7 +105,7 @@ describe('sec_unreachable on the tool contracts (#173)', () => {
     const whens = buildToolDefinitions({ dropEnabled: true, clampOversizedLimits: true }).flatMap(
       (def) => def.errors?.filter((e) => e.reason === 'sec_unreachable').map((e) => e.when) ?? [],
     );
-    expect(whens).toHaveLength(14);
+    expect(whens).toHaveLength(16);
     expect(new Set(whens)).toEqual(
       new Set([
         "SEC EDGAR gave no complete, readable response — on the last attempt made (the third, or an earlier one once this call's 40-second budget for SEC failures ran out) the connection failed, no response headers arrived within 15 seconds, or the body broke off or stalled for 15 seconds, each wait capped at what was left of that budget; a 200 body was not the JSON SEC serves; or earlier SEC failures had spent that budget, so the request was never sent",
@@ -819,7 +820,7 @@ describe('a call during SEC’s rate-limit block (#116)', () => {
     // The thrown error carries the `retryable` its contract entry declares (#122), and
     // the trailer renders `data.retryAfter`.
     expect(upstreamText.trimEnd()).toMatch(
-      /\(reason rate_limited · retryable · retry after 600\)$/,
+      /\(reason rate_limited · retryable · retry after 600 s\)$/,
     );
 
     expect(refused.isError).toBe(true);
@@ -831,6 +832,8 @@ describe('a call during SEC’s rate-limit block (#116)', () => {
     const refusedText = blockText(refused.content);
     expect(refusedText).toContain('request not sent');
     expect(refusedText).toContain('retry in 510 seconds');
-    expect(refusedText.trimEnd()).toMatch(/\(reason rate_limited · retryable · retry after 510\)$/);
+    expect(refusedText.trimEnd()).toMatch(
+      /\(reason rate_limited · retryable · retry after 510 s\)$/,
+    );
   });
 });

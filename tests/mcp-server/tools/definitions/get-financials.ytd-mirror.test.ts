@@ -209,7 +209,10 @@ describe('get_financials period_type "ytd" with the local mirror on (#284)', () 
       vi.fn(async (url: string, init?: RequestInit) => bulkSec(String(url), init)),
     );
     mirror = new EdgarMirror({ dir, userAgent: config.userAgent });
-    await mirror.runInit({ signal: new AbortController().signal });
+    await mirror.runInit({
+      layers: ['tickers', 'companyfacts'],
+      signal: new AbortController().signal,
+    });
     vi.unstubAllGlobals();
   });
 

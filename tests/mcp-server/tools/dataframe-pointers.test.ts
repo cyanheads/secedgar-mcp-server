@@ -18,11 +18,13 @@ import { dataframeQueryTool } from '@/mcp-server/tools/definitions/dataframe-que
 import { fetchFramesTool } from '@/mcp-server/tools/definitions/fetch-frames.tool.js';
 import { findHoldersTool } from '@/mcp-server/tools/definitions/find-holders.tool.js';
 import { getBeneficialOwnersTool } from '@/mcp-server/tools/definitions/get-beneficial-owners.tool.js';
+import { getFilingFactsTool } from '@/mcp-server/tools/definitions/get-filing-facts.tool.js';
 import { getFinancialsTool } from '@/mcp-server/tools/definitions/get-financials.tool.js';
 import { getFundHoldingsTool } from '@/mcp-server/tools/definitions/get-fund-holdings.tool.js';
 import { getInsiderTransactionsTool } from '@/mcp-server/tools/definitions/get-insider-transactions.tool.js';
 import { getInstitutionalHoldingsTool } from '@/mcp-server/tools/definitions/get-institutional-holdings.tool.js';
 import { getMaterialEventsTool } from '@/mcp-server/tools/definitions/get-material-events.tool.js';
+import { screenInsiderTradesTool } from '@/mcp-server/tools/definitions/screen-insider-trades.tool.js';
 import { searchConceptsTool } from '@/mcp-server/tools/definitions/search-concepts.tool.js';
 import { searchFilingsTool } from '@/mcp-server/tools/definitions/search-filings.tool.js';
 import { dataframeGuidance } from '@/services/canvas-bridge/canvas-bridge.js';
@@ -31,11 +33,13 @@ import { dataframeGuidance } from '@/services/canvas-bridge/canvas-bridge.js';
 const PRODUCERS = [
   companySearchTool,
   searchFilingsTool,
+  getFilingFactsTool,
   getFinancialsTool,
   fetchFramesTool,
   compareCompaniesTool,
   getMaterialEventsTool,
   getInsiderTransactionsTool,
+  screenInsiderTradesTool,
   getInstitutionalHoldingsTool,
   findHoldersTool,
   getBeneficialOwnersTool,
@@ -64,9 +68,9 @@ function positionOf(text: string, needle: string): number {
 }
 
 describe('staged dataframe pointers', () => {
-  it('covers twelve producers', () => {
-    expect(PRODUCERS).toHaveLength(12);
-    expect(new Set(PRODUCERS.map((t) => t.name)).size).toBe(12);
+  it('covers fourteen producers', () => {
+    expect(PRODUCERS).toHaveLength(14);
+    expect(new Set(PRODUCERS.map((t) => t.name)).size).toBe(14);
   });
 
   describe.each(PRODUCERS.map((tool) => [tool.name, tool] as const))('%s', (_name, tool) => {

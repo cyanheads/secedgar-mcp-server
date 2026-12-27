@@ -6,6 +6,11 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import {
+  accessionNumberField,
+  filerCik,
+  normalizeAccessionNumber,
+} from '@/mcp-server/tools/filing-inputs.js';
 import { filingReadFailure } from '@/mcp-server/tools/filing-read-failure.js';
 import { filingResultSchema, formatFilingResult } from '@/mcp-server/tools/filing-result.js';
 import {
@@ -137,18 +142,8 @@ export const getFilingTool = tool('secedgar_get_filing', {
   ],
 
   input: z.object({
-    accession_number: z
-      .string()
-      .regex(
-        /^(?:\d{10}-\d{2}-\d{6}|\d{18})$/,
-        'Expected dash format (0000320193-23-000106) or 18-digit no-dash format (000032019323000106)',
-      )
-      .describe(
-        'Filing accession number in either format: "0000320193-23-000106" (dashes) or "000032019323000106" (no dashes). Obtained from secedgar_company_search or secedgar_search_filings results.',
-      ),
-    cik: z
-      .string()
-      .regex(/^\d{1,10}$/, 'Expected a CIK of 1-10 digits')
+    accession_number: accessionNumberField,
+    cik: filerCik
       .optional()
       .describe(
         "Filer CIK, digits only (from secedgar_company_search). Optional but faster. Omitted, the filer is found from the accession number through full-text search (2001 on) and its prefix, often a filing agent's CIK, then through the filers its index page names.",
@@ -418,6 +413,7 @@ export const getFilingTool = tool('secedgar_get_filing', {
       occurrences: phrase?.occurrences,
       occurrences_total: phrase?.total,
       filing_url: filingArchiveUrl(filing.cik, accn, name),
+      documents_url: filingArchiveUrl(filing.cik, accn, ''),
     };
   },
 
@@ -483,13 +479,4 @@ function textExtractNotice(
     ? ` To read the filing's other text extracts, pass as document: ${unread.map((other) => escapeMarkdownInline(other)).join(', ')}.`
     : '';
   return `The primary document, ${escapeMarkdownInline(primary)}, is a ${primaryType} entry with no readable text, so this text is ${source}.${others}`;
-}
-
-/**
- * Normalize a schema-validated accession number to dash format (0000320193-23-000106).
- * Input shape is guaranteed by the input schema regex: dash format or 18-digit no-dash.
- */
-function normalizeAccessionNumber(input: string): string {
-  if (input.includes('-')) return input;
-  return `${input.slice(0, 10)}-${input.slice(10, 12)}-${input.slice(12)}`;
 }

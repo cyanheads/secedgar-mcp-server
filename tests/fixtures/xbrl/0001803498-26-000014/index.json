@@ -1,0 +1,164 @@
+{
+  "directory": {
+    "item": [
+      {
+        "last-modified": "2026-03-13 16:23:09",
+        "name": "0001803498-26-000014-index-headers.html",
+        "type": "text.gif",
+        "size": ""
+      },
+      {
+        "last-modified": "2026-03-13 16:23:09",
+        "name": "0001803498-26-000014-index.html",
+        "type": "text.gif",
+        "size": ""
+      },
+      {
+        "last-modified": "2026-03-13 16:23:09",
+        "name": "0001803498-26-000014.txt",
+        "type": "text.gif",
+        "size": ""
+      },
+      {
+        "last-modified": "2026-03-13 16:23:09",
+        "name": "0001803498-26-000014.zip",
+        "type": "compressed.gif",
+        "size": ""
+      },
+      {
+        "last-modified": "2026-03-13 16:23:09",
+        "name": "0001803498-26-000014-index.json",
+        "type": "text.gif",
+        "size": ""
+      },
+      {
+        "last-modified": "2026-03-13 16:23:09",
+        "name": "0001803498-26-000014-xbrl.zip",
+        "type": "compressed.gif",
+        "size": "1997564"
+      },
+      {
+        "last-modified": "2026-03-13 16:23:09",
+        "name": "bcred-12312025xexx19.htm",
+        "type": "text.gif",
+        "size": "64578"
+      },
+      {
+        "last-modified": "2026-03-13 16:23:09",
+        "name": "bcred-12312025xexx211.htm",
+        "type": "text.gif",
+        "size": "25880"
+      },
+      {
+        "last-modified": "2026-03-13 16:23:09",
+        "name": "bcred-12312025xexx311.htm",
+        "type": "text.gif",
+        "size": "10493"
+      },
+      {
+        "last-modified": "2026-03-13 16:23:09",
+        "name": "bcred-12312025xexx312.htm",
+        "type": "text.gif",
+        "size": "10493"
+      },
+      {
+        "last-modified": "2026-03-13 16:23:09",
+        "name": "bcred-12312025xexx313.htm",
+        "type": "text.gif",
+        "size": "10527"
+      },
+      {
+        "last-modified": "2026-03-13 16:23:09",
+        "name": "bcred-12312025xexx321.htm",
+        "type": "text.gif",
+        "size": "5197"
+      },
+      {
+        "last-modified": "2026-03-13 16:23:09",
+        "name": "bcred-12312025xexx322.htm",
+        "type": "text.gif",
+        "size": "5198"
+      },
+      {
+        "last-modified": "2026-03-13 16:23:09",
+        "name": "bcred-12312025xexx323.htm",
+        "type": "text.gif",
+        "size": "5170"
+      },
+      {
+        "last-modified": "2026-03-13 16:23:09",
+        "name": "bcred-20251231.htm",
+        "type": "text.gif",
+        "size": "32501837"
+      },
+      {
+        "last-modified": "2026-03-13 16:23:09",
+        "name": "bcred-20251231.xsd",
+        "type": "text.gif",
+        "size": "227057"
+      },
+      {
+        "last-modified": "2026-03-13 16:23:09",
+        "name": "bcred-20251231xex231.htm",
+        "type": "text.gif",
+        "size": "2316"
+      },
+      {
+        "last-modified": "2026-03-13 16:23:09",
+        "name": "bcred-20251231_cal.xml",
+        "type": "text.gif",
+        "size": "100654"
+      },
+      {
+        "last-modified": "2026-03-13 16:23:09",
+        "name": "bcred-20251231_def.xml",
+        "type": "text.gif",
+        "size": "1471750"
+      },
+      {
+        "last-modified": "2026-03-13 16:23:09",
+        "name": "bcred-20251231_htm.xml",
+        "type": "text.gif",
+        "size": "46347430"
+      },
+      {
+        "last-modified": "2026-03-13 16:23:09",
+        "name": "bcred-20251231_lab.xml",
+        "type": "text.gif",
+        "size": "1489974"
+      },
+      {
+        "last-modified": "2026-03-13 16:23:09",
+        "name": "bcred-20251231_pre.xml",
+        "type": "text.gif",
+        "size": "1517700"
+      },
+      {
+        "last-modified": "2026-03-13 16:23:09",
+        "name": "bcred20251231-ex48.htm",
+        "type": "text.gif",
+        "size": "83329"
+      },
+      {
+        "last-modified": "2026-03-13 16:23:09",
+        "name": "FilingSummary.xml",
+        "type": "text.gif",
+        "size": "77799"
+      },
+      {
+        "last-modified": "2026-03-13 16:23:09",
+        "name": "MetaLinks.json",
+        "type": "text.gif",
+        "size": "1726727"
+      },
+      {
+        "last-modified": "2026-03-13 16:23:09",
+        "name": "R1.htm",
+        "type": "text.gif",
+        "size": "65451"
+      }
+    ],
+    "name": "/Archives/edgar/data/1803498/000180349826000014",
+    "parent-dir": "/Archives/edgar/data/1803498"
+  }
+}
