@@ -638,7 +638,7 @@ describe('SecClient — retry and error classification', () => {
       getEdgarApiService().sec.fetchText(DOCUMENT_URL, scope()),
     );
 
-    expect(error.data).toMatchObject({ status: 503, retryAfter: '120' });
+    expect(error.data).toMatchObject({ status: 503, retryAfter: 120 });
   });
 
   describe('a single-attempt scope (#258)', () => {

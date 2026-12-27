@@ -14,7 +14,7 @@ import {
   DuckdbProvider,
   SQL_GATE_REASONS,
 } from '@cyanheads/mcp-ts-core/canvas';
-import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -155,6 +155,8 @@ describe('dataframeQueryTool', () => {
     const declared = new Set(dataframeQueryTool.errors?.map((e) => e.reason));
     for (const reason of [
       DUCKDB_ERROR_REASONS.sqlExecutionError,
+      DUCKDB_ERROR_REASONS.sqlReadOnly,
+      DUCKDB_ERROR_REASONS.queryOutOfMemory,
       SQL_GATE_REASONS.invalidSql,
       SQL_GATE_REASONS.nonSelectStatement,
       SQL_GATE_REASONS.multiStatement,
@@ -199,134 +201,6 @@ describe('dataframeQueryTool', () => {
         reason: 'sql_execution_error',
         recovery: { hint: expect.stringContaining('TRY_CAST') },
       },
-    });
-  });
-
-  it('non_select_statement from the bridge reaches the wire with the gate’s hint, and no statementType (#74)', async () => {
-    vi.mocked(getCanvasBridge).mockReturnValue(mockBridge as any);
-    // What the bridge throws for mcp-ts-core 0.13.22's refusal of a DROP: the gate's
-    // message and hint, statementType dropped. The handler passes it through untouched.
-    const hint =
-      'Rewrite as a single SELECT — this surface is read-only and cannot create, alter, or drop tables.';
-    mockBridge.query.mockRejectedValue(
-      new McpError(JsonRpcErrorCode.ValidationError, 'Canvas query must be SELECT.', {
-        reason: 'non_select_statement',
-        recovery: { hint },
-      }),
-    );
-
-    const result = await runToolContract(dataframeQueryTool, { sql: 'DROP TABLE df_ABCDE_12345' });
-
-    const error = wireError(result);
-    expect(error.data.reason).toBe('non_select_statement');
-    expect(error.data).not.toHaveProperty('statementType');
-    expect(bag(error.data.recovery).hint).toBe(hint);
-    expect(blockText(result.content)).toContain(hint);
-  });
-
-  it('register_as clash from the bridge surfaces reason + recovery hint on the wire (#60)', async () => {
-    vi.mocked(getCanvasBridge).mockReturnValue(mockBridge as any);
-    // Simulate the structured error the bridge rebuilds for a register_as clash.
-    mockBridge.query.mockRejectedValue(
-      Object.assign(
-        new Error(
-          'Canvas table "df_ABCDE_12345" already exists — register_as requires an unused name.',
-        ),
-        {
-          code: JsonRpcErrorCode.ValidationError,
-          data: {
-            reason: 'register_as_clash',
-            tableName: 'df_ABCDE_12345',
-            recovery: {
-              hint: 'Drop the existing dataframe with secedgar_dataframe_drop (when enabled), choose a different df_XXXXX_XXXXX name, or omit register_as.',
-            },
-          },
-        },
-      ),
-    );
-    const ctx = createMockContext({ errors: dataframeQueryTool.errors });
-    const input = dataframeQueryTool.input.parse({
-      sql: 'SELECT 1',
-      register_as: 'df_ABCDE_12345',
-    });
-
-    await expect(dataframeQueryTool.handler(input, ctx)).rejects.toMatchObject({
-      data: {
-        reason: 'register_as_clash',
-        recovery: { hint: expect.stringContaining('secedgar_dataframe_drop') },
-      },
-    });
-  });
-
-  it('missing-table error from bridge surfaces missing_table reason (#47)', async () => {
-    vi.mocked(getCanvasBridge).mockReturnValue(mockBridge as any);
-    // Simulate the structured error thrown by canvas-bridge for a missing table
-    mockBridge.query.mockRejectedValue(
-      Object.assign(new Error('Catalog Error: Table with name df_QQQQQ_QQQQQ does not exist'), {
-        code: JsonRpcErrorCode.NotFound,
-        data: {
-          reason: 'missing_table',
-          recovery: { hint: 'Use secedgar_dataframe_describe to list available dataframes.' },
-        },
-      }),
-    );
-    const ctx = createMockContext({ errors: dataframeQueryTool.errors });
-    const input = dataframeQueryTool.input.parse({ sql: 'SELECT * FROM df_QQQQQ_QQQQQ LIMIT 1' });
-
-    await expect(dataframeQueryTool.handler(input, ctx)).rejects.toMatchObject({
-      data: { reason: 'missing_table' },
-    });
-  });
-
-  it('system_catalog_access from the bridge surfaces reason + recovery hint on the wire (#47, #60)', async () => {
-    vi.mocked(getCanvasBridge).mockReturnValue(mockBridge as any);
-    // The bridge rebuilds framework system_catalog_access errors with the declared
-    // recovery hint attached (#60); the handler passes them through untouched.
-    mockBridge.query.mockRejectedValue(
-      Object.assign(new Error('SQL references a denied system catalog: information_schema.'), {
-        code: JsonRpcErrorCode.ValidationError,
-        data: {
-          reason: 'system_catalog_access',
-          catalog: 'information_schema',
-          recovery: {
-            hint: 'Query only df_<id> tables. Use secedgar_dataframe_describe to list available dataframes.',
-          },
-        },
-      }),
-    );
-    const ctx = createMockContext({ errors: dataframeQueryTool.errors });
-    const input = dataframeQueryTool.input.parse({
-      sql: 'SELECT * FROM information_schema.tables',
-    });
-
-    await expect(dataframeQueryTool.handler(input, ctx)).rejects.toMatchObject({
-      data: {
-        reason: 'system_catalog_access',
-        recovery: { hint: expect.stringContaining('secedgar_dataframe_describe') },
-      },
-    });
-  });
-
-  it('surfaces system_catalog_access reason when query targets information_schema (#22)', async () => {
-    vi.mocked(getCanvasBridge).mockReturnValue(mockBridge as any);
-    // The bridge query itself would throw via assertNoSystemCatalogAccess, simulate it
-    mockBridge.query.mockRejectedValue(
-      Object.assign(new Error('SQL references a denied system catalog: information_schema.'), {
-        code: JsonRpcErrorCode.ValidationError,
-        data: {
-          reason: 'system_catalog_access',
-          catalog: 'information_schema',
-          recovery: { hint: 'Query only df_<id> tables.' },
-        },
-      }),
-    );
-    const ctx = createMockContext({ errors: dataframeQueryTool.errors });
-    const input = dataframeQueryTool.input.parse({
-      sql: 'SELECT * FROM information_schema.tables',
-    });
-
-    await expect(dataframeQueryTool.handler(input, ctx)).rejects.toMatchObject({
-      data: { reason: 'system_catalog_access' },
     });
   });
 
@@ -1336,15 +1210,130 @@ describe('on the real DuckDB canvas (#252)', () => {
     );
   });
 
+  /**
+   * The framework throws each refusal with a hint written for any server, and the
+   * `recovery` this tool declares replaces it at the tool boundary, so the caller reads
+   * this server's tool names and `df_<id>` handles.
+   */
+  it.each([
+    {
+      shape: 'a table the canvas does not hold',
+      sql: 'SELECT * FROM df_ZZZZZ_ZZZZZ',
+      reason: 'missing_table',
+      hint: 'secedgar_dataframe_describe without a name lists the active dataframes, except over HTTP with auth none',
+    },
+    {
+      shape: 'a system catalog',
+      sql: 'SELECT * FROM information_schema.tables',
+      reason: 'system_catalog_access',
+      hint: 'Query only the df_<id> tables, by the name the producing tool returned',
+    },
+    {
+      shape: 'an alias spelled like a metadata view',
+      sql: 'SELECT 1 AS pg_class',
+      reason: 'system_catalog_access',
+      hint: 'is refused too, so rename it.',
+    },
+    {
+      shape: 'a file named as a table',
+      sql: "SELECT * FROM 'data.csv'",
+      reason: 'sql_read_only',
+      hint: 'Query only the df_<id> tables, by the name the producing tool returned',
+    },
+    {
+      shape: 'a file-reading function',
+      sql: "SELECT * FROM read_csv('data.csv')",
+      reason: 'denied_function',
+      hint: 'query only the df_<id> tables the data tools returned',
+    },
+    {
+      shape: 'an unknown column',
+      sql: 'SELECT nope FROM range(1)',
+      reason: 'invalid_sql',
+      hint: 'secedgar_dataframe_describe on the df_<id> name lists its columns',
+    },
+    {
+      shape: 'a write',
+      sql: 'DROP TABLE df_ZZZZZ_ZZZZZ',
+      reason: 'non_select_statement',
+      hint: 'Rewrite as one read-only SELECT over the df_<id> tables',
+    },
+    {
+      shape: 'two statements',
+      sql: 'SELECT 1; SELECT 2',
+      reason: 'multi_statement',
+      hint: 'split multi-statement SQL into separate calls',
+    },
+    {
+      shape: 'range() over a column',
+      sql: 'SELECT * FROM (SELECT 3 AS n) t, range(t.n)',
+      reason: 'plan_operator_not_allowed',
+      hint: 'range() or generate_series() over constant arguments are supported',
+    },
+    {
+      shape: 'a result past the canvas memory limit',
+      sql: "SELECT length(string_agg(repeat('x', 1000000), '')) AS n FROM range(2000)",
+      reason: 'query_out_of_memory',
+      hint: 'aggregate in stages through register_as',
+    },
+  ])(
+    'answers $shape as $reason with this tool’s own hint, on both surfaces',
+    async ({ sql, reason, hint }) => {
+      const result = await runToolContract(dataframeQueryTool, { sql });
+
+      const error = wireError(result);
+      expect(error.data.reason).toBe(reason);
+      expect(error.data).not.toHaveProperty('statementType');
+      const sent = String(bag(error.data.recovery).hint);
+      expect(sent).toContain(hint);
+      expect(sent).not.toContain("this server's");
+      expect(readCommonMark(blockText(result.content))).toContain(sent);
+    },
+  );
+
+  it('answers a register_as name in use as register_as_clash with this tool’s own hint (#60)', async () => {
+    // Each contract run has a `ctx.state` of its own, and so a canvas of its own; one caller has one.
+    const caller = createMockContext();
+    vi.mocked(getCanvasBridge).mockReturnValue({
+      query: (_ctx, sql, options) => bridge.query(caller, sql, options),
+    } as Partial<CanvasBridge> as CanvasBridge);
+    const input = { sql: 'SELECT 1 AS x', register_as: 'df_TAKEN_00001' };
+    expect((await runToolContract(dataframeQueryTool, input)).isError).toBeFalsy();
+
+    const error = wireError(await runToolContract(dataframeQueryTool, input));
+    expect(error.data).toMatchObject({
+      reason: 'register_as_clash',
+      tableName: 'df_TAKEN_00001',
+      recovery: { hint: expect.stringContaining('secedgar_dataframe_drop (when enabled)') },
+    });
+  });
+
+  // A hint the engine's own error picked says more than a declared sentence, so it stays.
+  it.each([
+    ['a syntax error', 'SELECT 1 FORM t', 'invalid_sql', 'Fix the SQL syntax the message names'],
+    ['an unknown function', 'SELECT nosuchfn(1)', 'invalid_sql', 'Correct the function, type,'],
+    ['text in arithmetic', "SELECT 'a' + 1 AS x", 'invalid_sql', 'TRY_CAST(column AS DOUBLE)'],
+    [
+      'a PIVOT that lists no values',
+      'PIVOT (SELECT 1 AS a, 2 AS b) ON a USING sum(b)',
+      'non_select_statement',
+      'ON column IN (value, ...)',
+    ],
+  ])('keeps the hint written for %s', async (_shape, sql, reason, hint) => {
+    const error = wireError(await runToolContract(dataframeQueryTool, { sql }));
+
+    expect(error.data.reason).toBe(reason);
+    expect(String(bag(error.data.recovery).hint)).toContain(hint);
+  });
+
   it('renders each value of a duplicated column name under the key its row holds it by', async () => {
-    // `columns` repeats the name; the row keys the second value `a:1`.
     const result = await runToolContract(dataframeQueryTool, {
       sql: 'SELECT 1 AS a, 2 AS b, 3 AS a FROM range(1)',
     });
 
     expect(result.isError).toBeFalsy();
     const structured = result.structuredContent as Record<string, unknown>;
-    expect(structured.columns).toEqual(['a', 'b', 'a']);
+    expect(structured.columns).toEqual(['a', 'b', 'a:1']);
     expect(structured.rows).toEqual([{ a: 1, b: 2, 'a:1': 3 }]);
     expect(blockText(result.content)).toContain(
       '| a | b | a:1 |\n| --- | --- | --- |\n| 1 | 2 | 3 |',
@@ -1359,10 +1348,20 @@ describe('on the real DuckDB canvas (#252)', () => {
 
     expect(result.isError).toBeFalsy();
     const structured = result.structuredContent as Record<string, unknown>;
-    expect(structured.columns).toEqual(['a', 'a', 'b', 'a']);
+    expect(structured.columns).toEqual(['a', 'a:1', 'b', 'a:2']);
     expect(structured.rows).toEqual([{ a: 1, 'a:1': 2, b: 3, 'a:2': 4 }]);
     expect(blockText(result.content)).toContain(
       '| a | a:1 | b | a:2 |\n| --- | --- | --- | --- |\n| 1 | 2 | 3 | 4 |',
     );
+  });
+
+  it('prints one column for a key a repeat and an alias share', async () => {
+    // The row keeps the later value under `a:1`; a second column for it would be empty.
+    const result = await runToolContract(dataframeQueryTool, {
+      sql: 'SELECT 1 AS a, 2 AS a, 3 AS "a:1" FROM range(1)',
+    });
+
+    expect(bag(result.structuredContent).rows).toEqual([{ a: 1, 'a:1': 3 }]);
+    expect(blockText(result.content)).toContain('| a | a:1 |\n| --- | --- |\n| 1 | 3 |');
   });
 });

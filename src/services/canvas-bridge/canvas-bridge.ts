@@ -13,6 +13,7 @@
  * @module services/canvas-bridge/canvas-bridge
  */
 
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { Context } from '@cyanheads/mcp-ts-core';
 import {
   type CanvasInstance,
@@ -22,7 +23,7 @@ import {
   type QueryResult,
 } from '@cyanheads/mcp-ts-core/canvas';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
-import { McpError, notFound, validationError } from '@cyanheads/mcp-ts-core/errors';
+import { McpError, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { idGenerator } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 
@@ -105,6 +106,11 @@ export interface RegisterDataframeOptions {
   maxRows?: number;
   queryParams: Record<string, unknown>;
   rows: Record<string, unknown>[];
+  /**
+   * The columns, for a table so long that inferring their types, which reads every cell in one go,
+   * would hold up the server's other calls. A value its column cannot take fails the registration.
+   */
+  schema?: ColumnSchema[];
   sourceTool: string;
   truncated?: boolean;
   /**
@@ -142,6 +148,17 @@ export interface CanvasBridgeOptions {
 
 const META_PREFIX = 'df-meta/';
 
+/** Rows written to a table before the event loop gets a turn: a few milliseconds' worth. */
+const ROWS_PER_TURN = 1_000;
+
+/** `rows` one after another, letting the server's other calls run in between. */
+async function* inTurns(rows: Record<string, unknown>[]): AsyncGenerator<Record<string, unknown>> {
+  for (const [index, row] of rows.entries()) {
+    if (index > 0 && index % ROWS_PER_TURN === 0) await nextTurn();
+    yield row;
+  }
+}
+
 /**
  * The one shape a dataframe name takes: what {@link CanvasBridge} mints and what
  * `register_as` accepts. A name of any other shape names no dataframe, so it is
@@ -149,9 +166,6 @@ const META_PREFIX = 'df-meta/';
  * otherwise reject it with a reason-less storage error.
  */
 export const DATAFRAME_NAME_RE = /^df_[A-Z0-9]{5}_[A-Z0-9]{5}$/;
-/** Recovery hint for a `register_as` name that collides with an existing dataframe (#60). */
-export const REGISTER_AS_CLASH_HINT =
-  'Drop the existing dataframe with secedgar_dataframe_drop (when enabled), choose a different df_XXXXX_XXXXX name, or omit register_as.';
 
 /**
  * Recovery hint for a `df_<id>` the canvas does not hold (#47, #54). It points at
@@ -160,37 +174,6 @@ export const REGISTER_AS_CLASH_HINT =
  */
 export const MISSING_TABLE_HINT =
   'Reference the df_<id> name the producing tool returned in its `dataset` field, or a register_as name, and re-run that tool if the table expired. secedgar_dataframe_describe without a name lists the active dataframes, except over HTTP with auth none, where that listing is refused.';
-
-/** Recovery hint for SQL that names a DuckDB system catalog or metadata view, as a table or as an alias. */
-export const SYSTEM_CATALOG_HINT =
-  'Query only the df_<id> tables, by the name the producing tool returned in its `dataset` field; a column alias, table alias, or CTE named like a DuckDB metadata view (the name the message gives) is refused too, so rename it.';
-
-/** Recovery hint for SQL that names a file as a table, or otherwise asks the engine to read or write outside the canvas. */
-export const SQL_READ_ONLY_HINT =
-  'Query only the df_<id> tables, by the name the producing tool returned in its `dataset` field, referenced by bare name; this surface reads no files and cannot create, alter, or drop anything.';
-
-/** How the framework's SQL gate refers to a describe tool in the hints it writes, in place of a server's own tool name. */
-const GATE_DESCRIBE_TOOL = "this server's dataframe-describe tool";
-
-/**
- * The gate's `invalid_sql` hints that send the caller to list the staged tables,
- * a listing refused over HTTP with auth none (#242), each with this server's
- * replacement: the engine's Catalog class (a missing function, type, collation,
- * or schema, a schema-qualified table name included) and its IO class, which
- * reuses the engine's read-only hint. Keyed by the gate's whole text, so a hint
- * the framework rewords misses here and takes the {@link GATE_DESCRIBE_TOOL}
- * substitution rather than a replacement written for other words.
- */
-const GATE_LISTING_HINTS = new Map([
-  [
-    "Correct the function, type, collation, or schema name the message reports missing — list the staged tables with this server's dataframe-describe tool.",
-    'Correct the function, type, collation, or schema name the message reports missing; reference each df_<id> table by its bare name.',
-  ],
-  [
-    "Send a read-only SELECT over the staged tables — list them with this server's dataframe-describe tool. This surface reads no files and cannot create, alter, or drop anything.",
-    SQL_READ_ONLY_HINT,
-  ],
-]);
 
 /** Token character set for `df_XXXXX_XXXXX` table names. */
 const TABLE_NAME_CHARSET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
@@ -226,17 +209,24 @@ export class CanvasBridge {
       await this.sweepExpired(ctx);
       const instance = await this.canvasFor(ctx, true);
       const tableName = this.mintTableName();
-      const schema = inferSchemaFromRows(options.rows).map((column) => {
-        const declared = options.typeWhenAllNull?.[column.name];
-        return declared && options.rows.every((row) => row[column.name] == null)
-          ? { ...column, type: declared }
-          : column;
-      });
+      // Read off every row, never a sample: a declared column refuses a value its type
+      // has no reading for, and one refused value would fail the whole registration.
+      const schema =
+        options.schema ??
+        inferSchemaFromRows(options.rows).map((column) => {
+          const declared = options.typeWhenAllNull?.[column.name];
+          return declared && options.rows.every((row) => row[column.name] == null)
+            ? { ...column, type: declared }
+            : column;
+        });
 
       const now = Date.now();
       const ttlMs = getServerConfig().datasetTtlSeconds * 1000;
       // Pass ttlMs to the framework so it manages DuckDB-level TTL natively.
-      const result = await instance.registerTable(tableName, options.rows, { schema, ttlMs });
+      const result = await instance.registerTable(tableName, inTurns(options.rows), {
+        schema,
+        ttlMs,
+      });
 
       const meta: DataframeMeta = {
         tableName: result.tableName,
@@ -304,18 +294,13 @@ export class CanvasBridge {
    * gate's `missing_table`; a query naming only such handles mints the canvas
    * like any other (#251).
    *
-   * Any raw DuckDB execution error that escapes the gate is re-thrown as a
-   * structured `invalid_sql`. The framework's `missing_table`,
-   * `register_as_clash`, and `system_catalog_access` are rebuilt with this
-   * server's recovery hints (#47, #54, #60), as is `sql_read_only`, whose engine
-   * hint points at a listing (#242), and its `non_select_statement` and
-   * `invalid_sql` without the `statementType` they carry and with
-   * secedgar_dataframe_describe named in their hint (#74, #251), or the hint
-   * replaced where it sends the caller to list the staged tables (#242); other
-   * structured McpErrors propagate as-is — the framework's `sql_execution_error`
-   * (a SELECT that prepared and then failed on the data), `multi_statement`,
-   * `denied_function`, and `plan_operator_not_allowed`, each with its own
-   * recovery hint.
+   * The framework's structured errors propagate as thrown, except that the
+   * `statementType` it puts on `invalid_sql` and `non_select_statement` is dropped
+   * (#74, #251). Their hints need no rewriting here: the `recovery` that
+   * secedgar_dataframe_query declares for a reason replaces the framework's default
+   * at the tool boundary, and a hint picked for the failure itself (a syntax error, a
+   * missing function, a needed cast) stays. A raw DuckDB error that escapes the gate
+   * is re-thrown as a structured `invalid_sql`.
    */
   async query(
     ctx: Context,
@@ -338,85 +323,15 @@ export class CanvasBridge {
       });
     } catch (err) {
       if (err instanceof McpError) {
-        const data = err.data as Record<string, unknown> | undefined;
-        // (#54) The framework's missing_table hint points at a generic describe tool.
-        // Rebuild it with this server's guidance, in one wording for every missing
-        // table, the engine's name for it kept as `tableName`.
-        if (data?.reason === 'missing_table') {
-          const tableName = data.tableName;
-          const subject =
-            typeof tableName === 'string' ? `Canvas table "${tableName}"` : 'Canvas table';
-          throw notFound(
-            `${subject} does not exist — it may have expired or was never registered.`,
-            {
-              reason: 'missing_table',
-              ...(tableName !== undefined && { tableName }),
-              recovery: { hint: MISSING_TABLE_HINT },
-            },
-          );
-        }
-        // (#60) A framework-origin clash arrives with the gate's generic hint, which
-        // the contract fill never replaces, or with none. Rebuild it with the
-        // contract recovery text, mirroring the missing_table treatment above.
-        if (data?.reason === 'register_as_clash') {
-          const tableName = data.tableName;
-          const subject =
-            typeof tableName === 'string'
-              ? `Canvas table "${tableName}"`
-              : 'The register_as target';
-          throw validationError(
-            `${subject} already exists — register_as requires an unused name.`,
-            {
-              reason: 'register_as_clash',
-              ...(tableName !== undefined && { tableName }),
-              recovery: { hint: REGISTER_AS_CLASH_HINT },
-            },
-          );
-        }
-        // The gate's hint sends the caller to a listing and is silent on the alias
-        // case: its name scan refuses a column alias, table alias, or CTE spelled
-        // like a metadata view as readily as the view itself.
-        if (data?.reason === 'system_catalog_access') {
-          throw validationError(err.message, {
-            ...data,
-            recovery: { hint: SYSTEM_CATALOG_HINT },
-          });
-        }
-        // The engine's hint sends the caller to a listing, which is refused over HTTP
-        // with auth none (#242).
-        if (data?.reason === 'sql_read_only') {
-          throw validationError(err.message, { ...data, recovery: { hint: SQL_READ_ONLY_HINT } });
-        }
-        // (#74, #251) The gate attaches a `statementType` to both: `'UNKNOWN'` on
-        // invalid_sql, and on non_select_statement on every path but an EXPLAIN
-        // failure, where it is 'SELECT'. No caller reads it, so it stays off the
-        // wire. The rest is the gate's: the message, invalid_sql's engine detail
-        // (`binderMessage`), and a hint written per shape (a parser error names the
-        // syntax fix, a PIVOT without an IN list names the list), with the gate's
-        // generic describe-tool reference naming secedgar_dataframe_describe; the
-        // contract's recovery fills in when one is ever missing. The gate's error
-        // rides `cause`, which reaches the log only.
-        if (data?.reason === 'non_select_statement' || data?.reason === 'invalid_sql') {
-          const { statementType: _statementType, ...rest } = data;
-          const recovery = rest.recovery as { hint?: unknown } | undefined;
-          if (typeof recovery?.hint === 'string') {
-            // (#242) A hint sending the caller to list the staged tables is replaced
-            // whole; any other, a reworded one included, takes the substitution.
-            rest.recovery = {
-              ...recovery,
-              hint:
-                GATE_LISTING_HINTS.get(recovery.hint) ??
-                recovery.hint.replaceAll(GATE_DESCRIBE_TOOL, 'secedgar_dataframe_describe'),
-            };
-          }
-          throw validationError(err.message, rest, { cause: err });
-        }
-        // All other structured McpErrors propagate as-is.
-        throw err;
+        const { statementType, ...data } = err.data ?? {};
+        if (statementType === undefined) throw err;
+        // No caller reads `statementType`, so it stays off the wire. `data` keeps the
+        // gate's own `recovery` object: the framework tells its default hints from the
+        // ones picked for a failure by identity, so a copy would block the declared one.
+        throw validationError(err.message, data, { cause: err });
       }
       // Any unclassified raw DuckDB execution error that escaped the framework's
-      // prepare gate → structured invalid_sql. A missing table arrives as the
-      // framework's missing_table, rebuilt above.
+      // prepare gate → structured invalid_sql.
       const msg = err instanceof Error ? err.message : String(err);
       throw validationError(msg, {
         reason: 'invalid_sql',

@@ -998,9 +998,8 @@ describe('getBeneficialOwnersTool — filer text (#200)', () => {
   const rendered = (result: Awaited<ReturnType<typeof runToolContract>>) =>
     readCommonMark(blockText(result.content));
 
-  /** A blockquote holding exactly `value` as one paragraph, CR and CRLF read as LF. */
-  const quoted = (value: string) =>
-    `⟨blockquote_open⟩\n\n${value.replace(/\r\n?/g, '\n')}\n\n⟨blockquote_close⟩`;
+  /** A blockquote holding exactly `value` as one paragraph. */
+  const quoted = (value: string) => `⟨blockquote_open⟩\n\n${value}\n\n⟨blockquote_close⟩`;
 
   it('keeps filer line breaks as filed and quotes them so content[] reads back the same text', async () => {
     const purpose = `${[
@@ -1100,7 +1099,7 @@ describe('getBeneficialOwnersTool — filer text (#200)', () => {
     },
   );
 
-  it('reads a cut landing between CR and LF back as a final line break', async () => {
+  it('reads a cut landing between CR and LF back as a final CR', async () => {
     serve(thirteenD(`${'x'.repeat(4999)}\r\nSecond line.`));
 
     const result = await runToolContract(getBeneficialOwnersTool, { issuer: 'AAPL' });

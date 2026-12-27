@@ -21,13 +21,12 @@ function wrap(type: string, inner: string): string {
 }
 
 /**
- * Asserts `value`, escaped, reads back as itself (CR and CRLF as LF) in a paragraph, after a
- * label, in a list item, and in a block quote with every line prefixed `> `; a one-line value
- * also in an ATX heading and a GFM table cell.
+ * Asserts `text`, escaped, reads back as itself in a paragraph, after a label, in a list item,
+ * and in a block quote with every line prefixed `> `; a one-line value also in an ATX heading
+ * and a GFM table cell.
  */
-function expectReadsBack(value: string): void {
-  const escaped = escapeMarkdownInline(value);
-  const text = value.replace(/\r\n?/g, '\n');
+function expectReadsBack(text: string): void {
+  const escaped = escapeMarkdownInline(text);
   const quote = escaped
     .split('\n')
     .map((line) => `> ${line}`)
@@ -166,10 +165,9 @@ describe('escapeMarkdownInline', () => {
     for (const text of texts) {
       const label = JSON.stringify(text);
       const escaped = escapeMarkdownInline(text);
-      const value = text.replace(/\r\n?/g, '\n');
-      expect(readCommonMark(escaped), label).toBe(value);
+      expect(readCommonMark(escaped), label).toBe(text);
       expect(readCommonMark(`- ${escaped}`), label).toBe(
-        wrap('bullet_list', wrap('list_item', value)),
+        wrap('bullet_list', wrap('list_item', text)),
       );
     }
   });

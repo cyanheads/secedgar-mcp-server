@@ -2,8 +2,9 @@
  * @fileoverview The canvas bridge against the framework's real `DataCanvas` and
  * DuckDB provider. One shared canvas per tenant under concurrent first stagings,
  * a replaced canvas's records purged and never listed, describe/drop/sweep that
- * never mint (#241), the SQL gate's own rejections as the bridge passes or
- * rewraps them, and the engine's answer for a table it cannot bind (#251). Every
+ * never mint (#241), the SQL gate's own rejections as the bridge passes them, and
+ * the engine's answer for a table it cannot bind (#251). The hint a caller reads for
+ * each is pinned in `dataframe-query.tool.test.ts`, whose contract supplies it. Every
  * call's context shares one `ctx.state`, as the tool calls of one tenant do:
  * `createMockContext` alone gives each context its own store, which hides the race.
  * @module tests/services/canvas-bridge/canvas-bridge.duckdb
@@ -17,13 +18,7 @@ import { CanvasRegistry, DataCanvas, DuckdbProvider } from '@cyanheads/mcp-ts-co
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import {
-  CanvasBridge,
-  MISSING_TABLE_HINT,
-  REGISTER_AS_CLASH_HINT,
-  SQL_READ_ONLY_HINT,
-  SYSTEM_CATALOG_HINT,
-} from '@/services/canvas-bridge/canvas-bridge.js';
+import { CanvasBridge } from '@/services/canvas-bridge/canvas-bridge.js';
 
 /** A dataframe name nothing staged. */
 const Z = 'df_ZZZZZ_ZZZZZ';
@@ -209,7 +204,6 @@ describe('one shared canvas per tenant (#241)', () => {
     expect(err.code).toBe(JsonRpcErrorCode.NotFound);
     expect(err.data.reason).toBe('missing_table');
     expect(err.data.tableName).toBe(name);
-    expect(err.data.recovery).toEqual({ hint: MISSING_TABLE_HINT });
     expect(await shared.state.get(key)).toBeNull();
   });
 
@@ -219,7 +213,6 @@ describe('one shared canvas per tenant (#241)', () => {
     expect(err.code).toBe(JsonRpcErrorCode.NotFound);
     expect(err.data.reason).toBe('missing_table');
     expect(err.data.tableName).toBe(Z);
-    expect(err.data.recovery).toEqual({ hint: MISSING_TABLE_HINT });
     expect(canvas.countForTenant(shared)).toBe(1);
   });
 });
@@ -251,7 +244,7 @@ describe('malformed dataframe names', () => {
 });
 
 describe('SQL gate rejections through the bridge', () => {
-  it('keeps a SELECT naming an unknown column invalid_sql, with the engine detail and a hint naming the describe tool', async () => {
+  it('keeps a SELECT naming an unknown column invalid_sql, with the engine detail', async () => {
     const name = await stage(1);
 
     for (const sql of [
@@ -262,15 +255,12 @@ describe('SQL gate rejections through the bridge', () => {
       expect(err.code, sql).toBe(JsonRpcErrorCode.ValidationError);
       expect(err.data.reason, sql).toBe('invalid_sql');
       expect(String(err.data.binderMessage), sql).toContain('"nope"');
-      const { hint } = err.data.recovery as { hint: string };
-      expect(hint, sql).toContain('secedgar_dataframe_describe');
-      expect(hint, sql).not.toContain("this server's dataframe-describe tool");
     }
   });
 
   // The engine's Catalog class: a missing function, type, collation, or schema, a
-  // schema-qualified table name included. The gate's hint for it sends the caller to
-  // list the staged tables, which is refused over HTTP with auth none (#242).
+  // schema-qualified table name included. No declared recovery replaces its hint, which
+  // must not send the caller to a listing refused over HTTP with auth none (#242).
   it('answers an unknown function or schema invalid_sql, with a hint that sends the caller to no listing', async () => {
     const name = await stage(1);
 
@@ -284,11 +274,9 @@ describe('SQL gate rejections through the bridge', () => {
       expect(String(err.data.binderMessage), sql).toMatch(/^Catalog Error: /);
       expect(String(err.data.binderMessage), sql).toContain(missing);
       const { hint } = err.data.recovery as { hint: string };
-      expect(hint, sql).not.toContain('list the staged tables');
+      expect(hint, sql).toContain('Correct the function, type, collation, or schema name');
+      expect(hint, sql).not.toMatch(/\blist/);
       expect(hint, sql).not.toContain("this server's");
-      expect(hint, sql).toBe(
-        'Correct the function, type, collation, or schema name the message reports missing; reference each df_<id> table by its bare name.',
-      );
     }
   });
 
@@ -335,7 +323,7 @@ describe('SQL gate rejections through the bridge', () => {
     }
   });
 
-  it('refuses an alias or CTE spelled like a metadata view, with a hint to rename it', async () => {
+  it('refuses an alias or CTE spelled like a metadata view, naming it', async () => {
     const name = await stage(1);
 
     for (const [sql, catalog] of [
@@ -348,30 +336,15 @@ describe('SQL gate rejections through the bridge', () => {
       expect(err.data.reason, sql).toBe('system_catalog_access');
       expect(err.data.catalog, sql).toBe(catalog);
       expect(err.message, sql).toContain(catalog);
-      expect(err.data.recovery, sql).toEqual({ hint: SYSTEM_CATALOG_HINT });
-      expect(SYSTEM_CATALOG_HINT).toMatch(/column alias, table alias, or CTE .* so rename it\.$/);
     }
   });
 
-  it('refuses a file read as sql_read_only with a hint that points at the df_<id> name, not a listing', async () => {
+  it('refuses a file read as sql_read_only', async () => {
     await stage(1);
 
     const err = await rejection("SELECT * FROM 'data.csv'");
     expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
     expect(err.data.reason).toBe('sql_read_only');
-    expect(err.data.recovery).toEqual({ hint: SQL_READ_ONLY_HINT });
-    expect(SQL_READ_ONLY_HINT).toContain('df_<id>');
-    expect(SQL_READ_ONLY_HINT).not.toMatch(/\blist/);
-  });
-
-  it('answers a table the canvas lacks with the server’s missing_table hint', async () => {
-    await stage(1);
-
-    const err = await rejection(`SELECT * FROM "${Z}"`);
-    expect(err.code).toBe(JsonRpcErrorCode.NotFound);
-    expect(err.data.reason).toBe('missing_table');
-    expect(err.data.tableName).toBe(Z);
-    expect(err.data.recovery).toEqual({ hint: MISSING_TABLE_HINT });
   });
 
   it('records a register_as table’s DuckDB column types through a describe of that table', async () => {
@@ -406,11 +379,7 @@ describe('SQL gate rejections through the bridge', () => {
       );
 
     expect(err?.code).toBe(JsonRpcErrorCode.ValidationError);
-    expect(err?.data).toEqual({
-      reason: 'register_as_clash',
-      tableName: name,
-      recovery: { hint: REGISTER_AS_CLASH_HINT },
-    });
+    expect(err?.data).toMatchObject({ reason: 'register_as_clash', tableName: name });
     expect(await countRows(name)).toBe(2);
   });
 });
@@ -483,14 +452,10 @@ describe('the engine reads the SQL and answers a missing table (#251)', () => {
 
     const err = await rejection(sql(name));
     expect(err.code).toBe(JsonRpcErrorCode.NotFound);
-    expect(err.message).toBe(
-      `Canvas table "${Z}" does not exist — it may have expired or was never registered.`,
-    );
-    expect(err.data).toEqual({
-      reason: 'missing_table',
-      tableName: Z,
-      recovery: { hint: MISSING_TABLE_HINT },
-    });
+    expect(err.message).toMatch(new RegExp(`^Canvas table "${Z}" does not exist\\.`));
+    // The engine's own text, which can suggest another caller's table by name, stays off both.
+    expect(`${err.message} ${JSON.stringify(err.data)}`).not.toMatch(/catalog error|did you mean/i);
+    expect(err.data).toMatchObject({ reason: 'missing_table', tableName: Z });
   });
 
   it.each<[string, (t: string) => string, string]>([
@@ -534,7 +499,6 @@ describe('the engine reads the SQL and answers a missing table (#251)', () => {
     expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
     expect(err.data.reason).toBe('system_catalog_access');
     expect(err.data.catalog).toBe('information_schema');
-    expect(err.data.recovery).toEqual({ hint: SYSTEM_CATALOG_HINT });
   });
 });
 
@@ -583,6 +547,25 @@ describe('a column with no value in any row', () => {
     });
     const [described] = await bridge.describe(ctx(), name);
     expect(described?.columnSchema.find((c) => c.name === 'swap')?.type).toBe('BOOLEAN');
+  });
+
+  // A declared column refuses a value its type has no reading for, so a type read off the
+  // first rows alone would lose the whole table to the row that differs.
+  it('stages a fraction, a marker, and a list that first appear past the hundredth row', async () => {
+    const whole = Array.from({ length: 150 }, (_, i) => ({ amount: i, note: i, held: null }));
+    const registered = await bridge.registerDataframe(ctx(), {
+      rows: [...whole, { amount: 2.5, note: 'N/A', held: ['0000000001-26-000001'] }],
+      sourceTool: 'secedgar_get_institutional_holdings',
+      queryParams: {},
+    });
+
+    expect(registered?.rowCount).toBe(151);
+    expect(registered?.columnSchema.map((c) => c.type)).toEqual(['DOUBLE', 'VARCHAR', 'JSON']);
+    const { result } = await bridge.query(
+      ctx(),
+      `SELECT amount, note, held->>'$[0]' AS first_held FROM ${registered?.tableName} WHERE held IS NOT NULL`,
+    );
+    expect(result.rows).toEqual([{ amount: 2.5, note: 'N/A', first_held: '0000000001-26-000001' }]);
   });
 
   it('never overrides a column that holds text', async () => {

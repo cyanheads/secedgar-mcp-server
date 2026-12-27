@@ -14,8 +14,6 @@ import {
   CanvasBridge,
   getCanvasBridge,
   initCanvasBridge,
-  SQL_READ_ONLY_HINT,
-  SYSTEM_CATALOG_HINT,
 } from '@/services/canvas-bridge/canvas-bridge.js';
 
 const ORIGINAL_ENV = process.env;
@@ -158,6 +156,72 @@ describe('CanvasBridge.registerDataframe', () => {
     expect(result?.tableName).toMatch(/^df_[A-Z0-9]{5}_[A-Z0-9]{5}$/);
     expect(result?.tableName).toHaveLength(14);
   });
+
+  /** A bridge whose canvas reads every row at once, and what it was handed. */
+  function readingBridge() {
+    const read: { rows: unknown[]; schema: unknown; turns: number } = {
+      rows: [],
+      schema: undefined,
+      turns: 0,
+    };
+    const instance = {
+      canvasId: 'cid_test',
+      async registerTable(
+        name: string,
+        rows: AsyncIterable<unknown>,
+        { schema }: { schema: unknown },
+      ) {
+        let reading = true;
+        const countTurn = () => {
+          if (!reading) return;
+          read.turns++;
+          setImmediate(countTurn);
+        };
+        setImmediate(countTurn);
+        for await (const row of rows) read.rows.push(row);
+        reading = false;
+        read.schema = schema;
+        return { tableName: name, rowCount: read.rows.length, columns: ['x'] };
+      },
+    };
+    const canvas = {
+      acquireShared: vi.fn().mockResolvedValue(instance),
+    } as unknown as ConstructorParameters<typeof CanvasBridge>[0];
+    return { bridge: new CanvasBridge(canvas, { listingEnabled: true }), read };
+  }
+
+  it('lets other calls run while a long table is written, every row in order', async () => {
+    const { bridge, read } = readingBridge();
+    const rows = Array.from({ length: 5_000 }, (_, x) => ({ x }));
+
+    const result = await bridge.registerDataframe(createMockContext({ tenantId: 'test-tenant' }), {
+      rows,
+      sourceTool: 'secedgar_screen_insider_trades',
+      queryParams: {},
+    });
+
+    expect(result?.rowCount).toBe(5_000);
+    expect(read.rows).toEqual(rows);
+    expect(read.turns).toBeGreaterThanOrEqual(4);
+  });
+
+  it('takes declared columns as they are, whatever the rows would be read as', async () => {
+    const { bridge, read } = readingBridge();
+    const schema = [
+      { name: 'cik', type: 'VARCHAR' as const },
+      { name: 'shares', type: 'DOUBLE' as const },
+    ];
+
+    const result = await bridge.registerDataframe(createMockContext({ tenantId: 'test-tenant' }), {
+      rows: [{ cik: '0000320193', shares: 5 }],
+      schema,
+      sourceTool: 'secedgar_screen_insider_trades',
+      queryParams: {},
+    });
+
+    expect(read.schema).toEqual(schema);
+    expect(result?.columnSchema).toEqual(schema);
+  });
 });
 
 describe('CanvasBridge.drop', () => {
@@ -189,7 +253,7 @@ describe('CanvasBridge.query error classification (#47)', () => {
         reason: 'missing_table',
         tableName,
         recovery: {
-          hint: "Re-run the tool that produced this table to stage it again, or list the currently staged tables with this server's dataframe-describe tool.",
+          hint: 'Re-run the tool that produced this table to stage it again, or check the name against the one that tool returned.',
         },
       },
       {
@@ -224,23 +288,26 @@ describe('CanvasBridge.query error classification (#47)', () => {
     );
   });
 
-  it('missing_table names the df and points to dataframe_describe, no catalog leak (#47, #251)', async () => {
-    const instance = {
-      canvasId: 'cid_test',
-      query: vi.fn().mockRejectedValue(await engineMissingTable('df_QQQQQ_QQQQQ')),
-    };
+  // The tool's contract supplies the hint for each at its boundary, so the error is not rebuilt.
+  it.each([
+    'missing_table',
+    'register_as_clash',
+    'system_catalog_access',
+    'sql_read_only',
+    'denied_function',
+  ])('passes the framework’s %s error through as thrown', async (reason) => {
+    const { McpError } = await import('@cyanheads/mcp-ts-core/errors');
+    const thrown = new McpError(JsonRpcErrorCode.ValidationError, 'Refused.', {
+      reason,
+      recovery: { hint: 'The framework’s own.' },
+    });
+    const instance = { canvasId: 'cid_test', query: vi.fn().mockRejectedValue(thrown) };
     const acquireShared = vi.fn().mockResolvedValue(instance);
     const canvas = { acquireShared } as unknown as ConstructorParameters<typeof CanvasBridge>[0];
     const bridge = new CanvasBridge(canvas, { listingEnabled: true });
-    const ctx = createMockContext({ tenantId: 'test-tenant' });
 
-    const err = await bridge.query(ctx, 'SELECT * FROM df_QQQQQ_QQQQQ LIMIT 1').catch((e) => e);
-    expect(err.message).toBe(
-      'Canvas table "df_QQQQQ_QQQQQ" does not exist — it may have expired or was never registered.',
-    );
-    expect(JSON.stringify(err.data)).not.toMatch(/duckdb|catalog error|did you mean/i);
-    expect(err.data.tableName).toBe('df_QQQQQ_QQQQQ');
-    expect(err.data.recovery.hint).toMatch(/dataframe_describe/);
+    const err = await bridge.query(createMockContext(), 'SELECT 1').catch((e) => e);
+    expect(err).toBe(thrown);
   });
 
   it('hands the SQL to the canvas as written, unregistered handles in a comment and a literal included (#251)', async () => {
@@ -263,65 +330,6 @@ describe('CanvasBridge.query error classification (#47)', () => {
     });
   });
 
-  // #60 — the framework's system_catalog_access error carries reason + catalog and a
-  // hint that sends the caller to a listing. The bridge rebuilds it with the declared
-  // recovery text, preserving message, reason, and catalog.
-  it('framework system_catalog_access → declared recovery hint attached, reason + catalog preserved (#60)', async () => {
-    const { McpError } = await import('@cyanheads/mcp-ts-core/errors');
-    const structured = Object.assign(
-      new McpError(
-        JsonRpcErrorCode.ValidationError,
-        'Canvas query references a system catalog: information_schema.',
-      ),
-      { data: { reason: 'system_catalog_access', catalog: 'information_schema' } },
-    );
-    const instance = {
-      canvasId: 'cid_test',
-      query: vi.fn().mockRejectedValue(structured),
-    };
-    const acquireShared = vi.fn().mockResolvedValue(instance);
-    const canvas = { acquireShared } as unknown as ConstructorParameters<typeof CanvasBridge>[0];
-    const bridge = new CanvasBridge(canvas, { listingEnabled: true });
-    const ctx = createMockContext({ tenantId: 'test-tenant' });
-
-    const err = await bridge.query(ctx, 'SELECT 1').catch((e) => e);
-    expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
-    expect(err.data.reason).toBe('system_catalog_access');
-    expect(err.data.catalog).toBe('information_schema');
-    expect(err.data.recovery.hint).toBe(SYSTEM_CATALOG_HINT);
-    expect(err.message).toContain('information_schema');
-  });
-
-  // #60 — the framework's register_as_clash error carries reason + tableName but no
-  // recovery hint. The bridge rebuilds it with the declared contract recovery text.
-  it('framework register_as_clash → declared recovery hint attached, reason + tableName preserved (#60)', async () => {
-    const { McpError } = await import('@cyanheads/mcp-ts-core/errors');
-    const structured = Object.assign(
-      new McpError(
-        JsonRpcErrorCode.ValidationError,
-        'Canvas table "df_ABCDE_12345" already exists. Drop it before reusing the name.',
-      ),
-      { data: { reason: 'register_as_clash', tableName: 'df_ABCDE_12345' } },
-    );
-    const instance = {
-      canvasId: 'cid_test',
-      query: vi.fn().mockRejectedValue(structured),
-    };
-    const acquireShared = vi.fn().mockResolvedValue(instance);
-    const canvas = { acquireShared } as unknown as ConstructorParameters<typeof CanvasBridge>[0];
-    const bridge = new CanvasBridge(canvas, { listingEnabled: true });
-    const ctx = createMockContext({ tenantId: 'test-tenant' });
-
-    const err = await bridge
-      .query(ctx, 'SELECT 1', { registerAs: 'df_ABCDE_12345' })
-      .catch((e) => e);
-    expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
-    expect(err.data.reason).toBe('register_as_clash');
-    expect(err.data.tableName).toBe('df_ABCDE_12345');
-    expect(err.data.recovery.hint).toMatch(/secedgar_dataframe_drop/);
-    expect(err.message).toContain('df_ABCDE_12345');
-  });
-
   it('unclassified DuckDB error → generic invalid_sql reason (#47)', async () => {
     const instance = {
       canvasId: 'cid_test',
@@ -336,64 +344,6 @@ describe('CanvasBridge.query error classification (#47)', () => {
       code: JsonRpcErrorCode.ValidationError,
       data: { reason: 'invalid_sql' },
     });
-  });
-
-  // #54 — framework gate emits internal SDK method names in missing_table hint;
-  // bridge catch rewrites it with an agent-facing recovery hint.
-  it('framework missing_table McpError → rewritten with agent-facing recovery hint (#54)', async () => {
-    const { McpError } = await import('@cyanheads/mcp-ts-core/errors');
-    const frameworkErr = Object.assign(
-      new McpError(JsonRpcErrorCode.NotFound, 'Canvas table "mydata" does not exist.'),
-      {
-        data: {
-          reason: 'missing_table',
-          recovery: {
-            hint: 'Re-stage the table via registerTable() or call describe() to see what tables are currently available.',
-          },
-        },
-      },
-    );
-    const instance = {
-      canvasId: 'cid_test',
-      query: vi.fn().mockRejectedValue(frameworkErr),
-    };
-    const acquireShared = vi.fn().mockResolvedValue(instance);
-    const canvas = { acquireShared } as unknown as ConstructorParameters<typeof CanvasBridge>[0];
-    const bridge = new CanvasBridge(canvas, { listingEnabled: true });
-    const ctx = createMockContext({ tenantId: 'test-tenant' });
-
-    const err = await bridge.query(ctx, 'SELECT * FROM mydata').catch((e) => e);
-    expect(err.code).toBe(JsonRpcErrorCode.NotFound);
-    expect(err.data.reason).toBe('missing_table');
-    expect(err.data.recovery.hint).toMatch(/secedgar_dataframe_describe/);
-    expect(err.data.recovery.hint).not.toMatch(/registerTable|describe\(\)/);
-  });
-
-  it('framework missing_table for lowercase df_ handle → agent-facing recovery hint (#54)', async () => {
-    const { McpError } = await import('@cyanheads/mcp-ts-core/errors');
-    const frameworkErr = Object.assign(
-      new McpError(JsonRpcErrorCode.NotFound, 'Canvas table "df_xxxxx_yyyyy" does not exist.'),
-      {
-        data: {
-          reason: 'missing_table',
-          recovery: {
-            hint: 'Re-stage the table via registerTable() or call describe() to see what tables are currently available.',
-          },
-        },
-      },
-    );
-    const instance = {
-      canvasId: 'cid_test',
-      query: vi.fn().mockRejectedValue(frameworkErr),
-    };
-    const acquireShared = vi.fn().mockResolvedValue(instance);
-    const canvas = { acquireShared } as unknown as ConstructorParameters<typeof CanvasBridge>[0];
-    const bridge = new CanvasBridge(canvas, { listingEnabled: true });
-    const ctx = createMockContext({ tenantId: 'test-tenant' });
-
-    const err = await bridge.query(ctx, 'SELECT * FROM df_xxxxx_yyyyy').catch((e) => e);
-    expect(err.data.reason).toBe('missing_table');
-    expect(err.data.recovery.hint).toMatch(/secedgar_dataframe_describe/);
   });
 
   // #74 — mcp-ts-core 0.13.22's gate refuses every non-SELECT before it is prepared,
@@ -435,79 +385,32 @@ describe('CanvasBridge.query error classification (#47)', () => {
   /**
    * The gate's invalid_sql carries statementType 'UNKNOWN' as non_select_statement
    * does; the rewrap drops it the same way, the gate's error kept on cause for the log.
-   * Its hint is written per engine error class and kept, with the gate's generic
-   * reference to a describe tool naming this server's — except the two hints that
-   * send the caller to list the staged tables, a listing refused over HTTP with auth
-   * none (#242), which are replaced. A reworded one keeps the substitution.
+   * The `recovery` stays the gate's own object: the framework knows its default hints by
+   * identity, and replaces only those with the one the tool declares.
    */
-  it.each([
-    {
-      shape: 'an unknown column',
-      binderMessage:
-        'Binder Error: Referenced column "nope" not found in FROM clause!\nCandidate bindings: "label"',
-      gateHint:
-        "Correct the column or function the message names; list the staged columns with this server's dataframe-describe tool.",
-      hint: 'Correct the column or function the message names; list the staged columns with secedgar_dataframe_describe.',
-    },
-    {
-      shape: 'an unknown function',
-      binderMessage: 'Catalog Error: Scalar Function with name nope does not exist!',
-      gateHint:
-        "Correct the function, type, collation, or schema name the message reports missing — list the staged tables with this server's dataframe-describe tool.",
-      hint: 'Correct the function, type, collation, or schema name the message reports missing; reference each df_<id> table by its bare name.',
-    },
-    {
-      shape: 'a file the engine could not read',
-      binderMessage: 'IO Error: No files found that match the pattern "x"',
-      gateHint:
-        "Send a read-only SELECT over the staged tables — list them with this server's dataframe-describe tool. This surface reads no files and cannot create, alter, or drop anything.",
-      hint: SQL_READ_ONLY_HINT,
-    },
-    {
-      shape: 'an unknown function, the gate’s listing hint reworded',
-      binderMessage: 'Catalog Error: Scalar Function with name nope does not exist!',
-      gateHint:
-        "Correct the function or type the message reports missing — list the staged tables with this server's dataframe-describe tool.",
-      hint: 'Correct the function or type the message reports missing — list the staged tables with secedgar_dataframe_describe.',
-    },
-    {
-      shape: 'a syntax error, whose hint names no tool',
-      binderMessage: 'Parser Error: syntax error at or near "FORM"',
-      gateHint:
-        'Fix the SQL syntax the message names and send a single read-only SELECT. Put AS before an alias that is a SQL keyword, or double-quote it.',
-      hint: 'Fix the SQL syntax the message names and send a single read-only SELECT. Put AS before an alias that is a SQL keyword, or double-quote it.',
-    },
-  ])(
-    'invalid_sql for $shape → rewrapped without statementType, message, detail, and hint kept (#251)',
-    async ({ binderMessage, gateHint, hint }) => {
-      const { McpError } = await import('@cyanheads/mcp-ts-core/errors');
-      const gateErr = new McpError(
-        JsonRpcErrorCode.ValidationError,
-        `Canvas query failed to prepare: ${binderMessage}`,
-        {
-          reason: 'invalid_sql',
-          statementType: 'UNKNOWN',
-          binderMessage,
-          recovery: { hint: gateHint },
-        },
-      );
-      const instance = {
-        canvasId: 'cid_test',
-        query: vi.fn().mockRejectedValue(gateErr),
-      };
-      const acquireShared = vi.fn().mockResolvedValue(instance);
-      const canvas = { acquireShared } as unknown as ConstructorParameters<typeof CanvasBridge>[0];
-      const bridge = new CanvasBridge(canvas, { listingEnabled: true });
-      const ctx = createMockContext({ tenantId: 'test-tenant' });
+  it('invalid_sql → rewrapped without statementType, its message, detail, and recovery object kept (#251)', async () => {
+    const { McpError } = await import('@cyanheads/mcp-ts-core/errors');
+    const binderMessage = 'Binder Error: Referenced column "nope" not found in FROM clause!';
+    const recovery = { hint: 'Correct the column or function the message names.' };
+    const gateErr = new McpError(
+      JsonRpcErrorCode.ValidationError,
+      `Canvas query failed to prepare: ${binderMessage}`,
+      { reason: 'invalid_sql', statementType: 'UNKNOWN', binderMessage, recovery },
+    );
+    const instance = { canvasId: 'cid_test', query: vi.fn().mockRejectedValue(gateErr) };
+    const acquireShared = vi.fn().mockResolvedValue(instance);
+    const canvas = { acquireShared } as unknown as ConstructorParameters<typeof CanvasBridge>[0];
+    const bridge = new CanvasBridge(canvas, { listingEnabled: true });
+    const ctx = createMockContext({ tenantId: 'test-tenant' });
 
-      const err = await bridge.query(ctx, 'SELECT nope FROM df_AAAAA_BBBBB').catch((e) => e);
-      expect(err).not.toBe(gateErr);
-      expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
-      expect(err.message).toBe(`Canvas query failed to prepare: ${binderMessage}`);
-      expect(err.data).toEqual({ reason: 'invalid_sql', binderMessage, recovery: { hint } });
-      expect(err.cause).toBe(gateErr);
-    },
-  );
+    const err = await bridge.query(ctx, 'SELECT nope FROM df_AAAAA_BBBBB').catch((e) => e);
+    expect(err).not.toBe(gateErr);
+    expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(err.message).toBe(`Canvas query failed to prepare: ${binderMessage}`);
+    expect(err.data).toEqual({ reason: 'invalid_sql', binderMessage, recovery });
+    expect(err.data.recovery).toBe(recovery);
+    expect(err.cause).toBe(gateErr);
+  });
 
   it('invalid_sql with no hint → rewrapped with none, for the contract recovery to fill (#251)', async () => {
     const { McpError } = await import('@cyanheads/mcp-ts-core/errors');

@@ -19,9 +19,6 @@ import {
   DATAFRAME_NAME_RE,
   getCanvasBridge,
   MISSING_TABLE_HINT,
-  REGISTER_AS_CLASH_HINT,
-  SQL_READ_ONLY_HINT,
-  SYSTEM_CATALOG_HINT,
 } from '@/services/canvas-bridge/canvas-bridge.js';
 
 /**
@@ -41,24 +38,14 @@ function escapeTableCell(text: string): string {
 
 /**
  * The rendered table's columns, in projection order, then each key a row holds
- * that none of them names, in first-appearance order. DuckDB keys the k-th
- * repeat of a projection name `a:k` in the row while `columns` repeats `a`, so
- * each repeat is read by that key where it was projected: every row value lands
- * in `content[]` once. Rows are read by these names, not their own key order,
- * which lists integer-like keys (a `"2023"` column) first.
+ * that none of them names, in first-appearance order, so every row value lands in
+ * `content[]` once. The canvas names the k-th repeat of a projection name `a:k`, as
+ * the row's key does; an alias spelled `a:1` beside a repeat of `a` shares that key,
+ * so `columns` lists it twice and it prints once. Rows are read by these names, not
+ * their own key order, which lists integer-like keys (a `"2023"` column) first.
  */
 function tableColumns(columns: readonly string[], rows: readonly Record<string, unknown>[]) {
-  const repeats = new Map<string, number>();
-  const names = new Set<string>();
-  for (const name of columns) {
-    const k = repeats.get(name) ?? 0;
-    repeats.set(name, k + 1);
-    names.add(k === 0 ? name : `${name}:${k}`);
-  }
-  for (const row of rows) {
-    for (const key of Object.keys(row)) names.add(key);
-  }
-  return [...names];
+  return [...new Set([...columns, ...rows.flatMap((row) => Object.keys(row))])];
 }
 
 /** Most rows one query returns; `preview` and `row_limit` above it are served at it (#197). */
@@ -120,7 +107,8 @@ export const dataframeQueryTool = tool('secedgar_dataframe_query', {
       reason: 'system_catalog_access',
       code: JsonRpcErrorCode.ValidationError,
       when: 'The SQL query references a denied DuckDB system catalog (information_schema, pg_catalog, sqlite_master, duckdb_*), or names a column alias, table alias, or CTE spelled like one',
-      recovery: SYSTEM_CATALOG_HINT,
+      recovery:
+        'Query only the df_<id> tables, by the name the producing tool returned in its `dataset` field; a column alias, table alias, or CTE named like a DuckDB metadata view (the name the message gives) is refused too, so rename it.',
       thrownBy: 'service',
     },
     {
@@ -135,7 +123,7 @@ export const dataframeQueryTool = tool('secedgar_dataframe_query', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'The SELECT fails to prepare — an unknown column or an invalid expression — or hits an engine error no more specific reason covers',
       recovery:
-        'Check SQL syntax, column names, and table references against secedgar_dataframe_describe.',
+        'Correct the column or function the message names; secedgar_dataframe_describe on the df_<id> name lists its columns.',
       thrownBy: 'service',
     },
     {
@@ -147,10 +135,19 @@ export const dataframeQueryTool = tool('secedgar_dataframe_query', {
       thrownBy: 'service',
     },
     {
+      reason: 'query_out_of_memory',
+      code: JsonRpcErrorCode.DatabaseError,
+      when: 'The engine ran out of canvas memory checking or running the SELECT; the staged tables stay usable',
+      recovery:
+        'Filter rows before unnesting or aggregating, select fewer or narrower columns, or aggregate in stages through register_as. Queries running at once share the memory, so a small one may only need a retry; if it still does not fit, the operator can raise CANVAS_DEFAULT_MEMORY_LIMIT_MB.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'register_as_clash',
       code: JsonRpcErrorCode.ValidationError,
       when: 'The register_as target name already exists on the canvas',
-      recovery: REGISTER_AS_CLASH_HINT,
+      recovery:
+        'Drop the existing dataframe with secedgar_dataframe_drop (when enabled), choose a different df_XXXXX_XXXXX name, or omit register_as.',
       thrownBy: 'service',
     },
     {
@@ -172,7 +169,7 @@ export const dataframeQueryTool = tool('secedgar_dataframe_query', {
     {
       reason: 'denied_function',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The SQL calls a file-reading or external-data table function (read_csv, read_parquet, glob), a function that reads an engine setting (current_setting, current_schema — an unqualified current_schema is refused even where it names a column, which reads qualified as <table>.current_schema), or one that runs SQL or names a table from a string (query_table, or query() over anything but a single string literal)',
+      when: 'The SQL calls a file-reading or external-data table function (read_csv, read_parquet, glob), a function that reads an engine setting (current_setting, current_schema — an unqualified current_schema is refused even where it names a column, which reads qualified as <table>.current_schema), or one that runs or binds SQL or names a table from a string (query_table, json_serialize_plan, json_execute_serialized_sql, query() over anything but a single string literal, or the histogram() and histogram_values() table macros over a computed source)',
       recovery:
         'Remove the function the message names, or qualify a column it names with its table, and query only the df_<id> tables the data tools returned.',
       thrownBy: 'service',
@@ -180,8 +177,9 @@ export const dataframeQueryTool = tool('secedgar_dataframe_query', {
     {
       reason: 'sql_read_only',
       code: JsonRpcErrorCode.ValidationError,
-      when: "The SQL names a file as a table (FROM 'data.csv') — the dataframe engine reads no files",
-      recovery: SQL_READ_ONLY_HINT,
+      when: "The SQL names a file as a table (FROM 'data.csv', or a dotted string other than 'main.<name>' as the source of histogram()) — the dataframe engine reads no files",
+      recovery:
+        'Query only the df_<id> tables, by the name the producing tool returned in its `dataset` field, referenced by bare name; this surface reads no files and cannot create, alter, or drop anything.',
       thrownBy: 'service',
     },
     {
