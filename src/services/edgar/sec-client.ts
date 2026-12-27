@@ -23,12 +23,16 @@ import { getServerConfig } from '@/config/server-config.js';
 import { sleep, untilAborted } from './abort-waits.js';
 import type { CallScope } from './call-scope.js';
 import { eftsBackendFailure } from './efts-errors.js';
+import { gzipInit } from './gzip-body.js';
 import {
   discardBody,
   errorBodyHead,
   type HeadCutoff,
   readBody,
   readBytes,
+  type StreamedBody,
+  streamBytes,
+  type TakeChunk,
 } from './response-body.js';
 import {
   ATTEMPT_HEADERS_TIMEOUT_MS,
@@ -211,6 +215,22 @@ export class SecClient {
   /** {@link fetchBody} for a body kept as the bytes SEC sent: `null` on 404. */
   tryFetchBytes(url: string, scope: CallScope): Promise<Uint8Array | null> {
     return this.fetchBody(url, false, scope, (response) => readBytes(response, scope));
+  }
+
+  /**
+   * {@link fetchBody} for a body handed to a consumer as its bytes arrive, never held whole:
+   * `null` on 404, else whether the consumer got all of it. `begin` runs once for each attempt
+   * SEC answers with a 2xx and returns what takes that attempt's chunks, so it is where a
+   * consumer drops what an earlier, broken attempt left. A consumer that stops the read early
+   * has read its fill, not failed. An error it throws ends the request as that error: never
+   * retried, and never relabeled as SEC's.
+   */
+  tryStreamBytes(
+    url: string,
+    scope: CallScope,
+    begin: () => TakeChunk | Promise<TakeChunk>,
+  ): Promise<StreamedBody | null> {
+    return this.fetchBody(url, false, scope, (response) => streamBytes(response, scope, begin));
   }
 
   /** {@link fetchBody} for a body read as text, only its head when `cutoff` is given. */
@@ -580,7 +600,7 @@ async function fetchUntilHeaders(
   scope.signal.addEventListener('abort', cancel, { once: true });
   const dispatchedAt = Date.now();
   try {
-    const response = await globalThis.fetch(url, { headers, signal: controller.signal });
+    const response = await globalThis.fetch(url, gzipInit({ headers, signal: controller.signal }));
     return { kind: 'answered', response, waitedMs: Date.now() - dispatchedAt };
   } catch (rejection) {
     if (scope.signal.aborted) throw rejection;

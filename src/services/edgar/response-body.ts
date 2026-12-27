@@ -1,11 +1,13 @@
 /**
  * @fileoverview Reads SEC response bodies: chunk by chunk under an idle limit and the call's
- * failure budget, as text, as bytes, or only the head of an error's body.
+ * failure budget, as text, as bytes, handed to a consumer as they arrive, or only the head of an
+ * error's body.
  * @module services/edgar/response-body
  */
 
 import { type BodyCharset, BodyTextDecoder } from './body-text-decoder.js';
 import type { CallScope } from './call-scope.js';
+import { decodedBody } from './gzip-body.js';
 import {
   BODY_IDLE_TIMEOUT_MS,
   type BodyFailedAttempt,
@@ -83,44 +85,80 @@ export async function readBytes(
   return { kind: 'read', value };
 }
 
+/** How a streamed body ended: `whole` once every byte was handed over, false when the consumer stopped it. */
+export interface StreamedBody {
+  readonly whole: boolean;
+}
+
 /**
- * Hand one attempt's body to `take` chunk by chunk, until it ends (`whole`) or `take`
- * returns true, failing the read once no bytes arrive for the lesser of
- * {@link BODY_IDLE_TIMEOUT_MS} and the call's failure budget left (#179). The one place
- * an attempt's body is read (#181). The body is cancelled once the read stops, so an
+ * Hand one attempt's body to a consumer of its own, through {@link readChunks}. `begin` runs
+ * before the first byte is read, so each attempt starts over with a fresh {@link TakeChunk}. Its
+ * errors, like the consumer's, leave as they came.
+ */
+export async function streamBytes(
+  response: Response,
+  scope: CallScope,
+  begin: () => TakeChunk | Promise<TakeChunk>,
+): Promise<BodyOutcome<StreamedBody>> {
+  let take: TakeChunk;
+  try {
+    take = await begin();
+  } catch (error) {
+    await discardBody(response);
+    throw error;
+  }
+  const end = await readChunks(response, scope, take);
+  return end.kind === 'body_failed' ? end : { kind: 'read', value: { whole: end.whole } };
+}
+
+/**
+ * Takes one chunk of a body. The next is not read until it settles, so a slow consumer holds
+ * the download back instead of buffering it. Answering `true` ends the read there.
+ */
+export type TakeChunk = (chunk: Uint8Array) => boolean | Promise<boolean>;
+
+/**
+ * Hand one attempt's body, decoded ({@link decodedBody}), to `take` chunk by chunk, until
+ * it ends (`whole`) or `take` answers true, failing the read once no bytes arrive for the
+ * lesser of {@link BODY_IDLE_TIMEOUT_MS} and the call's failure budget left (#179). The one
+ * place an attempt's body is read (#181). The body is cancelled once the read stops, so an
  * early stop, a stall, and the caller's cancel all release the connection without
  * reading the rest; a cancel that fails is not a body failure, since the body is being
  * discarded either way. Once the caller's signal has fired, the read's rejection is
- * rethrown as it came, never a body failure.
+ * rethrown as it came, never a body failure. Only a rejected read is one: what `take` throws
+ * is its own failure, a full disk say, and leaves as it came, and the time it takes is never
+ * counted as SEC stalling.
  */
 async function readChunks(
   response: Response,
   scope: CallScope,
-  take: (chunk: Uint8Array) => boolean,
-): Promise<{ readonly kind: 'read'; readonly whole: boolean } | BodyFailedAttempt> {
-  if (!response.body) return { kind: 'read', whole: true };
+  take: TakeChunk,
+): Promise<({ readonly kind: 'read' } & StreamedBody) | BodyFailedAttempt> {
+  const body = decodedBody(response);
+  if (!body) return { kind: 'read', whole: true };
   const stalled = new DOMException("No body bytes within the read's idle limit.", 'TimeoutError');
-  const reader = response.body.getReader();
-  let capMs = 0;
-  let readFrom = 0;
+  const reader = body.getReader();
   try {
     for (;;) {
-      capMs = Math.min(BODY_IDLE_TIMEOUT_MS, scope.remainingMs);
-      readFrom = Date.now();
-      const { done, value } = await nextChunk(reader, stalled, capMs, scope.signal);
-      if (done) return { kind: 'read', whole: true };
-      if (take(value)) return { kind: 'read', whole: false };
+      const capMs = Math.min(BODY_IDLE_TIMEOUT_MS, scope.remainingMs);
+      const readFrom = Date.now();
+      let next: Awaited<ReturnType<typeof nextChunk>>;
+      try {
+        next = await nextChunk(reader, stalled, capMs, scope.signal);
+      } catch (rejection) {
+        if (scope.signal.aborted) throw rejection;
+        // A stall is this read's own idle marker, recognized by identity.
+        return {
+          kind: 'body_failed',
+          capMs,
+          rejection,
+          stalled: rejection === stalled,
+          waitedMs: Date.now() - readFrom,
+        };
+      }
+      if (next.done) return { kind: 'read', whole: true };
+      if (await take(next.value)) return { kind: 'read', whole: false };
     }
-  } catch (rejection) {
-    if (scope.signal.aborted) throw rejection;
-    // A stall is this read's own idle marker, recognized by identity.
-    return {
-      kind: 'body_failed',
-      capMs,
-      rejection,
-      stalled: rejection === stalled,
-      waitedMs: Date.now() - readFrom,
-    };
   } finally {
     await reader.cancel().catch(() => {
       /* the body is being discarded; a cancel racing its end has nothing to report */
