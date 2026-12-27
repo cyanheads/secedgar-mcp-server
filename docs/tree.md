@@ -1,6 +1,6 @@
 # secedgar-mcp-server - Directory Structure
 
-Generated on: 2026-12-27 19:28:50
+Generated on: 2026-12-27 20:39:33
 
 ```text
 secedgar-mcp-server/
@@ -40,6 +40,7 @@ secedgar-mcp-server/
 │   ├── 0.21.x/
 │   ├── 0.22.x/
 │   ├── 0.23.x/
+│   ├── 0.24.x/
 │   ├── 0.3.x/
 │   ├── 0.4.x/
 │   ├── 0.5.x/

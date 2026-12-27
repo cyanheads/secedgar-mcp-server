@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
 title: secedgar-mcp-server
-abstract: "Model Context Protocol (MCP) server for SEC EDGAR. Finds U.S. public companies by ticker, name, or CIK; searches filings since 1993, with full text from 2001; retrieves filing text by accession number; and reads XBRL financial data by company, across named companies, or across all reporting companies. Ownership data covers Form 4 insider transactions, 13F institutional holdings, SCHEDULE 13D and 13G beneficial owners, and NPORT-P fund portfolios."
+abstract: "Model Context Protocol (MCP) server for SEC EDGAR. Finds U.S. public companies by ticker, name, or CIK; searches filings since 1993, with full text from 2001; retrieves filing text by accession number; and reads XBRL financial data by company, across named companies, or across all reporting companies, with one filing's figures broken down by segment, product, or region. Ownership data covers Form 4 insider transactions, 13F institutional holdings, SCHEDULE 13D and 13G beneficial owners, and NPORT-P fund portfolios."
 type: software
 authors:
   - family-names: Hand

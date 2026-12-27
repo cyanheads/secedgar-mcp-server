@@ -6,7 +6,7 @@
     "url": "https://github.com/cyanheads/secedgar-mcp-server",
     "source": "github"
   },
-  "version": "0.23.8",
+  "version": "0.24.0",
   "remotes": [
     {
       "type": "streamable-http",
@@ -19,7 +19,7 @@
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@cyanheads/secedgar-mcp-server",
       "runtimeHint": "npx",
-      "version": "0.23.8",
+      "version": "0.24.0",
       "environmentVariables": [
         {
           "name": "EDGAR_USER_AGENT",
@@ -33,6 +33,12 @@
           "format": "number",
           "isRequired": false,
           "default": "600"
+        },
+        {
+          "name": "EDGAR_SAVE_DIR",
+          "description": "Existing folder secedgar_save_document saves filing documents into: an absolute path, or one starting with ~/. Unset leaves the tool off.",
+          "format": "filepath",
+          "isRequired": false
         },
         {
           "name": "MCP_LOG_LEVEL",
@@ -51,7 +57,7 @@
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@cyanheads/secedgar-mcp-server",
       "runtimeHint": "npx",
-      "version": "0.23.8",
+      "version": "0.24.0",
       "environmentVariables": [
         {
           "name": "EDGAR_USER_AGENT",

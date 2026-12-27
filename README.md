@@ -1,13 +1,13 @@
 <div align="center">
   <h1>@cyanheads/secedgar-mcp-server</h1>
-  <p><b>Search and read SEC EDGAR filings, compare XBRL financials, and look up insider trades, 13F holdings, 5% owners, and fund portfolios via MCP. STDIO or Streamable HTTP.</b>
-  <div>16 Tools (+1 opt-in) • 2 Resources • 1 Prompt</div>
+  <p><b>Search and read SEC EDGAR filings, compare XBRL financials, break figures down by segment or region, and look up insider trades, 13F holdings, 5% owners, and fund portfolios via MCP. STDIO or Streamable HTTP.</b>
+  <div>17 Tools (+3 opt-in) • 2 Resources • 1 Prompt</div>
   </p>
 </div>
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.23.8-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/secedgar-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/secedgar-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/secedgar-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.24.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/secedgar-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/secedgar-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/secedgar-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -29,7 +29,7 @@
 
 ## Overview
 
-SEC EDGAR filings, XBRL financials, and ownership data. Look up a company by ticker, name, or CIK, search and read its filings back to 1993, compare financials across companies, and trace ownership through insider trades, 13F holdings, 13D and 13G stakes, and fund portfolios. No API key required. Runs as a stdio process, a local Streamable HTTP server, or the public hosted endpoint above. Ships the `secedgar-guide` agent skill (`skill://secedgar-guide/SKILL.md`), which MCP clients read for choosing between the ownership tools, where each identifier comes from, and what to check before reporting a filing, figure, or holder as absent.
+SEC EDGAR filings, XBRL financials, and ownership data. Look up a company by ticker, name, or CIK, search and read its filings back to 1993, compare financials across companies, break one filing's figures down by segment, product, or region, and trace ownership through insider trades, 13F holdings, 13D and 13G stakes, and fund portfolios. No API key required. Runs as a stdio process, a local Streamable HTTP server, or the public hosted endpoint above. Ships the `secedgar-guide` agent skill (`skill://secedgar-guide/SKILL.md`), which MCP clients read for choosing between the ownership tools, where each identifier comes from, and what to check before reporting a filing, figure, or holder as absent.
 
 ### Tools
 
@@ -38,15 +38,18 @@ SEC EDGAR filings, XBRL financials, and ownership data. Look up a company by tic
 | `secedgar_company_search` | Find a company by ticker, name, or CIK, with its entity details and recent filings |
 | `secedgar_search_filings` | Search filings since 1993: full text from 2001, by form and company before that |
 | `secedgar_get_filing` | Read a filing's text by page, by section, or from a phrase, and list its documents |
+| `secedgar_get_filing_facts` | Read one filing's XBRL facts by segment, product, region, or any other axis |
+| `secedgar_save_document` | Save one document of a filing as a file; stdio only, off unless `EDGAR_SAVE_DIR` is set |
 | `secedgar_get_financials` | Get one company's reported history for one line item, such as revenue or diluted EPS |
 | `secedgar_get_snapshot` | Get one company's latest value for every supported line item |
 | `secedgar_get_material_events` | List a company's 8-K filings with their item codes decoded |
 | `secedgar_get_insider_transactions` | List Form 4 trades by a company's insiders, or by one insider across companies |
+| `secedgar_screen_insider_trades` | Rank companies by how many insiders bought or sold in the open market; off unless the mirror is on |
 | `secedgar_get_institutional_holdings` | List one institutional manager's 13F holdings for a quarter |
-| `secedgar_find_holders` | Find the institutional managers that reported holding a company |
+| `secedgar_find_holders` | Find the institutional managers that reported holding a company, ranked by position size where the mirror has the quarter |
 | `secedgar_get_beneficial_owners` | List 13D and 13G filings by a company's 5% owners, or by one holder across companies |
 | `secedgar_get_fund_holdings` | List an ETF's or mutual fund's portfolio from its NPORT-P report |
-| `secedgar_fetch_frames` | Rank every reporting company on one line item for one period |
+| `secedgar_fetch_frames` | Rank every reporting company, or one industry, on one line item for one period |
 | `secedgar_compare_companies` | Compare 2–10 companies on up to 8 line items |
 | `secedgar_search_concepts` | Find the names the financial tools accept, or the XBRL tags one company reports |
 | `secedgar_dataframe_describe` | Show a staged dataframe's columns, source, row count, and expiry |
@@ -80,7 +83,7 @@ SEC EDGAR filings, XBRL financials, and ownership data. Look up a company by tic
 
 ### `secedgar_search_filings` <sub>tool</sub>
 
-- `query` searches the text of filings since 2001, with quoted phrases, `OR`, `-` or `NOT` to exclude, a trailing `*` wildcard, and `NEAR(5)`. Add one `ticker:` or `cik:` term to search a single company. A query EDGAR can't run fails as `unsupported_query_syntax`, with the searches to run instead
+- `query` searches the text of filings since 2001, with quoted phrases, `OR` (which joins only the word or quoted phrase on each side), `-` or `NOT` to exclude, a trailing `*` wildcard, and `NEAR(5)`. Add one `ticker:` or `cik:` term to search a single company. A query EDGAR can't run fails as `unsupported_query_syntax`, with the searches to run instead
 - Leave `query` out to browse by `forms` or company. Filings from 1993 to 2000 come from EDGAR's archives, where a text search needs a `ticker:` or `cik:` term and reads up to 50 filings
 - Returns one row per filing, up to 100 per page (default 20). `total` is a minimum unless `total_is_exact` is true, and sorting by date only orders the top 100 matches, so narrow a broad search or page through it with `sort: "relevance"`
 - Text such as `NVIDIA 10-K 2025` matches every filer's documents. When a query reads like a company and a form, the notice gives the same search limited to that company
@@ -89,9 +92,28 @@ SEC EDGAR filings, XBRL financials, and ownership data. Look up a company by tic
 
 ### `secedgar_get_filing` <sub>tool</sub>
 
-- `accession_number` with or without dashes. `cik` is optional and speeds up the lookup. `document` reads an exhibit by its filename or SEC type (`EX-99.1`), both listed under `documents`; entries marked `binary`, such as scans and PDFs, have no readable text
+- `accession_number` with or without dashes. `cik` is optional and speeds up the lookup. `document` reads an exhibit by its filename or SEC type (`EX-99.1`), both listed under `documents`; entries marked `binary`, such as scans and PDFs, have no readable text, and the refusal gives their SEC.gov link. `documents_url` is the filing's folder on SEC.gov
+- Ticked and unticked boxes on a form print as `[x]` and `[ ]`
 - Returns up to `content_limit` characters per page (default 50,000, max 200,000). `section` opens at a heading such as `item 7` or at a statement such as `income statement`, and `find` opens at a phrase and lists up to 20 places it occurs. To read on, pass `next_offset` as `offset` and leave `section` and `find` out
 - `later_filings` lists later amendments to an annual or quarterly report, and later amendments or withdrawals of a registration statement. When it's absent, the notice says what wasn't checked
+
+---
+
+### `secedgar_get_filing_facts` <sub>tool</sub>
+
+- Reads one filing's own XBRL, including what SEC's company facts leave out: figures broken down by segment, product, region, or any other axis, and filings that never reach them, such as a proxy statement's pay table or a fund's report
+- `concept` picks a figure by friendly name or XBRL tag, and `axis` (`segment`, `product`, `geography`, or an axis named in `axes`) what it is broken down by. Returns up to 200 facts per page (default 50), and each call stages the whole filing as a dataframe
+- `breakdowns` checks each axis against the company-wide value. An axis often holds a subtotal beside its parts, and rows on different axes should never be added together
+- A filing with no XBRL fails as `no_xbrl`, and an XBRL instance listed above 100,000,000 bytes as `instance_too_large`. A call waits up to 45 seconds for a large filing; the read goes on, so a retry picks it up
+
+---
+
+### `secedgar_save_document` <sub>tool</sub>
+
+- Saves one document, as SEC serves it, into the folder `EDGAR_SAVE_DIR` names, and returns its path and size. Stdio only, and off until the variable is set. The folder must already exist
+- Without `document`, saves the primary document as filed, such as a PDF or a Form 4's XML. When SEC doesn't serve it, saves the full submission and says so
+- Never replaces a file: a name already taken fails as `file_exists` with its path. A file downloads as `.secedgar-<id>.part` and takes its name once whole, so a killed server can leave a `.part` behind
+- SEC adds a script tag to the HTML it serves, and its listed file sizes are approximate
 
 ---
 
@@ -126,6 +148,17 @@ SEC EDGAR filings, XBRL financials, and ownership data. Look up a company by tic
 - Reads up to 100 Form 4 filings per call, the newest by default or those in a `filed_after` / `filed_before` range back to mid-2003. Up to 100 transactions come back inline (default 20), and the notice says how to continue
 - `shares_traded` is always positive, so take the sign from `direction`. Leave out rows with `amended_by` when adding trades up, since a later 4/A replaces them. Rows also carry option terms, footnotes, and the filing's Rule 10b5-1 box
 - `open_market_by_month` counts and totals open-market purchases and sales per month, with the number of insiders on each side. It covers every filing read, whatever `transaction_type` and `limit` say
+- A trade that related filers each report counts once in those totals when their forms tie it to one holder, while `transactions` lists every report. A side of a month has no amount when one of its trades has no size or no usable price
+
+---
+
+### `secedgar_screen_insider_trades` <sub>tool</sub>
+
+- Ranks companies across the market by how many officers and directors bought (the default) or sold (`transaction_type`) in the open market, by trade date. The window is the 30 days up to the last filing date stored unless `traded_after` or `traded_before` say otherwise, and at most 366 days
+- `min_insiders` defaults to 3. Returns up to 100 companies (default 20), and `min_value_usd` sets a floor on the amount traded
+- People on one joint filing are one insider, a trade that several filings tie to one holder counts once, and filings by 10% owners alone are left out. `value_usd` is absent when a counted trade has no usable price
+- Code `P` includes purchases under employee share plans, so a company with many small ones can rank high; raise `min_value_usd`. Filter `unpriced IS NULL` before summing prices in the dataframe
+- Reads the local mirror and sends nothing to SEC, so it is off unless `EDGAR_MIRROR_ENABLED=true`. Load it with `bun run mirror:init insiders`
 
 ---
 
@@ -134,6 +167,8 @@ SEC EDGAR filings, XBRL financials, and ownership data. Look up a company by tic
 - `company` is the manager that filed the 13F, never a company it holds. A CIK is the most reliable input. `quarter` is `YYYY-QN`; leave it out for the latest report. Pass `compare_to` (`YYYY-QN`, with `consolidate: true`) to attach that quarter's shares and values to each holding and list `exited_positions`
 - Positions come largest first, up to 500 per page (default 20), with amendments for the quarter already applied and listed in `amendments`. `total_market_value_usd` is the whole portfolio, not the page. `consolidate: false` returns the raw table rows
 - Form 13F values a put or call at its underlying shares. The notice says how much of the total is options
+- Each position carries the `ticker` its CUSIP had in SEC's fails-to-deliver files up to the report date; foreign listings and bonds have none, and the notice counts the rows without one
+- Some filings since 2023 still give values in thousands, and a few older ones already gave dollars. They are recognized by the share prices they imply, read in the right unit, and named in the notice
 - A 13F can leave positions out: `other_managers_reporting` names managers that report some of them, and `confidential_omitted` marks a confidentiality request. A quarter covered only by a 13F-NT notice fails as `no_filings_found`
 
 ---
@@ -142,8 +177,9 @@ SEC EDGAR filings, XBRL financials, and ownership data. Look up a company by tic
 
 - `issuer` is the company being held, by ticker, CIK, or name. A ticker searches whatever traded under it that quarter; a CIK or name follows the company through ticker changes, so `Meta Platforms` finds its 2019 holders under `FB`. `quarter` defaults to the newest one past its 45-day filing deadline
 - The CUSIP is looked up in SEC data, or pass `cusip` yourself. Each share class has its own, so search each one separately. `resolvedAs` gives the CUSIP and says when it belonged to another company then; with no `resolved_issuer_name`, SEC's data did not show whose it was
-- Check `search_mode`. `cusip` matched the security's identifier. `name` matched only the company's name in the filing text, which can miss holders and include unrelated companies
-- Returns up to 100 managers inline (default 20) from at most 500 filings, in no order of size. Pass a `filer_cik` to `secedgar_get_institutional_holdings` to see the position
+- With the mirror on, the quarter stored, and a CUSIP known, every manager comes back ranked by position size, with market value and the change from the quarter before. `ranked_by` names the unit (shares, or principal amount for a bond); options are counted in the notice, never ranked or added in. `amount_change` isn't adjusted for a split or a CUSIP change
+- Without `ranked_by`, the answer is a full-text search of at most 500 filings, in no order of size. Check `search_mode`: `cusip` matched the security's identifier, `name` only the company's name in the filing text, which can miss holders and include unrelated companies
+- Returns up to 100 managers inline (default 20). Pass a `filer_cik` to `secedgar_get_institutional_holdings` to see the position
 
 ---
 
@@ -160,12 +196,14 @@ SEC EDGAR filings, XBRL financials, and ownership data. Look up a company by tic
 - `fund` is a ticker, a series ID (`S000002839`), or a CIK. A CIK whose trust runs several funds fails as `series_required` and lists them; retry with `series_id`
 - Positions come largest first by percent of net assets, up to 100 per page (default 20), with debt and derivative terms. A derivative's `value_usd` is its current mark, not its exposure
 - Holdings are as of `report_period_date`, about two months before the report was filed. Set `report_date` for an earlier period
+- Positions carry a `ticker` where SEC's fails-to-deliver files give one for the CUSIP
 
 ---
 
 ### `secedgar_fetch_frames` <sub>tool</sub>
 
 - One `concept` for one `period`: `CY2023` for a year, `CY2024Q2` for a quarter, or `CY2023Q4I` for a balance sheet date. Returns up to 100 companies per page (default 25), highest value first unless `sort: "asc"`
+- `sic` cuts the frame to one four-digit industry code before anything is ranked. A company's code is the one at its newest XBRL filing, so close competitors can sit under other codes, and business development companies have none
 - Each call reads one XBRL tag, and companies that use another tag are missing from it. `unqueried_tags` lists tags with the same meaning to fetch as well; `related_tags` lists tags that are defined differently. Companies that report under IFRS are never included
 - SEC's annual net income ranking often holds a proxy statement's copy, sometimes in the wrong scale or sign. The ranks through the page returned (up to 200) are checked against each company's annual report, and `frame_value` keeps SEC's number where it was replaced
 - Check `value_distribution` and `caveats` before trusting any other ranking: a filing with the wrong scale can land at the top, and quarterly frames miss companies' fiscal fourth quarters
@@ -238,7 +276,7 @@ EDGAR-specific:
 - Companies resolve from current and former tickers and names, including delisted companies and tickers written the way market data feeds write them (`BRK.B`, `UEC.N`). `resolvedAs` says when the input was read as something else
 - Friendly concept names follow the XBRL tags companies have used over the years. `secedgar_get_financials`, `secedgar_get_snapshot`, and `secedgar_compare_companies` read them the same way, so their numbers agree
 - Date and form filters reach past a company's recent filings into SEC's older archive pages, up to 10 pages per call
-- An optional local SQLite mirror answers ticker lookups and XBRL financials from disk (`EDGAR_MIRROR_ENABLED`)
+- An optional local SQLite mirror answers ticker lookups and XBRL financials from disk, ranks 13F holders, and screens insider trades across the market (`EDGAR_MIRROR_ENABLED`)
 
 Agent-friendly output:
 
@@ -288,9 +326,10 @@ SEC asks every client to identify itself with a User-Agent such as `YourAppName 
 | `EDGAR_DATASET_TTL_SECONDS` | How long a dataframe lasts after it is staged, in seconds. Queries don't extend it. | `86400` |
 | `EDGAR_DATAFRAME_DROP_ENABLED` | Set `true` to turn on `secedgar_dataframe_drop`. | `false` |
 | `EDGAR_CLAMP_OVERSIZED_LIMITS` | Serve a `limit` above a tool's maximum at the maximum, and answer a list up to its maximum with the rest named. Set `false` to reject both. | `true` |
-| `EDGAR_MIRROR_ENABLED` | Set `true` to use a local SQLite mirror of SEC's ticker file and XBRL company facts. Build it once with `bun run mirror:init`. | `false` |
+| `EDGAR_SAVE_DIR` | Existing folder `secedgar_save_document` saves into: an absolute path, or one starting with `~/`. Used over stdio only. | none (tool off) |
+| `EDGAR_MIRROR_ENABLED` | Set `true` to use a [local SQLite mirror](#local-mirror) of SEC's ticker file, XBRL company facts, and 13F and insider data sets. Build it once with `bun run mirror:init`. | `false` |
 | `EDGAR_MIRROR_PATH` | Directory for the mirror databases. | `./data/edgar-mirror` |
-| `EDGAR_MIRROR_REFRESH_CRON` | Schedule for refreshing the mirror inside an HTTP server, such as `0 9 * * *`. Without it, run `bun run mirror:refresh`. | none |
+| `EDGAR_MIRROR_REFRESH_CRON` | Schedule for refreshing the mirror inside an HTTP server, such as `0 9 * * *`. Setting it also starts an hourly job for the 13F and insider data. Without it, run `bun run mirror:refresh`. | none |
 | `EDGAR_MIRROR_FALLBACK_LIVE` | Read SEC directly when it may have newer data than the mirror, and use the mirror if that fails. Set `false` to read only the mirror. | `true` |
 | `CANVAS_PROVIDER_TYPE` | Engine for dataframes. Set `none` to turn them off. | `duckdb` |
 | `MCP_TRANSPORT_TYPE` | Transport: `stdio` or `http`. | `stdio` |
@@ -315,7 +354,7 @@ When on, the server sends a summary to `https://telemetry.cyanheads.com/v1/repor
 
 ### Local development
 
-Requires [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
+Requires [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+).
 
 - **Clone and install**:
 
@@ -353,7 +392,7 @@ The image defaults to HTTP transport, stateless session mode, and logs to `/var/
 
 ### Local mirror
 
-With `EDGAR_MIRROR_ENABLED=true`, build the mirror once, then refresh it after SEC rebuilds its bulk files each night. In Docker, run these with `docker exec <container>` and keep `EDGAR_MIRROR_PATH` on a volume.
+With `EDGAR_MIRROR_ENABLED=true`, build the mirror once, then refresh it daily. In Docker, run these with `docker exec <container>` and keep `EDGAR_MIRROR_PATH` on a volume.
 
 ```sh
 bun run mirror:init      # Build the mirror from SEC's bulk files
@@ -361,15 +400,26 @@ bun run mirror:refresh   # Update it
 bun run mirror:verify    # Show its status and test a few reads
 ```
 
+The mirror has four layers. `mirror:init` and `mirror:refresh` take layer names, such as `bun run mirror:init 13f insiders`, and run all four without them.
+
+| Layer | Holds | Size |
+|:---|:---|:---|
+| `tickers` | SEC's company and fund ticker files | small |
+| `companyfacts` | XBRL facts of every company | about 1.3 GB to download |
+| `13f` | The newest five 13F data sets, for ranked holders | about 0.5 GB to download, 81 MB of disk a quarter |
+| `insiders` | The newest five quarters of insider data sets, plus the days since | per quarter, about 10 MB to download and 20 MB of disk |
+
+`mirror:init` loads SEC's files only. A refresh also reads each Form 4 filed since the newest insider data set from EDGAR, one request at a time at no more than half of `EDGAR_RATE_LIMIT_RPS`. A first run late in a quarter is about 30,000 filings and takes one to two hours; a stopped run resumes where it left off.
+
 ## Project structure
 
 | Directory | Purpose |
 |:---|:---|
-| `src/mcp-server/tools` | Tool definitions (`*.tool.ts`). Seventeen tools across filings, financials, ownership, and dataframes. |
+| `src/mcp-server/tools` | Tool definitions (`*.tool.ts`). Twenty tools across filings, financials, ownership, and dataframes. |
 | `src/mcp-server/resources` | Resource definitions. XBRL concepts and filing types. |
 | `src/mcp-server/prompts` | Prompt definitions. Company analysis prompt. |
-| `src/services/edgar` | SEC EDGAR service layer — paced client, company lookup, XBRL concept series, ownership-form parsers, and HTML-to-text conversion. |
-| `src/services/edgar/mirror` | Optional local SQLite mirror of tickers and XBRL company facts. |
+| `src/services/edgar` | SEC EDGAR service layer — paced client, company lookup, XBRL concept series and filing instances, ownership-form parsers, and HTML-to-text conversion. |
+| `src/services/edgar/mirror` | Optional local SQLite mirror of tickers, XBRL company facts, 13F holdings, and insider trades. |
 | `src/services/canvas-bridge` | Dataframe staging on the framework's DuckDB canvas: naming, expiry, and SQL limits. |
 | `src/config` | Server-specific environment variable parsing and validation with Zod. |
 | `scripts/` | Build and check tooling, plus the `mirror:*` commands. |

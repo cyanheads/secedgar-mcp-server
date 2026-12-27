@@ -1,7 +1,7 @@
 {
   "name": "secedgar-mcp-server",
-  "version": "0.23.8",
-  "description": "Search and read SEC EDGAR filings, compare XBRL financials, and look up insider trades, 13F holdings, 5% owners, and fund portfolios via MCP. STDIO or Streamable HTTP.",
+  "version": "0.24.0",
+  "description": "Search and read SEC EDGAR filings, compare XBRL financials, break figures down by segment or region, and look up insider trades, 13F holdings, 5% owners, and fund portfolios via MCP. STDIO or Streamable HTTP.",
   "author": {
     "name": "cyanheads",
     "email": "casey@caseyjhand.com",
@@ -25,8 +25,8 @@
   "mcpServers": "./.codex-plugin/mcp.json",
   "interface": {
     "displayName": "secedgar-mcp-server",
-    "shortDescription": "Search and read SEC EDGAR filings, compare XBRL financials, and look up insider trades, 13F holdings, 5% owners, and fund portfolios via MCP. STDIO or Streamable HTTP.",
-    "longDescription": "Read-only access to SEC EDGAR, with no API key. Look up a company by ticker, name, or CIK, search filings back to 1993 (full text from 2001), and read a filing by page, section, or phrase. Get XBRL financials for one company, compare several, or rank every reporting company on one line item. Screen 8-K filings by item code. Follow ownership from either side: insider trades on Form 4, 13F holdings by manager or by company held, 13D and 13G stakes of 5% or more, and ETF and mutual fund portfolios. Large results are also staged as DuckDB tables for SQL.",
+    "shortDescription": "Search and read SEC EDGAR filings, compare XBRL financials, break figures down by segment or region, and look up insider trades, 13F holdings, 5% owners, and fund portfolios via MCP. STDIO or Streamable HTTP.",
+    "longDescription": "Access to SEC EDGAR with no API key, reading only. Look up a company by ticker, name, or CIK, search filings back to 1993 (full text from 2001), and read a filing by page, section, or phrase. Get XBRL financials for one company, compare several, or rank every reporting company, or one industry, on one line item. Break one filing's figures down by segment, product, or region. Screen 8-K filings by item code. Follow ownership from either side: insider trades on Form 4, 13F holdings by manager or by company held, 13D and 13G stakes of 5% or more, and ETF and mutual fund portfolios. With a local mirror, rank a security's holders by size and screen the market for insider buying. Over stdio with a save folder set, download filing documents. Large results are also staged as DuckDB tables for SQL.",
     "developerName": "cyanheads",
     "category": "finance",
     "capabilities": ["Read"],

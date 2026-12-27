@@ -1,8 +1,8 @@
 {
   "manifest_version": "0.3",
   "name": "secedgar-mcp-server",
-  "version": "0.23.8",
-  "description": "Search and read SEC EDGAR filings, compare XBRL financials, and look up insider trades, 13F holdings, 5% owners, and fund portfolios via MCP. STDIO or Streamable HTTP.",
+  "version": "0.24.0",
+  "description": "Search and read SEC EDGAR filings, compare XBRL financials, break figures down by segment or region, and look up insider trades, 13F holdings, 5% owners, and fund portfolios via MCP. STDIO or Streamable HTTP.",
   "author": {
     "name": "cyanheads"
   },
@@ -25,7 +25,8 @@
         "NODE_ENV": "production",
         "EDGAR_USER_AGENT": "${user_config.EDGAR_USER_AGENT}",
         "EDGAR_RATE_LIMIT_COOLDOWN_SECONDS": "${user_config.EDGAR_RATE_LIMIT_COOLDOWN_SECONDS}",
-        "MCP_LOG_LEVEL": "${user_config.MCP_LOG_LEVEL}"
+        "MCP_LOG_LEVEL": "${user_config.MCP_LOG_LEVEL}",
+        "EDGAR_SAVE_DIR": "${user_config.EDGAR_SAVE_DIR}"
       }
     }
   },
@@ -57,6 +58,13 @@
       "type": "string",
       "required": false,
       "default": "info"
+    },
+    "EDGAR_SAVE_DIR": {
+      "title": "Save folder (optional)",
+      "description": "Existing folder secedgar_save_document saves filing documents into. Leave empty to keep the tool off.",
+      "type": "directory",
+      "required": false,
+      "default": ""
     }
   }
 }
