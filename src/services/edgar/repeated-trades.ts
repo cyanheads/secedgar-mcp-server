@@ -1,0 +1,388 @@
+/**
+ * @fileoverview Finds the Form 4 purchases and sales that several filings report. Related filers (a
+ * fund, its general partner, and the director it appointed; an executive and a spouse) each file a
+ * Form 4 for shares one of them traded, so a sum over filings counts one trade two or three times.
+ * Every row left out claims that two filings are about the same shares, so a match needs the trade
+ * to agree and the filings to tie it to one holder (`related`). Some don't, giving the holder's
+ * initials alone or its name in a footnote on another field, and such trades count again. A filer can
+ * also file its own Form 4 again to correct a price (`replacedRows`).
+ * @module services/edgar/repeated-trades
+ */
+
+/** What the rules read of a code P or S row of a Form 4. */
+export interface TradeFacts {
+  accession: string;
+  code: 'P' | 'S';
+  /** Filing date, YYYY-MM-DD. */
+  filed: string;
+  /** The row leaves who holds the shares to an exhibit (`pointsToExhibit`). */
+  holderInExhibit?: boolean | undefined;
+  /** Whoever the row's ownership text names as holding the shares (`holderNames`). */
+  holders: readonly string[];
+  /** Held indirectly: through a fund, a trust, or a relative. */
+  indirect: boolean;
+  issuerCik: string;
+  /** How an indirect holding is held, as filed ("By Trust"). */
+  nature?: string | undefined;
+  /** Every reporting owner of the filing, CIKs in one spelling. */
+  owners: ReadonlyArray<{ cik: string; name: string }>;
+  price?: number | undefined;
+  /** Always positive. */
+  shares: number;
+  /** Shares owned following the transaction, as reported. */
+  sharesAfter?: number | undefined;
+  title: string;
+  /** Transaction date, YYYY-MM-DD. */
+  traded: string;
+}
+
+/** A row left out because `counted`, on another filing, reports the same trade. */
+export interface RepeatedTrade<T> {
+  counted: T;
+  repeat: T;
+}
+
+/** Closing words that say only what kind of entity an organization is, matched without periods or case. */
+const LEGAL_FORM =
+  'LLC|L\\. ?L\\. ?C|LP|L\\. ?P|LLLP|LLP|Inc|Ltd|Limited|Corp|Corporation|Company|Co|GmbH|S\\.A|N\\.V';
+
+/** What closes an organization's name. */
+const ORGANIZATION = `${LEGAL_FORM}|Trust|Fund|Partnership|Partners|Foundation|Holdings|Sponsor|Estate`;
+
+/** Up to eight capitalized words and an organization's closing word; bounded, so a scan stays linear. */
+const ORGANIZATION_NAME = new RegExp(
+  `\\b(?:\\(?[A-Z0-9][\\w&'’.-]{0,40}\\)?,? ){1,8}(?:${ORGANIZATION})\\b`,
+  'g',
+);
+
+const CLOSING_WORDS = new RegExp(`(?:[ ,.]+(?:${ORGANIZATION})\\b\\.?)+$`, 'i');
+const CLOSING_FORM = new RegExp(`(?:[ ,.]+(?:${LEGAL_FORM})\\b\\.?)+$`, 'i');
+
+/** Words that open a sentence or an ownership description rather than a name. */
+const LEAD_WORDS =
+  /^(?:(?:the|by|via|held|through|see|represents|includes|consists|of|shares|a|an)[ :]+)+/i;
+
+/** A bank or administrator that holds shares in trust for many unrelated people, from its name and what follows it. */
+const PROFESSIONAL_TRUSTEE =
+  /\btrusts\b|\btrustees?\b|\btrust,? (?:company|co|corp|management|services|n\.?a)\b/i;
+
+/** Characters read past a name to tell a professional trustee: ` Management`, `, as trustee`. */
+const TRUSTEE_LOOKAHEAD = 13;
+
+/** One spelling of an organization's name: lowercase, without punctuation or its `closing` words. */
+function bareName(name: string, closing = CLOSING_WORDS): string {
+  // The leading space lets a name that is only a closing word ("By Trust") come out empty.
+  return ` ${name.replace(LEAD_WORDS, '')}`
+    .replace(closing, '')
+    .replace(/[.,'’()]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+/**
+ * The organizations a row's ownership text names, each once and in one spelling: `texts` are its
+ * nature of ownership and the footnotes cited on who holds the shares. Leaves out the issuer, which
+ * every filing about it can name, and professional trustees, which unrelated insiders share. An
+ * affiliate that shares the issuer's name keeps the word that sets it apart: LandBridge Holdings LLC,
+ * at LandBridge Co LLC.
+ */
+export function holderNames(texts: Iterable<string>, issuerName: string): string[] {
+  const issuer = bareName(issuerName);
+  const issuerInFull = bareName(issuerName, CLOSING_FORM);
+  const names = new Set<string>();
+  for (const text of texts) {
+    const line = text.replace(/\s+/g, ' ');
+    for (const match of line.matchAll(ORGANIZATION_NAME)) {
+      const [name] = match;
+      const bare = bareName(name);
+      const context = line.slice(match.index, match.index + name.length + TRUSTEE_LOOKAHEAD);
+      if (!bare || PROFESSIONAL_TRUSTEE.test(context)) continue;
+      if (bare !== issuer) {
+        names.add(bare);
+        continue;
+      }
+      const inFull = bareName(name, CLOSING_FORM);
+      if (inFull !== bare && inFull !== issuerInFull) names.add(inFull);
+    }
+  }
+  return [...names].sort();
+}
+
+/** "See footnotes", "See Exhibit 99.1 for text of footnote (4).", and the ways filers misspell them. */
+const POINTER =
+  /^(?:please )?(?:see|notes are included on) (?:the )?(?:ex\b|exhibits?\b|foo\w{0,6}notes?\b|notes?\b|remarks?\b)[^,;]{0,50}$/i;
+
+/**
+ * Whether all a row's ownership `texts` say of who holds the shares is to read it in an exhibit. A
+ * bare "See footnote" isn't enough: the footnote may name someone, on a field that isn't read.
+ */
+export function pointsToExhibit(texts: Iterable<string>): boolean {
+  const stated = [...texts].map((text) => text.trim()).filter(Boolean);
+  return (
+    stated.every((text) => POINTER.test(text)) &&
+    stated.some((text) => /\bex(?:hibits?)?\b/i.test(text))
+  );
+}
+
+/** Who one filing's trades are about, from its owners and every purchase and sale it reports. */
+interface FilingNames {
+  /** Whether it reports a trade held directly, and one held through someone else. */
+  direct: boolean;
+  indirect: boolean;
+  /** Organizations that own or hold, in one spelling. */
+  organizations: ReadonlySet<string>;
+  /** The reporting owners' CIKs. */
+  owners: ReadonlySet<string>;
+  surnames: readonly string[];
+  /** The words of its people's names and of its rows' nature of ownership. */
+  words: ReadonlySet<string>;
+}
+
+const isOrganization = (name: string) => CLOSING_WORDS.test(` ${name}`);
+const wordsOf = (text: string) =>
+  text
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}-]+/u)
+    .filter(Boolean);
+
+function filingNames(rows: readonly TradeFacts[]): FilingNames {
+  const owners = rows[0]?.owners ?? [];
+  const names = owners.map((owner) => owner.name);
+  const people = names.filter((name) => !isOrganization(name)).map(wordsOf);
+  return {
+    direct: rows.some((row) => !row.indirect),
+    indirect: rows.some((row) => row.indirect),
+    organizations: new Set([
+      // In full too, as `holderNames` gives an owner that shares the issuer's name.
+      ...names
+        .filter(isOrganization)
+        .flatMap((name) => [bareName(name), bareName(name, CLOSING_FORM)]),
+      ...rows.flatMap((row) => row.holders),
+    ]),
+    owners: new Set(owners.map((owner) => owner.cik)),
+    // EDGAR lists a person surname first.
+    surnames: people.flatMap(([surname]) => surname ?? []),
+    words: new Set([...people.flat(), ...rows.flatMap((row) => wordsOf(row.nature ?? ''))]),
+  };
+}
+
+/** Rows of one filing at one date, code, and price: all of them, or a single one. */
+interface FilingSide<T> {
+  after: number | undefined;
+  /** The shares of them held directly. */
+  direct: number;
+  names: FilingNames;
+  rows: T[];
+  shares: number;
+}
+
+/** Sums rows of one filing; `after` stays absent when a row states no holding. */
+function filingSide<T extends TradeFacts>(rows: T[], names: FilingNames): FilingSide<T> {
+  let after: number | undefined = 0;
+  let direct = 0;
+  let shares = 0;
+  for (const row of rows) {
+    shares += row.shares;
+    if (!row.indirect) direct += row.shares;
+    after =
+      after === undefined || row.sharesAfter === undefined ? undefined : after + row.sharesAfter;
+  }
+  return { rows, names, shares, after, direct };
+}
+
+/**
+ * Whether `side` reports as a spouse's the shares `spouse` reports as its own. An insider married to
+ * another reports the other's shares too, so when `side` has shares of its own, `spouse` must report
+ * some held by someone else. Otherwise the two only bought or sold as many.
+ */
+const heldBySpouse = (side: FilingSide<TradeFacts>, spouse: FilingSide<TradeFacts>) =>
+  spouse.direct > 0 &&
+  (!side.names.direct || spouse.names.indirect) &&
+  side.rows.some((row) => /\b(?:spouse|wife|husband)\b/i.test(row.nature ?? ''));
+
+/** Whether all of `side` is held through someone it leaves to an exhibit to name. */
+const leavesHolderOut = ({ rows }: FilingSide<TradeFacts>) =>
+  rows.every((row) => row.indirect && row.holderInExhibit);
+
+/** The holding a row is about, as named. */
+const holding = (row: TradeFacts) => [(row.nature ?? '').trim().toLowerCase(), row.holders];
+
+/** The holdings a filing's rows are about, in one order. */
+const holdings = ({ rows }: FilingSide<TradeFacts>) => JSON.stringify(rows.map(holding).sort());
+
+/**
+ * Whether two filings can be about the same shares.
+ *
+ * - The same owners filing twice: only when both name the same holdings. A Form 4 holds 30 rows, so
+ *   someone selling through many trusts files several, with rows alike for each trust.
+ * - Owners partly in common: yes. A group too large for one Form 4 files the same rows on several.
+ * - No owner in common: only when one of them reports a holding through someone else, and the two name
+ *   one organization, one family, or a spouse. Directors who take equal allotments, and founders whose
+ *   trusts sell under twin plans, file rows as alike as a fund and its director do. Two who each
+ *   hold shares directly match only when each reports the other's. Two who both hold through someone
+ *   else and both leave the name to an exhibit match too: a fund's long footnotes go there, on its own
+ *   filing and on each of its directors'.
+ */
+function related(a: FilingSide<TradeFacts>, b: FilingSide<TradeFacts>): boolean {
+  const [x, y] = [a.names, b.names];
+  const shared = x.owners.intersection(y.owners).size;
+  if (shared === x.owners.size && shared === y.owners.size) return holdings(a) === holdings(b);
+  if (shared > 0) return true;
+  // What one holds directly, the other can only report as held by someone else.
+  if (a.direct > 0 && b.direct > 0 && !sameShares(a.direct, b.shares - b.direct)) return false;
+  return (
+    !x.organizations.isDisjointFrom(y.organizations) ||
+    x.surnames.some((surname) => y.words.has(surname)) ||
+    y.surnames.some((surname) => x.words.has(surname)) ||
+    heldBySpouse(a, b) ||
+    heldBySpouse(b, a) ||
+    (leavesHolderOut(a) && leavesHolderOut(b))
+  );
+}
+
+/**
+ * Which people count as one: whoever `together` names in one group, through any chain of groups.
+ * The function returned gives every id of a group the same id, and any other id itself.
+ */
+export function joinPeople(together: Iterable<readonly string[]>): (id: string) => string {
+  const leaders = new Map<string, string>();
+  const leaderOf = (id: string): string => {
+    let leader = id;
+    for (let next = leaders.get(leader); next !== undefined; next = leaders.get(leader))
+      leader = next;
+    if (leader !== id) leaders.set(id, leader);
+    return leader;
+  };
+  for (const [first, ...rest] of together) {
+    if (first === undefined) continue;
+    for (const id of rest) {
+      const [a, b] = [leaderOf(first), leaderOf(id)];
+      if (a !== b) leaders.set(b, a);
+    }
+  }
+  return leaderOf;
+}
+
+/** Whether two sums of share counts are equal, SEC's data sets rounding each count to 0.01. */
+export const sameShares = (a: number, b: number) => Math.abs(a - b) < 0.015;
+
+/** What two rows of one issuer, code, date, and price have in common when they report one trade. */
+const tradeKey = ({ shares, sharesAfter, title }: TradeFacts) =>
+  JSON.stringify([title, shares, sharesAfter ?? null]);
+
+/** Everything about a trade that a filing with another price for it still says. */
+const tradeButPrice = (row: TradeFacts) =>
+  JSON.stringify([
+    [row.issuerCik, row.code, row.traded, row.title, row.shares, row.sharesAfter],
+    holding(row),
+    row.owners.map((owner) => owner.cik).sort(),
+  ]);
+
+/**
+ * The rows a later filing replaces with another price. Some filers correct a price (0, or that of a
+ * depositary share) on a new Form 4 and not on a 4/A. The same owners can't reach the same holding
+ * twice in a day by the same count, so such rows are one trade, at the price filed last. That needs
+ * shares owned after to tell a filer's trades apart, which it doesn't where one filing gives the
+ * same figure for lots at several prices.
+ */
+function replacedRows<T extends TradeFacts>(rows: readonly T[]): RepeatedTrade<T>[] {
+  const trades = Map.groupBy(
+    rows.filter((row) => row.sharesAfter !== undefined),
+    tradeButPrice,
+  );
+  return [...trades.values()].flatMap((reports) => {
+    if (new Set(reports.map((row) => row.price)).size < 2) return [];
+    const prices = new Map<string, number | undefined>();
+    for (const { accession, price } of reports) {
+      if (prices.has(accession) && prices.get(accession) !== price) return [];
+      prices.set(accession, price);
+    }
+    // One filer agent numbers a day's filings in order.
+    const last = reports.reduce((a, b) =>
+      (a.filed.localeCompare(b.filed) || a.accession.localeCompare(b.accession)) < 0 ? b : a,
+    );
+    return reports
+      .filter((row) => row.accession !== last.accession)
+      .map((repeat) => ({ counted: last, repeat }));
+  });
+}
+
+/**
+ * Leaves out trades other filings also report, so each counts once. Rows of two `related` filings
+ * are one trade when they agree on issuer, code, date, title, shares, price, and shares owned after.
+ * A filer may also report the group's total in one row where another lists each fund, so a whole
+ * filing repeats a related one when both sums match at one date, code, and price: shares, and shares
+ * owned after. The sums run first and the filing with more rows stays. A row stating no holding
+ * repeats none.
+ *
+ * Rows filed again with another price go first (`replacedRows`). The row that replaces one can then
+ * repeat a third filing's, so `counted` is kept or is itself a `repeat` of one that is.
+ */
+export function dropRepeatedTrades<T extends TradeFacts>(
+  rows: readonly T[],
+): { kept: T[]; repeats: RepeatedTrade<T>[] } {
+  const repeats: RepeatedTrade<T>[] = [];
+  const dropped = new Set<T>();
+  const drop = (repeat: T, counted: T) => {
+    dropped.add(repeat);
+    repeats.push({ counted, repeat });
+  };
+  for (const { counted, repeat } of replacedRows(rows)) drop(repeat, counted);
+
+  const filings = Map.groupBy(rows, (row) => row.accession);
+  const names = new Map<string, FilingNames>();
+  const namesFor = (accession: string) => {
+    const known = names.get(accession) ?? filingNames(filings.get(accession) ?? []);
+    names.set(accession, known);
+    return known;
+  };
+  const moments = Map.groupBy(
+    rows.filter((row) => !dropped.has(row)),
+    (row) => JSON.stringify([row.issuerCik, row.code, row.traded, row.price ?? null]),
+  );
+  for (const moment of moments.values()) {
+    if (moment.length < 2) continue;
+    const byFiling = Map.groupBy(moment, (row) => row.accession);
+    if (byFiling.size < 2) continue;
+    const sides = [...byFiling].map(([accession, filed]) => filingSide(filed, namesFor(accession)));
+    // Array.sort is stable, so filings with as many rows stay in the order given.
+    sides.sort((a, b) => b.rows.length - a.rows.length);
+
+    const whole: FilingSide<T>[] = [];
+    for (const side of sides) {
+      const { after, shares } = side;
+      const twin =
+        after !== undefined &&
+        whole.find(
+          (kept) =>
+            kept.after !== undefined &&
+            sameShares(kept.shares, shares) &&
+            sameShares(kept.after, after) &&
+            related(kept, side),
+        );
+      if (twin) for (const row of side.rows) drop(row, twin.rows[0] as T);
+      else whole.push(side);
+    }
+
+    const counted = new Map<string, FilingSide<T>[]>();
+    for (const { rows: filed, names: filer } of whole) {
+      // A filing's own rows never repeat each other, and each of them repeats one row at most.
+      const own: [string, FilingSide<T>][] = [];
+      const taken = new Set<FilingSide<T>>();
+      for (const row of filed) {
+        const side = filingSide([row], filer);
+        const key = tradeKey(row);
+        const twin =
+          row.sharesAfter !== undefined &&
+          counted.get(key)?.find((kept) => !taken.has(kept) && related(kept, side));
+        if (twin) {
+          taken.add(twin);
+          drop(row, twin.rows[0] as T);
+        } else own.push([key, side]);
+      }
+      for (const [key, side] of own) counted.set(key, [...(counted.get(key) ?? []), side]);
+    }
+  }
+  return { kept: rows.filter((row) => !dropped.has(row)), repeats };
+}

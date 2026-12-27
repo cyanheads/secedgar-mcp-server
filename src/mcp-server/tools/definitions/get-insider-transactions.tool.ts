@@ -45,18 +45,18 @@ import { AND } from '@/services/edgar/fiscal-periods.js';
 import {
   type Form4Amendments,
   pairAmendments,
-  rowKey,
   type ScannedForm4,
 } from '@/services/edgar/form4-amendments.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
 import { openMarketByMonth } from '@/services/edgar/open-market-trades.js';
+import { ownerRelationship } from '@/services/edgar/owner-relationship.js';
 import {
   type DerivativeTerms,
   type FootnoteRef,
   type InsiderTransaction,
   parseForm4Xml,
-  type ReportingOwner,
 } from '@/services/edgar/ownership-parser.js';
+import type { RepeatedTrade } from '@/services/edgar/repeated-trades.js';
 import { sameCik } from '@/services/edgar/same-cik.js';
 import { SubmissionsArchiveWalk } from '@/services/edgar/submissions-archive.js';
 import type { FilingsRecent } from '@/services/edgar/types.js';
@@ -271,16 +271,16 @@ function amendmentSentences(
   if (oneShared) {
     sentences.push(
       shared.length === 1
-        ? `${oneShared.amendment} restates a security, date, and code that several rows of ${oneShared.original} share, so those rows carry no amended_by; check them against it.`
-        : `${AND.format(shared.map((pair) => pair.amendment))} each restate a security, date, and code that several rows of the Form 4 it amends share, so those rows carry no amended_by; check them against the 4/A.`,
+        ? `${oneShared.amendment} restates a security, date, and code that several rows of ${oneShared.original} share, and share counts don't settle which, so check those without amended_by against it.`
+        : `${AND.format(shared.map((pair) => pair.amendment))} each restate a security, date, and code that several rows of the Form 4 it amends share, and share counts don't settle which, so check those without amended_by against the 4/A.`,
     );
   }
   const [oneUnmatched] = unmatched;
   if (oneUnmatched) {
     sentences.push(
       unmatched.length === 1
-        ? `${oneUnmatched.amendment} holds a row matching no row of ${oneUnmatched.original} by security, date, and code — a corrected date or code — so any row it replaces carries no amended_by; check them against it.`
-        : `${AND.format(unmatched.map((pair) => pair.amendment))} each hold a row matching no row of the Form 4 it amends by security, date, and code — a corrected date or code — so any row it replaces carries no amended_by; check them against the 4/A.`,
+        ? `${oneUnmatched.amendment} holds a row that matches none of ${oneUnmatched.original}: a trade it adds, or a correction of a row that carries no amended_by; check them against it.`
+        : `${AND.format(unmatched.map((pair) => pair.amendment))} each hold a row that matches none of the Form 4 it amends: a trade it adds, or a correction of a row that carries no amended_by; check them against the 4/A.`,
     );
   }
   for (const { original, amendments: several } of amendments.contested) {
@@ -336,20 +336,36 @@ function amendmentSentences(
   return sentences;
 }
 
-function matchesFilter(tx: InsiderTransaction, filter: 'purchase' | 'sale' | 'all'): boolean {
-  return filter === 'all' || tx.transaction_code === FILTER_CODES[filter];
+/** The notice sentence on trades `open_market_by_month` counts once though several Form 4s report them. */
+function repeatedTradesSentence(repeats: readonly RepeatedTrade<TransactionRow>[]) {
+  if (repeats.length === 0) return;
+  const groups = [...Map.groupBy(repeats, ({ counted }) => counted.accession_number)].flatMap(
+    ([counted, of]) => {
+      // A repeat at another price is the same filer's, which the counted filing corrects.
+      const { again = [], alike = [] } = Object.groupBy(of, (pair) =>
+        pair.counted.price_per_share === pair.repeat.price_per_share ? 'alike' : 'again',
+      );
+      const filings = (pairs: typeof of) => [
+        ...new Set(pairs.map(({ repeat }) => repeat.accession_number)),
+      ];
+      const [repeating, corrected] = [filings(alike), filings(again)];
+      return [
+        ...(repeating.length > 0
+          ? [`${AND.format(repeating)} ${repeating.length === 1 ? 'repeats' : 'repeat'} ${counted}`]
+          : []),
+        ...(corrected.length > 0
+          ? [
+              `${counted} files trades of ${AND.format(corrected)} again at another price, the one counted`,
+            ]
+          : []),
+      ];
+    },
+  );
+  return `open_market_by_month counts once each trade it could match across Form 4s: ${groups.join('; ')}. transactions lists every report, so a sum over its rows counts such a trade each time.`;
 }
 
-/** Build a human-readable relationship string from reporting owner flags. */
-function ownerRelationship(owner: ReportingOwner): string {
-  const parts: string[] = [];
-  if (owner.is_director) parts.push('Director');
-  if (owner.is_officer) {
-    parts.push(owner.officer_title ? `Officer (${owner.officer_title})` : 'Officer');
-  }
-  if (owner.is_ten_percent_owner) parts.push('10% Owner');
-  if (owner.is_other) parts.push('Other');
-  return parts.join(', ') || 'Unknown';
+function matchesFilter(tx: InsiderTransaction, filter: 'purchase' | 'sale' | 'all'): boolean {
+  return filter === 'all' || tx.transaction_code === FILTER_CODES[filter];
 }
 
 /** A CIK zero-padded to 10 digits; nothing when the filing gives none, rather than an all-zero one. */
@@ -713,19 +729,23 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
             purchased_usd: z
               .number()
               .optional()
-              .describe('Shares times price, summed. Absent when a trade states no price.'),
+              .describe(
+                'Shares times price, summed. Absent when a purchase has no size or no USD price.',
+              ),
             sales: z.number().describe('Code S trades.'),
             sellers: z.number().describe('Distinct reporting persons selling.'),
             sold_usd: z
               .number()
               .optional()
-              .describe('Shares times price, summed. Absent when a trade states no price.'),
+              .describe(
+                'Shares times price, summed. Absent when a sale has no size or no USD price.',
+              ),
           })
           .describe('One month.'),
       )
       .optional()
       .describe(
-        'Purchases and sales per month, newest first, in every Form 4 scanned, whatever transaction_type and limit. Excludes derivatives and rows with amended_by. Months up to that of history_scanned_through can be incomplete. Absent when there were none.',
+        'Purchases and sales per month, newest first, in every Form 4 scanned, whatever transaction_type and limit. Excludes derivatives and rows with amended_by; a trade matched across filings counts once. Months up to that of history_scanned_through can be incomplete. Absent when there were none.',
       ),
     footnote_texts: z
       .array(
@@ -772,7 +792,7 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
       .string()
       .optional()
       .describe(
-        "Why the result is empty, the dataframe pointer, 4/A pairings, and the next call's date bounds and limit.",
+        "Why the result is empty, the dataframe pointer, 4/A pairings, repeated trades, and the next call's date bounds and limit.",
       ),
     truncated: z.boolean().optional().describe('True when limit capped transactions[].'),
     shown: z.number().optional().describe('Transactions shown inline.'),
@@ -919,6 +939,8 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
 
     /** Every transaction read, the filter's and the rest: the monthly totals count both sides. */
     const allRows: TransactionRow[] = [];
+    /** The row made of each parsed transaction, which is what an amendment pair names. */
+    const rowOf = new Map<InsiderTransaction, TransactionRow>();
     /** How many of them the filter keeps. */
     let matching = 0;
     /** Filings that gave no rows though they may hold trades: SEC served no document, or none of its owners has the CIK. */
@@ -1017,7 +1039,7 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
           rawShares !== undefined ? (rawShares < 0 ? 'dispose' : 'acquire') : undefined;
         const sharesMagnitude = rawShares !== undefined ? Math.abs(rawShares) : undefined;
 
-        allRows.push({
+        const row: TransactionRow = {
           filing_date: filing.filingDate,
           period_of_report: parsed.period_of_report,
           accession_number: filing.accessionNumber,
@@ -1032,21 +1054,28 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
           shares_traded: sharesMagnitude,
           direction,
           ...(parsed.rule10b5_1 !== undefined && { rule10b5_1: parsed.rule10b5_1 }),
-        });
+        };
+        allRows.push(row);
+        rowOf.set(tx, row);
       }
     }
 
     // A row a 4/A in the scan restates is superseded: it names that 4/A, so a net-activity
     // sum can leave it out and count the trade once, as corrected (#267).
     const amendments = pairAmendments(scanned);
-    const pairOf = new Map(amendments.pairs.map((pair) => [pair.original, pair]));
-    for (const row of allRows) {
-      const pair = pairOf.get(row.accession_number);
-      if (pair?.restated.has(rowKey(row))) row.amended_by = pair.amendment;
+    for (const { amendment, restated } of amendments.pairs) {
+      for (const tx of restated) {
+        const row = rowOf.get(tx);
+        if (row) row.amended_by = amendment;
+      }
     }
     // The full matching set backs the canvas; the inline response is its first `limit`.
     const transactions = allRows.filter((row) => matchesFilter(row, input.transaction_type));
-    const openMarket = openMarketByMonth(allRows);
+    const { months: openMarket, repeats } = openMarketByMonth(allRows, {
+      footnotes: footnoteTexts,
+      issuerName: companyName,
+    });
+    const repeatedNote = repeatedTradesSentence(repeats);
 
     // The rows skipped as another issuer's that the scan passed count as scanned and as
     // naming another issuer (#265): those filed on or after the oldest filing read, or every
@@ -1094,7 +1123,7 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
       unreadable.length > 0 &&
       `${AND.format(unreadable)} could not be used, so any trades there are missing here; open ${unreadable.length === 1 ? 'it' : 'each'} with secedgar_get_filing.`;
     // `ctx.enrich.notice` is last-wins, so these close whichever notice is set.
-    const continuationTail = [unreadableNote, continuation]
+    const continuationTail = [repeatedNote, unreadableNote, continuation]
       .filter(Boolean)
       .map((sentence) => ` ${sentence}`)
       .join('');
@@ -1253,6 +1282,7 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
           new Set(transactions.map((row) => row.accession_number)),
           { scannedThrough, filedAfter, filedBefore },
         ),
+        repeatedNote,
         unreadableNote,
         wayOn,
       ];

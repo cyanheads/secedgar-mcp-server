@@ -204,8 +204,23 @@ beforeEach(() => {
   );
   mockApi.fetchArchivePage.mockRejectedValue(new Error('unexpected archive page read'));
   mockApi.resolveCik.mockResolvedValue({ cik: '0000320193', name: 'Apple Inc.', ticker: 'AAPL' });
-  mockApi.tryGetFilingDocument.mockResolvedValue(SALE_XML);
+  const served: string[] = [];
+  mockApi.tryGetFilingDocument.mockImplementation(async (_cik: string, accession: string) => {
+    if (!served.includes(accession)) served.push(accession);
+    return nthTrade(SALE_XML, served.indexOf(accession));
+  });
 });
+
+/**
+ * `xml` as an insider's n-th trade, counted from 0: only the shares owned after differ. Filings
+ * alike in that too are one trade filed twice, which the monthly totals count once.
+ */
+function nthTrade(xml: string, n: number): string {
+  return xml.replace(
+    /(<sharesOwnedFollowingTransaction><value>)(\d+)/g,
+    (_match, open: string, owned: string) => `${open}${Number(owned) + n * 10_000}`,
+  );
+}
 
 describe('getInsiderTransactionsTool', () => {
   it('returns transactions for a valid company', async () => {
@@ -366,6 +381,111 @@ describe('getInsiderTransactionsTool', () => {
     expect(blockText(result.content)).toMatch(
       /\n\d{4}-\d{2}: 0 purchases \| 1 sale by 1 seller, \$/,
     );
+  });
+
+  it('counts a trade two related filers report once in the month, keeps both rows, and says so', async () => {
+    mockApi.getSubmissions.mockResolvedValue(
+      submissionsWith([
+        { accession: 'director', date: '2024-03-16', doc: 'form4.xml' },
+        { accession: 'fund', date: '2024-03-16', doc: 'form4.xml' },
+      ]),
+    );
+    const fund = SALE_XML.replace('LEVINSON ARTHUR D', 'Cypress Growth Fund, L.P.').replace(
+      '0001214128',
+      '0001999999',
+    );
+    const director = SALE_XML.replace(
+      '<directOrIndirectOwnership><value>D</value></directOrIndirectOwnership>',
+      '<directOrIndirectOwnership><value>I</value></directOrIndirectOwnership><natureOfOwnership><value>By Cypress Growth Fund, L.P.</value></natureOfOwnership>',
+    );
+    mockApi.tryGetFilingDocument.mockImplementation(async (_cik: string, accession: string) =>
+      accession === 'fund' ? fund : director,
+    );
+    const sentence =
+      'open_market_by_month counts once each trade it could match across Form 4s: fund repeats director. transactions lists every report, so a sum over its rows counts such a trade each time.';
+
+    const result = await runToolContract(getInsiderTransactionsTool, { company: 'AAPL' });
+
+    expect(result.structuredContent).toMatchObject({
+      transactions: [{ accession_number: 'director' }, { accession_number: 'fund' }],
+      open_market_by_month: [{ sales: 1, sellers: 1, sold_usd: 1_755_000 }],
+    });
+    expect(bag(result.structuredContent).notice).toBe(sentence);
+    expect(allText(result)).toContain(sentence);
+    expect(blockText(result.content)).toMatch(/1 sale by 1 seller, \S+ \(\$1,755,000\)/);
+
+    // The totals cover both sides, so a filter that keeps no row still says what they count once.
+    const none = await runToolContract(getInsiderTransactionsTool, {
+      company: 'AAPL',
+      transaction_type: 'purchase',
+    });
+    expect(String(bag(none.structuredContent).notice)).toContain(sentence);
+  });
+
+  it('counts a trade filed again with another price at the later one, and says which filing that is', async () => {
+    mockApi.getSubmissions.mockResolvedValue(
+      submissionsWith([
+        { accession: 'second', date: '2024-03-18', doc: 'form4.xml' },
+        { accession: 'first', date: '2024-03-16', doc: 'form4.xml' },
+      ]),
+    );
+    mockApi.tryGetFilingDocument.mockImplementation(async (_cik: string, accession: string) =>
+      accession === 'first' ? SALE_XML.replace('175.50', '0') : SALE_XML,
+    );
+    const sentence =
+      'open_market_by_month counts once each trade it could match across Form 4s: second files trades of first again at another price, the one counted. transactions lists every report, so a sum over its rows counts such a trade each time.';
+
+    const result = await runToolContract(getInsiderTransactionsTool, { company: 'AAPL' });
+
+    expect(result.structuredContent).toMatchObject({
+      transactions: [{ price_per_share: 175.5 }, { price_per_share: 0 }],
+      open_market_by_month: [{ sales: 1, sellers: 1, sold_usd: 1_755_000 }],
+      notice: sentence,
+    });
+    expect(allText(result)).toContain(sentence);
+  });
+
+  it('states no monthly amount when a trade is filed at a price of 0', async () => {
+    mockApi.tryGetFilingDocument.mockResolvedValue(SALE_XML.replace('175.50', '0'));
+
+    const result = await runToolContract(getInsiderTransactionsTool, { company: 'AAPL' });
+
+    const [month] = bag(result.structuredContent).open_market_by_month as unknown[];
+    expect(month).toMatchObject({ sales: 1 });
+    expect(month).not.toHaveProperty('sold_usd');
+    expect(blockText(result.content)).toContain('1 sale by 1 seller, amount not stated');
+    // The row keeps the price it was filed with.
+    expect(result.structuredContent).toMatchObject({ transactions: [{ price_per_share: 0 }] });
+  });
+
+  it('marks a sale the 4/A moves to another date, so the month counts it once', async () => {
+    mockApi.getSubmissions.mockResolvedValue(
+      submissionsWith([
+        { accession: 'amend', date: '2024-03-18', form: '4/A', doc: 'form4.xml' },
+        { accession: 'orig', date: '2024-03-16', doc: 'form4.xml' },
+      ]),
+    );
+    const amended = SALE_XML.replace(
+      '<periodOfReport>',
+      '<dateOfOriginalSubmission>2024-03-16</dateOfOriginalSubmission><periodOfReport>',
+    ).replace(
+      '<transactionDate><value>2024-03-15</value>',
+      '<transactionDate><value>2024-03-14</value>',
+    );
+    mockApi.tryGetFilingDocument.mockImplementation(async (_cik: string, accession: string) =>
+      accession === 'amend' ? amended : SALE_XML,
+    );
+
+    const result = await runToolContract(getInsiderTransactionsTool, { company: 'AAPL' });
+
+    expect(result.structuredContent).toMatchObject({
+      transactions: [
+        { accession_number: 'amend', transaction_date: '2024-03-14' },
+        { accession_number: 'orig', transaction_date: '2024-03-15', amended_by: 'amend' },
+      ],
+      open_market_by_month: [{ sales: 1, sold_usd: 1_755_000 }],
+    });
+    expect(String(bag(result.structuredContent).notice)).not.toContain('matches none of');
   });
 
   it('strips xslF345X06/ prefix from primaryDocument before fetching', async () => {
@@ -1776,16 +1896,20 @@ describe('getInsiderTransactionsTool — caller cancellation (#179)', () => {
 // page take the applied limit when the switch is on. The mechanism itself is tabled in
 // tests/mcp-server/tools/limit-clamp.test.ts (#197).
 describe('getInsiderTransactionsTool — limit above the 100 cap (#197)', () => {
-  /** SALE_XML with its one transaction repeated `n` times. */
-  const salesXml = (n: number) =>
-    SALE_XML.replace(/<nonDerivativeTransaction>[\s\S]*<\/nonDerivativeTransaction>/, (tx) =>
-      tx.repeat(n),
+  /** Serves every filing SALE_XML with its one transaction repeated `n` times. */
+  const serveSales = (n: number) => {
+    const xml = SALE_XML.replace(
+      /<nonDerivativeTransaction>[\s\S]*<\/nonDerivativeTransaction>/,
+      (tx) => tx.repeat(n),
     );
+    serveDocs(Object.fromEntries(rows.map((row, i) => [row.accession, nthTrade(xml, i)])));
+  };
+  // 100 Form 4s, one a day, plus the sentinel row past the scan cap.
+  const rows = dailyRows(101, '2024-03-16', 'f');
 
   beforeEach(() => {
-    // 100 Form 4s, one a day, plus the sentinel row past the scan cap.
-    mockApi.getSubmissions.mockResolvedValue(submissionsWith(dailyRows(101, '2024-03-16', 'f')));
-    mockApi.tryGetFilingDocument.mockResolvedValue(salesXml(2));
+    mockApi.getSubmissions.mockResolvedValue(submissionsWith(rows));
+    serveSales(2);
   });
 
   /** The calls at 100 and at 101: both surfaces, and the Form 4 documents each read. */
@@ -1830,7 +1954,7 @@ describe('getInsiderTransactionsTool — limit above the 100 cap (#197)', () => 
 
   it('reports cap 100 when more transactions parsed than the page shows', async () => {
     // Three transactions a filing: the 34th filing carries the count past 100.
-    mockApi.tryGetFilingDocument.mockResolvedValue(salesXml(3));
+    serveSales(3);
     const { at100, at101 } = await atCapAndAbove();
 
     expect(at101).toEqual(at100);
@@ -3037,8 +3161,11 @@ describe('getInsiderTransactionsTool — joint filers (#264)', () => {
 
 /** One transaction of a Form 4 fixture: code, shares (signed by the A/D code), transaction date. */
 interface RowSpec {
+  /** Shares owned following the transaction. */
+  after?: number;
   code: string;
   date: string;
+  price?: number;
   shares: number;
   title?: string;
 }
@@ -3074,9 +3201,9 @@ function alphabetForm4Xml(spec: {
       <transactionDate><value>${r.date}</value></transactionDate>
       <transactionCoding><transactionCode>${r.code}</transactionCode></transactionCoding>
       <transactionAmounts>
-        <transactionShares><value>${Math.abs(r.shares)}</value></transactionShares>
+        <transactionShares><value>${Math.abs(r.shares)}</value></transactionShares>${r.price === undefined ? '' : `\n        <transactionPricePerShare><value>${r.price}</value></transactionPricePerShare>`}
         <transactionAcquiredDisposedCode><value>${r.shares < 0 ? 'D' : 'A'}</value></transactionAcquiredDisposedCode>
-      </transactionAmounts>
+      </transactionAmounts>${r.after === undefined ? '' : `\n      <postTransactionAmounts><sharesOwnedFollowingTransaction><value>${r.after}</value></sharesOwnedFollowingTransaction></postTransactionAmounts>`}
       <ownershipNature><directOrIndirectOwnership><value>D</value></directOrIndirectOwnership></ownershipNature>
     </nonDerivativeTransaction>`,
     )
@@ -3259,7 +3386,7 @@ describe('getInsiderTransactionsTool — Form 4/A amendments (#267)', () => {
         ['porat-4', 'A', undefined],
         ['porat-4', 'F', 'porat-4a'],
       ],
-      'porat-4a restates a security, date, and code that several rows of porat-4 share, so those rows carry no amended_by; check them against it.',
+      "porat-4a restates a security, date, and code that several rows of porat-4 share, and share counts don't settle which, so check those without amended_by against it.",
     ],
     [
       'a row matching none of the Form 4',
@@ -3274,7 +3401,7 @@ describe('getInsiderTransactionsTool — Form 4/A amendments (#267)', () => {
         ['porat-4', 'A', undefined],
         ['porat-4', 'F', 'porat-4a'],
       ],
-      'porat-4a holds a row matching no row of porat-4 by security, date, and code — a corrected date or code — so any row it replaces carries no amended_by; check them against it.',
+      'porat-4a holds a row that matches none of porat-4: a trade it adds, or a correction of a row that carries no amended_by; check them against it.',
     ],
   ])('flags a 4/A restating %s', async (_label, docs, porat, flag) => {
     mockApi.getSubmissions.mockResolvedValue(
@@ -3297,6 +3424,36 @@ describe('getInsiderTransactionsTool — Form 4/A amendments (#267)', () => {
     expect(noticeOf(result)).toContain(flag);
   });
 
+  it('totals a sale beside one its 4/A adds, marking neither', async () => {
+    // Enova, 0001193125-26-036025 and its 4/A, 0001193125-26-117732.
+    const sold = { code: 'S', date: '2026-01-13' };
+    mockApi.getSubmissions.mockResolvedValue(
+      feedOf(ALPHABET, [FEED[0] as Form4Spec, FEED[2] as Form4Spec]),
+    );
+    serveDocs({
+      'porat-4a': alphabetForm4Xml({
+        owner: PORAT,
+        rows: [{ ...sold, shares: -3016, price: 165.25, after: 124_703 }],
+        amends: '2026-01-15',
+      }),
+      'porat-4': alphabetForm4Xml({
+        owner: PORAT,
+        rows: [{ ...sold, shares: -11_436, price: 165.13, after: 127_719 }],
+      }),
+    });
+
+    const result = await call({ company: 'GOOGL' });
+
+    expect(rowsOf(result).map((row) => row.amended_by)).toEqual([undefined, undefined]);
+    expect(result.structuredContent).toMatchObject({
+      open_market_by_month: [{ month: '2026-01', sales: 2, sellers: 1, sold_usd: 2_386_820.68 }],
+    });
+    const flag =
+      'porat-4a holds a row that matches none of porat-4: a trade it adds, or a correction of a row that carries no amended_by; check them against it.';
+    expect(noticeOf(result)).toContain(flag);
+    expect(noticeOf(result)).not.toContain('share counts');
+  });
+
   it('says each kind of flag once however many pairs raise it', async () => {
     const moved = { ...CORRECTED_AWARD, date: '2026-01-12' };
     serveDocs({
@@ -3315,10 +3472,10 @@ describe('getInsiderTransactionsTool — Form 4/A amendments (#267)', () => {
     expect(rowsOf(result).every((row) => row.amended_by === undefined)).toBe(true);
     const notice = noticeOf(result);
     expect(notice).toContain(
-      'porat-4a and walker-4a each restate a security, date, and code that several rows of the Form 4 it amends share, so those rows carry no amended_by; check them against the 4/A.',
+      "porat-4a and walker-4a each restate a security, date, and code that several rows of the Form 4 it amends share, and share counts don't settle which, so check those without amended_by against the 4/A.",
     );
     expect(notice).toContain(
-      'porat-4a and walker-4a each hold a row matching no row of the Form 4 it amends by security, date, and code — a corrected date or code — so any row it replaces carries no amended_by; check them against the 4/A.',
+      'porat-4a and walker-4a each hold a row that matches none of the Form 4 it amends: a trade it adds, or a correction of a row that carries no amended_by; check them against the 4/A.',
     );
     expect(notice.match(/restate/g)).toHaveLength(2);
   });
@@ -3559,7 +3716,11 @@ function serveSalesByDate(days: Array<[date: string, counts: number[]]>): string
     counts.map((count, i) => ({ accession: `${date}#${i}`, date, count })),
   );
   mockApi.getSubmissions.mockResolvedValue(submissionsWith(filings));
-  serveDocs(Object.fromEntries(filings.map((f) => [f.accession, numberedSalesXml(f.count)])));
+  serveDocs(
+    Object.fromEntries(
+      filings.map((f, i) => [f.accession, nthTrade(numberedSalesXml(f.count), i)]),
+    ),
+  );
   return filings.flatMap((f) =>
     Array.from({ length: f.count }, (_, i) => `${f.accession}/${i + 1}`),
   );
@@ -4163,7 +4324,9 @@ describe('getInsiderTransactionsTool — the oldest filing read and a filed_befo
     const rows = rowsByDate([['2024-03-16', 41]]);
     mockApi.getSubmissions.mockResolvedValue(submissionsWith(rows));
     serveDocs(
-      Object.fromEntries(rows.map((r, i) => [r.accession, i < 5 ? SALE_XML : PURCHASE_XML])),
+      Object.fromEntries(
+        rows.map((r, i) => [r.accession, nthTrade(i < 5 ? SALE_XML : PURCHASE_XML, i)]),
+      ),
     );
     vi.mocked(getCanvasBridge).mockReturnValue({
       registerDataframe: vi.fn(async () => undefined),

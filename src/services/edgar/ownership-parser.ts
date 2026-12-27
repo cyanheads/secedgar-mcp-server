@@ -148,9 +148,9 @@ export interface HoldingRow {
   shares_or_principal_type: 'SH' | 'PRN' | undefined;
   title_of_class: string | undefined;
   /**
-   * Raw `<value>` from the information table. Unit is thousands of USD for filings before
-   * the 2023 Form 13F amendments (effective 2023-01-03) and whole USD since; callers
-   * normalize to whole USD using the filing date.
+   * Raw `<value>` from the information table: thousands of USD in filings before the 2023 Form 13F
+   * amendments (effective 2023-01-03), whole USD since, though some filers still send thousands.
+   * `filedInThousands` in `thirteen-f.ts` tells which.
    */
   value_reported: number | undefined;
 }

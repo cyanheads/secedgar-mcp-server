@@ -236,7 +236,8 @@ describe('13F optional amendment reads', () => {
       { company: '0000000001' },
       { context: { signal: controller.signal } },
     );
-    await vi.advanceTimersByTimeAsync(1000);
+    // The ticker files share the pacer (#373), so the table's turn comes within two seconds.
+    await vi.advanceTimersByTimeAsync(2000);
     const result = await pending;
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toMatchObject({
