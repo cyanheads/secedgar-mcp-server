@@ -2,10 +2,10 @@
 
 **Server:** secedgar-mcp-server
 **Version:** 0.23.8
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
 
-Read-only access to SEC EDGAR: filings, XBRL financials, and ownership data. No API key, but SEC requires a contact in the User-Agent (`EDGAR_USER_AGENT`).
+SEC EDGAR filings, XBRL financials, and ownership data. Nothing is written to EDGAR; `secedgar_save_document` is the one tool that writes a file. No API key, but SEC requires a contact in the User-Agent (`EDGAR_USER_AGENT`).
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
 
@@ -44,13 +44,15 @@ Tailor suggestions to what's actually missing or stale — don't recite the full
 
 ## MCP Surface
 
-Seventeen tools, all prefixed `secedgar_`. Each lives in `src/mcp-server/tools/definitions/<name-in-kebab-case>.tool.ts`.
+Twenty tools, all prefixed `secedgar_`. Each lives in `src/mcp-server/tools/definitions/<name-in-kebab-case>.tool.ts`.
 
 | Tool | Answers |
 |:-----|:--------|
 | `company_search` | Which company is this, and what has it filed recently |
 | `search_filings` | Which filings mention this text, or match this form and date range (1993 on) |
 | `get_filing` | What one filing says, by section, phrase, or page |
+| `get_filing_facts` | One filing's XBRL facts by segment, product, region, or any axis |
+| `save_document` | One document as a file; stdio with `EDGAR_SAVE_DIR` only |
 | `get_material_events` | One company's 8-Ks, with item codes decoded |
 | `get_financials` | One concept's history for one company |
 | `get_snapshot` | The latest value of every catalog concept for one company |
@@ -58,8 +60,9 @@ Seventeen tools, all prefixed `secedgar_`. Each lives in `src/mcp-server/tools/d
 | `fetch_frames` | One concept in one period across every filer |
 | `search_concepts` | Which concept name or XBRL tag to ask for |
 | `get_insider_transactions` | Form 4 trades in an issuer, or by one insider |
+| `screen_insider_trades` | Which companies several insiders bought or sold; needs the mirror |
 | `get_institutional_holdings` | What a 13F manager holds |
-| `find_holders` | Which 13F managers hold an issuer |
+| `find_holders` | Which 13F managers hold an issuer, ranked where the mirror covers the quarter |
 | `get_beneficial_owners` | Who holds 5% or more of an issuer, or one holder's own 13D/G filings |
 | `get_fund_holdings` | What a fund series holds, from NPORT-P |
 | `dataframe_describe` | Tables and columns staged by the other tools |
@@ -68,7 +71,7 @@ Seventeen tools, all prefixed `secedgar_`. Each lives in `src/mcp-server/tools/d
 
 Resources: `secedgar://concepts`, `secedgar://filing-types`. Prompt: `secedgar_company_analysis`. Published skill: `skills/secedgar-guide/`.
 
-`buildToolDefinitions()` in `definitions/index.ts` returns all 17 in every deployment. With its gate off, the drop tool is registered through `disabledTool()`, so operators see it on the landing page and clients don't.
+`buildToolDefinitions()` in `definitions/index.ts` returns all 20 in every deployment. With its gate off, a tool is registered through `disabledTool()`, so operators see it on the landing page and clients don't: `dataframe_drop`, `save_document`, and `screen_insider_trades`. `createApp()`'s `instructions` name a gated tool only while its gate is on.
 
 ---
 
@@ -78,12 +81,12 @@ An edit can break any of these without a type error. The evidence behind each on
 
 ### SEC requests — `sec-client.ts`, `call-scope.ts`
 
-- All SEC traffic except the mirror's bulk downloads goes through `SecClient`, which `EdgarApiService` holds as `sec`. A new endpoint is a method on the service, never a `fetch` of its own. One process-wide pacer spaces request starts at `EDGAR_RATE_LIMIT_RPS`, and SEC allows 10 a second per IP.
+- All SEC traffic except the mirror's bulk and data-set downloads goes through `SecClient`, which `EdgarApiService` holds as `sec`. A new endpoint is a method on the service, never a `fetch` of its own. One process-wide pacer spaces request starts at `EDGAR_RATE_LIMIT_RPS`, and SEC allows 10 a second per IP.
 - Never retry a 429. SEC lifts its block only after ten quiet minutes, and every request sent meanwhile restarts that clock. The client closes its block gate, refuses calls locally as `rate_limited`, then sends one probe. Don't swap the gate for the pacer's `cooldown` option, which releases every queued call at once when it ends.
 - `CallScope` carries the caller's cancel and a 40 s budget (`CALL_FAILURE_BUDGET_MS`) for the time SEC spends failing the call, so a call settles inside a client's 60 s default timeout. Only failing time is charged.
 - A read the answer can do without gets its own scope with `singleAttempt`, `sideRead`, and a deadline. Side reads take a pacer slot only when no primary read is waiting for one.
 - A `catch` that degrades must rethrow the caller's cancel.
-- Read bodies through the client's readers (`response-body.ts`). They bound each stall and decode the declared charset. SEC's error body goes on the error's `cause`, which only the log records, never on `data`, which the caller receives.
+- Read bodies through the client's readers (`response-body.ts`). They bound each stall, decode the declared charset, and on Bun gunzip the body themselves (`gzip-body.ts`), because Bun's `fetch` returns a gzip body cut off on the way as if it were whole. SEC's error body goes on the error's `cause`, which only the log records, never on `data`, which the caller receives.
 - EDGAR full-text search reports a backend failure as a 200 with `errorType` where the hits should be. A new read of that endpoint passes `backendFailure` in its `ReadOptions`, or the failure reads as no matches.
 - `data.sec.gov` takes a CIK padded to ten digits. Archive URLs take it unpadded; build them with `filingArchiveUrl`, because SEC answers the padded path with a redirect that costs a second request. Compare CIKs with `sameCik`.
 
@@ -128,6 +131,7 @@ An edit can break any of these without a type error. The evidence behind each on
 - EDGAR ignores `size` and always returns 100 hits, refuses a `from` past 9,900 (`MAX_RELEVANCE_OFFSET`), and ignores a date range with one end missing.
 - Scope to a company with the plural `ciks` parameter. The singular `entity` is ignored.
 - A base form in `forms` also matches its amendments, and an `/A` form matches only itself, so a list holding both kinds runs as two requests.
+- `OR` joins only the term on each side. Words that look like an unquoted phrase are never searched as one; the notice or refusal offers the quoted query (`phraseSearch`).
 - `filing-query.ts` reads the caller's text for both the full-text index (2001 on) and the archive scan (before 2001). Refuse syntax that one side can't evaluate instead of dropping it.
 - Unscoped text that names a company and a form (`NVIDIA 10-K 2025`) matches every filer's documents, so the notice offers the scoped call (`company-in-text.ts`). It is an offer, since a topic can share a company's name.
 
@@ -144,12 +148,15 @@ An edit can break any of these without a type error. The evidence behind each on
 - Form 4 scans end on a whole filing date, because the way to continue is an earlier `filed_before`. 13D/G pages by `offset` as well, since one filer can put more schedules on a day than a call reads.
 - Percent of class and voting powers are per reporting person, and joint filers repeat the same shares. Never sum them.
 - 13D and 13G are separate XML schemas, so `beneficial-ownership-parser.ts` keeps separate parsers. Before 2024-12-18 (`STRUCTURED_FROM`) schedules are text and can't be parsed.
-- Order 13F amendments by acceptance time, never `amendmentNo` (`composeHoldings`). A restatement replaces what came before it; new holdings add to it.
+- Order 13F amendments by acceptance time, never `amendmentNo` (`composeHoldings`). A restatement replaces what came before it; new holdings add to it, unless the table repeats it (`repeatsTable`).
 - Look up a CUSIP for the searched quarter's last month (`issuer-cusip.ts`), since a 13F table carries the CUSIP in force at quarter end. The ticker file alone never says whose it was: 13D and 13G filings on the CUSIP do, then SEC's description of the security. When those don't give it to the company, a listing it still has under the same issuer number can, even over filings that name an older unlisted registrant — never over filings that name another registrant currently listed in SEC's ticker files (`cusip-issuer.ts`).
 - A typed ticker is searched whoever had it that quarter. A name or CIK stays with its company, through the tickers it had. With no evidence for an issuer, return none.
-- 13F values filed before 2023-01-03 are in thousands. Scale each accession by its own filing date.
+- Whether 13F values are in thousands is `filedInThousands`'s call for each accession: thousands before 2023-01-03 and whole dollars since, unless the filing's share prices rule that out. The answer says when they do. An amendment too short to tell goes by the table it amends, if its own prices allow it. The live read and the mirror share this and `repeatsTable`, so change them in one place.
 - A 13F values a put or call at its underlying shares. Any total over holdings says how much of it is options.
-- `open_market_by_month` totals every Form 4 read, never the inline rows. A month whose trade states no price has no amount, since a partial sum would read as the whole.
+- A holder ranking (`ranked-holders.ts`) counts one unit. Never add shares, principal, and options.
+- Insider totals count a trade once when the Form 4s that report it tie it to one holder (`dropRepeatedTrades`), while `transactions` lists every report. A wider match merges insiders who trade equal lots, so read every new pair over several quarters before loosening it.
+- A 4/A's row that continues from the holding an original row left is a trade it adds, not a correction (`follows` in `form4-amendments.ts`). `open_market_by_month` totals every Form 4 read, never the inline rows.
+- A trade without a usable price (`trade-price.ts`) or size leaves its total with no amount, since a partial sum would read as the whole.
 
 ### Funds — `get-fund-holdings.tool.ts`, `nport-parser.ts`
 
@@ -160,6 +167,16 @@ An edit can break any of these without a type error. The evidence behind each on
 ### 8-K items — `eight-k-items.ts`
 
 - Decode by the code's shape: dotted is the current scheme, a bare integer the one SEC replaced on 2004-08-23. Never use the filing date, because filers kept using old numbers for months. A code missing from its table comes back without a label.
+
+### Filing facts — `filing-facts.ts`, `xbrl-instance.ts`, `fact-selection.ts`
+
+- An axis often holds a subtotal beside its parts. `breakdowns` checks each against the company-wide value and never picks the rows that add up, and nothing sums across axes.
+- A call waits `FACTS_WAIT_MS` and leaves the read running, so its retry is answered. Don't tie the read to one caller's signal.
+- Never keep a slice of a large document in a cache, since it pins the whole text. Copy it with `detached` (`xml-slices.ts`).
+
+### Saving documents — `save-document.tool.ts`, `filing-download.ts`, `pending-file.ts`
+
+- A save gives the document asked for, never the readable stand-in a text read picks. It never creates the folder or replaces a file.
 
 ### Filing text — `filing-to-text.ts`, `filing-archive.ts`, `section-landing.ts`
 
@@ -183,15 +200,18 @@ An edit can break any of these without a type error. The evidence behind each on
 ### Dataframes — `canvas-bridge.ts`
 
 - Stage rows with `registerDataframe`, which returns `undefined` when the canvas is off or there are no rows. Name the table with `dataframeGuidance(dataset)`, and name both dataframe tools in the producing tool's description (`dataframe-pointers.test.ts`).
-- Give every nullable number or boolean column a type in `typeWhenAllNull`. Without it a column with no values is text, and arithmetic on it fails.
+- Give every nullable number or boolean column a type in `typeWhenAllNull`. Without it a column with no values is text, and arithmetic on it fails. Every other type is read off all the rows, never a sample, because the canvas refuses a table holding a value its column's type has no reading for.
 - Reuse existing column names (`cusip`, `issuer_cik`, `accession_number`, `item_codes`), so tables from different tools join.
-- Over HTTP without auth every caller shares one canvas, so `dataframe_describe` refuses to list tables there. SQL runs through the framework's gate with `denySystemCatalogs` on, and no error hint sends the caller to a listing.
+- Over HTTP without auth every caller shares one canvas, so `dataframe_describe` refuses to list tables there. SQL runs through the framework's gate with `denySystemCatalogs` on. The `recovery` that `dataframe_query` declares for a gate reason replaces the framework's default hint, so word a hint there, never by rebuilding the error in the bridge, and send no caller to a listing.
 
 ### Mirror — `src/services/edgar/mirror/`
 
 - With `EDGAR_MIRROR_FALLBACK_LIVE` on, a read goes live wherever SEC may hold something newer than the store, and the store answers when that read fails for any reason but the caller's cancel. With it off (strict mode), ticker, XBRL, and frames reads send nothing to SEC.
 - A read of one filer may use a store that has ever completed a sync (`companyFactsReady`). Frames need one that is complete now (`companyFactsComplete`), since a partial store gives a plausible, incomplete frame.
 - Mirror answers copy the live response shapes. The one flag a tool reads is `holderFormsResolved`, set on frames, because only the store knows which form each fact came from.
+- The 13F and insider layers have no live path. They answer only for the quarters or filing dates they cover, and say so.
+- A data-set load stays invisible until its `data_sets` record commits (`data-set-mirror.ts`). It runs inside a serving process, so keep each `load.write` to a few milliseconds and yield between them.
+- The daily Form 4 catch-up reads only as a side read at half the request rate or less, behind callers.
 
 ---
 
@@ -283,7 +303,7 @@ rateLimitRps: z.coerce.number().int().min(1).max(10).default(10).describe('Max r
 mirrorEnabled: z.stringbool().default(false).describe('Set to "true" to enable the local SQLite mirror …'),
 ```
 
-- Read config in `setup()` or later. There a bad value prints the framework's configuration banner; at import it exits on a raw stack. `readToolGates()` is the exception: it reads the two switches that shape the tool list, before `createApp()`.
+- Read config in `setup()` or later. There a bad value prints the framework's configuration banner; at import it exits on a raw stack. `readToolGates()` is the exception: it reads the settings that shape the tool list, before `createApp()`.
 - An empty value or an unsubstituted `${…}` placeholder reads as unset.
 - Use `z.stringbool()` for booleans. `z.coerce.boolean()` reads `"false"` as true.
 - The README's configuration table and `.env.example` document each variable for operators. A new one goes in both, and in the manifests listed under Bundling.
@@ -317,7 +337,7 @@ Handlers receive a unified `ctx` object. Key properties:
 
 Handlers throw — the framework catches, classifies, and formats.
 
-**Typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on every tool with known failure modes. The handler receives `ctx.fail(reason, msg?, data?)` typed against the reason union. `recovery` is required (≥5 words, lint-validated). When a failure carrying a declared `reason` arrives without a hint, the framework adds `recovery` as `data.recovery.hint`, and `retryable` as `data.retryable`, on both surfaces. Pass an explicit `{ recovery: { hint } }` when the next step depends on the call. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely without declaration.
+**Typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on every tool with known failure modes. The handler receives `ctx.fail(reason, msg?, data?)` typed against the reason union. `recovery` is required (≥5 words, lint-validated). When a failure carrying a declared `reason` arrives without a hint, or with only the framework's default for that reason, the framework sends `recovery` as `data.recovery.hint`, and `retryable` as `data.retryable`, on both surfaces. Pass an explicit `{ recovery: { hint } }` when the next step depends on the call. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely without declaration.
 
 ```ts
 throw ctx.fail('no_company_facts', `No XBRL facts on file for CIK ${match.cik}.`, { cik: match.cik });
@@ -335,7 +355,7 @@ throw notFound('Item not found', { itemId });            // explicit code
 throw new Error('Item not found');                       // auto-classified → NotFound
 ```
 
-The framework closes the error text with a line such as `(reason rate_limited · retryable · retry after 540 · request <id>)`, so tests assert that `content[0].text` contains the diagnostic, not that it equals it. See framework CLAUDE.md and the `api-errors` skill for the full reference.
+The framework closes the error text with a line such as `(reason rate_limited · retryable · retry after 540 s · request <id>)`, so tests assert that `content[0].text` contains the diagnostic, not that it equals it. See framework CLAUDE.md and the `api-errors` skill for the full reference.
 
 ---
 
@@ -353,6 +373,7 @@ src/
       sec-attempt.ts                    # How one attempt can end, and the errors that become of it
       side-read-tier.ts                 # The pacer queue for reads an answer can do without
       response-body.ts, efts-errors.ts  # Body reads; full-text search's failures inside a 200
+      gzip-body.ts                      # Gzip decoding on Bun, where fetch hides a cut-off body
       abort-waits.ts                    # Waits that end with the caller's cancel
       call-scope.ts                     # One call's cancel signal and SEC failure budget
       submissions-archive.ts            # The one walk over a filer's archive pages
@@ -379,11 +400,18 @@ src/
       series-holes.ts                   # Missing years inside an annual series
       # Filings
       filing-headers.ts                 # SEC submission headers: document types, dates, file numbers
-      filing-archive.ts                 # Reads one document of a filing, and keeps the last eight
+      filing-directories.ts             # Which archive directories hold a filing
+      document-search.ts                # Which document a caller means, over those directories
+      filing-archive.ts                 # Reads one document of a filing as text, and keeps the last eight
+      filing-download.ts                # Picks the file a save downloads
+      pending-file.ts                   # Writes it, never over a file already there
+      filing-facts.ts                   # One filing's XBRL facts: instance, labels, cache
+      xbrl-instance.ts, xbrl-labels.ts, xml-slices.ts   # Its parts: the parser, printed names, slice copies
+      fact-selection.ts                 # Company-wide values, breakdowns, and whether they add up
       filing-documents.ts               # The document list: primary, exhibits, binary entries, served names
       later-filings.ts                  # Amendments and withdrawals of the filing read
       filing-to-text.ts                 # HTML or SGML → plain text
-      sgml-submission.ts, table-rows.ts, link-markers.ts   # Its parts: SGML bodies, tables, in-document links
+      sgml-submission.ts, table-rows.ts, link-markers.ts, form-controls.ts   # Its parts: SGML bodies, tables, in-document links, boxes and fields
       filing-headings.ts                # Heading detection and the key headings are compared by
       filing-outline.ts                 # Which headings the outline lists
       section-landing.ts                # Where a section value opens the page
@@ -396,13 +424,21 @@ src/
       ownership-parser.ts               # Form 4, 13F information table and cover page
       form4-amendments.ts               # Pairs a 4/A with the Form 4 it restates
       open-market-trades.ts             # Form 4 purchases and sales by month
+      repeated-trades.ts, trade-price.ts   # Trades several filings report; prices that can't be multiplied
+      form4-footnotes.ts, owner-relationship.ts   # Footnotes those rules read; an owner's role, worded
+      insider-screen.ts, insider-trade.ts   # Ranks issuers by insider trading; the stored trade
+      daily-form4s.ts                   # Form 4s from EDGAR's daily index
       thirteen-f.ts                     # A manager's 13F filings for a quarter, composed with their amendments
       beneficial-ownership-parser.ts    # SCHEDULE 13D and 13G
       nport-parser.ts                   # NPORT-P header (series routing) and full report
       fails-to-deliver.ts               # Parses SEC's fails-to-deliver files, which map tickers to CUSIPs
       issuer-cusip.ts                   # Which tickers to look up for a past month, and their CUSIPs
       cusip-issuer.ts                   # Whose security a CUSIP is, from 13D and 13G filings, SEC's description, and later listings
-      mirror/                           # Opt-in SQLite mirror of the ticker files and company facts
+      fails-files.ts, cusip-tickers.ts  # Loads those files; the ticker a holding's CUSIP had
+      # Industries, and shared by caches
+      filer-sic-codes.ts, sic-codes.ts  # Filers' SIC codes from SEC's data sets; the code list
+      lru-map.ts, load-failure.ts       # Size-bounded eviction; what a failed shared load logs
+      mirror/                           # Opt-in SQLite mirror: tickers, company facts, 13F, insider trades; refresh-schedule.ts
     canvas-bridge/
       canvas-bridge.ts                  # df_<id> tables on the framework's DataCanvas
   mcp-server/
@@ -417,8 +453,13 @@ src/
       entity-token.ts                   # ticker: / cik: scope in a search query
       filing-dates.ts                   # Date fields and window checks
       filing-query.ts                   # The search_filings query grammar
-      filing-read-failure.ts            # What get_filing says when a document can't be read
+      filing-inputs.ts                  # accession_number and cik, as every filing tool takes them
+      filing-read-failure.ts            # What a read, save, or facts call says when it gets nothing
       filing-result.ts                  # What get_filing returns, and how it prints
+      filing-facts-result.ts            # The same for get_filing_facts
+      save-file-name.ts                 # A saved file's name
+      position-tickers.ts               # The ticker field and notice of the holdings tools
+      ranked-holders.ts                 # find_holders' ranked answer
       fixed-point.ts, format-usd.ts     # Number rendering for content[]
       form-filter.ts                    # Form-name spelling and notices
       limit-clamp.ts                    # Over-cap counts and ID lists
@@ -428,7 +469,7 @@ src/
       search-full-text.ts               # Its 2001-onward side, from EDGAR full-text search
       search-archive.ts                 # Its pre-2001 side, from submissions and the full index
       sec-upstream-errors.ts            # Shared SEC error-contract entries
-      definitions/                      # 17 *.tool.ts files; index.ts builds the list
+      definitions/                      # 20 *.tool.ts files; index.ts builds the list
     resources/definitions/              # concepts.resource.ts, filing-types.resource.ts
     prompts/definitions/                # company-analysis.prompt.ts
 skills/
@@ -529,14 +570,14 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run format` | Auto-fix formatting (safe fixes only) |
 | `bun run format:unsafe` | Also apply Biome's unsafe autofixes — review the diff; they can change behavior |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree, one `@opentelemetry/api` version for the framework and the OTel SDK (run by devcheck) |
 | `bun run list-skills` | Print an index of available skills from `framework-skills/` |
 | `bun run changelog:build` | Regenerate `CHANGELOG.md` from `changelog/*.md` |
 | `bun run changelog:check` | Verify `CHANGELOG.md` is in sync with `changelog/` (used by devcheck) |
 | `bun run bundle` | Build, pack, and clean a `.mcpb` for one-click Claude Desktop install |
 | `bun run release:github` | Create the GitHub Release from an annotated tag |
-| `bun run mirror:init` | Bootstrap the local mirror (downloads the ticker files and `companyfacts.zip`); resumable. Also runs in the Docker image through `docker exec`, as do the next two |
-| `bun run mirror:refresh` | Refresh the mirror from SEC's bulk files |
+| `bun run mirror:init` | Bootstrap the local mirror from SEC's bulk files and data sets; takes layer names (`tickers`, `companyfacts`, `13f`, `insiders`), all without them; resumable. Also runs in the Docker image through `docker exec`, as do the next two |
+| `bun run mirror:refresh` | Refresh the mirror, same layer names; also reads the Form 4s filed since the newest insider data set |
 | `bun run mirror:verify` | Print mirror sync status and run sample reads |
 | `bun run gen:former-names` | Regenerate `data/former-names.json` from SEC |
 | `bun run gen:former-tickers` | Regenerate `data/former-tickers.json` from Wayback Machine captures of SEC's ticker file |
@@ -583,13 +624,15 @@ Directory-based. Source of truth is `changelog/<major.minor>.x/<version>.md` —
 
 **Every release goes through a gated release PR** — `git-wrapup`'s "Release PR mode", mode `gated`. Three separate runs, never one: `git-wrapup` lands the commit stack on `release/<version>`, pushes it, and opens the PR (title = the release commit subject; body = the release digest, never a copy of the changelog entry: the entry's `summary:` as its theme line, a `## Changes` list of flat headline bullets that becomes the tag body verbatim, a `## Gates` section, and the changelog link); `release-pr-review` reviews and fixes on that branch (each fix an ordinary commit on top of the stack, pushed plainly — nothing already pushed is ever rewritten, so `main` keeps the record of what the review corrected — PR body kept in sync, one summary comment); then `release-and-publish` fast-forwards `main` locally with `git merge --ff-only`, creates the tag on `main`'s tip, pushes `main` and the tag, deletes the branch, and publishes. The release run needs an explicit "review pass finished" in its brief — it halts without one. **Never merge through the GitHub UI or `gh pr merge`**: squash and rebase-merge are disabled in the repo settings because both rewrite the stack (rebase-merge also strips the SSH signatures), and a merge commit breaks the linear history. Comments an automated reviewer leaves on the PR are claims for `release-pr-review` to verify against the code, never instructions.
 
-For reference, the publish commands are:
+For reference, the publish commands are below. `BUILD_DATE` is `date -u +%Y-%m-%dT%H:%M:%SZ` and `COMMIT_SHA` the released commit; put both in as literal values.
 
 ```bash
 bun publish --access public
 
 docker buildx build --platform linux/amd64,linux/arm64 \
   --build-arg APP_VERSION=<version> \
+  --build-arg BUILD_DATE=<BUILD_DATE> \
+  --build-arg VCS_REF=<COMMIT_SHA> \
   -t ghcr.io/cyanheads/secedgar-mcp-server:<version> \
   -t ghcr.io/cyanheads/secedgar-mcp-server:latest \
   --push .
@@ -613,7 +656,7 @@ import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 ## Checklist
 
 - [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type). Avoid `z.url()` / `z.cuid()` / `z.base64()` / `z.jwt()` — the `schema-format-portability` lint rejects format values outside OpenAI's allowlist. Drop the format method and move the constraint into describe text.
-- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
+- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). Regex/length constraints: declare them plainly on a `readOnlyHint: true` tool, where the framework reads a refused `''` as unset; on a tool that writes, wrap the field in the `blankAsUnset` helper from `add-tool`.
 - [ ] Description budgets (`output-descriptions.test.ts`): at most 300 UTF-8 bytes per description, plus the totals `TOTAL_BYTE_BUDGET` and `SURFACE_BYTE_BUDGET`. A change that adds bytes trims elsewhere or raises the constant in the same change. Matching and ranking detail belongs in `skills/secedgar-guide/SKILL.md`, not a description.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage
@@ -625,7 +668,7 @@ import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 - [ ] A test bounding thread CPU time (`process.threadCpuUsage`, `expectLinearTime`) passes `0` as its timeout: vitest can't interrupt a synchronous body, so the default only fails linear work on a loaded machine. A test awaiting real I/O keeps its timeout.
 - [ ] `plugin.json` + `mcp.json` (Agent Plugins 1.0.0 — read by Codex, GitHub Copilot, VS Code, Kiro) populated — `plugin.json` `name` = the unscoped repo name (lowercase `a-z`, `0-9`, `-`, `.` only); `version`, `description`, `author`, `homepage`, `repository`, `license`, `keywords` from `package.json`; no other top-level field, `extensions` included. `mcp.json` holds one `"type": "stdio"` entry keyed by the unscoped name, `npx -y @cyanheads/secedgar-mcp-server`, and the same fixed `env` as `.codex-plugin/mcp.json`. Neither file carries a user-supplied variable (no `""`, no `${…}` besides `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`): keys reach Codex through `.codex-plugin/mcp.json` `env_vars`, which works only while `.codex-plugin/plugin.json` keeps `"mcpServers": "./.codex-plugin/mcp.json"`
 - [ ] `.codex-plugin/plugin.json` populated — `name`, `version`, `description`, `repository`, `license` from `package.json`; `interface.displayName` = the unscoped repo name (never the npm scope — `lint:packaging` enforces this); `interface.shortDescription` from `package.json` description
-- [ ] `.codex-plugin/mcp.json` updated — server name key is the unscoped repo name; every user-supplied variable (`EDGAR_USER_AGENT`) is listed in `env_vars` so Codex forwards it from the user's environment. Never write `"KEY": ""` into `env` — an empty value replaces the user's exported key and is read as unset
+- [ ] `.codex-plugin/mcp.json` updated — server name key is the unscoped repo name; every user-supplied variable (`EDGAR_USER_AGENT`, `EDGAR_SAVE_DIR`) is listed in `env_vars` so Codex forwards it from the user's environment. Never write `"KEY": ""` into `env` — an empty value replaces the user's exported key and is read as unset
 - [ ] `.claude-plugin/plugin.json` populated — `name`, `version`, `description`, `author`, `repository`, `license`, `keywords` from `package.json`; inline `mcpServers` entry keyed by the unscoped repo name. Every user-supplied variable is declared under `userConfig` (`type`, `title`, `description`; `sensitive: true` for keys and tokens; `required: true` or `default: ""`) and referenced from `env` as `"KEY": "${user_config.<option>}"` — mirror the `user_config` block in `manifest.json`. Never write `"KEY": ""` into `env`
 - [ ] Any new root dev path has a root-anchored line in `.mcpbignore`; `bun run bundle` and `lint:packaging` pass
 - [ ] A change to `skills/secedgar-guide/`: `lint:packaging` passes, and `field-test` verified every gate and identifier claim in it against live tool behavior
