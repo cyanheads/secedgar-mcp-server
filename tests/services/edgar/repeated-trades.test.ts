@@ -346,6 +346,24 @@ describe('dropRepeatedTrades', () => {
 
       expect(dropRepeatedTrades(rows).kept).toEqual(rows);
     });
+
+    it('keeps equal lots apart where that filing’s other lots have other sizes', () => {
+      const other = { ...FIRST, price: 14.4, shares: 250_000 };
+      for (const rows of [
+        [FIRST, other, AGAIN],
+        [FIRST, AGAIN, { ...other, accession: AGAIN.accession }],
+      ]) {
+        expect(dropRepeatedTrades(rows).kept).toEqual(rows);
+      }
+    });
+
+    it('replaces each row of a filing whose holding moves with every lot', () => {
+      const next = { shares: 250_000, sharesAfter: 13_741_890 };
+      const rows = [FIRST, { ...FIRST, ...next, price: 14.4 }];
+      const again = [AGAIN, { ...AGAIN, ...next }];
+
+      expect(dropRepeatedTrades([...rows, ...again]).kept).toEqual(again);
+    });
   });
 
   it('never leaves out a row for one it also leaves out', () => {

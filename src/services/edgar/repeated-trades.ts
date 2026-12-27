@@ -284,9 +284,12 @@ const tradeButPrice = (row: TradeFacts) =>
  * depositary share) on a new Form 4 and not on a 4/A. The same owners can't reach the same holding
  * twice in a day by the same count, so such rows are one trade, at the price filed last. That needs
  * shares owned after to tell a filer's trades apart, which it doesn't where one filing gives the
- * same figure for lots at several prices.
+ * same figure for lots at several prices or of several sizes, such as the day's final holding.
  */
-function replacedRows<T extends TradeFacts>(rows: readonly T[]): RepeatedTrade<T>[] {
+function replacedRows<T extends TradeFacts>(
+  rows: readonly T[],
+  filings: ReadonlyMap<string, readonly T[]>,
+): RepeatedTrade<T>[] {
   const trades = Map.groupBy(
     rows.filter((row) => row.sharesAfter !== undefined),
     tradeButPrice,
@@ -298,6 +301,18 @@ function replacedRows<T extends TradeFacts>(rows: readonly T[]): RepeatedTrade<T
       if (prices.has(accession) && prices.get(accession) !== price) return [];
       prices.set(accession, price);
     }
+    const ambiguous = reports.some((row) =>
+      filings
+        .get(row.accession)
+        ?.some(
+          (other) =>
+            other.sharesAfter === row.sharesAfter &&
+            other.shares !== row.shares &&
+            other.title === row.title &&
+            other.traded === row.traded,
+        ),
+    );
+    if (ambiguous) return [];
     // One filer agent numbers a day's filings in order.
     const last = reports.reduce((a, b) =>
       (a.filed.localeCompare(b.filed) || a.accession.localeCompare(b.accession)) < 0 ? b : a,
@@ -328,9 +343,9 @@ export function dropRepeatedTrades<T extends TradeFacts>(
     dropped.add(repeat);
     repeats.push({ counted, repeat });
   };
-  for (const { counted, repeat } of replacedRows(rows)) drop(repeat, counted);
-
   const filings = Map.groupBy(rows, (row) => row.accession);
+  for (const { counted, repeat } of replacedRows(rows, filings)) drop(repeat, counted);
+
   const names = new Map<string, FilingNames>();
   const namesFor = (accession: string) => {
     const known = names.get(accession) ?? filingNames(filings.get(accession) ?? []);
