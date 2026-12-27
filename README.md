@@ -409,7 +409,7 @@ The mirror has four layers. `mirror:init` and `mirror:refresh` take layer names,
 | `13f` | The newest five 13F data sets, for ranked holders | about 0.5 GB to download, 81 MB of disk a quarter |
 | `insiders` | The newest five quarters of insider data sets, plus the days since | per quarter, about 10 MB to download and 20 MB of disk |
 
-`mirror:init` loads SEC's files only. A refresh also reads each Form 4 filed since the newest insider data set from EDGAR, one request at a time at no more than half of `EDGAR_RATE_LIMIT_RPS`. A first run late in a quarter is about 30,000 filings and takes one to two hours; a stopped run resumes where it left off.
+`mirror:init` loads SEC's files only. A refresh also reads each Form 4 filed since the newest insider data set from EDGAR, one request at a time at no more than half of `EDGAR_RATE_LIMIT_RPS`. A first run late in a quarter is about 30,000 filings and takes one to two hours; a stopped run resumes where it left off. In an HTTP server with `EDGAR_MIRROR_REFRESH_CRON` set, an hourly job loads `13f` and `insiders` itself, even if `mirror:init` never ran.
 
 ## Project structure
 

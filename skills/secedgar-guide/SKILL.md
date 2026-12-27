@@ -17,9 +17,10 @@ Not here: market prices, quotes, or returns (the only prices are the per-share p
 
 | Identifier | Comes from | Goes to |
 |:-----------|:-----------|:--------|
-| CIK (up to 10 digits) | secedgar_company_search, from a ticker, name, or CIK. For a private company, the not-found error's `data.parents` lists filers that name it as a subsidiary | any company, issuer, filer, or fund input, and secedgar_get_filing's `cik` |
-| Accession number (`0000320193-23-000106`) | filing rows of secedgar_company_search and secedgar_search_filings, and the `accession_number` on every data row | secedgar_get_filing. Its first ten digits name the submitter, often a filing agent, so never read the company's CIK off it |
-| Concept (`eps_diluted`) or raw tag (`NetIncomeLoss`) | secedgar_search_concepts — searches the friendly catalog, reverse-maps a raw tag, or with `company` discovers the raw XBRL tags a specific filer actually reports | secedgar_get_financials, secedgar_compare_companies, secedgar_fetch_frames |
+| CIK (up to 10 digits) | secedgar_company_search, from a ticker, name, or CIK. For a private company, the not-found error's `data.parents` lists filers that name it as a subsidiary | any company, issuer, filer, or fund input, and the `cik` of secedgar_get_filing, secedgar_get_filing_facts, and secedgar_save_document |
+| Accession number (`0000320193-23-000106`) | filing rows of secedgar_company_search and secedgar_search_filings, and the `accession_number` on every data row | secedgar_get_filing, secedgar_get_filing_facts, and secedgar_save_document. Its first ten digits name the submitter, often a filing agent, so never read the company's CIK off it |
+| Concept (`eps_diluted`) or raw tag (`NetIncomeLoss`) | secedgar_search_concepts — searches the friendly catalog, reverse-maps a raw tag, or with `company` discovers the raw XBRL tags a specific filer actually reports | secedgar_get_financials, secedgar_compare_companies, secedgar_fetch_frames, and secedgar_get_filing_facts for one filing |
+| SIC code (`3674`) | secedgar_company_search, for a company in the industry | secedgar_fetch_frames's `sic` |
 | Frame period (`CY2024`, `CY2024Q2`, `CY2024Q4I`) | written directly; the `I` suffix marks a balance-sheet instant | secedgar_fetch_frames |
 | Filer CIK | rows of secedgar_find_holders | secedgar_get_institutional_holdings, with the same quarter |
 | CUSIP (9 characters, one per share class) | positions returned by secedgar_get_institutional_holdings or secedgar_get_fund_holdings; secedgar_find_holders looks up the one in force that quarter and returns it in `search_key` and `resolvedAs` | secedgar_find_holders, or a quoted term in secedgar_search_filings |

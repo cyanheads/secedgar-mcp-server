@@ -214,7 +214,7 @@ Filing text, the submissions documents, and full-text search are not mirrored.
 
 - `mirror:init` builds every layer, or the ones named, streaming the facts archive with bounded memory. `mirror:refresh` updates them, by hand or in the server over HTTP: `EDGAR_MIRROR_REFRESH_CRON` drives the ticker and facts layers, and setting it also starts an hourly job for the 13F and insider layers. Each layer syncs even when another fails, and the run then reports the first failure.
 - A data-set layer loads its files newest first and publishes each in one commit, so readers keep the old answer until then. It asks once a day whether SEC has replaced a stored file.
-- `mirror:refresh` then reads each Form 4 filed since the newest insider data set from the daily index, one at a time and behind callers' requests, at no more than half the configured request rate. A first run late in a quarter is about 30,000 filings. It resumes where it stopped, and `mirror:init` leaves it out.
+- `mirror:refresh` then reads each Form 4 filed since the newest insider data set from the daily index, one at a time, at no more than half the configured request rate, and behind callers' requests when the server itself runs it. A separate process has its own pacer, so its requests add to the server's. A first run late in a quarter is about 30,000 filings. It resumes where it stopped, and `mirror:init` leaves it out.
 - The facts layer records the archive's `Last-Modified` as its checkpoint only after reading the whole archive. An interrupted run leaves no checkpoint, so the next one starts over instead of passing for complete. With no valid date, it records none. An invented timestamp would make stale facts look current.
 - The ticker layer deletes symbols that SEC's files no longer list. A refresh that would delete more than a quarter of the rows fails and changes nothing, since that points to a truncated file. `mirror:init` applies such a drop.
 - A lease lets one process sync a store at a time. A killed run's lease lapses after 2 minutes.
@@ -237,6 +237,7 @@ With `EDGAR_MIRROR_FALLBACK_LIVE` on (the default), a read goes live wherever SE
 - With `EDGAR_MIRROR_FALLBACK_LIVE=false`, these reads send nothing to SEC. A miss is empty, and a layer that never synced is an error.
 - Frames built from the store have no business location, which only the live API adds.
 - The 13F and insider layers have no live counterpart and ignore `EDGAR_MIRROR_FALLBACK_LIVE`. `find_holders` ranks a quarter the 13F layer covers and searches filing text otherwise; `screen_insider_trades` states the dates the insider layer covers.
+- Industry codes for `fetch_frames` `sic` and the tickers on holdings have no layer, so they come from SEC in every mode.
 
 **Why these rules.** Reading the ticker file each TTL costs one request and picks up new listings. Checking each filer's latest filing makes a miss in the store trustworthy, so unchanged filers cost nothing. A closed frame is better from the store, because only the store knows which form each fact came from. A gate on the store's age was rejected: with a monthly refresh it would send every read live, and with a nightly one it would still miss filings made the same day.
 
