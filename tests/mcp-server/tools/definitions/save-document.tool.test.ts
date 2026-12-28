@@ -319,6 +319,57 @@ describe('what is saved', () => {
     expect(sent.filter((name) => name in filing.served)).toEqual([expected.document]);
   });
 
+  it('saves an ATS-N cover as filed by default and its indexed rendering on request', async () => {
+    const raw = 'coverpage.xml';
+    const path = 'xslATSN_COVER_X01/coverpage.xml';
+    const detail = `${ACCN}-index.json`;
+    const href = `https://www.sec.gov/Archives/edgar/data/${CIK}/000102447826000095/${path}`;
+    serve({
+      files: { [raw]: { size: 8, type: 'COVER PAGE' }, [detail]: {} },
+      recorded: { document: raw, form: 'ATS-N/MA' },
+      served: {
+        [raw]: '<form />',
+        [detail]: JSON.stringify({
+          filingDocs: { 'format-files': { files: [{ 'doc-href': href }] } },
+        }),
+        [path]: '<html>Cover page</html>',
+      },
+    });
+    expect(savedFile(await save())).toMatchObject({ document: raw, bytes: '<form />' });
+    expect(sent).not.toContain(detail);
+    expect(savedFile(await save({ document: path }))).toMatchObject({
+      document: path,
+      filename: `${ACCN}_coverpage.html`,
+      bytes: '<html>Cover page</html>',
+    });
+    expect(sent.filter((n) => n === detail)).toHaveLength(1);
+  });
+
+  it('does not publish a block page in place of a requested rendering, even across chunks', async () => {
+    const path = 'xslF345X06/form4.xml';
+    serve({
+      files: { 'form4.xml': { size: 9000, type: '4' } },
+      recorded: { document: path, form: '4' },
+      served: {
+        [path]: () =>
+          new Response(
+            new ReadableStream({
+              start(controller) {
+                for (const text of ['<html><body>Requ', 'est blocked</body></html>']) {
+                  controller.enqueue(new TextEncoder().encode(text));
+                }
+                controller.close();
+              },
+            }),
+          ),
+      },
+    });
+    const result = await save({ document: path });
+    expect(wireError(result).data).toMatchObject({ reason: 'sec_unreachable', retryable: true });
+    expect(sent.filter((name) => name === path)).toHaveLength(1);
+    expect(listed()).toEqual([]);
+  });
+
   it('saves SEC’s rendering of an XML form as HTML when its path is asked for', async () => {
     serve({
       files: { 'form4.xml': { size: 9000, type: '4' } },

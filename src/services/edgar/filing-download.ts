@@ -63,7 +63,7 @@ async function downloadFrom(
   let unserved: OpenDirectory | undefined;
 
   for (const cik of ciks) {
-    const directory = await search.open(cik);
+    const directory = await search.open(cik, 'save');
     if (!directory) continue;
     const { primary, requested, requestedNames } = directory;
     const names = requestedNames ?? archiveSpellings(primary, accessionNumber);

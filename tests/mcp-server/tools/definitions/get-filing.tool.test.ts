@@ -76,6 +76,12 @@ const ACCN = '0000320193-23-000106';
 const ACCN_NO_DASHES = '000032019323000106';
 const CIK = '0000320193';
 
+/** The archive answers each name in `served` and 404s every other. */
+const serving =
+  (served: Record<string, string | null>) =>
+  async (_cik: string, _accn: string, name: string): Promise<string | null> =>
+    Object.hasOwn(served, name) ? (served[name] ?? null) : null;
+
 /** The real functions behind the stubs above, for a test that reads real text. */
 async function realTextFunctions() {
   const { filingToExtract } = await vi.importActual<
@@ -3903,11 +3909,6 @@ describe('a sequence-numbered document under its accession-prefixed name (#213)'
   };
   const TEN_Q = '<DOCUMENT>\n<TYPE>10-Q\n<FILENAME>0001.htm\n<TEXT>\n<HTML>10-Q</HTML>';
   const EX_27 = '<DOCUMENT>\n<TYPE>EX-27\n<FILENAME>0002.txt\n<TEXT>\nFDS';
-  /** The archive serves the documents named here, under exactly these names. */
-  const serving =
-    (served: Record<string, string>) =>
-    async (_cik: string, _accn: string, name: string): Promise<string | null> =>
-      Object.hasOwn(served, name) ? (served[name] ?? null) : null;
   /** The archive as SEC serves this filing: prefixed names and the full submission. */
   const asSecServesIt = serving({
     [PREFIXED_10Q]: TEN_Q,
@@ -5517,11 +5518,6 @@ describe('a structured XML form reads as SEC renders it (#216)', () => {
       files: [],
     },
   });
-  /** The archive answers each name in `served` and 404s every other. */
-  const serving =
-    (served: Record<string, string>) =>
-    async (_cik: string, _accn: string, name: string): Promise<string | null> =>
-      Object.hasOwn(served, name) ? (served[name] ?? null) : null;
   const names = () => mockApi.tryGetFilingDocument.mock.calls.map(([, , name]) => name);
   const call = (args: Record<string, unknown> = {}, signal?: AbortSignal) =>
     runToolContract(
@@ -5605,6 +5601,167 @@ describe('a structured XML form reads as SEC renders it (#216)', () => {
     expect(mockApi.tryGetFilingDocument).not.toHaveBeenCalled();
   });
 
+  describe('an XML primary with its rendering only in the filing index (#378)', () => {
+    const detail = `${ACCN_13D}-index.json`;
+    const path = 'xslATS-N_X02/primary_doc.xml';
+    const listed = (...urls: string[]) =>
+      JSON.stringify({
+        filingDocs: { 'format-files': { files: urls.map((url) => ({ 'doc-href': url })) } },
+      });
+    const base = DIR_URL.replace('/1579091/', '/0001579091/');
+    const index = listed(
+      `${base}/xslATSN_COVER_X01/coverpage.xml`,
+      `${base}/${path}`,
+      `${base}/${RAW}`,
+    );
+
+    function arrange(size = '41337') {
+      const listing = indexListing(size);
+      listing.directory.item.push(item(detail, ''));
+      mockApi.tryGetFilingIndex.mockResolvedValue(listing);
+      mockApi.getSubmissions.mockResolvedValue(feed(RAW));
+      mockApi.tryGetFilingDocument.mockImplementation(
+        serving({ [detail]: index, [path]: RENDERED_HTML, [RAW]: RAW_XML }),
+      );
+    }
+
+    it('reads the listed rendering once and retains the raw catalog entry', async () => {
+      arrange('600000');
+      const result = await call();
+      expect(bag(result.structuredContent)).toMatchObject({
+        primary_document: path,
+        filing_url: `${DIR_URL}/${path}`,
+        content: 'rendered text',
+        documents: { primary: [{ name: RAW }] },
+      });
+      expect(allText(result)).toContain(`Primary: ${path} |`);
+      expect(allText(result)).toContain('rendered text');
+      expect(bag((await call({ offset: 1 })).structuredContent).primary_document).toBe(path);
+      expect(names()).toEqual([detail, path]);
+    });
+
+    it.each(['600001', ''])('does not look up a rendering at size %j', async (size) => {
+      arrange(size);
+      expect(bag((await call()).structuredContent).primary_document).toBe(RAW);
+      expect(names()).toEqual([RAW]);
+    });
+
+    it('keeps the raw file explicit and accepts the rendered URL the tool returned', async () => {
+      arrange();
+      expect(bag((await call({ document: RAW })).structuredContent).content).toBe('raw text');
+      const result = await call({ document: `${DIR_URL}/${path}` });
+      expect(result.structuredContent).toMatchObject({
+        requested_document: path,
+        primary_document: RAW,
+        content: 'rendered text',
+      });
+      expect(names()).toEqual([RAW, detail, path]);
+    });
+
+    it.each([
+      ['unavailable', null],
+      ['malformed', '<html>blocked</html>'],
+      ['incomplete', '{}'],
+      ['another filing', listed(`${base}1/${path}`)],
+      ['another filer', listed(`${base.replace('1579091', '1579092')}/${path}`)],
+      ['another origin', listed(`${base.replace('www.sec.gov', 'other.test')}/${path}`)],
+      ['a nested path', listed(`${base}/xslA/../${path}`)],
+      ['conflicting versions', listed(`${base}/${path}`, `${base}/xslATS-N_X03/${RAW}`)],
+    ])('reads raw when the filing index gives %s', async (_why, body) => {
+      arrange();
+      mockApi.tryGetFilingDocument.mockImplementation(serving({ [detail]: body, [RAW]: RAW_XML }));
+      expect(bag((await call()).structuredContent).content).toBe('raw text');
+      expect(names()).toEqual([detail, RAW]);
+    });
+
+    it('accepts a listed cover rendering beside the primary without changing the default', async () => {
+      arrange();
+      const listing = indexListing('41337');
+      listing.directory.item.push(item(detail, ''), item('coverpage.xml', '1024'));
+      mockApi.tryGetFilingIndex.mockResolvedValue(listing);
+      const cover = 'xslATSN_COVER_X01/coverpage.xml';
+      mockApi.tryGetFilingDocument.mockImplementation(
+        serving({ [detail]: index, [cover]: RENDERED_HTML }),
+      );
+      const result = await call({ document: cover });
+      expect(result.structuredContent).toMatchObject({
+        requested_document: cover,
+        content: 'rendered text',
+      });
+      expect(names()).toEqual([detail, cover]);
+    });
+
+    it('reads raw when SEC does not serve the indexed rendering', async () => {
+      arrange();
+      mockApi.tryGetFilingDocument.mockImplementation(serving({ [detail]: index, [RAW]: RAW_XML }));
+      expect(bag((await call()).structuredContent).content).toBe('raw text');
+      expect(names()).toEqual([detail, path, RAW]);
+    });
+
+    it.each([403, 422, 503])('a detail HTTP %i leaves the raw primary readable', async (status) => {
+      arrange();
+      mockApi.tryGetFilingDocument.mockRejectedValueOnce(
+        new McpError(JsonRpcErrorCode.ServiceUnavailable, 'SEC index unavailable', { status }),
+      );
+      expect(bag((await call()).structuredContent).content).toBe('raw text');
+      expect(names()).toEqual([detail, RAW]);
+    });
+
+    it('does not call an explicitly requested rendering missing on an unreadable index', async () => {
+      arrange();
+      mockApi.tryGetFilingDocument.mockResolvedValueOnce('not JSON');
+      const result = await call({ document: path });
+      expect(wireError(result).data).toMatchObject({ reason: 'sec_unreachable', retryable: true });
+      expect(names()).toEqual([detail]);
+    });
+
+    it('stops on a blocked or cancelled index read', async () => {
+      arrange();
+      mockApi.tryGetFilingDocument.mockRejectedValueOnce(
+        new McpError(JsonRpcErrorCode.RateLimited, 'Rate limit', {
+          status: 429,
+          reason: 'rate_limited',
+        }),
+      );
+      expect(wireError(await call()).data.reason).toBe('rate_limited');
+      const caller = new AbortController();
+      mockApi.tryGetFilingDocument.mockImplementationOnce(async () => {
+        caller.abort('stopped');
+        throw unavailable;
+      });
+      expect((await call({}, caller.signal)).isError).toBe(true);
+      expect(names()).toEqual([detail, detail]);
+    });
+
+    it.each([403, 422, 503])(
+      'keeps the raw file after an indexed rendering returns %i',
+      async (status) => {
+        arrange();
+        mockApi.tryGetFilingDocument.mockImplementation(
+          async (_cik: string, _accn: string, name: string) => {
+            if (name === path)
+              throw new McpError(JsonRpcErrorCode.Forbidden, 'Request failed', { status });
+            return name === detail ? index : RAW_XML;
+          },
+        );
+        const result = await call();
+        expect(result.structuredContent).toMatchObject({
+          primary_document: RAW,
+          content: 'raw text',
+        });
+        expect(allText(result)).toContain('raw text');
+        expect(names()).toEqual([detail, path, RAW]);
+      },
+    );
+
+    it('does not fetch an unlisted stylesheet version', async () => {
+      arrange();
+      const result = await call({ document: 'xslATS-N_X05/primary_doc.xml' });
+      expect(wireError(result).data.reason).toBe('document_not_found');
+      expect(names()).toEqual([detail]);
+    });
+  });
+
   it('reads the primary it always has for a feed entry with no stylesheet path', async () => {
     mockApi.getSubmissions.mockResolvedValue(feed(RAW));
 
@@ -5664,12 +5821,37 @@ describe('a structured XML form reads as SEC renders it (#216)', () => {
     expect(names()).toEqual([RENDERING]);
   });
 
-  it('ends the call on a rendering failure that is not SEC being unavailable', async () => {
+  it.each([
+    '<html><body>Request blocked</body></html>',
+    '<html><head><title>SEC.gov | Request Rate Threshold Exceeded</title></head></html>',
+    '<html><body><h1>Your Request Originates from an Undeclared Automated Tool</h1></body></html>',
+    '<html><head><title>Access Denied</title></head></html>',
+  ])('rejects a block page served as a rendering: %s', async (html) => {
+    mockApi.tryGetFilingDocument.mockImplementation(serving({ [RENDERING]: html, [RAW]: RAW_XML }));
+    const result = await call();
+    expect(result.structuredContent).toMatchObject({ primary_document: RAW, content: 'raw text' });
+    expect(allText(result)).toContain('raw text');
+    expect(names()).toEqual([RENDERING, RAW]);
+    const explicit = await call({ document: RENDERING });
+    expect(wireError(explicit).data).toMatchObject({ reason: 'sec_unreachable', retryable: true });
+    expect(names()).toEqual([RENDERING, RAW, RENDERING]);
+  });
+
+  it('reads a raw file when its optional rendering alone returns 403', async () => {
+    mockApi.tryGetFilingDocument.mockRejectedValueOnce(
+      new McpError(JsonRpcErrorCode.Forbidden, 'SEC EDGAR returned HTTP 403', { status: 403 }),
+    );
+    const result = await call();
+    expect(result.structuredContent).toMatchObject({ primary_document: RAW, content: 'raw text' });
+    expect(names()).toEqual([RENDERING, RAW]);
+  });
+
+  it('ends the call on a 403 for the rendering the caller named', async () => {
     mockApi.tryGetFilingDocument.mockRejectedValue(
       new McpError(JsonRpcErrorCode.Forbidden, 'SEC EDGAR returned HTTP 403', { status: 403 }),
     );
 
-    const result = await call();
+    const result = await call({ document: RENDERING });
 
     expect(wireError(result).code).toBe(JsonRpcErrorCode.Forbidden);
     expect(names()).toEqual([RENDERING]);

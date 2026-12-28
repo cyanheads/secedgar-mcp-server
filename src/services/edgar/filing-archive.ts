@@ -15,12 +15,13 @@ import {
   categorizeDocuments,
   type FilingIndexItem,
   findReadableDocument,
+  RENDERING_PATH,
   type ReadableDocument,
-  renderingToRead,
   textExtractNames,
 } from './filing-documents.js';
 import type { FilingHeaders, SubmissionHeader } from './filing-headers.js';
 import { type FilingText, readFilingText } from './filing-to-text.js';
+import { readRenderingPart } from './indexed-rendering.js';
 import { LruMap } from './lru-map.js';
 import { encodedDocumentNames, isBlankDocument } from './sgml-submission.js';
 import type { SubmissionsResponse } from './types.js';
@@ -178,7 +179,7 @@ async function searchArchive(
   let unserved: OpenDirectory | undefined;
 
   for (const cik of ciks) {
-    const directory = await search.open(cik);
+    const directory = await search.open(cik, 'read');
     if (!directory) continue;
     const { items, primary, records, requested, requestedNames } = directory;
     const targetName = requested ?? primary;
@@ -244,9 +245,7 @@ async function searchArchive(
       };
     }
 
-    const rendering = requested
-      ? undefined
-      : renderingToRead(primary, accessionNumber, items, records);
+    const { rendering } = directory;
     const names =
       requestedNames ??
       (rendering ? [rendering, primary] : archiveSpellings(primary, accessionNumber));
@@ -260,7 +259,11 @@ async function searchArchive(
        * caller named is never optional.
        */
       const optional = !requested && name !== primary;
-      const html = optional ? await unlessSecUnavailable(scope, read) : await read();
+      const html = RENDERING_PATH.test(name)
+        ? await readRenderingPart(api, scope, cik, accessionNumber, name, !!requested)
+        : optional
+          ? await unlessSecUnavailable(scope, read)
+          : await read();
       if (html) {
         const encoded =
           name === submission &&

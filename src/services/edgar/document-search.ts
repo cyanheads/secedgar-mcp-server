@@ -10,16 +10,20 @@ import type { getEdgarApiService } from './edgar-api-service.js';
 import { FilingDirectories, type FilingMiss } from './filing-directories.js';
 import {
   type CategorizedDocuments,
+  canRender,
   categorizeDocuments,
   documentNamed,
   type FilingIndexItem,
   type FilingRecords,
   findPrimaryDocument,
   findReadableDocument,
+  RENDERING_PATH,
   type ReadableDocument,
+  renderingOf,
   requestedReadNames,
   textExtractNames,
 } from './filing-documents.js';
+import { indexedRendering } from './indexed-rendering.js';
 
 type EdgarApiService = ReturnType<typeof getEdgarApiService>;
 
@@ -63,6 +67,8 @@ export interface OpenDirectory {
   /** The filing's primary document, by the name the listing gives it. */
   primary: string;
   records: FilingRecords;
+  /** SEC's rendering of the primary, only for a default text read. */
+  rendering: string | undefined;
   /** The listed name of the document the caller asked for; absent when none was. */
   requested?: string | undefined;
   /** The names SEC may serve `requested` under, in the order to try them. */
@@ -124,7 +130,7 @@ export class DocumentSearch {
    * Read `cik`'s listing of the filing and the records that name its documents, or answer
    * `undefined` when the directory has none, or lists nothing the search is for.
    */
-  async open(cik: string): Promise<OpenDirectory | undefined> {
+  async open(cik: string, purpose: 'read' | 'save'): Promise<OpenDirectory | undefined> {
     const { accessionNumber } = this;
     const items = await this.#directories.list(cik);
     if (!items) return;
@@ -135,13 +141,46 @@ export class DocumentSearch {
     const requested =
       this.#requestedDocument &&
       documentNamed(this.#requestedDocument, accessionNumber, items, records.headers);
+    const primary = findPrimaryDocument(items, accessionNumber, records);
+    if (!primary) return;
+    const automatic = !requested && purpose === 'read' && canRender(primary, items);
+    const file =
+      requested && RENDERING_PATH.test(requested)
+        ? requested.slice(requested.lastIndexOf('/') + 1)
+        : undefined;
+    const target = automatic ? primary : file;
+    let rendering: string | undefined;
+    if (target && items.some(({ name }) => name === target)) {
+      rendering = renderingOf(target, accessionNumber, records);
+      if (
+        !rendering &&
+        /\.xml$/i.test(target) &&
+        items.some(({ name }) => name === `${accessionNumber}-index.json`)
+      ) {
+        rendering = await indexedRendering(
+          this.api,
+          this.scope,
+          cik,
+          accessionNumber,
+          target,
+          !automatic,
+        );
+      }
+    }
     const requestedNames = requested
-      ? requestedReadNames(requested, accessionNumber, items, records)
+      ? requestedReadNames(requested, accessionNumber, items, rendering)
       : undefined;
     if (requested && !requestedNames) return;
 
-    const primary = findPrimaryDocument(items, accessionNumber, records);
-    return primary ? { cik, items, primary, records, requested, requestedNames } : undefined;
+    return {
+      cik,
+      items,
+      primary,
+      records,
+      rendering: automatic ? rendering : undefined,
+      requested,
+      requestedNames,
+    };
   }
 
   /**

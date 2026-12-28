@@ -17,11 +17,13 @@ import { fileNameProblem, isTooLong, saveFileName } from '@/mcp-server/tools/sav
 import { SEC_UPSTREAM_ERRORS } from '@/mcp-server/tools/sec-upstream-errors.js';
 import { CallScope } from '@/services/edgar/call-scope.js';
 import { filingArchiveUrl, getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
+import { RENDERING_PATH } from '@/services/edgar/filing-documents.js';
 import {
   type DownloadedDocument,
   type DownloadTarget,
   downloadDocument,
 } from '@/services/edgar/filing-download.js';
+import { checkRendering, RENDERING_HEAD_BYTES } from '@/services/edgar/indexed-rendering.js';
 import { PendingFile } from '@/services/edgar/pending-file.js';
 
 /**
@@ -167,7 +169,18 @@ export function createSaveDocumentTool(saveDir: string) {
         // Before the download, so a name already taken costs none.
         await file.requireFree(filename);
         const { cik, name } = target;
-        const body = await api.tryStreamFilingDocument(cik, accn, name, scope, () => file.begin());
+        const head = RENDERING_PATH.test(name) ? new Uint8Array(RENDERING_HEAD_BYTES) : undefined;
+        const body = await api.tryStreamFilingDocument(cik, accn, name, scope, async () => {
+          const write = await file.begin();
+          if (!head) return write;
+          return (chunk) => {
+            if (file.sizeBytes < head.length)
+              head.set(chunk.subarray(0, head.length - file.sizeBytes), file.sizeBytes);
+            return write(chunk);
+          };
+        });
+        if (head && body)
+          checkRendering(new TextDecoder().decode(head.subarray(0, file.sizeBytes)));
         // An empty answer is no document, as in a read.
         return body !== null && file.sizeBytes > 0;
       };

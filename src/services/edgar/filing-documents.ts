@@ -221,7 +221,7 @@ function feedPrimaryDocument(
 const SEQUENCE_NUMBERED_NAME = /^\d{4}\.\w+$/;
 
 /** A stylesheet path the submissions feed records an XML form through (`xslF345X06/form4.xml`). */
-const RENDERING_PATH = /^xsl[^/]+\/[^/]+$/;
+export const RENDERING_PATH = /^xsl[^/]+\/[^/]+$/;
 
 /**
  * The largest raw XML file whose SEC rendering is read in its place (#216). A
@@ -266,20 +266,10 @@ export function renderingOf(
     : undefined;
 }
 
-/**
- * The rendering read in place of the primary `file` when no document is named
- * (#216): the one {@link renderingOf} finds, while the index lists the raw file at
- * most {@link MAX_RENDERED_RAW_BYTES}. A raw file listed with no size reads as filed.
- */
-export function renderingToRead(
-  file: string,
-  accessionNumber: string,
-  items: FilingIndexItem[],
-  records: FilingRecords,
-): string | undefined {
-  const rendering = renderingOf(file, accessionNumber, records);
-  const size = Number.parseInt(items.find((item) => item.name === file)?.size ?? '', 10);
-  return rendering !== undefined && size <= MAX_RENDERED_RAW_BYTES ? rendering : undefined;
+/** Automatic rendering requires a known raw size within the converter's budget (#216). */
+export function canRender(file: string, items: FilingIndexItem[]): boolean {
+  const bytes = listedBytes(items.find((item) => item.name === file)?.size);
+  return bytes !== undefined && bytes <= MAX_RENDERED_RAW_BYTES;
 }
 
 /**
@@ -315,14 +305,13 @@ export function documentNamed(
  * The names a caller-named document is read under, in order, or `undefined` when
  * the filing holds no such document: a listed name, then its accession-prefixed
  * spelling (see {@link archiveSpellings}); the prefixed spelling of a listed
- * sequence-numbered name, then that name (#213); or the stylesheet path the
- * submissions feed records for a listed file, read as SEC renders it (#216).
+ * sequence-numbered name, then that name (#213); or a rendering confirmed by SEC (#216, #378).
  */
 export function requestedReadNames(
   requested: string,
   accessionNumber: string,
   items: FilingIndexItem[],
-  records: FilingRecords,
+  rendering: string | undefined,
 ): string[] | undefined {
   const listed = (name: string) => items.some((item) => item.name === name);
   if (listed(requested)) return archiveSpellings(requested, accessionNumber);
@@ -331,10 +320,7 @@ export function requestedReadNames(
     const name = requested.slice(prefix.length);
     if (SEQUENCE_NUMBERED_NAME.test(name) && listed(name)) return [requested, name];
   }
-  const file = requested.slice(requested.lastIndexOf('/') + 1);
-  return listed(file) && renderingOf(file, accessionNumber, records) === requested
-    ? [requested]
-    : undefined;
+  return requested === rendering ? [requested] : undefined;
 }
 
 function getLargestDocument(items: FilingIndexItem[]): FilingIndexItem | undefined {
