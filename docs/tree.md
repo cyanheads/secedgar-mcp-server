@@ -1,6 +1,6 @@
 # secedgar-mcp-server - Directory Structure
 
-Generated on: 2026-12-27 20:39:33
+Generated on: 2026-12-28 02:44:21
 
 ```text
 secedgar-mcp-server/
@@ -158,6 +158,7 @@ secedgar-mcp-server/
 │   ├── edgar-mirror-verify.ts
 │   ├── gen-former-names.ts
 │   ├── gen-former-tickers.ts
+│   ├── gen-joint-filings.ts
 │   ├── install-otel.ts
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
@@ -235,7 +236,8 @@ secedgar-mcp-server/
 │   │   └── edgar/
 │   │       ├── data/
 │   │       │   ├── former-names.json
-│   │       │   └── former-tickers.json
+│   │       │   ├── former-tickers.json
+│   │       │   └── joint-filings.json
 │   │       ├── mirror/
 │   │       │   ├── companyfacts-sync.ts
 │   │       │   ├── data-set-mirror.ts
@@ -290,9 +292,11 @@ secedgar-mcp-server/
 │   │       ├── former-listed-names.ts
 │   │       ├── former-tickers.ts
 │   │       ├── gzip-body.ts
+│   │       ├── indexed-rendering.ts
 │   │       ├── insider-screen.ts
 │   │       ├── insider-trade.ts
 │   │       ├── issuer-cusip.ts
+│   │       ├── joint-filings.ts
 │   │       ├── later-filings.ts
 │   │       ├── link-markers.ts
 │   │       ├── listing-codes.ts

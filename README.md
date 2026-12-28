@@ -93,6 +93,7 @@ SEC EDGAR filings, XBRL financials, and ownership data. Look up a company by tic
 ### `secedgar_get_filing` <sub>tool</sub>
 
 - `accession_number` with or without dashes. `cik` is optional and speeds up the lookup. `document` reads an exhibit by its filename or SEC type (`EX-99.1`), both listed under `documents`; entries marked `binary`, such as scans and PDFs, have no readable text, and the refusal gives their SEC.gov link. `documents_url` is the filing's folder on SEC.gov
+- For XML forms such as ATS-N, the default read uses SEC's labeled copy when available and the raw file is at most 600,000 bytes. Pass the XML filename from `documents` to read it as filed
 - Ticked and unticked boxes on a form print as `[x]` and `[ ]`
 - Returns up to `content_limit` characters per page (default 50,000, max 200,000). `section` opens at a heading such as `item 7` or at a statement such as `income statement`, and `find` opens at a phrase and lists up to 20 places it occurs. To read on, pass `next_offset` as `offset` and leave `section` and `find` out
 - `later_filings` lists later amendments to an annual or quarterly report, and later amendments or withdrawals of a registration statement. When it's absent, the notice says what wasn't checked
@@ -103,8 +104,8 @@ SEC EDGAR filings, XBRL financials, and ownership data. Look up a company by tic
 
 - Reads one filing's own XBRL, including what SEC's company facts leave out: figures broken down by segment, product, region, or any other axis, and filings that never reach them, such as a proxy statement's pay table or a fund's report
 - `concept` picks a figure by friendly name or XBRL tag, and `axis` (`segment`, `product`, `geography`, or an axis named in `axes`) what it is broken down by. Returns up to 200 facts per page (default 50), and each call stages the whole filing as a dataframe
-- `breakdowns` checks each axis against the company-wide value. An axis often holds a subtotal beside its parts, and rows on different axes should never be added together
-- A filing with no XBRL fails as `no_xbrl`, and an XBRL instance listed above 100,000,000 bytes as `instance_too_large`. A call waits up to 45 seconds for a large filing; the read goes on, so a retry picks it up
+- `breakdowns` checks each axis against the company-wide value. Sum only `row_type: "breakdown"` within one axis, tag, unit and period. A repeated segment figure marked `duplicate` stays visible and contributes nothing to the sum
+- A filing with no XBRL fails as `no_xbrl`, and an XBRL instance listed above 100,000,000 bytes as `instance_too_large`. After a 45-second wait, retry to pick up the pending read. If the read itself expires after 180 seconds, retry to start a new one
 
 ---
 
@@ -203,6 +204,7 @@ SEC EDGAR filings, XBRL financials, and ownership data. Look up a company by tic
 ### `secedgar_fetch_frames` <sub>tool</sub>
 
 - One `concept` for one `period`: `CY2023` for a year, `CY2024Q2` for a quarter, or `CY2023Q4I` for a balance sheet date. Returns up to 100 companies per page (default 25), highest value first unless `sort: "asc"`
+- A joint filing can put the same consolidated figure under multiple CIKs. The server checks the accession against its bundled index of joint reports before ranking. Ambiguous and unindexed rows keep SEC's CIK
 - `sic` cuts the frame to one four-digit industry code before anything is ranked. A company's code is the one at its newest XBRL filing, so close competitors can sit under other codes, and business development companies have none
 - Each call reads one XBRL tag, and companies that use another tag are missing from it. `unqueried_tags` lists tags with the same meaning to fetch as well; `related_tags` lists tags that are defined differently. Companies that report under IFRS are never included
 - SEC's annual net income ranking often holds a proxy statement's copy, sometimes in the wrong scale or sign. The ranks through the page returned (up to 200) are checked against each company's annual report, and `frame_value` keeps SEC's number where it was replaced
@@ -409,7 +411,9 @@ The mirror has four layers. `mirror:init` and `mirror:refresh` take layer names,
 | `13f` | The newest five 13F data sets, for ranked holders | about 0.5 GB to download, 81 MB of disk a quarter |
 | `insiders` | The newest five quarters of insider data sets, plus the days since | per quarter, about 10 MB to download and 20 MB of disk |
 
-`mirror:init` loads SEC's files only. A refresh also reads each Form 4 filed since the newest insider data set from EDGAR, one request at a time at no more than half of `EDGAR_RATE_LIMIT_RPS`. A first run late in a quarter is about 30,000 filings and takes one to two hours; a stopped run resumes where it left off. In an HTTP server with `EDGAR_MIRROR_REFRESH_CRON` set, an hourly job loads `13f` and `insiders` itself, even if `mirror:init` never ran.
+`mirror:init` loads SEC's files only. A refresh also reads each Form 4 filed since the newest insider data set from EDGAR, one request at a time at no more than half of `EDGAR_RATE_LIMIT_RPS`. A first run late in a quarter can span about 30,000 filings. Catch-up time depends on the backlog and request rate.
+
+With `EDGAR_MIRROR_REFRESH_CRON` set, an HTTP server loads `13f` and `insiders` hourly even if `mirror:init` never ran. A scheduled run that reaches six hours resumes on its next turn. If one quarterly file fails, the refresh continues with the others and reports the first failure.
 
 ## Project structure
 

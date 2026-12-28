@@ -170,7 +170,7 @@ An edit can break any of these without a type error. The evidence behind each on
 
 ### Filing facts — `filing-facts.ts`, `xbrl-instance.ts`, `fact-selection.ts`
 
-- An axis often holds a subtotal beside its parts. `breakdowns` checks each against the company-wide value and never picks the rows that add up, and nothing sums across axes.
+- An axis often holds a subtotal beside its parts. `breakdowns` checks each against the company-wide value and never picks the rows that add up, and nothing sums across axes. Keep both contexts when a consolidation marker repeats the same segment figure. Only the plain row counts toward the sum.
 - A call waits `FACTS_WAIT_MS` and leaves the read running, so its retry is answered. Don't tie the read to one caller's signal.
 - Never keep a slice of a large document in a cache, since it pins the whole text. Copy it with `detached` (`xml-slices.ts`).
 
@@ -387,7 +387,7 @@ src/
       former-listed-names.ts            # Names SEC's ticker file used to list
       filer-name.ts                     # The one name a tool gives a resolved filer
       trigram-similarity.ts             # Near-match scorer for companies and concepts
-      data/                             # Generated assets: former-names.json, former-tickers.json
+      data/                             # Generated assets: former-names.json, former-tickers.json, joint-filings.json
       # XBRL
       concept-map.ts                    # Friendly name → tags, aliases, taxonomy resolution
       company-tags.ts                   # Search over the tags one filer reports
@@ -409,6 +409,7 @@ src/
       xbrl-instance.ts, xbrl-labels.ts, xml-slices.ts   # Its parts: the parser, printed names, slice copies
       fact-selection.ts                 # Company-wide values, breakdowns, and whether they add up
       filing-documents.ts               # The document list: primary, exhibits, binary entries, served names
+      indexed-rendering.ts              # XML stylesheets recorded in the accession index
       later-filings.ts                  # Amendments and withdrawals of the filing read
       filing-to-text.ts                 # HTML or SGML → plain text
       sgml-submission.ts, table-rows.ts, link-markers.ts, form-controls.ts   # Its parts: SGML bodies, tables, in-document links, boxes and fields
@@ -436,6 +437,7 @@ src/
       cusip-issuer.ts                   # Whose security a CUSIP is, from 13D and 13G filings, SEC's description, and later listings
       fails-files.ts, cusip-tickers.ts  # Loads those files; the ticker a holding's CUSIP had
       # Industries, and shared by caches
+      joint-filings.ts                  # Match consolidated frame rows to joint filers by accession
       filer-sic-codes.ts, sic-codes.ts  # Filers' SIC codes from SEC's data sets; the code list
       lru-map.ts, load-failure.ts       # Size-bounded eviction; what a failed shared load logs
       mirror/                           # Opt-in SQLite mirror: tickers, company facts, 13F, insider trades; refresh-schedule.ts
@@ -477,6 +479,7 @@ skills/
 scripts/
   edgar-mirror-*.ts                     # mirror:init, mirror:refresh, mirror:verify
   gen-former-names.ts, gen-former-tickers.ts   # Generators for data/, never part of the build
+  gen-joint-filings.ts                         # Periodic co-registrants from SEC's XBRL indexes
 ```
 
 `docs/tree.md` lists every file. Regenerate it with `bun run tree`.
@@ -581,6 +584,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run mirror:verify` | Print mirror sync status and run sample reads |
 | `bun run gen:former-names` | Regenerate `data/former-names.json` from SEC |
 | `bun run gen:former-tickers` | Regenerate `data/former-tickers.json` from Wayback Machine captures of SEC's ticker file |
+| `bun run gen:joint-filings` | Refresh `src/services/edgar/data/joint-filings.json` from SEC's quarterly XBRL indexes |
 | `bun run start` | Production mode (transport from `.env`) |
 | `bun run start:stdio` | Production mode (stdio) |
 | `bun run start:http` | Production mode (HTTP) |

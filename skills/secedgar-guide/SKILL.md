@@ -4,7 +4,7 @@ description: Route SEC EDGAR research across the secedgar_* tools — which owne
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.12"
+  version: "1.13"
 ---
 
 ## Scope
@@ -54,9 +54,9 @@ Not here: market prices, quotes, or returns (the only prices are the per-share p
 - **An amendment can supersede the figure.** Before quoting from a 10-K, 10-Q, 20-F, or registration statement, check `later_filings` on secedgar_get_filing. When it is absent, read the notice before saying there was no amendment: it names what was not looked for.
 - **Search totals are lower bounds** unless `total_is_exact` is true. Full-text search stops at 10,000 hits, so count a large set by splitting the date range.
 - **Check whether a dataframe is complete** before presenting an aggregate as the whole population: secedgar_dataframe_describe reports `truncated`. secedgar_find_holders reads at most 500 13F filings unless the answer has `ranked_by`, and secedgar_get_insider_transactions parses at most 100 Form 4 filings.
-- **Before adding up breakdown rows,** read `breakdowns` on secedgar_get_filing_facts. An axis often holds a subtotal beside its parts, and rows on different axes cut the same amount again, so never add across axes. In its dataframe, `dimensions` is JSON: `dimensions->>'srt:ProductOrServiceAxis'`.
+- **Before adding up breakdown rows,** check `breakdowns` on secedgar_get_filing_facts. In the dataframe use `row_type = 'breakdown'` and hold taxonomy, tag, period, unit and axis constant. A `duplicate` is the same segment amount filed again with a consolidation marker. Read an axis from the JSON in `dimensions` with `dimensions->>'srt:ProductOrServiceAxis'`.
 - **A holding's `ticker` is the one its CUSIP had then.** Positions from 13F and NPORT-P reports carry it where SEC's fails-to-deliver files give one; foreign listings and bonds have none. An old ticker may be another company's today. secedgar_fetch_frames lists one ticker per company, so joining on `ticker` matches GOOGL and not GOOG.
-- **An industry ranking is one SIC code.** secedgar_fetch_frames with `sic` uses the code at each company's newest XBRL filing, so a close competitor can be under another code, and business development companies have none. Query each tag in `unqueried_tags` with the same `sic`.
+- **An industry ranking is one SIC code.** secedgar_fetch_frames with `sic` uses the code at each company's newest XBRL filing, so a close competitor can be under another code, and business development companies have none. Query each tag in `unqueried_tags` with the same `sic`. Check joint filings before counting issuers. The server corrects a co-registrant's CIK only when its bundled index identifies the reporting company for that accession. New or ambiguous filings can still repeat a company.
 - **Insider "sale" and "purchase" are open-market or private trades only** (codes S and P), equity-swap trades among them, marked `equity_swap: true`. Exercise-price or tax payments in securities (F), gifts (G), awards, and exercises appear only under `all`; total every disposal with `direction`. The date bounds filter filing dates, and a Form 4 is filed after its trade, so filter on `transaction_date` for when trades happened and let the window run past the period end.
 - **For insider buying or selling over time, read `open_market_by_month`.** It totals codes P and S per month over every Form 4 the call read, whatever `transaction_type` and `limit` say, leaves out restated rows, and counts once a trade that several Form 4s tie to one holder. The months at or before `history_scanned_through` can be short. An amount is absent when a trade on that side of the month has no usable price or no size, so it is never a partial sum.
 - **Insider rows are reports, not trades.** A joint filing is one row per transaction, with the other owners in `joint_filers`, but related filers (a fund and its director, spouses) can each file the same trade, and `transactions` lists every report. A row a Form 4/A restates carries `amended_by`, so filter `amended_by IS NULL`, check the 4/A pairs the notice flags, which it leaves unmarked, and take totals from `open_market_by_month`.
@@ -89,7 +89,7 @@ Not here: market prices, quotes, or returns (the only prices are the per-share p
 | Need | Tool | Notes |
 |:-----|:-----|:------|
 | Prose, a statement, a section | secedgar_get_filing | `documents_url` is the filing's folder on SEC.gov, for a PDF or image that has no text |
-| Its tagged figures, broken down | secedgar_get_filing_facts | `concept` and `axis` (`segment`, `product`, `geography`) narrow the rows. For a company-wide figure over years use secedgar_get_financials. A very large filing can time out once; the same call again picks it up |
+| Its tagged figures, broken down | secedgar_get_filing_facts | `concept` and `axis` (`segment`, `product`, `geography`) narrow the rows. For a company-wide figure over years use secedgar_get_financials. After a 45-second wait the read continues. If it expires at 180 seconds, the next call starts it again |
 | The document itself as a file | secedgar_save_document | Listed only where the server runs on the user's machine with a save folder. Otherwise give the SEC.gov link |
 
 ### Matching and paging rules
