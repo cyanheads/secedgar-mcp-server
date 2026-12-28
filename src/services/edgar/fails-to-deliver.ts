@@ -49,6 +49,11 @@ export interface FailsRows {
  */
 export type FailsFileState = 'read' | 'absent' | 'unfound' | 'unread';
 
+/** A 404 establishes absence only when the links page also omits the file. */
+export function fileReadFailed(state: FailsFileState): boolean {
+  return state === 'unread' || state === 'unfound';
+}
+
 /** One month's two files, merged. */
 export interface FailsMonth {
   readonly files: readonly FailsFileState[];

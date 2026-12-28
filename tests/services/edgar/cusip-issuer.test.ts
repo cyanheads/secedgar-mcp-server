@@ -432,6 +432,11 @@ describe('findIssuerCusip — the listing a company still has (#362)', () => {
     ['no later month out yet', { laterFails: async () => null }, 'not_out'],
     ['later files read failed', { laterFails: async () => undefined }, 'file_failed'],
     [
+      'a missing file still listed by SEC',
+      { laterFails: async () => later({ ZZZ: '1' }, ['read', 'unfound']) },
+      'file_failed',
+    ],
+    [
       'a file that was not read',
       { laterFails: async () => later({ ZZZ: '1' }, ['read', 'unread']) },
       'file_failed',

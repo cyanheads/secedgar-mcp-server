@@ -301,9 +301,14 @@ describe('getCusipTickers — files and a page that fail', () => {
     expect(asked().slice(7)).toEqual(['202609a', '202609b']);
   });
 
-  it('never answers a CUSIP lookup with the month it left incomplete', async () => {
-    files['202609b'] = [status(503), file('20260928|037833100|AAPL')];
-    expect((await settledRead()).states?.[5]).toBe('unread');
+  it.each([
+    [503, 'unread'],
+    [404, 'unfound'],
+  ] as const)('retries a side read’s HTTP %i on the next CUSIP lookup', async (code, state) => {
+    files['202609b'] = [status(code), file('20260928|037833100|AAPL')];
+    expect((await settledRead()).states?.[5]).toBe(state);
+    expect((await settledRead()).states?.[5]).toBe(state);
+    expect(asked()).toHaveLength(7);
     const lookup = getEdgarApiService().findCusip(
       'AAPL',
       { cik: '0000320193', name: 'Apple Inc.', ticker: 'AAPL' },

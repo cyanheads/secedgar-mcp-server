@@ -14,6 +14,7 @@ import {
   type FailsFileState,
   type FailsMonth,
   type FailsRows,
+  fileReadFailed,
   mergeFailsFiles,
   parseFailsFile,
   parseFailsLinks,
@@ -201,7 +202,7 @@ export class FailsFiles {
       if (candidate <= month) break;
       const fails = await this.month(candidate, scope);
       if (settles(fails)) return fails;
-      if (fails.files.includes('unread')) return fails;
+      if (fails.files.some(fileReadFailed)) return fails;
       if (fails.files.includes('read')) newest ??= fails;
     }
     return newest;
@@ -233,7 +234,7 @@ export class FailsFiles {
     clearTimeout(timer);
 
     const data = monthOf(files);
-    const complete = data.files.every((state) => state === 'read' || state === 'absent');
+    const complete = !data.files.some(fileReadFailed);
     const now = Date.now();
     const known = this.months.get(month);
     // A load that started earlier, or that knows less, does not replace what lookups rely on.
@@ -250,7 +251,7 @@ export class FailsFiles {
       {
         complete,
         data,
-        provisional: sideRead && data.files.includes('unread'),
+        provisional: sideRead && !complete,
         until: now + (complete ? getServerConfig().tickerCacheTtl * 1000 : RETRY_MS),
       },
       Math.max(data.securities.size, data.symbols.size) * FAILS_SECURITY_BYTES,

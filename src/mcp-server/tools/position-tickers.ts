@@ -9,7 +9,7 @@ import { z } from '@cyanheads/mcp-ts-core';
 import type { CallScope } from '@/services/edgar/call-scope.js';
 import type { CusipTickers, SecurityIds } from '@/services/edgar/cusip-tickers.js';
 import type { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
-import type { FailsFileState } from '@/services/edgar/fails-to-deliver.js';
+import { type FailsFileState, fileReadFailed } from '@/services/edgar/fails-to-deliver.js';
 import { AND } from '@/services/edgar/fiscal-periods.js';
 
 /** The output field, beside a position's `cusip`. */
@@ -72,12 +72,10 @@ export function readTickers(
 
 const HALVES = ['first', 'second'];
 
-/** `the second half of 2026-12`, for each file whose state is one of `states`. */
-function halvesIn({ months }: CusipTickers, states: readonly FailsFileState[]): string[] {
+/** Names each matching file by half and month, e.g. `the second half of 2026-12`. */
+function halvesIn({ months }: CusipTickers, matches: (state: FailsFileState) => boolean): string[] {
   return months.flatMap(({ files, month }) =>
-    files.flatMap((state, i) =>
-      states.includes(state) ? [`the ${HALVES[i]} half of ${month}`] : [],
-    ),
+    files.flatMap((state, i) => (matches(state) ? [`the ${HALVES[i]} half of ${month}`] : [])),
   );
 }
 
@@ -91,9 +89,9 @@ function tickerNotice(
   if (without === 0) return;
   const { months } = tickers;
   const files = `SEC's fails-to-deliver files for ${months[0]?.month} to ${months.at(-1)?.month}, which pair CUSIPs with symbols`;
-  const failed = halvesIn(tickers, ['unread', 'unfound']);
-  const pending = halvesIn(tickers, ['absent']);
-  const read = halvesIn(tickers, ['read']);
+  const failed = halvesIn(tickers, fileReadFailed);
+  const pending = halvesIn(tickers, (state) => state === 'absent');
+  const read = halvesIn(tickers, (state) => state === 'read');
   if (read.length === 0 && failed.length > 0) {
     return `No ticker is given for any of the ${total} ${noun}, because ${files}, could not be read. Repeat the call in a minute to try again.`;
   }

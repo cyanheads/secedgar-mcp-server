@@ -7,7 +7,12 @@
  * @module services/edgar/issuer-cusip
  */
 
-import { type FailsMonth, type FailsSecurity, failsSymbol } from './fails-to-deliver.js';
+import {
+  type FailsMonth,
+  type FailsSecurity,
+  failsSymbol,
+  fileReadFailed,
+} from './fails-to-deliver.js';
 import type { FormerHolder, FormerTickerIndex, FormerTickerLookup } from './former-tickers.js';
 import { hyphenateClass, listedSymbol } from './listing-codes.js';
 import type { CikMatch } from './types.js';
@@ -34,7 +39,7 @@ export type NoRow =
   | { readonly reason: 'unknown_spelling'; readonly ticker: string }
   /** Every file SEC serves for the month was read, and none lists the ticker. */
   | { readonly reason: 'not_listed'; readonly filesRead: number; readonly ticker: string }
-  /** SEC answered 404 for both files. */
+  /** SEC's page lists neither half of the month. */
   | { readonly reason: 'no_files' }
   /** A file could not be read, so whether it lists the ticker is unknown. */
   | { readonly reason: 'unread' };
@@ -419,7 +424,7 @@ function namesOf(
 
 /** What a month's files say of a ticker none of the rows read lists. */
 function missIn({ files }: FailsMonth, ticker: string): NoRow {
-  if (files.includes('unread')) return { reason: 'unread' };
+  if (files.some(fileReadFailed)) return { reason: 'unread' };
   const filesRead = files.filter((state) => state === 'read').length;
   return filesRead === 0 ? { reason: 'no_files' } : { reason: 'not_listed', filesRead, ticker };
 }

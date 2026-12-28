@@ -123,6 +123,8 @@ let tickerFile: string;
 let funds: [number, string, string, string][];
 /** What each fails-to-deliver file answers, by its month and half; any other answers 404. */
 let files: Record<string, FileAnswer>;
+/** Override the directory page to distinguish an outage from confirmed absence. */
+let linksPage: FileAnswer | undefined;
 /** The documents each full-text query matches; any other query matches one. */
 let totals: Record<string, number>;
 /** What a search for the 13D and 13G filings on a CUSIP answers: those recorded, or a failure. */
@@ -213,6 +215,7 @@ beforeEach(() => {
   reports = {};
   reportFailures = 0;
   files = { '202609a': FIRST_HALF, '202609b': SECOND_HALF };
+  linksPage = undefined;
   vi.mocked(getCanvasBridge).mockReturnValue(undefined);
   vi.stubGlobal(
     'fetch',
@@ -228,6 +231,15 @@ beforeEach(() => {
       }
       const half = /\/files\/data\/fails-deliver-data\/cnsfails(\w+)\.zip$/.exec(url.pathname)?.[1];
       if (half) return answerFile(files[half] ?? 404, init?.signal);
+      if (url.pathname === '/data-research/sec-markets-data/fails-deliver-data') {
+        if (linksPage !== undefined) return answerFile(linksPage, init?.signal);
+        const listed = Object.keys(files).filter((key) => files[key] !== 404);
+        return new Response(
+          [...listed, '200907a']
+            .map((key) => `<a href="/files/data/fails-deliver-data/cnsfails${key}.zip">File</a>`)
+            .join(''),
+        );
+      }
       if (url.hostname === 'efts.sec.gov' && isScheduleSearch(url)) {
         return schedules === 'recorded' ? scheduleAnswer(url) : answerFile(schedules, init?.signal);
       }
@@ -1707,6 +1719,21 @@ describe('findHoldersTool — no CUSIP for the issuer (#329)', () => {
 
     expect(bag(result.structuredContent).notice).toBe(`${why} ${NAME_MATCH}`);
   });
+
+  it.each([503, '<a href="/files/data/fails-deliver-data/cnsfails202609b.zip">File</a>'])(
+    'reports an unconfirmed 404 on both surfaces when the links page returns %s',
+    async (page) => {
+      files = {};
+      linksPage = page;
+      const result = await holders({ issuer: 'PG' });
+      expect(filesRead()).toEqual(['202609a', '202609b']);
+      expect(result.structuredContent).toMatchObject({
+        search_mode: 'name',
+        notice: `${UNREAD} ${NAME_MATCH}`,
+      });
+      expect(readCommonMark(allText(result))).toContain(UNREAD);
+    },
+  );
 
   it.each([404, 503])('uses the other file when one answers %s', async (status) => {
     files['202609b'] = status;

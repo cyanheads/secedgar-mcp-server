@@ -10,7 +10,12 @@
  */
 
 import { cleanDisplayName } from './edgar-api-service.js';
-import { type FailsMonth, type FailsSecurity, failsSymbol } from './fails-to-deliver.js';
+import {
+  type FailsMonth,
+  type FailsSecurity,
+  failsSymbol,
+  fileReadFailed,
+} from './fails-to-deliver.js';
 import {
   describesOnly,
   isAnothersFund,
@@ -466,7 +471,7 @@ function uncomparedReason(listed: boolean, later: FailsMonth | null | undefined)
   if (listed) return 'reports_unread';
   if (later === undefined) return 'file_failed';
   if (later === null) return 'not_out';
-  if (later.files.includes('unread')) return 'file_failed';
+  if (later.files.some(fileReadFailed)) return 'file_failed';
   if (!later.files.includes('read')) return 'not_out';
   return later.files.every((state) => state === 'read') ? 'no_later_fails' : 'half_posted';
 }

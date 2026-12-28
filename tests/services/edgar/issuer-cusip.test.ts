@@ -285,7 +285,7 @@ describe('lookUpCusip', () => {
   });
 
   it('answers a listed symbol whatever became of the other file', () => {
-    for (const other of ['read', 'absent', 'unread'] as const) {
+    for (const other of ['read', 'absent', 'unread', 'unfound'] as const) {
       expect(lookUpCusip(query(wanted('PG')), monthOf(['read', other])).own).toEqual({
         holders: [],
         security: PG,
@@ -301,6 +301,9 @@ describe('lookUpCusip', () => {
     [['read', 'unread'], { reason: 'unread' }],
     [['absent', 'unread'], { reason: 'unread' }],
     [['unread', 'unread'], { reason: 'unread' }],
+    [['unfound', 'read'], { reason: 'unread' }],
+    [['absent', 'unfound'], { reason: 'unread' }],
+    [['unfound', 'unfound'], { reason: 'unread' }],
   ])('says why an unlisted symbol has none when the files were %j', (files, miss) => {
     expect(lookUpCusip(query(wanted('CMI')), monthOf(files)).own).toEqual(miss);
     // A company listed no more is looked up by the ticker it had.

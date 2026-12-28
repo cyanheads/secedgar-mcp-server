@@ -426,7 +426,7 @@ describe('findCusip — files SEC serves at another address (#373)', () => {
       linking(`${USUAL_DIRECTORY}/cnsfails202609a.zip`, `${USUAL_DIRECTORY}/cnsfails202609b.zip`),
     ],
   ])(
-    'takes a 404 as no file while the page %s, and asks again after 60 seconds',
+    'keeps a 404 unconfirmed while the page %s, and asks again after 60 seconds',
     async (_label, answer) => {
       page = answer;
       answers = {
@@ -435,8 +435,8 @@ describe('findCusip — files SEC serves at another address (#373)', () => {
       };
       const call = lookUp();
       await vi.advanceTimersByTimeAsync(4_500);
-      expect(call.state.outcome).toBe('no_files');
-      expect(await outcomeOf(50_000)).toBe('no_files');
+      expect(call.state.outcome).toBe('unread');
+      expect(await outcomeOf(50_000)).toBe('unread');
       expect(requested).toHaveLength(2);
       await vi.advanceTimersByTimeAsync(10_000);
       expect(await outcomeOf()).toBe('742718109');
@@ -519,6 +519,14 @@ describe('getFailsMonthAfter — the newest files since a month (#362)', () => {
     answers = { '202611a': [status(503)], '202611b': [status(503)], '202610b': [bytes(NOVEMBER)] };
     expect(await newestAfter('2026-09')).toEqual({ files: ['unread', 'unread'], pg: undefined });
     expect(requested).toEqual(['202611a', '202611b']);
+  });
+
+  it('stops at an unconfirmed 404 even when an older month would settle the check', async () => {
+    page = status(503);
+    answers = { '202611a': [bytes(WITHOUT_PG)], '202610b': [bytes(NOVEMBER)] };
+    expect(await newestAfter('2026-09')).toEqual({ files: ['read', 'unfound'], pg: undefined });
+    expect(requested).toEqual(['202611a', '202611b']);
+    expect(pageReads).toBe(1);
   });
 
   it('finds none past three months not out', async () => {
