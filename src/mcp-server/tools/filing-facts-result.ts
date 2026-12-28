@@ -10,12 +10,14 @@ import { groupedDigits } from '@/mcp-server/tools/format-usd.js';
 import {
   type AxisSummary,
   type Breakdown,
+  type FilingFact,
+  factRole,
   isConsolidation,
   memberOn,
-  rowTypeOf,
+  ROW_TYPES,
 } from '@/services/edgar/fact-selection.js';
-import type { FilingFacts } from '@/services/edgar/filing-facts.js';
-import type { XbrlFact } from '@/services/edgar/xbrl-instance.js';
+import { type FilingFacts, memberLabel } from '@/services/edgar/filing-facts.js';
+import type { XbrlDimension } from '@/services/edgar/xbrl-instance.js';
 
 const factSchema = z
   .object({
@@ -30,9 +32,9 @@ const factSchema = z
     period_start: z.string().optional().describe('Absent on a balance.'),
     period_end: z.string().optional().describe('Last day covered, or the day of a balance.'),
     row_type: z
-      .enum(['total', 'subtotal', 'breakdown', 'reconciling', 'cross_tab'])
+      .enum(ROW_TYPES)
       .describe(
-        'total: company-wide. subtotal: all segments together. breakdown: a part on one axis. reconciling: between segments and company, such as eliminations. cross_tab: a part on several axes.',
+        'total: company-wide. subtotal: before reconciliation. breakdown: one axis. duplicate: repeated segment, excluded from sums. reconciling: adjustments such as eliminations. cross_tab: several axes.',
       ),
     dimensions: z
       .array(
@@ -40,7 +42,10 @@ const factSchema = z
           .object({
             axis: z.string().describe('Axis name.'),
             member: z.string().describe('Member name, or its text on a typed axis.'),
-            label: z.string().optional().describe('Its printed name; two members can share one.'),
+            label: z
+              .string()
+              .optional()
+              .describe('Printed name. If shared on this axis, standard name when available.'),
           })
           .describe('One axis and the part on it.'),
       )
@@ -57,10 +62,10 @@ const breakdownSchema = z
     period_start: z.string().optional().describe('First day covered.'),
     period_end: z.string().optional().describe('Last day covered.'),
     rows_sum: z.number().describe("Sum of the filing's breakdown rows."),
-    company_total: z.number().optional().describe('Company-wide value, when the filing gives one.'),
+    company_total: z.number().optional().describe('Company-wide value if unique.'),
     result: z
       .enum(['adds_up', 'adds_up_with_reconciling', 'exceeds_total', 'below_total', 'no_total'])
-      .describe('no_total: not known, since no single company-wide value is given.'),
+      .describe('no_total: no unique company-wide value.'),
   })
   .describe('One tag, period, and axis.');
 
@@ -78,14 +83,14 @@ export const filingFactsResultSchema = z.object({
   facts: z
     .array(factSchema)
     .describe(
-      'With concept or axis, newest period first, then by row_type; else in document order. Repeats of a figure are merged.',
+      'With concept or axis, newest period then row_type. Otherwise document order. Repeats merge within one context.',
     ),
   facts_total: z.number().describe('Facts that match.'),
   next_offset: z.number().optional().describe('Offset of the next page. Absent on the last.'),
   breakdowns: z
     .array(breakdownSchema)
     .describe(
-      'Whether the parts on an axis add up to the company, for each breakdown on this page of two or more parts. Rates and per-share amounts are not checked.',
+      'Checks page axes with two or more parts against company totals. Excludes rates and per-share amounts.',
     ),
   axes: z
     .array(
@@ -99,9 +104,7 @@ export const filingFactsResultSchema = z.object({
         .describe('One axis.'),
     )
     .optional()
-    .describe(
-      'Axes of the facts matching concept, or of the whole filing without one. First page only.',
-    ),
+    .describe('First page only. Axes for this concept or the whole filing.'),
   dataset: datasetSchema
     .optional()
     .describe(
@@ -115,7 +118,7 @@ type FactRow = FilingFactsResult['facts'][number];
 type Labels = FilingFacts['labels'];
 
 /** One fact as the response gives it. */
-export function toFactRow(fact: XbrlFact, labels: Labels): FactRow {
+export function toFactRow(fact: FilingFact, labels: Labels): FactRow {
   const { context, tag, taxonomy, unit } = fact;
   return {
     taxonomy,
@@ -128,11 +131,11 @@ export function toFactRow(fact: XbrlFact, labels: Labels): FactRow {
     unit,
     period_start: context.periodStart,
     period_end: context.periodEnd,
-    row_type: rowTypeOf(context),
+    row_type: factRole(fact),
     // The part a row is comes before which side of the consolidation it is on.
     dimensions: context.dimensions
       .toSorted((a, b) => Number(isConsolidation(a)) - Number(isConsolidation(b)))
-      .map(({ axis, member }) => ({ axis, member, label: labels?.get(member) })),
+      .map((d) => ({ ...d, label: memberLabel(labels, d) })),
   };
 }
 
@@ -163,7 +166,7 @@ export function toAxisRow(
  */
 export function toTableRows(accessionNumber: string, filing: FilingFacts) {
   const { cik, companyName, facts, filingDate, form, labels } = filing;
-  const shown = (member: string | undefined) => member && (labels?.get(member) ?? member);
+  const shown = (d: XbrlDimension) => memberLabel(labels, d) ?? d.member;
   return facts.map((fact, order) => {
     const { context, tag, taxonomy, unit } = fact;
     const { dimensions } = context;
@@ -184,10 +187,10 @@ export function toTableRows(accessionNumber: string, filing: FilingFacts) {
       nil: fact.kind === 'nil',
       period_start: context.periodStart ?? null,
       period_end: context.periodEnd ?? null,
-      row_type: rowTypeOf(context),
-      segment: shown(memberOn(context, 'segment')) ?? null,
-      product: shown(memberOn(context, 'product')) ?? null,
-      geography: shown(memberOn(context, 'geography')) ?? null,
+      row_type: factRole(fact),
+      segment: memberOn(context, 'segment', shown) ?? null,
+      product: memberOn(context, 'product', shown) ?? null,
+      geography: memberOn(context, 'geography', shown) ?? null,
       dimension_count: dimensions.length,
       dimensions: dimensions.length
         ? Object.fromEntries(dimensions.map(({ axis, member }) => [axis, member]))

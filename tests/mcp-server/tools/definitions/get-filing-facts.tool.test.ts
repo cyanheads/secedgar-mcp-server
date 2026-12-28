@@ -112,7 +112,130 @@ beforeEach(() => {
   initCanvasBridge(undefined, { mcpTransportType: 'stdio', mcpAuthMode: 'none' });
 });
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+const segmentAxis = 'us-gaap:StatementBusinessSegmentsAxis';
+const marker =
+  '<explicitMember dimension="srt:ConsolidationItemsAxis">us-gaap:OperatingSegmentsMember</explicitMember>';
+function contextXml(id: string, axis: string, member: string, extra = '') {
+  return `<context id="${id}"><entity><segment><explicitMember dimension="${axis}">${member}</explicitMember>${extra}</segment></entity><period><startDate>2025-01-01</startDate><endDate>2025-12-31</endDate></period></context>`;
+}
+const repeatedSegment =
+  contextXml('copy', segmentAxis, 'x:AMember', marker) +
+  usd('x:Sales', 'copy', 60) +
+  usd('x:Sales', 'B', 30) +
+  usd('x:Sales', 'A', 60) +
+  usd('x:Sales', 'y', 90);
+
+function stubSharedLabel() {
+  const label = (standard: string) => ({
+    lang: { en: { role: { label: standard, terseLabel: 'U.S.' } } },
+  });
+  stubOwn(
+    contextXml('us', 'srt:StatementGeographicalAxis', 'country:US') +
+      contextXml('plan', 'x:PlanAxis', 'country:US') +
+      contextXml('equities', 'x:PlanAxis', 'x:Equities') +
+      usd('x:Sales', 'us', 5) +
+      usd('x:Sales', 'plan', 6) +
+      usd('x:Sales', 'equities', 7),
+    {
+      [archiveUrl(OWN, 'index.json')]: listing({ 'own_htm.xml': 500, 'MetaLinks.json': 100 }),
+      [archiveUrl(OWN, 'MetaLinks.json')]: JSON.stringify({
+        instance: {
+          'own.htm': {
+            tag: {
+              country_US: label('UNITED STATES'),
+              x_Equities: label('US equities'),
+            },
+          },
+        },
+      }),
+    },
+  );
+}
+
+describe('how filing-wide checks appear on each page', () => {
+  it('warns when rounding would conceal a whole row', async () => {
+    stubOwn(
+      ['y', 'A', 'B']
+        .map((id) => usd('x:Sales', id, 1_000_000))
+        .join('')
+        .replaceAll('decimals="0"', 'decimals="-6"'),
+    );
+    const { out, text } = await answer(OWN);
+    expect(out.breakdowns).toMatchObject([{ rows_sum: 2_000_000, result: 'exceeds_total' }]);
+    expect(out.notice).toContain('No breakdown');
+    expect(readCommonMark(text)).toContain('exceeds_total');
+  });
+
+  it('checks the subsegments with or without a segment filter', async () => {
+    const axis = 'us-gaap:SubsegmentsConsolidationItemsAxis';
+    const member = 'us-gaap:ReportableSubsegmentsMember';
+    const side = `<explicitMember dimension="${axis}">${member}</explicitMember>`;
+    stubOwn(
+      contextXml('all', axis, member) +
+        contextXml('a', segmentAxis, 'x:Tanker', side) +
+        contextXml('b', segmentAxis, 'x:DryBulk', side) +
+        usd('x:Sales', 'all', 22_110_000) +
+        usd('x:Sales', 'a', 12_008_000) +
+        usd('x:Sales', 'b', 10_102_000) +
+        usd('x:Sales', 'y', 22_110_000),
+    );
+    for (const args of [{}, { axis: 'segment' }]) {
+      const { out, text } = await answer(OWN, args);
+      expect(out.facts.slice(0, 3).map((r) => r.row_type)).toEqual([
+        'subtotal',
+        'breakdown',
+        'breakdown',
+      ]);
+      expect(out.breakdowns).toMatchObject([
+        { axis: segmentAxis, rows_sum: 22_110_000, result: 'adds_up' },
+      ]);
+      expect(readCommonMark(text)).toContain('subtotal');
+    }
+  });
+
+  it('retains the marked copy in document order but sums each segment once', async () => {
+    stubOwn(repeatedSegment);
+    const { out, text } = await answer(OWN, { limit: 1 });
+    expect(out.facts_total).toBe(4);
+    expect(out.facts[0]).toMatchObject({ row_type: 'duplicate', value: 60 });
+    expect(out.notice).toContain('duplicate');
+    expect(readCommonMark(text)).toContain('duplicate');
+    expect(out.breakdowns).toMatchObject([{ rows_sum: 90, result: 'adds_up' }]);
+    const sorted = await answer(OWN, { axis: 'segment', limit: 1, offset: 2 });
+    expect(sorted.out.facts[0]?.row_type).toBe('duplicate');
+    expect(sorted.out.facts[0]?.dimensions).toHaveLength(2);
+  });
+
+  it('only changes member labels where the axis has a collision', async () => {
+    stubSharedLabel();
+    const { out, text } = await answer(OWN);
+    expect(out.facts.map((row) => row.dimensions[0]?.label)).toEqual([
+      'U.S.',
+      'UNITED STATES',
+      'US equities',
+    ]);
+    expect(readCommonMark(text)).toContain('U.S.');
+  });
+
+  it('combines unreadable labels, missing header and page guidance', async () => {
+    stubFilings(FILINGS, {
+      [feedUrl(APPLE)]: feedOf(ADM, '8-K', '2010-08-26', 'Apple'),
+      [archiveUrl(APPLE, `${APPLE.accession}.hdr.sgml`)]: 503,
+      [archiveUrl(APPLE, 'MetaLinks.json')]: '{',
+    });
+    const { out, text } = await answer(APPLE, { limit: 1 });
+    expect(out.form).toBeUndefined();
+    expect(out.filing_date).toBeUndefined();
+    for (const surface of [out.notice, readCommonMark(text)]) {
+      expect(surface).toContain('labels could not be read');
+      expect(surface).toContain('filing date');
+      expect(surface).toContain('offset 1');
+    }
+  });
 });
 
 describe('figures by segment, product, and region', () => {
@@ -484,6 +607,57 @@ describe('what content[] says', () => {
 });
 
 describe('labels SEC does not serve', () => {
+  it('distinguishes a pending read from one that reached its deadline', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const { routes } = stubFilings(FILINGS);
+    const url = archiveUrl(APPLE, 'aapl-20260926_htm.xml');
+    routes.set(
+      url,
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            async pull(controller) {
+              await new Promise((resolve) => setTimeout(resolve, 5_000));
+              controller.enqueue(new Uint8Array([32]));
+            },
+          }),
+        ),
+    );
+    const advance = async (seconds: number) => {
+      for (let i = 0; i < seconds; i++) {
+        await vi.advanceTimersByTimeAsync(1000);
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    };
+    const first = call(APPLE);
+    await advance(150);
+    expect((await first).text).toContain('read goes on');
+    const later = call(APPLE);
+    await advance(31);
+    const { result, text } = await later;
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'sec_unreachable',
+          retryable: true,
+          recovery: { hint: expect.stringContaining('fresh read') },
+        },
+      },
+    });
+    expect(text).toContain('fresh read');
+    routes.set(url, fixtureText(APPLE, 'aapl-20260926_htm.xml'));
+    const retry = answer(APPLE);
+    await advance(2);
+    expect((await retry).out.facts_total).toBeGreaterThan(50);
+  });
+
+  it('describes malformed labels without claiming SEC did not serve them', async () => {
+    stubFilings(FILINGS, { [archiveUrl(APPLE, 'MetaLinks.json')]: '{' });
+    const { out, text } = await answer(APPLE, { limit: 1 });
+    expect(out.notice).toContain('labels could not be read');
+    expect(text).toContain('labels could not be read');
+  });
+
   it('are left out, and the notice says so until a call gets them', async () => {
     const { routes } = stubFilings(FILINGS);
     const labels = archiveUrl(APPLE, 'MetaLinks.json');
@@ -491,7 +665,7 @@ describe('labels SEC does not serve', () => {
     routes.set(labels, 500);
     const first = await answer(APPLE, { concept: 'revenue', axis: 'product' });
     expect(first.out.facts[0]?.label).toBeUndefined();
-    expect(first.out.notice).toContain('SEC did not serve the labels of this filing');
+    expect(first.out.notice).toContain('The labels could not be read');
     routes.set(labels, body);
     const second = await answer(APPLE, { concept: 'revenue', axis: 'product' });
     expect(second.out.facts[0]?.label).toBe('Net sales');
@@ -575,6 +749,41 @@ describe('the table a filing is staged as', () => {
         entity_name: 'Apple Inc.',
         filed: '2026-10-30',
       },
+    ]);
+  });
+
+  it('keeps both contexts in SQL while the breakdown sum counts one', async () => {
+    stubOwn(repeatedSegment);
+    const { dataset } = await staged(OWN, { limit: 1 });
+    expect(dataset?.row_count).toBe(4);
+    const [row] = await query(
+      dataset?.name ?? '',
+      "SELECT SUM(value) FILTER (row_type = 'breakdown') AS counted, SUM(value) FILTER (row_type = 'duplicate') AS repeated FROM $T",
+    );
+    expect([Number(row?.counted), Number(row?.repeated)]).toEqual([90, 60]);
+  });
+
+  it('stages recovered header values after a partial result', async () => {
+    const header = archiveUrl(APPLE, `${APPLE.accession}.hdr.sgml`);
+    const { routes } = stubFilings(FILINGS, {
+      [feedUrl(APPLE)]: feedOf(ADM, '8-K', '2010-08-26', 'Apple'),
+      [header]: 503,
+    });
+    const partial = await staged(APPLE, { limit: 1 });
+    const sql = 'SELECT DISTINCT form, filed FROM $T';
+    expect(await query(partial.dataset?.name ?? '', sql)).toEqual([{ form: null, filed: null }]);
+    routes.set(header, '<SEC-HEADER>\n<TYPE>10-K\n<FILING-DATE>20261030\n</SEC-HEADER>');
+    const complete = await staged(APPLE, { limit: 1 });
+    expect(await query(complete.dataset?.name ?? '', sql)).toEqual([
+      { form: '10-K', filed: '2026-10-30' },
+    ]);
+  });
+
+  it('uses the geographic label for a member also on another axis', async () => {
+    stubSharedLabel();
+    const { dataset } = await staged(OWN);
+    expect(await query(dataset?.name ?? '', 'SELECT geography FROM $T WHERE value=5')).toEqual([
+      { geography: 'U.S.' },
     ]);
   });
 

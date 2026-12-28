@@ -140,6 +140,35 @@ describe('what a read asks SEC for', () => {
     expect(requested).toHaveLength(sent);
   });
 
+  it('keeps an absent header distinct from a failed read', async () => {
+    const { requested } = stubFilings([APPLE_FILING], {
+      [feedUrl(APPLE)]: feedOf(ADM, '8-K', '2010-08-26', 'Apple'),
+    });
+    const first = facts(await read(APPLE));
+    expect(first.form).toBeUndefined();
+    expect(first.filingDate).toBeUndefined();
+    await read(APPLE);
+    expect(requested.filter((name) => name.endsWith('.hdr.sgml'))).toHaveLength(1);
+  });
+
+  it('retries a transient header failure alone and caches the recovered metadata', async () => {
+    const header = archiveUrl(APPLE, `${APPLE.accession}.hdr.sgml`);
+    const { requested, routes } = stubFilings([APPLE_FILING], {
+      [feedUrl(APPLE)]: feedOf(ADM, '8-K', '2010-08-26', 'Apple'),
+      [header]: 503,
+    });
+    const first = facts(await read(APPLE));
+    expect(first.form).toBeUndefined();
+    expect(requested.filter((name) => name.endsWith('.hdr.sgml'))).toHaveLength(1);
+    routes.set(header, '<SEC-HEADER>\n<TYPE>10-K\n<FILING-DATE>20261030\n</SEC-HEADER>');
+    const sent = requested.length;
+    const recovered = facts(await read(APPLE));
+    expect(recovered).toMatchObject({ form: '10-K', filingDate: '2026-10-30' });
+    expect(recovered.facts).toBe(first.facts);
+    await read(APPLE);
+    expect(requested.slice(sent)).toEqual([`${APPLE.accession}.hdr.sgml`]);
+  });
+
   it('keeps filings by the memory they take, dropping the one used longest ago', async () => {
     const half = Math.ceil(FACTS_CACHE_BYTES / 4) + 1;
     const xml = `<xbrl><context id="c"/><a:T contextRef="c">${'x'.repeat(half)}</a:T></xbrl>`;
@@ -302,6 +331,54 @@ describe('labels two members share', () => {
 });
 
 describe('labels SEC fails to serve', () => {
+  it('bounds both side reads and retries only the one still missing', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const header = archiveUrl(APPLE, `${APPLE.accession}.hdr.sgml`);
+    const labels = archiveUrl(APPLE, 'MetaLinks.json');
+    const { requested, routes } = stubFilings([APPLE_FILING], {
+      [feedUrl(APPLE)]: feedOf(ADM, '8-K', '2010-08-26', 'Apple'),
+      [header]: hangs,
+      [labels]: hangs,
+    });
+    const initial = read(APPLE);
+    await vi.advanceTimersByTimeAsync(10_500);
+    await turns();
+    const first = facts(await initial);
+    expect(first.headerUnread).toBe(true);
+    expect(first.labels).toBeUndefined();
+    routes.set(header, 404);
+    routes.set(labels, 500);
+    const retry = read(APPLE);
+    await vi.advanceTimersByTimeAsync(100);
+    const second = facts(await retry);
+    expect(second.headerUnread).toBe(false);
+    expect(second.labels).toBeUndefined();
+    const sent = requested.length;
+    routes.set(labels, fixtureText(APPLE, 'MetaLinks.json'));
+    const final = read(APPLE);
+    await vi.advanceTimersByTimeAsync(100);
+    const last = facts(await final);
+    expect(last.labels?.get('aapl:IPhoneMember')).toBe('iPhone');
+    expect(last.facts).toBe(first.facts);
+    expect(requested.slice(sent)).toEqual(['MetaLinks.json']);
+  });
+
+  it('does not degrade cancellation while waiting on the header', async () => {
+    const caller = new AbortController();
+    const waiting = Promise.withResolvers<void>();
+    stubFilings([APPLE_FILING], {
+      [feedUrl(APPLE)]: feedOf(ADM, '8-K', '2010-08-26', 'Apple'),
+      [archiveUrl(APPLE, `${APPLE.accession}.hdr.sgml`)]: (signal) => {
+        waiting.resolve();
+        return hangs(signal);
+      },
+    });
+    const pending = read(APPLE, { signal: caller.signal });
+    await waiting.promise;
+    caller.abort(new Error('header cancelled'));
+    await expect(pending).rejects.toThrow('header cancelled');
+  });
+
   it.each([500, 404, 429])(
     'leaves them out after a %s, and asks for them alone next time',
     async (status) => {

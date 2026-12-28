@@ -9,12 +9,13 @@ import { logger, requestContextService, withExtra } from '@cyanheads/mcp-ts-core
 import { untilAborted } from './abort-waits.js';
 import { CallScope } from './call-scope.js';
 import { filingArchiveUrl, type getEdgarApiService } from './edgar-api-service.js';
-import { type FilingMiss, locateFiling } from './filing-directories.js';
+import { type FilingFact, markRepeatedSegments } from './fact-selection.js';
+import { type FilingMiss, locateFiling, unlessSecUnavailable } from './filing-directories.js';
 import { documentNamed, xbrlInstances } from './filing-documents.js';
 import { failureFields } from './load-failure.js';
 import { LruMap } from './lru-map.js';
 import type { SubmissionsResponse } from './types.js';
-import { type XbrlFact, XbrlInstanceParser } from './xbrl-instance.js';
+import { type XbrlDimension, type XbrlFact, XbrlInstanceParser } from './xbrl-instance.js';
 import { type LabelLookup, linkbaseLabels, metaLinksLabels } from './xbrl-labels.js';
 import { detached, UnreadableXmlError } from './xml-slices.js';
 
@@ -26,14 +27,16 @@ export interface FilingFacts {
   cik: string;
   companyName: string | undefined;
   /** In the order the document prints them. */
-  facts: readonly XbrlFact[];
+  facts: readonly FilingFact[];
   filingDate: string | undefined;
   form: string | undefined;
+  /** A transient failure warrants another attempt. A missing header does not. */
+  headerUnread: boolean;
   /** The instance's file name. */
   instance: string;
   /**
-   * The filer's label for each tag, axis, and member that has one, by prefixed name. Undefined
-   * when SEC could not serve them, and then the next call for the filing asks for them again.
+   * Labels by prefixed name, with axis-specific overrides for members (see {@link memberLabel}).
+   * Undefined when the labels could not be read. The next call tries them again.
    */
   labels: ReadonlyMap<string, string> | undefined;
   /** The listed file the labels come from, when the filing has one. */
@@ -66,8 +69,8 @@ export const FACTS_WAIT_MS = 45_000;
 /** How long a read goes on once a call has stopped waiting, so that the next one finds it done. */
 const LOAD_LIMIT_MS = 180_000;
 
-/** How long the labels may take. The facts are complete without them. */
-const LABELS_LIMIT_MS = 10_000;
+/** How long the labels and submission header may take, in parallel. */
+const METADATA_LIMIT_MS = 10_000;
 
 /** Most memory the facts kept may take, by {@link retainedBytes}. */
 export const FACTS_CACHE_BYTES = 64 * 1_048_576;
@@ -119,13 +122,13 @@ export async function readFilingFacts(
   scope.signal.throwIfAborted();
   const key = `${accessionNumber}:${providedCik?.padStart(10, '0') ?? ''}:${document ?? ''}`;
   const cached = cachedFacts.get(key);
-  if (cached?.labels) return { ok: true, read: cached };
+  if (cached?.labels && !cached.headerUnread) return { ok: true, read: cached };
 
   let load = loads.get(key);
   if (load === undefined) {
     load = startLoad(key, (loadScope) =>
       cached
-        ? readMissingLabels(api, loadScope, accessionNumber, cached)
+        ? readMissingMetadata(api, loadScope, accessionNumber, cached)
         : readUncached(api, loadScope, accessionNumber, providedCik, document),
     );
     loads.set(key, load);
@@ -140,7 +143,14 @@ function startLoad(
   const controller = new AbortController();
   const scope = new CallScope(controller.signal);
   const limit = setTimeout(
-    () => controller.abort(new DOMException('The read ran out of time.', 'TimeoutError')),
+    () =>
+      controller.abort(
+        serviceUnavailable('The shared XBRL read ran out of time.', {
+          reason: 'sec_unreachable',
+          retryable: true,
+          recovery: { hint: 'Retry the same call to start a fresh read of the filing.' },
+        }),
+      ),
     LOAD_LIMIT_MS,
   );
   const load: FactsLoad = {
@@ -193,15 +203,21 @@ async function waitFor(
   }
 }
 
-async function readMissingLabels(
+async function readMissingMetadata(
   api: EdgarApiService,
   scope: CallScope,
   accessionNumber: string,
   known: FilingFacts,
 ): Promise<FactsRead> {
   const { cik, facts, instance, labelsFile } = known;
-  const labels = await readLabels(api, scope, cik, accessionNumber, instance, labelsFile);
-  return { ok: true, read: { ...known, labels: labels && labelsOf(facts, labels) } };
+  const [header, labels] = await Promise.all([
+    known.headerUnread ? readHeader(api, scope, cik, accessionNumber) : undefined,
+    known.labels ? undefined : readLabels(api, scope, cik, accessionNumber, instance, labelsFile),
+  ]);
+  return {
+    ok: true,
+    read: { ...known, ...header, labels: labels ? labelsOf(facts, labels) : known.labels },
+  };
 }
 
 async function readUncached(
@@ -236,7 +252,7 @@ async function readUncached(
       ...submission,
       cik,
       companyName: submissions.name || undefined,
-      facts,
+      facts: markRepeatedSegments(facts),
       instance,
       labels: labels && labelsOf(facts, labels),
       labelsFile,
@@ -301,18 +317,60 @@ async function readFormAndDate(
   cik: string,
   accessionNumber: string,
   { filings: { recent } }: SubmissionsResponse,
-): Promise<Pick<FilingFacts, 'filingDate' | 'form'>> {
+): Promise<Submission> {
   const row = recent.accessionNumber.indexOf(accessionNumber);
   if (row >= 0) {
-    return { filingDate: recent.filingDate[row] || undefined, form: recent.form[row] || undefined };
+    return {
+      filingDate: recent.filingDate[row] || undefined,
+      form: recent.form[row] || undefined,
+      headerUnread: false,
+    };
   }
-  const header = await api.tryGetSubmissionHeader(cik, accessionNumber, scope);
-  return { filingDate: header?.filingDate, form: header?.form };
+  return await readHeader(api, scope, cik, accessionNumber);
+}
+
+type Submission = Pick<FilingFacts, 'filingDate' | 'form' | 'headerUnread'>;
+
+async function readHeader(
+  api: EdgarApiService,
+  scope: CallScope,
+  cik: string,
+  accessionNumber: string,
+): Promise<Submission> {
+  const header = await optionalMetadata(scope, (side) =>
+    unlessSecUnavailable(scope, () => api.tryGetSubmissionHeader(cik, accessionNumber, side)),
+  );
+  return { filingDate: header?.filingDate, form: header?.form, headerUnread: header === undefined };
+}
+
+/** A side read may expire independently. The enclosing load's cancellation always wins. */
+async function optionalMetadata<T>(
+  scope: CallScope,
+  read: (side: CallScope) => Promise<T>,
+): Promise<T | undefined> {
+  const limit = new AbortController();
+  const timer = setTimeout(
+    () => limit.abort(new DOMException('The metadata took too long.', 'TimeoutError')),
+    METADATA_LIMIT_MS,
+  );
+  const side = new CallScope(AbortSignal.any([scope.signal, limit.signal]), {
+    sideRead: true,
+    singleAttempt: true,
+  });
+  try {
+    return await read(side);
+  } catch (error) {
+    scope.signal.throwIfAborted();
+    if (!limit.signal.aborted) throw error;
+    return;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
- * The labels file's lookup, an empty one when the filing has none, or `undefined` when SEC
- * failed to serve it, which the log records.
+ * The labels file's lookup, an empty one when the filing has none, or `undefined` when
+ * the labels could not be read.
  */
 async function readLabels(
   api: EdgarApiService,
@@ -323,20 +381,13 @@ async function readLabels(
   file: string | undefined,
 ): Promise<LabelLookup | undefined> {
   if (file === undefined) return () => undefined;
-  const limit = new AbortController();
-  const timer = setTimeout(
-    () => limit.abort(new DOMException('The labels took too long.', 'TimeoutError')),
-    LABELS_LIMIT_MS,
-  );
-  const side = new CallScope(AbortSignal.any([scope.signal, limit.signal]), {
-    sideRead: true,
-    singleAttempt: true,
-  });
   try {
-    const text = await api.getFilingDocument(cik, accessionNumber, file, side);
-    return /\.json$/i.test(file)
-      ? metaLinksLabels(text, instance)
-      : await linkbaseLabels(text, side.signal);
+    return await optionalMetadata(scope, async (side) => {
+      const text = await api.getFilingDocument(cik, accessionNumber, file, side);
+      return /\.json$/i.test(file)
+        ? metaLinksLabels(text, instance)
+        : await linkbaseLabels(text, side.signal);
+    });
   } catch (error) {
     if (scope.signal.aborted) throw error;
     logger.warning(
@@ -348,37 +399,54 @@ async function readLabels(
       }),
     );
     return;
-  } finally {
-    clearTimeout(timer);
   }
 }
 
+/** A member may need its standard name on just one of the axes it appears on. */
+export function memberLabel(labels: FilingFacts['labels'], { axis, member }: XbrlDimension) {
+  return labels?.get(`${axis} ${member}`) ?? labels?.get(member);
+}
+
 /**
- * The labels of the names these facts use, out of all the file gives. Axes and members that share
- * a printed label take their standard ones, since filers print one label for two members, some by
- * mistake (Prologis prints "Europe" for Other Americas), and a table grouped by it would add them up.
+ * Two members on the same axis can share a printed label (Prologis prints "Europe" for
+ * Other Americas). Use standard labels there to keep them apart when grouping a table.
+ * Only a member used on several axes needs an axis-specific override.
  */
 function labelsOf(facts: readonly XbrlFact[], lookup: LabelLookup): ReadonlyMap<string, string> {
   const labels = new Map<string, string>();
-  const sharing = new Map<string, Set<string>>();
+  const sharing = new Map<string, Map<string, Set<string>>>();
+  const soleAxis = new Map<string, string | null>();
   const add = (name: string, label: string | undefined) => {
     if (label !== undefined) labels.set(name, detached(label));
   };
   const seen = new Set<string>();
+  const remember = (name: string) => {
+    if (seen.has(name)) return;
+    seen.add(name);
+    add(name, lookup(name));
+  };
   for (const { context, tag, taxonomy } of facts) {
-    const element = `${taxonomy}:${tag}`;
-    if (!seen.has(element)) add(element, lookup(element));
-    seen.add(element);
-    for (const name of context.dimensions.flatMap(({ axis, member }) => [axis, member])) {
-      if (seen.has(name)) continue;
-      seen.add(name);
-      const label = lookup(name);
-      add(name, label);
-      if (label !== undefined) sharing.set(label, (sharing.get(label) ?? new Set()).add(name));
+    remember(`${taxonomy}:${tag}`);
+    for (const { axis, member } of context.dimensions) {
+      remember(axis);
+      remember(member);
+      const label = labels.get(member);
+      if (label === undefined) continue;
+      const previous = soleAxis.get(member);
+      if (previous === axis) continue;
+      soleAxis.set(member, previous === undefined ? axis : null);
+      const groups = sharing.get(axis) ?? new Map<string, Set<string>>();
+      sharing.set(axis, groups);
+      groups.set(label, (groups.get(label) ?? new Set()).add(member));
     }
   }
-  for (const names of sharing.values()) {
-    if (names.size > 1) for (const name of names) add(name, lookup(name, 'standard'));
+  for (const [axis, groups] of sharing) {
+    for (const names of groups.values()) {
+      if (names.size < 2) continue;
+      for (const name of names) {
+        add(soleAxis.get(name) === null ? `${axis} ${name}` : name, lookup(name, 'standard'));
+      }
+    }
   }
   return labels;
 }

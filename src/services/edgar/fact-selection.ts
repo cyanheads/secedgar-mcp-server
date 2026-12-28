@@ -11,24 +11,25 @@ import { localName } from './xml-nodes.js';
 /**
  * How a fact relates to the company-wide value of its tag:
  * - `total`: it is that value, with no dimensions.
- * - `subtotal`: all segments together, before anything is reconciled.
+ * - `subtotal`: combined parts before reconciliation.
  * - `breakdown`: one part of it along one axis.
+ * - `duplicate`: the segment figure again with a consolidation marker.
  * - `reconciling`: what stands between the segments and the company, such as eliminations.
  * - `cross_tab`: a part along two or more axes at once, such as one segment's eliminations.
  *
  * A check that finds `adds_up_with_reconciling` added up the `breakdown` and `reconciling` rows,
  * so nothing else may be called either.
  */
-export type RowType = 'total' | 'subtotal' | 'breakdown' | 'reconciling' | 'cross_tab';
-
-/** Facts of one period are listed in this order. */
-const ROW_TYPES: readonly RowType[] = [
+export const ROW_TYPES = [
   'total',
   'subtotal',
   'breakdown',
+  'duplicate',
   'reconciling',
   'cross_tab',
-];
+] as const;
+
+type RowType = (typeof ROW_TYPES)[number];
 
 /**
  * The axes filers use for the three breakdowns callers ask for, by local name: `srt` and
@@ -75,10 +76,19 @@ const AXIS_KIND_ALIASES: ReadonlyMap<string, string> = new Map([
 ]);
 
 /** Axes that say which side of the consolidation a figure is on, not what it is part of. */
-const CONSOLIDATION_AXES = new Set(['ConsolidationItemsAxis', 'SegmentConsolidationItemsAxis']);
+const CONSOLIDATION_AXES = new Set([
+  'ConsolidationItemsAxis',
+  'SegmentConsolidationItemsAxis',
+  'SubsegmentsConsolidationItemsAxis',
+]);
 
 /** The members that mark a segment's own figure, before anything is reconciled. */
-const SEGMENT_SIDE = new Set(['OperatingSegmentsMember', 'ReportableSegmentsMember']);
+const SEGMENT_SIDE = new Set([
+  'OperatingSegmentsMember',
+  'ReportableSegmentsMember',
+  'ReportableSubsegmentsMember',
+]);
+const GEOGRAPHIC_SIDE = 'ReportableGeographicalComponentsMember';
 
 /** Whether a dimension is one of {@link CONSOLIDATION_AXES}, under any namespace. */
 export function isConsolidation({ axis }: { axis: string }): boolean {
@@ -88,20 +98,56 @@ export function isConsolidation({ axis }: { axis: string }): boolean {
 export function rowTypeOf({ dimensions }: XbrlContext): RowType {
   if (dimensions.length === 0) return 'total';
   const parts = dimensions.filter((d) => !isConsolidation(d)).length;
-  const segmentSide = dimensions.every(
-    (d) => !isConsolidation(d) || SEGMENT_SIDE.has(localName(d.member)),
+  const beforeConsolidation = dimensions.every(
+    (d) =>
+      !isConsolidation(d) ||
+      SEGMENT_SIDE.has(localName(d.member)) ||
+      localName(d.member) === GEOGRAPHIC_SIDE,
   );
-  if (parts === 0) return segmentSide ? 'subtotal' : 'reconciling';
-  return parts === 1 && segmentSide ? 'breakdown' : 'cross_tab';
+  if (parts === 0) return beforeConsolidation ? 'subtotal' : 'reconciling';
+  return parts === 1 && beforeConsolidation ? 'breakdown' : 'cross_tab';
+}
+
+/** An instance fact after comparing its dimensions with the rest of the filing. */
+export type FilingFact = XbrlFact & { duplicate?: true };
+
+/** Mark copies in the parsed array before filtering. Another page may hold the plain figure. */
+export function markRepeatedSegments(facts: FilingFact[]): FilingFact[] {
+  const plain = new Set<string>();
+  const marked = new Map<FilingFact, string>();
+  const axes = AXIS_KINDS.get('segment');
+  for (const fact of facts) {
+    if (fact.kind !== 'number') continue;
+    const { dimensions } = fact.context;
+    if (dimensions.length !== 1 && dimensions.length !== 2) continue;
+    const part = dimensions.find((d) => axes?.has(localName(d.axis)));
+    if (!part) continue;
+    const key = JSON.stringify([seriesKey(fact), part.axis, part.member, fact.value]);
+    if (dimensions.length === 1) plain.add(key);
+    else if (dimensions.some((d) => isConsolidation(d) && SEGMENT_SIDE.has(localName(d.member)))) {
+      marked.set(fact, key);
+    }
+  }
+  for (const [fact, key] of marked) {
+    if (plain.has(key)) fact.duplicate = true;
+  }
+  return facts;
+}
+
+/** The role displayed in both the result and the staged table. */
+export function factRole(fact: FilingFact): RowType {
+  return fact.duplicate ? 'duplicate' : rowTypeOf(fact.context);
 }
 
 /** The member a fact has on an axis of this kind, `undefined` when it has none. */
 export function memberOn(
   { dimensions }: XbrlContext,
   kind: 'geography' | 'product' | 'segment',
+  display: (dimension: XbrlContext['dimensions'][number]) => string = (d) => d.member,
 ): string | undefined {
   const axes = AXIS_KINDS.get(kind);
-  return dimensions.find(({ axis }) => axes?.has(localName(axis)))?.member;
+  const dimension = dimensions.find(({ axis }) => axes?.has(localName(axis)));
+  return dimension && display(dimension);
 }
 
 /** Which tags to keep: a set of names, each in one namespace or, with none, in any. */
@@ -147,20 +193,22 @@ function axisTest(axis: string): (context: XbrlContext) => boolean {
     context.dimensions.some((d) => onAxis(localName(d.axis))) ||
     (kind === 'segment' &&
       context.dimensions.length > 0 &&
-      context.dimensions.every(isConsolidation));
+      context.dimensions.every(
+        (d) => isConsolidation(d) && localName(d.member) !== GEOGRAPHIC_SIDE,
+      ));
 }
 
 /**
  * The facts a filter keeps: newest period first, a year to date before the quarter that ends
  * with it, then by row type. With no filter, all of them in document order.
  */
-export function selectFacts(facts: readonly XbrlFact[], filter: FactFilter): XbrlFact[] {
+export function selectFacts(facts: readonly FilingFact[], filter: FactFilter): FilingFact[] {
   const { axis, tags } = filter;
   if (!tags && axis === undefined) return [...facts];
   const onAxis = axis === undefined ? undefined : axisTest(axis);
   return facts
     .filter((fact) => matchesTags(fact, tags) && (!onAxis || onAxis(fact.context)))
-    .map((fact) => ({ fact, rank: ROW_TYPES.indexOf(rowTypeOf(fact.context)) }))
+    .map((fact) => ({ fact, rank: ROW_TYPES.indexOf(factRole(fact)) }))
     .sort(
       (a, b) =>
         compare(b.fact.context.periodEnd, a.fact.context.periodEnd) ||
@@ -218,8 +266,8 @@ function seriesKey({ context, tag, taxonomy, unit }: XbrlFact): string {
  * on the same axis as what it holds, and give a segment with and without its sales to others.
  */
 export function checkBreakdowns(
-  page: readonly XbrlFact[],
-  facts: readonly XbrlFact[],
+  page: readonly FilingFact[],
+  facts: readonly FilingFact[],
 ): Breakdown[] {
   const shown = new Map<string, Set<string>>();
   for (const fact of page) {
@@ -234,7 +282,7 @@ export function checkBreakdowns(
 
   const series = new Map<string, Series>();
   for (const fact of facts) {
-    if (!isAdditive(fact)) continue;
+    if (fact.duplicate || !isAdditive(fact)) continue;
     const key = seriesKey(fact);
     if (!shown.has(key)) continue;
     const sorted: Series = series.get(key) ?? { axes: new Map(), reconciling: [], totals: [] };
@@ -312,16 +360,24 @@ const ROUNDING_SHARE = 0.02;
 
 /**
  * Whether facts add up to a total, each being off by at most half of its last place. Over many
- * small amounts that allowance grows past the amounts themselves, so a gap of more than one last
- * place also has to be small beside the total.
+ * small amounts that allowance grows past the amounts themselves. A gap as large as the
+ * largest part can hide a whole row. Beyond one last place it must also be small beside the total.
  */
 function reaches(parts: readonly NumberFact[], total: NumberFact): boolean {
-  const halves = [...parts, total].map(halfUnit);
-  const rounding = halves.reduce((sum, half) => sum + half, 0);
   const gap = Math.abs(sum(parts) - total.value);
+  if (gap === 0) return true;
+  let largest = 0;
+  let coarsest = halfUnit(total);
+  let rounding = coarsest;
+  for (const part of parts) {
+    const half = halfUnit(part);
+    rounding += half;
+    largest = Math.max(largest, Math.abs(part.value));
+    coarsest = Math.max(coarsest, half);
+  }
   const size = Math.abs(total.value);
-  if (gap > rounding + size * 1e-12) return false;
-  return gap <= 2 * Math.max(...halves) * (1 + 1e-9) || gap <= size * ROUNDING_SHARE;
+  if (gap >= largest || gap > rounding + size * 1e-12) return false;
+  return gap <= 2 * coarsest * (1 + 1e-9) || gap <= size * ROUNDING_SHARE;
 }
 
 /** One axis of a set of facts, and how much of the set is on it. */

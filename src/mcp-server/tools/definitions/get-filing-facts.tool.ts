@@ -245,6 +245,9 @@ export const getFilingFactsTool = tool('secedgar_get_filing_facts', {
 
     const notices = [
       labels ? undefined : LABELS_UNREAD,
+      filing.headerUnread
+        ? 'The filing header could not be read, so the form and filing date are omitted. The same call tries the header again.'
+        : undefined,
       readAs &&
         `No fact of this filing is tagged ${escapeMarkdownInline(concept ?? '')}, so concept was read as ${readAs}.`,
       severalTags(matches, tags),
@@ -310,7 +313,7 @@ function rawTag(concept: string, facts: readonly XbrlFact[]): { readAs?: string;
 }
 
 const LABELS_UNREAD =
-  'SEC did not serve the labels of this filing, so tags and members come without them; the same call asks for them again.';
+  'The labels could not be read, so tags and members come without them. The same call asks for them again.';
 
 /** Says when a name matched tags that need not measure the same thing. */
 function severalTags(
@@ -330,6 +333,9 @@ function cautions({ breakdowns, facts }: FilingFactsResult): Array<string | unde
   );
   const axes = new Set(breakdowns.map(({ axis }) => axis));
   return [
+    facts.some(({ row_type }) => row_type === 'duplicate')
+      ? 'A segment figure appears again with a consolidation marker. Rows marked duplicate are excluded from the sum.'
+      : undefined,
     off.length > 0
       ? `${off.length === breakdowns.length ? 'No breakdown here adds' : `${off.length} of the ${breakdowns.length} breakdowns here do not add`} up to the company-wide value: an axis can hold a subtotal beside its parts, or one segment with and without its sales to the others, and a filer can leave a part off it.`
       : undefined,

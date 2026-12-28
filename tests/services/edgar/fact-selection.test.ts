@@ -8,6 +8,8 @@ import { describe, expect, it } from 'vitest';
 import {
   axesOf,
   checkBreakdowns,
+  factRole,
+  markRepeatedSegments,
   memberOn,
   nearbyTags,
   rowTypeOf,
@@ -84,6 +86,16 @@ describe('rowTypeOf', () => {
     [`${CONSOLIDATION}=us-gaap:IntersegmentEliminationMember ${SEGMENT}=a:China`, 'cross_tab'],
     [`${CONSOLIDATION}=us-gaap:CorporateNonSegmentMember`, 'reconciling'],
     [`${CONSOLIDATION}=us-gaap:OperatingSegmentsMember`, 'subtotal'],
+    ['us-gaap:SubsegmentsConsolidationItemsAxis=us-gaap:ReportableSubsegmentsMember', 'subtotal'],
+    [`${CONSOLIDATION}=srt:ReportableGeographicalComponentsMember`, 'subtotal'],
+    [
+      `${CONSOLIDATION}=srt:ReportableGeographicalComponentsMember srt:StatementGeographicalAxis=country:US`,
+      'breakdown',
+    ],
+    [
+      `${CONSOLIDATION}=srt:ReportableGeographicalComponentsMember srt:StatementGeographicalAxis=country:US ${SEGMENT}=a:Retail`,
+      'cross_tab',
+    ],
     [`srt:ProductOrServiceAxis=a:Phone ${SEGMENT}=a:China`, 'cross_tab'],
     [
       `${CONSOLIDATION}=us-gaap:OperatingSegmentsMember srt:ProductOrServiceAxis=a:Phone ${SEGMENT}=a:China`,
@@ -93,6 +105,54 @@ describe('rowTypeOf', () => {
     expect(
       rowTypeOf({ dimensions: dims(dimensions), periodEnd: undefined, periodStart: undefined }),
     ).toBe(expected);
+  });
+});
+
+describe('repeated segments', () => {
+  const side = `${CONSOLIDATION}=us-gaap:OperatingSegmentsMember`;
+  const segment = `${SEGMENT}=a:A`;
+  const marked = `${segment} ${side}`;
+  it('requires the same figure, period, unit and segment, with only a marker added', () => {
+    const facts = markRepeatedSegments([
+      fact(10, marked),
+      fact(10, segment),
+      fact(11, marked),
+      fact(10, marked, { end: '2024-12-31' }),
+      fact(10, marked, { start: '2025-10-01' }),
+      fact(10, marked, { unit: 'EUR' }),
+      fact(10, marked, { tag: 'x:Revenues' }),
+      fact(10, marked, { tag: 'us-gaap:Assets' }),
+      fact(10, `${SEGMENT}=a:B ${side}`),
+      fact(10, `srt:SegmentsAxis=a:A ${side}`),
+      fact(10, `${marked} srt:ProductOrServiceAxis=a:Phone`),
+      fact(10, `${segment} ${CONSOLIDATION}=us-gaap:IntersegmentEliminationMember`),
+    ]);
+    expect(facts.map(factRole)).toEqual([
+      'duplicate',
+      ...Array(9).fill('breakdown'),
+      'cross_tab',
+      'cross_tab',
+    ]);
+  });
+
+  it.each([
+    [
+      'ifrs-full:SegmentsAxis',
+      'ifrs-full:SegmentConsolidationItemsAxis',
+      'ifrs-full:ReportableSegmentsMember',
+    ],
+    [
+      'us-gaap:SubsegmentsAxis',
+      'us-gaap:SubsegmentsConsolidationItemsAxis',
+      'us-gaap:ReportableSubsegmentsMember',
+    ],
+  ])('keeps both contexts on %s', (axis, marker, member) => {
+    const facts = markRepeatedSegments([
+      fact(0, `${axis}=a:A`),
+      fact(0, `${marker}=${member} ${axis}=a:A`),
+    ]);
+    expect(facts.map(factRole)).toEqual(['breakdown', 'duplicate']);
+    expect(checkBreakdowns(facts, facts)).toEqual([]);
   });
 });
 
@@ -192,6 +252,35 @@ describe('checkBreakdowns', () => {
   });
 
   const parts = [fact(60, `${SEGMENT}=a:A`), fact(30, `${SEGMENT}=a:B`)];
+  it('keeps geographic subtotals out of segment reconciliation', () => {
+    const all = [
+      ...parts,
+      fact(10, `${CONSOLIDATION}=srt:ReportableGeographicalComponentsMember`),
+      fact(100),
+    ];
+    expect(check(all, 'segment')[0]?.[3]).toBe('below_total');
+  });
+
+  it.each([
+    [1, 1, 1, 'exceeds_total'],
+    [-1, -1, -1, 'exceeds_total'],
+    [0, 0, 1, 'below_total'],
+    [0, 0, 0, 'adds_up'],
+    [2, 1, 4, 'adds_up'],
+  ] as const)('checks %i and %i against %i at unit precision', (a, b, total, result) => {
+    const all = [fact(a, `${SEGMENT}=a:A`), fact(b, `${SEGMENT}=a:B`), fact(total)];
+    expect(check(all, 'segment')[0]?.[3]).toBe(result);
+  });
+
+  it('rejects a whole-row gap even after reconciliation', () => {
+    const all = [
+      fact(1, `${SEGMENT}=a:A`),
+      fact(1, `${SEGMENT}=a:B`),
+      fact(1, `${CONSOLIDATION}=us-gaap:CorporateNonSegmentMember`),
+      fact(4),
+    ];
+    expect(check(all, 'segment')[0]?.[3]).toBe('below_total');
+  });
   it.each<[string, XbrlFact[], string]>([
     ['a sum short of the total', [...parts, fact(100)], 'below_total'],
     [
