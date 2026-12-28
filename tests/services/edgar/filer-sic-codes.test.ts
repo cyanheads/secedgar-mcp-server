@@ -353,6 +353,33 @@ describe('getFilerSicCodes — a file SEC does not deliver', () => {
   /** A filer the newest four do not list, whose year is read too. */
   const rows = [row(5, 2025)];
 
+  it.each(['2026q3', '2026q2', '2025q1'])(
+    'shares the retry for a %s 404 at one minute, keeping the successful files (#386)',
+    async (quarter) => {
+      let failedAt = 0;
+      answers[quarter] = (signal) => {
+        failedAt = Date.now();
+        return status(404)(signal);
+      };
+      serve('2025q3');
+      const first = await settled(rows);
+      if (quarter === '2026q3') expect(first.codes?.through).toBe('2026-06-30');
+      else expect(first.rejection).toMatchObject({ data: { reason: 'sec_unreachable' } });
+      serve(quarter, { cik: 5, sic: '3674', filed: '20250301' });
+      requested = [];
+      vi.setSystemTime(failedAt + 59_999);
+      const cached = await settled(rows, 0);
+      if (quarter === '2026q3') expect(cached.codes?.through).toBe('2026-06-30');
+      else expect(cached.rejection).toMatchObject({ data: { reason: 'sec_unreachable' } });
+      expect(requested).toEqual([]);
+      vi.setSystemTime(failedAt + 60_000);
+      const calls = [lookUp(rows), lookUp(rows)];
+      await vi.advanceTimersByTimeAsync(100);
+      expect(requested).toEqual([quarter]);
+      expect(calls.map((state) => state.codes?.codeOf(5))).toEqual(['3674', '3674']);
+    },
+  );
+
   it.each([...NEWEST, ...EARLIER])(
     'fails the call when %s answers 503, naming the reason',
     async (quarter) => {

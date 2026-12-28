@@ -37,6 +37,7 @@ import {
 import { relatedTagsFor } from '@/services/edgar/concept-series.js';
 import { frameWindowClosesMs, getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 import { fiscalQ4Caveats } from '@/services/edgar/fiscal-periods.js';
+import { reconcileJointFilings } from '@/services/edgar/joint-filings.js';
 import {
   type CheckedEntry,
   type CheckedFrame,
@@ -115,8 +116,8 @@ function checkedFrame(
             api.tryGetCompanyConcept(cik, 'us-gaap', frame.tag, scope),
           )
         )?.units.USD,
-      operatingCashFlow: () =>
-        attempt(
+      operatingCashFlow: async () => {
+        const cashFlow = await attempt(
           'The operating cash flow frame',
           api.tryGetFrames(
             'us-gaap',
@@ -125,7 +126,9 @@ function checkedFrame(
             frame.ccp,
             scope,
           ),
-        ),
+        );
+        return cashFlow && reconcileJointFilings(cashFlow);
+      },
     },
   );
 }
@@ -548,6 +551,8 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
         },
       );
     }
+
+    framesResponse = reconcileJointFilings(framesResponse);
 
     // Cut to the industry before anything is ranked, so ranks, totals, the distribution, the
     // check below, and the staged table all describe the same companies (#372).

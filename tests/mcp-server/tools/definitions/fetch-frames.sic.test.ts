@@ -267,6 +267,134 @@ describe('secedgar_fetch_frames — without sic', () => {
   );
 });
 
+describe('secedgar_fetch_frames — joint periodic filings (#377)', () => {
+  const child = {
+    accn: '0000753308-26-000081',
+    cik: 37634,
+    end: '2025-12-31',
+    entityName: 'NEXTERA ENERGY, INC.',
+    loc: '',
+    val: 212721000000,
+  };
+  const parent = {
+    ...child,
+    cik: 753308,
+    entityName: 'NEXTERA ENERGY INC',
+    accn: '0000753308-26-000031',
+  };
+  const assets = { concept: 'assets', period: 'CY2025' };
+
+  it('matches a registry state tag and collapses multiple copies without an issuer row', async () => {
+    const entergy = {
+      ...child,
+      accn: '0000065984-26-000325',
+      cik: 7323,
+      entityName: 'ENTERGY CORPORATION',
+      val: 71890730000,
+    };
+    const data = [entergy, { ...entergy, cik: 66901 }];
+    api.tryGetFrames.mockResolvedValue({ ...frame('Assets'), data, pts: 2 });
+    const result = await call(assets);
+    expect(result.structuredContent).toMatchObject({
+      data: [{ cik: '0000065984', accession_number: entergy.accn }],
+      total_companies: 1,
+    });
+  });
+
+  it('uses the reporting CIK on both sides of an annual proxy check', async () => {
+    const data = [{ ...parent, start: '2025-01-01' }];
+    api.tryGetFrames.mockImplementation(async (_taxonomy: string, tag: string) => ({
+      ...frame(tag),
+      data: tag === 'NetIncomeLoss' ? data : [{ ...child, accn: parent.accn }],
+      pts: 1,
+    }));
+    const result = await call({ concept: 'net_income', period: 'CY2025' });
+    expect(records(bag(result.structuredContent).data)[0]?.cik).toBe('0000753308');
+    expect(api.tryGetCompanyConcept).not.toHaveBeenCalled();
+  });
+
+  it('preserves distinct facts, different entities and unconfirmed filings', async () => {
+    for (const other of [
+      { ...child, val: 10 },
+      { ...child, end: '2025-12-30' },
+      { ...child, entityName: 'FLORIDA POWER & LIGHT CO' },
+      { ...child, entityName: 'Unrelated' },
+      { ...child, accn: '0000753308-26-999999' },
+      { ...child, cik: 7 },
+      { ...child, accn: '0001493152-26-032942', cik: 2096204 },
+    ]) {
+      api.tryGetFrames.mockResolvedValue({ ...frame('Assets'), data: [other, parent], pts: 2 });
+      const result = await call(assets);
+      expect(
+        records(bag(result.structuredContent).data)
+          .map(({ cik }) => cik)
+          .sort(),
+      ).toEqual([String(other.cik).padStart(10, '0'), '0000753308'].sort());
+    }
+  });
+
+  it.each([true, false])(
+    'ranks one copy and keeps its own accession (stored %s)',
+    async (stored) => {
+      const data = [child, parent, entry(1, 2), entry(2, 1)];
+      api.tryGetFrames.mockResolvedValue({
+        ...frame('Assets'),
+        holderFormsResolved: stored,
+        data,
+        pts: 4,
+      });
+      const result = await call({ ...assets, limit: 1 });
+      expect(result.structuredContent).toMatchObject({
+        data: [{ cik: '0000753308', ticker: 'T753308', accession_number: parent.accn, rank: 1 }],
+        total_companies: 3,
+        next_offset: 1,
+        value_distribution: { median: 2 },
+        dataset: { row_count: 3 },
+      });
+      expect(readCommonMark(allText(result))).toContain('NEXTERA ENERGY INC (T753308)');
+      expect(allText(result)).not.toContain('0000037634');
+      expect(bridge.registerDataframe.mock.calls[0]?.[1].rows.map(({ cik }) => cik)).toEqual([
+        '0000753308',
+        '0000000001',
+        '0000000002',
+      ]);
+      const past = await call({ ...assets, offset: 3 });
+      expect(bag(past.structuredContent).data).toEqual([]);
+      expect(api.getFilerSicCodes).not.toHaveBeenCalled();
+      expect(data).toHaveLength(4);
+    },
+  );
+
+  it('assigns a sole consolidated row before the SIC lookup, keeping its accession', async () => {
+    const data = [
+      { ...child, end: '2026-09-30', val: 245052000000 },
+      {
+        ...child,
+        cik: 17797,
+        accn: '0001326160-26-000051',
+        entityName: 'DUKE ENERGY CORPORATION',
+        end: '2026-09-30',
+        val: 203863000000,
+      },
+    ];
+    api.tryGetFrames.mockResolvedValue({ ...frame('Assets'), data, pts: 2 });
+    api.getFilerSicCodes.mockResolvedValue({
+      codeOf: (cik: number) => ([753308, 1326160].includes(cik) ? '4911' : undefined),
+      through: '2026-09-30',
+    });
+    const result = await call({ ...assets, sic: 4911, period: 'CY2026Q3I', sort: 'asc' });
+    expect(result.structuredContent).toMatchObject({
+      data: [
+        { cik: '0001326160', ticker: 'T1326160', accession_number: '0001326160-26-000051' },
+        { cik: '0000753308', ticker: 'T753308', accession_number: child.accn },
+      ],
+      total_companies: 2,
+    });
+    expect(allText(result)).toContain('CIK 0001326160');
+    expect(allText(result)).toContain('CIK 0000753308');
+  });
+});
+
 describe('SIC_CODES', () => {
   it('holds SEC’s 444 codes, each four digits with a title', () => {
     expect(SIC_CODES.size).toBe(444);

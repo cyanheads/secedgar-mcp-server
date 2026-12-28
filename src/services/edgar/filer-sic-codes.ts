@@ -37,7 +37,8 @@ export interface FilerSicCodes {
   readonly through: string;
 }
 
-const PERIODIC_REPORT = /^(?:10-KT?|10-QT?|20-F|40-F)(?:\/A)?$/;
+/** Reports that establish a co-registrant relationship for SIC and the joint filing index. */
+export const PERIODIC_REPORT = /^(?:10-KT?|10-QT?|20-F|40-F)(?:\/A)?$/;
 
 /**
  * Parse `sub.txt`: one tab-separated row a filing. Throws on a table without the columns read
@@ -141,6 +142,8 @@ const FIRST_QUARTER = quarterIn(2009, 1);
 const NEWEST_QUARTERS = 4;
 /** Quarters that may have ended with no data set out yet: SEC posts one about a week later. */
 const UNPOSTED_QUARTERS = 2;
+/** Match the retry hint even when a file that should be out answers 404 (#386). */
+const MISSING_QUARTER_MS = 60_000;
 /** The most years read for filers the newest quarters do not list, so a lookup reads 20 files at most. */
 const EARLIER_YEARS = 4;
 
@@ -291,9 +294,10 @@ export class FinancialDataSets {
         );
       }
     }
+    const ttlMs = codes === null ? MISSING_QUARTER_MS : getServerConfig().tickerCacheTtl * 1000;
     this.quarters.set(
       labelOf(quarter),
-      { codes, until: Date.now() + getServerConfig().tickerCacheTtl * 1000 },
+      { codes, until: Date.now() + ttlMs },
       codes === null ? 0 : (codes.filers.size + codes.coRegistrants.size) * FILER_SIC_BYTES,
     );
     return codes;
