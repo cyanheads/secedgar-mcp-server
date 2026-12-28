@@ -321,21 +321,24 @@ async function* syncDataSets(
     failure ??= err;
     if (signal.aborted) throw failure;
   }
+  /** The runner checks for abort outside the generator, where an earlier file error is lost. */
+  async function* preserveFailure(pages: AsyncGenerator<SyncPage>): AsyncGenerator<SyncPage> {
+    for await (const next of pages) {
+      if (signal.aborted && failure !== undefined) throw failure;
+      yield next;
+    }
+  }
   const tombstones = layer.obsolete?.(storedDataSets(db));
   if (tombstones?.length) yield page({ tombstones });
   yield* removeUnpublished();
   try {
-    yield* syncFiles();
+    yield* preserveFailure(syncFiles());
   } catch (err) {
     remember(err);
   }
   if (layer.afterSets) {
     try {
-      for await (const next of layer.afterSets(ctx, db)) {
-        // The runner checks for abort before committing a page, outside this generator.
-        if (signal.aborted && failure !== undefined) throw failure;
-        yield next;
-      }
+      yield* preserveFailure(layer.afterSets(ctx, db));
     } catch (err) {
       throw failure ?? err;
     }

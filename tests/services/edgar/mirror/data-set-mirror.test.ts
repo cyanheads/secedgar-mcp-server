@@ -203,6 +203,27 @@ describe('a mirror layer built from data sets', () => {
     expect(await visible()).toEqual({});
   });
 
+  it.each([true, false])(
+    'preserves the first error at a load page boundary (previous download failed: %s)',
+    async (failed) => {
+      const stop = new AbortController();
+      const budget = new DOMException('Budget expired', 'TimeoutError');
+      if (failed) files.set('2026q3_form345.zip', { ...posted([]), status: 503 });
+      overrides = {
+        async *load() {
+          stop.abort(budget);
+          yield;
+        },
+      };
+      await mirror.close();
+      mirror = define();
+      const run = sync('refresh', stop.signal);
+      if (failed) await expect(run).rejects.toMatchObject({ data: { status: 503 } });
+      else await expect(run).rejects.toBe(budget);
+      expect(await visible()).toEqual({});
+    },
+  );
+
   it('keeps failed replacements, checks later files and retries before the next daily check', async () => {
     await sync();
     vi.setSystemTime(new Date('2026-12-02T09:00:00Z'));
