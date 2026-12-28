@@ -12,7 +12,7 @@
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setImmediate as nextTurn } from 'node:timers/promises';
-import { conflict, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import { conflict, McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import {
   defineMirror,
   type Mirror,
@@ -31,6 +31,10 @@ import {
 
 /** The primary table of every data-set layer: one record per published file. */
 export const DATA_SETS_TABLE = 'data_sets';
+
+/** Data-set downloads report HTTP status, while the shared SEC client can refuse a read locally. */
+export const isRateLimited = (err: unknown) =>
+  err instanceof McpError && (err.data?.status === 429 || err.data?.reason === 'rate_limited');
 
 /**
  * One published record. Layer rows are visible exactly when their load is some record's `load`.
@@ -100,6 +104,8 @@ export interface DataSetLayer {
   load(args: DataSetLoadArgs): AsyncIterable<void>;
   /** Stem of the store's file name, and the mirror's name in logs. */
   name: string;
+  /** Names to unpublish under the lease before processing new files. */
+  obsolete?(stored: readonly StoredDataSet[]): string[];
   pageUrl: string;
   /** Records of the layer's own that `set` replaces or changes. `live` is what stays published otherwise. */
   publishedWith?(set: SecDataSet, live: readonly StoredDataSet[]): PublishedWith;
@@ -256,8 +262,6 @@ async function* syncDataSets(
   }
 
   async function* syncFiles(): AsyncGenerator<SyncPage> {
-    yield* removeUnpublished();
-
     const listed = layer.listSets(await fetchDataSetPage(layer.pageUrl, request));
     if (listed.length === 0) {
       throw serviceUnavailable(
@@ -277,7 +281,14 @@ async function* syncDataSets(
     const kept = listed.filter((s) => window.some((w) => w.name === s.name));
 
     // Newest first: the quarter callers ask for most is answered soonest, and a later stop costs an older one.
-    for (const set of kept) if (!stored.has(set.name)) yield* loadSet(set, keptFrom);
+    for (const set of kept) {
+      if (stored.has(set.name)) continue;
+      try {
+        yield* loadSet(set, keptFrom);
+      } catch (err) {
+        remember(err);
+      }
+    }
 
     const checkedAt = Date.now();
     if (
@@ -288,26 +299,47 @@ async function* syncDataSets(
       for (const set of kept) {
         const known = stored.get(set.name);
         if (!known) continue;
-        const posted = await headDataSet(set, request);
-        const replaced =
-          (posted.lastModified !== undefined && posted.lastModified !== known.last_modified) ||
-          (posted.bytes !== undefined && posted.bytes !== known.bytes);
-        if (replaced) yield* loadSet(set, keptFrom);
+        try {
+          const posted = await headDataSet(set, request);
+          const replaced =
+            (posted.lastModified !== undefined && posted.lastModified !== known.last_modified) ||
+            (posted.bytes !== undefined && posted.bytes !== known.bytes);
+          if (replaced) yield* loadSet(set, keptFrom);
+        } catch (err) {
+          remember(err);
+        }
       }
-      yield page({ checkpoint: new Date(checkedAt).toISOString() });
+      if (failure === undefined) yield page({ checkpoint: new Date(checkedAt).toISOString() });
     }
   }
 
-  if (!layer.afterSets) return yield* syncFiles();
-  // One bad file must not also cost the layer its newest rows, so its failure is reported last.
+  // A file failure must not cost the layer its other files or its daily catch-up.
   let failure: unknown;
+  function remember(err: unknown): void {
+    if (isRateLimited(err) || (err instanceof McpError && err.data?.reason === 'sync_lease_lost'))
+      throw err;
+    failure ??= err;
+    if (signal.aborted) throw failure;
+  }
+  const tombstones = layer.obsolete?.(storedDataSets(db));
+  if (tombstones?.length) yield page({ tombstones });
+  yield* removeUnpublished();
   try {
     yield* syncFiles();
   } catch (err) {
-    signal.throwIfAborted();
-    failure = err;
+    remember(err);
   }
-  yield* layer.afterSets(ctx, db);
+  if (layer.afterSets) {
+    try {
+      for await (const next of layer.afterSets(ctx, db)) {
+        // The runner checks for abort before committing a page, outside this generator.
+        if (signal.aborted && failure !== undefined) throw failure;
+        yield next;
+      }
+    } catch (err) {
+      throw failure ?? err;
+    }
+  }
   if (failure !== undefined) throw failure;
 }
 

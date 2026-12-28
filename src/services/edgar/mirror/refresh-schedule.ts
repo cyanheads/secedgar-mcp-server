@@ -62,14 +62,20 @@ export async function runRefreshJob(
   opts: { ctx: RequestContext; log: typeof logger; signal: AbortSignal },
 ): Promise<void> {
   const { ctx, log, signal } = opts;
+  const budget = AbortSignal.timeout(RUN_BUDGET_MS);
   try {
     const result = await mirror.runRefresh({
       layers: job.layers,
-      signal: AbortSignal.any([signal, AbortSignal.timeout(RUN_BUDGET_MS)]),
+      signal: AbortSignal.any([signal, budget]),
     });
     log.info('EDGAR mirror refresh complete', withExtra(ctx, result));
   } catch (err) {
     if (signal.aborted) return;
+    // A previous layer can have failed before this one ran out of time.
+    if (budget.aborted && err === budget.reason) {
+      log.info('EDGAR mirror refresh reached its time budget and will resume next run', ctx);
+      return;
+    }
     if (isLocked(err)) {
       log.info('EDGAR mirror refresh skipped a layer another process is syncing', ctx);
       return;

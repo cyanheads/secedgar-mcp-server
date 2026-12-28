@@ -204,6 +204,22 @@ export function* removeInsiderLoad(db: SqliteHandle, load: number): Generator<vo
 // Coverage
 // ---------------------------------------------------------------------------
 
+/** First day of the next quarter, given a quarter's first day. */
+export function quarterAfter(start: string): string {
+  const date = new Date(start);
+  date.setUTCMonth(date.getUTCMonth() + 3);
+  return date.toISOString().slice(0, 10);
+}
+
+/** Daily records from older stores can coexist with the ZIP that supersedes them. */
+export function supersededDaily(sets: readonly StoredDataSet[]): string[] {
+  const published = new Set(sets.filter((s) => !isDaily(s)).map((s) => s.filed_from));
+  return sets.filter((s) => isDaily(s) && published.has(s.filed_from)).map((s) => s.name);
+}
+
+/** The catch-up's records are named by quarter, e.g. `2026q3 daily`. */
+export const isDaily = ({ name }: StoredDataSet) => name.endsWith(' daily');
+
 /**
  * The published records that cover filing dates without a gap up to the newest one, newest first. An
  * older record behind a missing quarter is left out, with its rows, so what the layer says it covers
@@ -212,12 +228,15 @@ export function* removeInsiderLoad(db: SqliteHandle, load: number): Generator<vo
 export function coveredSets(db: SqliteHandle): StoredDataSet[] {
   const covered: StoredDataSet[] = [];
   // The catch-up publishes a quarter's record before its first day is read; it covers nothing until then.
-  const sets = storedDataSets(db)
-    .filter((set) => set.filed_from <= set.filed_to)
+  const stored = storedDataSets(db);
+  const superseded = supersededDaily(stored);
+  const sets = stored
+    .filter((set) => set.filed_from <= set.filed_to && !superseded.includes(set.name))
     .sort((a, b) => b.filed_to.localeCompare(a.filed_to));
   for (const set of sets) {
     const after = covered.at(-1);
-    if (after && shiftDate(set.filed_to, 1) < after.filed_from) break;
+    // The last day with an index can be several days before the calendar quarter ends.
+    if (after && quarterAfter(set.filed_from) !== after.filed_from) break;
     covered.push(set);
   }
   return covered;

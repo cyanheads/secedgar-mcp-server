@@ -116,7 +116,7 @@ function coverageSentences(window: TradeWindow, coverage: InsiderCoverage): stri
   }
   if (unread > 0) {
     sentences.push(
-      `SEC has not yet served ${count(unread, 'Form 4')} filed by ${filedThrough}, so any trades there are missing.`,
+      `${count(unread, 'Form 4')} filed by ${filedThrough} could not be read yet, so any trades there are missing.`,
     );
   }
   return sentences;

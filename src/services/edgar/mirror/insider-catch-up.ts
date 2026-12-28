@@ -21,12 +21,13 @@ import { failureFields } from '../load-failure.js';
 import {
   beginLoad,
   type DataSetLoad,
+  isRateLimited,
   resumeLoad,
   type StoredDataSet,
   storedDataSets,
 } from './data-set-mirror.js';
 import { isOpenMarketTrade, readForm4Submission } from './insider-filing.js';
-import { InsiderWriter } from './insider-store.js';
+import { InsiderWriter, isDaily, quarterAfter } from './insider-store.js';
 
 export interface CatchUpOptions {
   log?: MirrorLogger | undefined;
@@ -48,18 +49,11 @@ const month = (date: string) => Number(date.slice(5, 7));
 const quarterStart = (date: string) =>
   `${date.slice(0, 4)}-${String(month(date) - ((month(date) - 1) % 3)).padStart(2, '0')}-01`;
 
-/** First day of the quarter after the one that starts on `start`. */
-const quarterAfter = (start: string) => quarterStart(shiftDate(start, 100));
-
 /** Today in New York, whose days EDGAR's are. */
 const edgarToday = () =>
   new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(new Date());
 
-const DAILY = ' daily';
-const recordName = (start: string) => `${start.slice(0, 4)}q${Math.ceil(month(start) / 3)}${DAILY}`;
-
-/** Whether a record is one of the catch-up's, not one of SEC's files. */
-const isDaily = ({ name }: { name: string }) => name.endsWith(DAILY);
+const recordName = (start: string) => `${start.slice(0, 4)}q${Math.ceil(month(start) / 3)} daily`;
 
 /** The catch-up's records that a data set covering these filing dates replaces. */
 export const replacedDaily = (
@@ -76,7 +70,12 @@ export const replacedDaily = (
  * would read filing by filing may be out whole.
  */
 function openQuarters(db: SqliteHandle, newestPosted: string | undefined): string[] {
-  const quarters = new Set(storedDataSets(db).flatMap((s) => (isDaily(s) ? s.filed_from : [])));
+  const quarters = new Set<string>();
+  for (const set of storedDataSets(db)) {
+    if (isDaily(set)) quarters.add(set.filed_from);
+    // A partial listing can omit a file the store already holds.
+    else if (newestPosted && set.filed_to > newestPosted) newestPosted = set.filed_to;
+  }
   if (newestPosted) {
     const today = edgarToday();
     for (
@@ -95,9 +94,6 @@ const wasUnsent = (err: unknown) =>
   err instanceof McpError &&
   err.code === JsonRpcErrorCode.Timeout &&
   err.data?.status === undefined;
-
-const isRateLimited = (err: unknown) =>
-  err instanceof McpError && err.data?.reason === 'rate_limited';
 
 /** One request, behind every caller's: a side read that gives way however long callers keep SEC busy. */
 async function sideRead<T>(
@@ -302,9 +298,10 @@ async function* readQuarter(
   }
 
   yield* finishDays();
-  const listed = await sideRead(signal, (scope) => source.indexes(start, scope));
   const read = progress.readIndexes();
-  if (!listed && (read.size > 0 || quarterAfter(start) <= edgarToday())) {
+  const awaitingFirst = read.size === 0 && start === quarterStart(edgarToday());
+  const listed = await sideRead(signal, (scope) => source.indexes(start, scope, awaitingFirst));
+  if (!listed && !awaitingFirst) {
     throw serviceUnavailable(`SEC did not serve its listing of the daily indexes of ${name}.`);
   }
   for (const { day, posted } of listed ?? []) {

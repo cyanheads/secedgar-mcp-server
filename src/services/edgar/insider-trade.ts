@@ -36,7 +36,7 @@ export interface InsiderCoverage {
   filedFrom: string;
   /** The last day whose filings have all been read or counted in `unread`. */
   filedThrough: string;
-  /** Filings within the coverage that SEC did not serve yet. */
+  /** Filings within the coverage that could not be fetched or parsed yet. */
   unread: number;
 }
 

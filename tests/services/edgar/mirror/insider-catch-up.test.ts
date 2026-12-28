@@ -56,8 +56,10 @@ class FakeDays implements DailyForm4Source {
 
   async indexes(quarter: string, scope: CallScope) {
     await this.request(`list ${quarter}`, scope);
+    const next = new Date(quarter);
+    next.setUTCMonth(next.getUTCMonth() + 3);
     const inQuarter = [...this.days].filter(
-      ([day]) => day >= quarter && Date.parse(day) - Date.parse(quarter) < 93 * 24 * HOUR,
+      ([day]) => day >= quarter && Date.parse(day) < next.getTime(),
     );
     if (inQuarter.length === 0) return null;
     return inQuarter
@@ -549,6 +551,100 @@ describe('the daily catch-up', () => {
   });
 
   describe('quarters', () => {
+    it('does not reopen a stored quarter when its link disappears and returns', async () => {
+      const q3 = insiderSet([purchase('q3', '2026-09-30')]);
+      files.set('2026q2_form345.zip', insiderSet([purchase('q2', '2026-06-30')]));
+      sec.post('2026-09-30', [purchase('q3', '2026-09-30')]);
+      await refresh();
+      files.delete('2026q3_form345.zip');
+      sec.requests.length = 0;
+      await refresh();
+      files.set('2026q3_form345.zip', q3);
+      await refresh();
+      expect(sec.requests).toEqual(['list 2026-10-01', 'list 2026-10-01']);
+      expect(await read()).toEqual(['q2', ...ALL]);
+    });
+
+    it('ignores a legacy daily copy before syncing and retires it without reloading the file', async () => {
+      await refresh();
+      const db = await mirror.insiders.raw();
+      // Recreate a second published load left beside the ZIP by an earlier refresh.
+      db.exec(`
+        INSERT INTO loads(name) VALUES ('2026q3 daily');
+        INSERT INTO data_sets(name, filed_from, filed_to, bytes, last_modified, load)
+          VALUES ('2026q3 daily', '2026-07-01', '2026-09-30', 0, '', last_insert_rowid());
+        INSERT INTO unread_filings(load, accession, form, filed, paths)
+          SELECT load, 'old', '4', '2026-09-30', '[]' FROM data_sets WHERE name = '2026q3 daily';
+        INSERT INTO form4_filings(load, accession, form, filed, issuer, issuer_name, owners)
+          SELECT d.load, f.accession, f.form, f.filed, f.issuer, f.issuer_name, f.owners
+          FROM data_sets d, form4_filings f WHERE d.name = '2026q3 daily' AND f.accession = 'q3';
+        INSERT INTO trades(filing, issuer, code, traded, title, shares, price, indirect, holder_in_exhibit)
+          VALUES (last_insert_rowid(), 1000, 'P', '2026-09-30', 'Common Stock', 1, 5, 0, 0);
+      `);
+      await mirror.close();
+      mirror = open();
+      expect((await mirror.insiderCoverage())?.unread).toBe(0);
+      expect(await read()).toEqual(ALL);
+      dataSetRequests.length = 0;
+      sec.requests.length = 0;
+      await refresh();
+      expect(dataSetRequests).toEqual(['GET page']);
+      expect(sec.requests).toEqual(['list 2026-10-01']);
+      const reopened = await mirror.insiders.raw();
+      expect(reopened.prepare("SELECT * FROM loads WHERE name = '2026q3 daily'").all()).toEqual([]);
+      expect(reopened.prepare('SELECT * FROM unread_filings').all()).toEqual([]);
+      expect(await read()).toEqual(ALL);
+    });
+
+    it.each([
+      ['2024q1', '2024-01-01', '2024-06-28', '2024-07-01'],
+      ['2023q3', '2023-07-01', '2023-12-29', '2024-01-02'],
+    ])(
+      'joins daily quarters after %s across days without an index',
+      async (q, start, last, first) => {
+        files.clear();
+        files.set(`${q}_form345.zip`, insiderSet([purchase('zip', start)]));
+        sec.days.clear();
+        sec.post(last, [purchase('before', last), purchase('unread', last)]);
+        sec.garbled.add('owner/unread');
+        sec.post(first, [purchase('after', first)]);
+        at(`${first}T23:00:00Z`);
+        await refresh();
+        expect(await mirror.insiderCoverage()).toEqual({
+          filedFrom: start,
+          filedThrough: first,
+          unread: 1,
+        });
+        expect(await read()).toEqual(['zip', 'before', 'after']);
+      },
+    );
+
+    it('reports the first file failure even if the daily listing fails afterwards', async () => {
+      files.set('2026q3_form345.zip', { ...insiderSet([]), status: 503 });
+      sec.onRequest = () => {
+        throw new Error('listing failed');
+      };
+      await expect(refresh()).rejects.toMatchObject({ data: { status: 503 } });
+      expect(sec.requests).toEqual(['list 2026-10-01']);
+      expect(await mirror.insiderCoverage()).toBeUndefined();
+    });
+
+    it('stops immediately on a rate-limited ZIP', async () => {
+      files.set('2026q3_form345.zip', { ...insiderSet([]), status: 429 });
+      await expect(refresh()).rejects.toMatchObject({ data: { status: 429 } });
+      expect(sec.requests).toEqual([]);
+    });
+
+    it('retains a download failure when the daily catch-up runs out of time', async () => {
+      const stop = new AbortController();
+      files.set('2026q3_form345.zip', { ...insiderSet([]), status: 503 });
+      sec.onRequest = () => {
+        stop.abort(new DOMException('Budget expired', 'TimeoutError'));
+        stop.signal.throwIfAborted();
+      };
+      await expect(refresh(stop.signal)).rejects.toMatchObject({ data: { status: 503 } });
+    });
+
     it('drops a quarter’s daily rows in the commit that publishes its file', async () => {
       sec.missing.add('owner/thu-1').add('issuer/thu-1');
       await refresh();

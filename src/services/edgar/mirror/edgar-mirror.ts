@@ -37,6 +37,7 @@ import type {
   FramesResponse,
 } from '../types.js';
 import { makeCompanyFactsSync } from './companyfacts-sync.js';
+import { isRateLimited } from './data-set-mirror.js';
 import { defineInsiderMirror } from './insider-layer.js';
 import { readInsiderCoverage, readInsiderTrades } from './insider-store.js';
 import {
@@ -475,10 +476,11 @@ export class EdgarMirror implements InsiderTradeSource {
         result[layer] = await run;
       } catch (err) {
         failures.push(err);
+        if (isRateLimited(err)) break;
       } finally {
         this.runs.delete(run);
       }
-      if (signal.aborted) throw failures[0] ?? signal.reason;
+      if (signal.aborted) throw failures.find((err) => !isLocked(err)) ?? signal.reason;
     }
     if (failures.length > 0) throw failures.find((err) => !isLocked(err)) ?? failures[0];
     return result;

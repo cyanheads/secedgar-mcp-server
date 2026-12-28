@@ -187,6 +187,40 @@ describe('a mirror layer built from data sets', () => {
     expect(await visible()).toEqual(THREE);
   });
 
+  it('loads older files after a corrupt download, then reports the first failure', async () => {
+    files.set('2026q3_form345.zip', { ...posted([]), body: () => 'bad' });
+    files.set('2026q2_form345.zip', { ...posted([]), status: 503 });
+    await expect(sync()).rejects.toThrow(/2026q3_form345.zip download ended/);
+    expect(await visible()).toEqual({ '2026q1': THREE['2026q1'] });
+    expect(await leftovers()).toEqual(NONE);
+  });
+
+  it('keeps a failed download visible as an error when the next file is stopped between pages', async () => {
+    const stop = new AbortController();
+    files.set('2026q3_form345.zip', { ...posted([]), status: 503 });
+    during = () => stop.abort(new DOMException('Budget expired', 'TimeoutError'));
+    await expect(sync('refresh', stop.signal)).rejects.toMatchObject({ data: { status: 503 } });
+    expect(await visible()).toEqual({});
+  });
+
+  it('keeps failed replacements, checks later files and retries before the next daily check', async () => {
+    await sync();
+    vi.setSystemTime(new Date('2026-12-02T09:00:00Z'));
+    files.set('2026q3_form345.zip', { ...posted([]), status: 503 });
+    files.set('2026q2_form345.zip', { ...posted([], REPOSTED), body: () => 'bad' });
+    files.set('2026q1_form345.zip', posted(['replacement'], REPOSTED));
+    await expect(sync()).rejects.toMatchObject({ data: { status: 503 } });
+    expect(await visible()).toEqual({ ...THREE, '2026q1': ['replacement'] });
+    files.set('2026q3_form345.zip', posted(['third'], REPOSTED));
+    files.set('2026q2_form345.zip', posted(['second'], REPOSTED));
+    await sync();
+    expect(await visible()).toEqual({
+      '2026q3': ['third'],
+      '2026q2': ['second'],
+      '2026q1': ['replacement'],
+    });
+  });
+
   it('swaps in a replaced file in one commit, counting no row twice', async () => {
     await sync();
     files.set('2026q2_form345.zip', posted(['2026q2-b', '2026q2-c'], REPOSTED));

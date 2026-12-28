@@ -246,11 +246,14 @@ describe('what the answer says it lacks', () => {
       'The Form 4s stored were filed from 2026-07-01 on, so most trades before that date are missing.',
       'The window runs past 2026-09-30, the last filing date stored, so later trades are missing.',
       LATE,
-      'SEC has not yet served 2 Form 4s filed by 2026-09-30, so any trades there are missing.',
+      '2 Form 4s filed by 2026-09-30 could not be read yet, so any trades there are missing.',
     ].join(' ');
     const wide = { traded_after: '2026-06-01', traded_before: '2026-10-15' };
 
     expect(await notice(wide)).toBe(all);
+    expect(allText(await run(wide))).toContain(
+      '2 Form 4s filed by 2026-09-30 could not be read yet',
+    );
     // On an empty answer too.
     store([], { filedFrom: '2026-07-01', unread: 2 });
     expect(await notice(wide)).toBe(

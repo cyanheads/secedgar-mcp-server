@@ -6,6 +6,7 @@
  * @module services/edgar/daily-form4s
  */
 
+import { McpError } from '@cyanheads/mcp-ts-core/errors';
 import { isRecord } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import { sleep } from './abort-waits.js';
@@ -14,10 +15,13 @@ import { unexpectedShape } from './sec-attempt.js';
 import type { SecClient } from './sec-client.js';
 
 const ARCHIVES = 'https://www.sec.gov/Archives';
+const DAILY_ROOT = `${ARCHIVES}/edgar/daily-index`;
+
+const quarterNumber = (date: string) => Math.ceil(Number(date.slice(5, 7)) / 3);
 
 /** A calendar quarter by its first day, `2026-10-01`. */
 const quarterDirectory = (start: string) =>
-  `${ARCHIVES}/edgar/daily-index/${start.slice(0, 4)}/QTR${Math.ceil(Number(start.slice(5, 7)) / 3)}`;
+  `${DAILY_ROOT}/${start.slice(0, 4)}/QTR${quarterNumber(start)}`;
 
 /** One day's index. */
 export interface DailyIndex {
@@ -42,7 +46,7 @@ export interface DailyForm4Source {
   /** The Form 4s and 4/As filed on `day`, each once. */
   form4s(day: string, scope: CallScope): Promise<ListedForm4[]>;
   /** The days of a quarter SEC has posted an index for, earliest first; `null` before its first. */
-  indexes(quarter: string, scope: CallScope): Promise<DailyIndex[] | null>;
+  indexes(quarter: string, scope: CallScope, awaitingFirst?: boolean): Promise<DailyIndex[] | null>;
   /** A submission's text up to the end of its ownership document, or `null` when SEC answers 404. */
   submission(path: string, scope: CallScope): Promise<string | null>;
 }
@@ -92,6 +96,38 @@ export const DOCUMENT_END = '</ownershipDocument>';
 /** Far past any ownership document: SEC's limit is 30 rows a table. */
 const SUBMISSION_LIMIT_BYTES = 8 * 1024 * 1024;
 
+/** The archive's XML denial for a missing directory. A block page must still fail the run. */
+function archiveDenial(err: unknown): boolean {
+  if (!(err instanceof McpError && err.data?.status === 403 && err.cause instanceof McpError))
+    return false;
+  const body = err.cause.data?.body;
+  return (
+    typeof body === 'string' &&
+    /^(?:<\?xml[^>]*>\s*)?<Error><Code>AccessDenied<\/Code><Message>Access Denied<\/Message>(?:<RequestId>[^<]+<\/RequestId><HostId>[^<]+<\/HostId>)?<\/Error>$/.test(
+      body.trim(),
+    )
+  );
+}
+
+/** Only trust a parent listing that includes the preceding directory and omits the new one. */
+function missingDirectory(listing: unknown, name: string, previous: string): boolean {
+  const directory = isRecord(listing) ? listing.directory : undefined;
+  const items = isRecord(directory) ? directory.item : undefined;
+  if (!Array.isArray(items)) return false;
+  let foundPrevious = false;
+  for (const item of items) {
+    if (
+      !isRecord(item) ||
+      typeof item.name !== 'string' ||
+      item.name === name ||
+      (item.type !== 'dir' && item.type !== 'file')
+    )
+      return false;
+    if (item.type === 'dir' && item.name === previous) foundPrevious = true;
+  }
+  return foundPrevious;
+}
+
 /**
  * {@link DailyForm4Source} over one SEC client, at half its request rate at most. A first catch-up
  * late in a quarter is about 30,000 requests in a row. SEC limits everything an IP sends together,
@@ -114,11 +150,44 @@ export class DailyForm4s implements DailyForm4Source {
     if (start > now) await sleep(start - now, signal);
   }
 
-  async indexes(quarter: string, scope: CallScope): Promise<DailyIndex[] | null> {
-    const url = `${quarterDirectory(quarter)}/index.json`;
+  private async listing(directory: string, scope: CallScope): Promise<unknown> {
     await this.turn(scope);
-    const listing = await this.sec.tryFetchJson<unknown>(url, scope);
-    return listing === null ? null : parseDailyListing(listing, url);
+    return this.sec.tryFetchJson<unknown>(`${directory}/index.json`, scope);
+  }
+
+  /** EDGAR may not have created the year directory yet when Q1 begins. */
+  private async unpublished(quarter: string, scope: CallScope): Promise<boolean> {
+    const year = quarter.slice(0, 4);
+    const number = quarterNumber(quarter);
+    try {
+      const listing = await this.listing(`${DAILY_ROOT}/${year}`, scope);
+      if (listing !== null)
+        return number > 1 && missingDirectory(listing, `QTR${number}`, `QTR${number - 1}`);
+    } catch (err) {
+      scope.signal.throwIfAborted();
+      if (number !== 1 || !archiveDenial(err)) throw err;
+    }
+    return (
+      number === 1 &&
+      missingDirectory(await this.listing(DAILY_ROOT, scope), year, String(Number(year) - 1))
+    );
+  }
+
+  async indexes(
+    quarter: string,
+    scope: CallScope,
+    awaitingFirst = false,
+  ): Promise<DailyIndex[] | null> {
+    const directory = quarterDirectory(quarter);
+    try {
+      const listing = await this.listing(directory, scope);
+      return listing === null ? null : parseDailyListing(listing, `${directory}/index.json`);
+    } catch (err) {
+      scope.signal.throwIfAborted();
+      if (awaitingFirst && archiveDenial(err) && (await this.unpublished(quarter, scope)))
+        return null;
+      throw err;
+    }
   }
 
   async form4s(day: string, scope: CallScope): Promise<ListedForm4[]> {

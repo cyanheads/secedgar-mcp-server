@@ -7,7 +7,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { conflict } from '@cyanheads/mcp-ts-core/errors';
+import { conflict, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { logger, requestContextService, schedulerService } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EdgarMirror, type MirrorLayer } from '@/services/edgar/mirror/edgar-mirror.js';
@@ -122,6 +122,28 @@ describe('scheduled mirror refreshes', () => {
     ]);
     ran = [];
     await mirror.runInit({ layers: ['13f'], signal });
+    expect(ran).toEqual(['13f']);
+  });
+
+  it('logs budget expiry at info without hiding an earlier layer failure', async () => {
+    const info = vi.spyOn(logger, 'info');
+    let budget = new AbortController();
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => budget.signal);
+    outcomes.insiders = async () => {
+      budget.abort(new DOMException('Budget expired', 'TimeoutError'));
+      throw budget.signal.reason;
+    };
+    outcomes['13f'] = () => Promise.reject(new Error('download failed'));
+    await expect(run(dataSets)).rejects.toThrow('download failed');
+    delete outcomes['13f'];
+    budget = new AbortController();
+    await run(dataSets);
+    expect(info).toHaveBeenCalledWith(expect.stringContaining('budget'), ctx);
+  });
+
+  it('starts no further layer when SEC rate limits a data set', async () => {
+    outcomes['13f'] = () => Promise.reject(serviceUnavailable('Rate limited', { status: 429 }));
+    await expect(run(dataSets)).rejects.toMatchObject({ data: { status: 429 } });
     expect(ran).toEqual(['13f']);
   });
 });

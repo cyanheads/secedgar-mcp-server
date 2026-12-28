@@ -5,12 +5,12 @@
  * @module services/edgar/mirror/insider-layer
  */
 
-import type { Mirror, SqliteHandle, SyncContext } from '@cyanheads/mcp-ts-core/mirror';
+import type { Mirror } from '@cyanheads/mcp-ts-core/mirror';
 import type { DailyForm4Source } from '../daily-form4s.js';
 import { type DataSetMirrorOptions, defineDataSetMirror } from './data-set-mirror.js';
 import { catchUpOnForm4s, replacedDaily } from './insider-catch-up.js';
 import { loadInsiderSet } from './insider-load.js';
-import { INSIDER_DDL, removeInsiderLoad } from './insider-store.js';
+import { INSIDER_DDL, removeInsiderLoad, supersededDaily } from './insider-store.js';
 import { FORM_345_SETS_URL, listForm345Sets } from './sec-data-sets.js';
 
 /** A year of trades, and the quarter before it for the Form 4s its amendments restate. */
@@ -39,10 +39,10 @@ export function defineInsiderMirror(opts: InsiderMirrorOptions): Mirror {
       },
       load: loadInsiderSet,
       removeLoad: removeInsiderLoad,
+      obsolete: supersededDaily,
       publishedWith: (set, live) => ({ tombstones: replacedDaily(set, live) }),
       ...(source && {
-        afterSets: (ctx: SyncContext, db: SqliteHandle) =>
-          catchUpOnForm4s(ctx, db, { log, newestPosted, source }),
+        afterSets: (ctx, db) => catchUpOnForm4s(ctx, db, { log, newestPosted, source }),
       }),
     },
     opts,

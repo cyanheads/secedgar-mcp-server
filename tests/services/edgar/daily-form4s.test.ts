@@ -253,6 +253,100 @@ describe('through the SEC client', () => {
     expect(await mirror.insiderCoverage()).toMatchObject({ filedThrough: '2026-10-01', unread: 0 });
   });
 
+  describe('an unpublished quarter', () => {
+    const root = 'https://www.sec.gov/Archives/edgar/daily-index';
+    const denied = () =>
+      new Response(
+        '<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>AccessDenied</Code><Message>Access Denied</Message><RequestId>ID</RequestId><HostId>host</HostId></Error>',
+        { status: 403 },
+      );
+    const directory = (...names: string[]) =>
+      Response.json({
+        directory: { item: names.map((name) => ({ type: 'dir', name })) },
+      });
+
+    it('defers only until the first index is published and then resumes', async () => {
+      answer = (url) =>
+        url === `${root}/2026/index.json` ? directory('QTR1', 'QTR2', 'QTR3') : denied();
+      await refresh();
+      expect(requests).toEqual([`${URL_OF}/index.json`, `${root}/2026/index.json`]);
+      expect(await mirror.insiderCoverage()).toMatchObject({ filedThrough: '2026-09-30' });
+      const absent = answer;
+      answer = () => undefined;
+      await refresh();
+      expect(await mirror.insiderCoverage()).toMatchObject({ filedThrough: '2026-10-01' });
+      requests.length = 0;
+      answer = absent;
+      await expect(refresh()).rejects.toMatchObject({ data: { status: 403 } });
+      expect(requests).toEqual([`${URL_OF}/index.json`]);
+    });
+
+    it('confirms a missing new year from the root listing', async () => {
+      vi.setSystemTime(new Date('2027-01-01T16:00:00Z'));
+      answer = (url) => {
+        if (url === `${URL_OF}/index.json`)
+          return Response.json({ directory: { item: [{ name: 'form.20261231.idx' }] } });
+        if (url.endsWith('.idx')) return new Response(HEADER);
+        if (url === `${root}/index.json`) return directory('2025', '2026');
+        return denied();
+      };
+      await refresh();
+      expect(requests.slice(-3)).toEqual([
+        `${root}/2027/QTR1/index.json`,
+        `${root}/2027/index.json`,
+        `${root}/index.json`,
+      ]);
+      expect(await mirror.insiderCoverage()).toMatchObject({ filedThrough: '2026-12-31' });
+    });
+
+    it('does not reinterpret a denial for a past quarter', async () => {
+      vi.setSystemTime(new Date('2027-01-01T16:00:00Z'));
+      answer = () => denied();
+      await expect(refresh()).rejects.toMatchObject({ data: { status: 403 } });
+      expect(requests).toEqual([`${URL_OF}/index.json`]);
+    });
+
+    it('does not probe a parent on a block page', async () => {
+      answer = () => new Response('<html>Access denied</html>', { status: 403 });
+      await expect(refresh()).rejects.toMatchObject({ data: { status: 403 } });
+      expect(requests).toEqual([`${URL_OF}/index.json`]);
+    });
+
+    it.each([
+      ['a listed quarter', () => directory('QTR3', 'QTR4')],
+      ['an empty listing', () => directory()],
+      [
+        'a malformed listing',
+        () => Response.json({ directory: { item: [{ type: 'dir', name: 'QTR3' }, {}] } }),
+      ],
+      ['a blocked parent', () => new Response('blocked', { status: 403 })],
+    ] as const)('fails on %s', async (_, parent) => {
+      answer = (url) => (url === `${URL_OF}/index.json` ? denied() : parent());
+      await expect(refresh()).rejects.toThrow();
+      expect(requests).toHaveLength(2);
+    });
+
+    it('propagates a parent rate limit', async () => {
+      answer = (url) =>
+        url === `${URL_OF}/index.json` ? denied() : new Response('blocked', { status: 429 });
+      await expect(refresh()).rejects.toMatchObject({ data: { reason: 'rate_limited' } });
+      expect(requests).toHaveLength(2);
+    });
+
+    it('propagates cancellation during a parent check', async () => {
+      const stop = new AbortController();
+      answer = (url) => {
+        if (url === `${URL_OF}/index.json`) return denied();
+        stop.abort(new Error('stopped'));
+        return directory('QTR3');
+      };
+      await expect(
+        mirror.runRefresh({ layers: ['insiders'], signal: stop.signal }),
+      ).rejects.toThrow('stopped');
+      expect(requests).toHaveLength(2);
+    });
+  });
+
   it('stops reading a submission where its ownership document ends', async () => {
     const [filing] = filings;
     const text = submissionText(filing as (typeof filings)[number]);
