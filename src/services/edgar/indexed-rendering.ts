@@ -9,6 +9,22 @@ import { JsonRpcErrorCode, McpError, serviceUnavailable } from '@cyanheads/mcp-t
 import { CallScope } from './call-scope.js';
 import type { getEdgarApiService } from './edgar-api-service.js';
 import { sameCik } from './same-cik.js';
+import { ATTEMPT_HEADERS_TIMEOUT_MS } from './sec-attempt.js';
+
+/**
+ * SEC's labeled copy of an XML form, for a read that can go on without it: the path SEC gives
+ * for it, or `unknown` when the index that would give one could not be read, so there may be none.
+ */
+export type LabeledCopy = { kind: 'named'; path: string } | { kind: 'unknown' };
+
+/** How long a default read waits for the filing's index, its turn behind other requests included. */
+const INDEX_LIMIT_MS = 4_000;
+
+/**
+ * What a default read of the copy leaves of the call's failure budget: one full wait for the raw
+ * file, which a copy SEC never answers for would otherwise keep from being read.
+ */
+const RAW_READ_RESERVE_MS = ATTEMPT_HEADERS_TIMEOUT_MS;
 
 const filingDetail = z.object({
   filingDocs: z.object({
@@ -21,8 +37,10 @@ const RENDERING_LINK =
   /^https:\/\/www\.sec\.gov\/Archives\/edgar\/data\/(\d+)\/(\d+)\/(xsl[\w.-]+\/([\w.-]+\.xml))$/i;
 
 /**
- * Read the filing's own index once. A default text read can fall back to the raw file.
- * When the caller asks for a rendering, an unreadable index cannot establish a miss.
+ * Read the filing's own index once, for the rendering it lists of `rawFile`: `undefined` when it
+ * lists none, or two that differ. An index that cannot be read, a 404 for it included, establishes
+ * neither: a default text read goes on with the copy `unknown`, and one for a rendering the caller
+ * named fails.
  */
 export async function indexedRendering(
   api: ReturnType<typeof getEdgarApiService>,
@@ -31,23 +49,14 @@ export async function indexedRendering(
   accession: string,
   rawFile: string,
   explicit: boolean,
-): Promise<string | undefined> {
-  const text = await readRenderingPart(
-    api,
-    scope,
-    cik,
-    accession,
-    `${accession}-index.json`,
-    explicit,
-  );
-  if (!text && !explicit) return;
-
+): Promise<LabeledCopy | undefined> {
+  const text = await readIndex(api, scope, cik, accession, explicit);
   let detail: z.infer<typeof filingDetail>;
   try {
     detail = filingDetail.parse(text ? JSON.parse(text) : null);
   } catch (error) {
     if (!(error instanceof SyntaxError || error instanceof z.ZodError)) throw error;
-    if (!explicit) return;
+    if (!explicit) return { kind: 'unknown' };
     throw serviceUnavailable(
       'The SEC filing index could not be read to confirm the rendering.',
       {
@@ -70,7 +79,7 @@ export async function indexedRendering(
     if (rendering !== undefined && rendering !== path) return;
     rendering = path;
   }
-  return rendering;
+  return rendering === undefined ? undefined : { kind: 'named', path: rendering };
 }
 
 /** SEC block pages identify the refusal in the title or at the start of the body. */
@@ -89,31 +98,68 @@ export function checkRendering(head: string): void {
   }
 }
 
-/** Both the detail listing and its rendering are optional on a default text read. */
-export async function readRenderingPart(
+/** The filing's index as text: `null` on a 404, `undefined` when a default read goes on without it. */
+async function readIndex(
   api: ReturnType<typeof getEdgarApiService>,
   scope: CallScope,
   cik: string,
   accession: string,
-  name: string,
   explicit: boolean,
 ): Promise<string | null | undefined> {
-  const index = name === `${accession}-index.json`;
-  const deadline = index && !explicit ? AbortSignal.timeout(4_000) : undefined;
-  const readScope = deadline
-    ? new CallScope(AbortSignal.any([scope.signal, deadline]), {
-        sideRead: true,
-        singleAttempt: true,
-      })
-    : scope;
+  const read = (within: CallScope) =>
+    api.tryGetFilingDocument(cik, accession, `${accession}-index.json`, within);
+  if (explicit) return read(scope);
+  const deadline = AbortSignal.timeout(INDEX_LIMIT_MS);
+  const side = new CallScope(AbortSignal.any([scope.signal, deadline]), {
+    sideRead: true,
+    singleAttempt: true,
+  });
+  return await optionalPart(scope, () => read(side), deadline);
+}
+
+/**
+ * Read a rendering by its path: `null` on a 404, and `undefined` when a default read, which has
+ * the raw file to go on with, was failed any other way. One the caller named fails the call.
+ */
+export async function readRendering(
+  api: ReturnType<typeof getEdgarApiService>,
+  scope: CallScope,
+  cik: string,
+  accession: string,
+  path: string,
+  explicit: boolean,
+): Promise<string | null | undefined> {
+  const read = async (within: CallScope) => {
+    const html = await api.tryGetFilingDocument(cik, accession, path, within);
+    if (html) checkRendering(html);
+    return html;
+  };
+  if (explicit) return read(scope);
+  const { sideRead, singleAttempt } = scope;
+  const share = new CallScope(scope.signal, { sideRead, singleAttempt });
+  const heldMs = scope.spentMs + RAW_READ_RESERVE_MS;
+  share.charge(heldMs);
   try {
-    const text = await api.tryGetFilingDocument(cik, accession, name, readScope);
-    if (!index && text) checkRendering(text);
-    return text;
+    return await optionalPart(scope, () => read(share));
+  } finally {
+    scope.charge(share.spentMs - heldMs);
+  }
+}
+
+/**
+ * What `read` gives, or `undefined` once SEC has failed it or `deadline` has passed. The caller's
+ * cancel and a rate limit, which covers every request the call would send next, still end the call.
+ */
+async function optionalPart<T>(
+  scope: CallScope,
+  read: () => Promise<T>,
+  deadline?: AbortSignal,
+): Promise<T | undefined> {
+  try {
+    return await read();
   } catch (error) {
     scope.signal.throwIfAborted();
-    if (explicit) throw error;
-    if (deadline?.aborted && error === deadline.reason) return;
+    if (deadline?.aborted) return;
     if (!(error instanceof McpError) || error.code === JsonRpcErrorCode.RateLimited) throw error;
     if (
       error.data?.status !== undefined ||

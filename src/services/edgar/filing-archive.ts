@@ -4,7 +4,8 @@
  * @module services/edgar/filing-archive
  */
 
-import type { CallScope } from './call-scope.js';
+import { untilAborted } from './abort-waits.js';
+import { CallScope } from './call-scope.js';
 import { type DocumentMiss, DocumentSearch, type OpenDirectory } from './document-search.js';
 import type { getEdgarApiService } from './edgar-api-service.js';
 import { unlessSecUnavailable } from './filing-directories.js';
@@ -21,7 +22,7 @@ import {
 } from './filing-documents.js';
 import type { FilingHeaders, SubmissionHeader } from './filing-headers.js';
 import { type FilingText, readFilingText } from './filing-to-text.js';
-import { readRenderingPart } from './indexed-rendering.js';
+import { indexedRendering, type LabeledCopy, readRendering } from './indexed-rendering.js';
 import { LruMap } from './lru-map.js';
 import { encodedDocumentNames, isBlankDocument } from './sgml-submission.js';
 import type { SubmissionsResponse } from './types.js';
@@ -49,6 +50,12 @@ export interface FilingDocument extends FilingText {
   submissionHeader?: SubmissionHeader | null;
   /** The binary primary this text extract was read in place of (#343). */
   textExtract?: TextExtractRead | undefined;
+  /**
+   * SEC's labeled copy of this XML form, when it could not be read and the text is the raw file's:
+   * what a call from the start looks for again. Absent when SEC lists none, when the form is read
+   * as filed for its size, and when the caller named the document.
+   */
+  unreadCopy?: LabeledCopy | undefined;
   /**
    * The primary the listing names, when the archive did not serve it and the full
    * submission was read in its place (#158).
@@ -103,12 +110,44 @@ interface BinaryOutcome {
 /** Filings kept as read. A text runs to millions of characters, so the bound is tight. */
 const MAX_CACHED_DOCUMENTS = 8;
 
+/** Accessions {@link rawLengths} remembers, a number each. */
+const MAX_RAW_LENGTHS = 1000;
+
+/**
+ * How long a call waits while a labeled copy is looked for again, its turn behind other requests
+ * included. SEC renders a form when it is asked for: the largest under the size limit, NPORT-P
+ * reports of about 590 KB raw and up to 11 MB rendered, took up to 4 s to arrive whole.
+ */
+const COPY_LIMIT_MS = 10_000;
+
 /** The documents last read, by the accession, `cik`, and `document` asked for. */
 let cachedDocuments = new LruMap<FilingDocument>(MAX_CACHED_DOCUMENTS);
+
+/**
+ * The length of the raw text given for a form whose labeled copy went unread, by accession. It
+ * outlives the text: a caller may come back with an offset into it after the copy has been read.
+ */
+let rawLengths = new LruMap<number>(MAX_RAW_LENGTHS);
+
+/** The looks for a labeled copy under way, by the document each may replace. Calls share them. */
+const looks = new WeakMap<FilingDocument, Promise<FilingDocument>>();
 
 /** Forget every document read, so the next read of each goes to SEC. */
 export function clearFilingCache(): void {
   cachedDocuments = new LruMap(MAX_CACHED_DOCUMENTS);
+  rawLengths = new LruMap(MAX_RAW_LENGTHS);
+}
+
+/** A document {@link readFiling} read. */
+export interface FilingRead {
+  /**
+   * The length of the raw text an earlier read gave where this one gives the form's labeled copy.
+   * An offset below it may have come from that text, and fits only that text.
+   */
+  earlierRawLength: number | undefined;
+  filing: FilingDocument;
+  ok: true;
+  submissions: SubmissionsResponse;
 }
 
 /**
@@ -120,6 +159,11 @@ export function clearFilingCache(): void {
  * with it, so reading a 10-K page by page sends the archive nothing after the first
  * page, and a page never fails on a listing the archive answers 404 for, as it does
  * for minutes at a time (#256).
+ *
+ * The one exception is an XML form read raw because its labeled copy failed: a call
+ * from the start (`offset` 0) looks for the copy again ({@link lookAgain}). One with
+ * an offset stays on the text it counts in, unless another call has found the copy
+ * since, which `earlierRawLength` then tells.
  */
 export async function readFiling(
   api: EdgarApiService,
@@ -127,19 +171,107 @@ export async function readFiling(
   accessionNumber: string,
   providedCik: string | undefined,
   document: string | undefined,
-): Promise<{ filing: FilingDocument; ok: true; submissions: SubmissionsResponse } | ReadMiss> {
+  offset: number,
+): Promise<FilingRead | ReadMiss> {
   const key = `${accessionNumber}:${providedCik?.padStart(10, '0') ?? ''}:${document ?? ''}`;
   const cached = cachedDocuments.get(key);
   if (cached) {
-    return { ok: true, filing: cached, submissions: await api.getSubmissions(cached.cik, scope) };
+    const [filing, submissions] = await Promise.all([
+      cached.unreadCopy && offset === 0
+        ? untilAborted(lookAgain(api, key, accessionNumber, cached), scope.signal)
+        : cached,
+      api.getSubmissions(cached.cik, scope),
+    ]);
+    return found(accessionNumber, filing, submissions);
   }
   const search = new DocumentSearch(api, scope, accessionNumber, providedCik, document);
   const served = await search.run((ciks) => searchArchive(search, ciks));
   if (!served.ok) return served;
   const { html, ok: _, submissions, ...rest } = served;
-  const filing: FilingDocument = { ...rest, ...readFilingText(html) };
+  const filing = keep(key, accessionNumber, { ...rest, ...readFilingText(html) });
+  return found(accessionNumber, filing, submissions);
+}
+
+function found(
+  accessionNumber: string,
+  filing: FilingDocument,
+  submissions: SubmissionsResponse,
+): FilingRead {
+  const labeled = !filing.requested && RENDERING_PATH.test(filing.name);
+  return {
+    ok: true,
+    earlierRawLength: labeled ? rawLengths.get(accessionNumber) : undefined,
+    filing,
+    submissions,
+  };
+}
+
+/**
+ * Keep `filing` for later calls and return it, or return the one kept meanwhile: of two reads made
+ * at once, one that missed the labeled copy never takes the place of one that got it.
+ */
+function keep(key: string, accessionNumber: string, filing: FilingDocument): FilingDocument {
+  if (filing.unreadCopy) {
+    const kept = cachedDocuments.get(key);
+    if (kept && !kept.unreadCopy) return kept;
+    rawLengths.set(accessionNumber, filing.text.length, 1);
+  }
   cachedDocuments.set(key, filing, 1);
-  return { ok: true, filing, submissions };
+  return filing;
+}
+
+/**
+ * Look once more for the labeled copy `filing` was read without: the document with the copy's
+ * text, or `filing` as it is when the look fails, a rate limit included, since the raw text in
+ * memory answers the call. The raw file is not read again. Never rejects.
+ *
+ * Calls made while a look is under way share it, so it runs under its own limit and no caller's
+ * signal: one that leaves ends only its own wait, and the next call finds what the look found.
+ */
+function lookAgain(
+  api: EdgarApiService,
+  key: string,
+  accessionNumber: string,
+  filing: FilingDocument,
+): Promise<FilingDocument> {
+  const underWay = looks.get(filing);
+  if (underWay) return underWay;
+  const scope = new CallScope(AbortSignal.timeout(COPY_LIMIT_MS), {
+    sideRead: true,
+    singleAttempt: true,
+  });
+  const look = readCopy(api, scope, accessionNumber, filing)
+    .then((labeled) => (labeled ? keep(key, accessionNumber, labeled) : filing))
+    .catch(() => filing)
+    .finally(() => looks.delete(filing));
+  looks.set(filing, look);
+  return look;
+}
+
+/**
+ * The document with its labeled copy's text, or `undefined` when the copy could not be read. What
+ * the index says on the way stays on `filing`: the copy's path, so that the next look asks for the
+ * copy alone, or that SEC lists none, so that nothing looks again.
+ */
+async function readCopy(
+  api: EdgarApiService,
+  scope: CallScope,
+  accessionNumber: string,
+  filing: FilingDocument,
+): Promise<FilingDocument | undefined> {
+  const { cik } = filing;
+  // The full submission can stand in for a raw file SEC did not serve (#158).
+  const primary = filing.unservedPrimary ?? filing.primary;
+  if (filing.unreadCopy?.kind === 'unknown') {
+    filing.unreadCopy = await indexedRendering(api, scope, cik, accessionNumber, primary, false);
+    if (!filing.unreadCopy) rawLengths.delete(accessionNumber);
+  }
+  if (filing.unreadCopy?.kind !== 'named') return;
+  const { path } = filing.unreadCopy;
+  const html = await readRendering(api, scope, cik, accessionNumber, path, false);
+  if (!html) return;
+  const { unreadCopy: _, unservedPrimary: __, ...rest } = filing;
+  return { ...rest, ...readFilingText(html), name: path, primary };
 }
 
 /**
@@ -248,7 +380,9 @@ async function searchArchive(
     const { rendering } = directory;
     const names =
       requestedNames ??
-      (rendering ? [rendering, primary] : archiveSpellings(primary, accessionNumber));
+      (rendering?.kind === 'named'
+        ? [rendering.path, primary]
+        : archiveSpellings(primary, accessionNumber));
     for (const name of names) {
       const read = () => api.tryGetFilingDocument(cik, accessionNumber, name, scope);
       /**
@@ -259,8 +393,9 @@ async function searchArchive(
        * caller named is never optional.
        */
       const optional = !requested && name !== primary;
-      const html = RENDERING_PATH.test(name)
-        ? await readRenderingPart(api, scope, cik, accessionNumber, name, !!requested)
+      const copy = RENDERING_PATH.test(name);
+      const html = copy
+        ? await readRendering(api, scope, cik, accessionNumber, name, !!requested)
         : optional
           ? await unlessSecUnavailable(scope, read)
           : await read();
@@ -268,9 +403,20 @@ async function searchArchive(
         const encoded =
           name === submission &&
           encodedSubmissionOutcome(html, cik, accessionNumber, items, headers, requested);
-        return (
-          encoded || { ok: true, cik, headers, html, items, name, primary, requested, submissions }
-        );
+        if (encoded) return encoded;
+        const unreadCopy = copy ? undefined : rendering;
+        return {
+          ok: true,
+          cik,
+          headers,
+          html,
+          items,
+          name,
+          primary,
+          requested,
+          submissions,
+          unreadCopy,
+        };
       }
     }
     if (requested) search.requestedNotServed = true;
@@ -301,6 +447,7 @@ async function searchArchive(
       name: submission,
       primary: submission,
       submissions: records.submissions,
+      unreadCopy: unserved.rendering,
       unservedPrimary: unserved.primary,
     }
   );

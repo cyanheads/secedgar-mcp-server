@@ -5762,6 +5762,270 @@ describe('a structured XML form reads as SEC renders it (#216)', () => {
     });
   });
 
+  /** When the copy is looked for again, and what calls share, is tabled in filing-archive.test.ts. */
+  describe('a labeled copy that could not be read (#393)', () => {
+    const detail = `${ACCN_13D}-index.json`;
+    const UNREAD =
+      "SEC's labeled copy of this form, which most XML forms have, could not be read, so this text is the raw XML, its values unlabeled. The same call without offset tries again.";
+    const MOVED =
+      'An earlier read of this filing gave its raw XML in place of this labeled copy. An offset from that text does not fit this one: if yours came from it, start again without offset.';
+    /** Two pages at 1,000 characters each, the raw one, and three. */
+    const RAW_TEXT = `X0202 SCHEDULE 13D/A\n${'0001579091 Maplebear Inc. '.repeat(56)}`;
+    const LABELED_TEXT = `SCHEDULE 13D\n${'Name of Issuer: Maplebear Inc.\n'.repeat(90)}`;
+    const PAGE = { content_limit: 1000 };
+    /** What the archive answers for each name; an `Error` is thrown. */
+    let archive: Record<string, string | null | Error>;
+    const notice = (result: Awaited<ReturnType<typeof call>>) =>
+      bag(result.structuredContent).notice;
+
+    beforeEach(() => {
+      archive = { [RENDERING]: null, [RAW]: RAW_XML };
+      mockApi.tryGetFilingDocument.mockImplementation(
+        async (_cik: string, _accn: string, name: string) => {
+          const answer = archive[name] ?? null;
+          if (answer instanceof Error) throw answer;
+          return answer;
+        },
+      );
+      vi.mocked(filingToExtract).mockImplementation((html: string) =>
+        html === RENDERED_HTML ? LABELED_TEXT : RAW_TEXT,
+      );
+    });
+
+    /** Name the copy in the filing's index alone, and have the index answer `answer`. */
+    function byIndex(answer: string | null | Error) {
+      const listing = indexListing('41337');
+      listing.directory.item.push(item(detail, ''));
+      mockApi.tryGetFilingIndex.mockResolvedValue(listing);
+      mockApi.getSubmissions.mockResolvedValue(feed(RAW));
+      archive[detail] = answer;
+    }
+
+    it.each([
+      ['the copy the feed names', () => {}],
+      ['the index that would name it', () => byIndex(null)],
+      [
+        'the copy the index names',
+        () =>
+          byIndex(
+            JSON.stringify({
+              filingDocs: {
+                'format-files': { files: [{ 'doc-href': `${DIR_URL}/${RENDERING}` }] },
+              },
+            }),
+          ),
+      ],
+    ])('is said on every page when %s fails, and gone once it is read', async (_which, arrange) => {
+      arrange();
+      const first = await call(PAGE);
+      expect(bag(first.structuredContent)).toMatchObject({
+        primary_document: RAW,
+        content_truncated: true,
+      });
+      const next = Number(bag(first.structuredContent).next_offset);
+      expect(notice(first)).toBe(
+        `${UNREAD} Showing ${next} of ${RAW_TEXT.length} characters. Pass next_offset (${next}) as offset to read the next page, or jump with section.`,
+      );
+      expect(allText(first)).toContain(UNREAD);
+
+      const sent = names().length;
+      const second = await call({ ...PAGE, offset: next });
+      expect(bag(second.structuredContent)).toMatchObject({
+        primary_document: RAW,
+        content_total_length: RAW_TEXT.length,
+        content_truncated: false,
+        notice: UNREAD,
+      });
+      expect(allText(second)).toContain(UNREAD);
+      expect(names()).toHaveLength(sent);
+
+      archive[RENDERING] = RENDERED_HTML;
+      if (archive[detail] === null) {
+        archive[detail] = JSON.stringify({
+          filingDocs: { 'format-files': { files: [{ 'doc-href': `${DIR_URL}/${RENDERING}` }] } },
+        });
+      }
+      const again = await call();
+      expect(bag(again.structuredContent)).toMatchObject({
+        primary_document: RENDERING,
+        filing_url: `${DIR_URL}/${RENDERING}`,
+        content: LABELED_TEXT,
+      });
+      expect(notice(again)).toBeUndefined();
+      expect(allText(again)).not.toContain('raw XML');
+      expect(names().slice(sent)).not.toContain(RAW);
+    });
+
+    it('is said again when a later look fails, a rate limit included', async () => {
+      await call();
+      archive[RENDERING] = new McpError(JsonRpcErrorCode.RateLimited, 'SEC EDGAR rate limit', {
+        reason: 'rate_limited',
+        retryAfter: 600,
+      });
+
+      const result = await call();
+
+      expect(result.isError).toBeFalsy();
+      expect(bag(result.structuredContent)).toMatchObject({ content: RAW_TEXT, notice: UNREAD });
+    });
+
+    it.each([
+      [
+        'section, landing on a line',
+        { section: 'x0202 schedule 13d/a' },
+        'No detected heading matches',
+      ],
+      ['find, with more to list', { find: 'maplebear' }, '20 of the 56 occurrences'],
+    ])('is said beside the notice of %s', async (_what, args, own) => {
+      const result = await call({ ...args, ...PAGE });
+
+      expect(result.isError).toBeFalsy();
+      const said = String(notice(result));
+      expect(said.startsWith(UNREAD)).toBe(true);
+      expect(said).toContain(own);
+      expect(said).toContain('Pass next_offset (');
+      expect(allText(result)).toContain(UNREAD);
+    });
+
+    it('is said beside later filings, missing text, and the full submission read instead', async () => {
+      archive = { [`${ACCN_13D}.txt`]: '<SEC-DOCUMENT>raw</SEC-DOCUMENT>' };
+      const later = feed(RENDERING);
+      const { recent } = later.filings;
+      recent.accessionNumber.unshift('0001193125-26-500000');
+      recent.filingDate.unshift('2026-11-20');
+      recent.form.unshift('SCHEDULE 13D/A');
+      recent.primaryDocDescription.unshift('');
+      recent.primaryDocument.unshift('');
+      recent.reportDate.unshift('');
+      recent.fileNumber = ['005-91395', '005-91395'];
+      mockApi.getSubmissions.mockResolvedValue(later);
+      vi.mocked(readFilingText).mockReturnValue({ links: [], text: RAW_TEXT, unread: 12 });
+
+      const result = await call();
+
+      const said = String(notice(result));
+      const parts = [
+        'The filing index names primary_doc.xml as the primary document',
+        UNREAD,
+        'the text of its last 12 characters of markup is missing',
+      ].map((part) => said.indexOf(part));
+      expect(parts).not.toContain(-1);
+      expect(parts).toEqual(parts.toSorted((a, b) => a - b));
+      expect(said.indexOf('0001193125-26-500000')).toBeLessThan(at(parts));
+      expect(allText(result)).toContain(UNREAD);
+    });
+
+    it.each([
+      ['section_not_found', { section: 'item 4' }],
+      ['phrase_not_found', { find: 'purpose of transaction' }],
+      ['offset_out_of_range', { offset: 90_000 }],
+    ])('is said when the raw text has no such place: %s', async (reason, args) => {
+      const error = wireError(await call(args));
+
+      expect(error.data.reason).toBe(reason);
+      expect(error.message).toContain(UNREAD);
+
+      archive[RENDERING] = RENDERED_HTML;
+      await call();
+      const labeled = wireError(await call(args));
+      expect(labeled.data.reason).toBe(reason);
+      expect(labeled.message).not.toContain('raw XML');
+    });
+
+    it.each([
+      [
+        'the index lists no copy',
+        () => byIndex('{"filingDocs":{"format-files":{"files":[]}}}'),
+        {},
+      ],
+      ['the caller names the raw file', () => {}, { document: RAW }],
+      [
+        'the form is over the size limit',
+        () => mockApi.tryGetFilingIndex.mockResolvedValue(indexListing('600001')),
+        {},
+      ],
+    ])('is not said when %s', async (_why, arrange, args) => {
+      arrange();
+
+      const result = await call(args);
+
+      expect(bag(result.structuredContent).content).toBe(RAW_TEXT);
+      expect(notice(result)).toBeUndefined();
+      expect(allText(result)).not.toContain('labeled copy');
+    });
+
+    it('ends as a cancel when the caller leaves while the copy is looked for', async () => {
+      await call();
+      const caller = new AbortController();
+      const asked = Promise.withResolvers<void>();
+      mockApi.tryGetFilingDocument.mockImplementationOnce(
+        (_cik, _accn, _name, scope: CallScope) => {
+          asked.resolve();
+          return new Promise((_, reject) =>
+            scope.signal.addEventListener('abort', () => reject(scope.signal.reason)),
+          );
+        },
+      );
+
+      const pending = call({}, caller.signal);
+      await asked.promise;
+      caller.abort('client cancelled');
+
+      const result = await pending;
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.RequestCancelled },
+      });
+      expect(allText(result)).not.toContain('raw XML');
+    });
+
+    describe('once the copy has replaced it', () => {
+      beforeEach(async () => {
+        await call();
+        archive[RENDERING] = RENDERED_HTML;
+        await call();
+      });
+
+      it.each([
+        ['an offset inside the raw text', { offset: 1000 }],
+        ['find from such an offset', { find: 'maplebear', offset: 1000 }],
+      ])('tells %s that it may not fit', async (_what, args) => {
+        const result = await call({ ...args, content_limit: 200_000 });
+
+        expect(bag(result.structuredContent).primary_document).toBe(RENDERING);
+        expect(notice(result)).toContain(MOVED);
+        expect(allText(result)).toContain(MOVED);
+      });
+
+      it.each([
+        ['a read from the start', {}],
+        ['an offset past the raw text', { offset: RAW_TEXT.length }],
+        ['section, which outranks offset', { offset: 1000, section: 'schedule 13d' }],
+        ['the copy by name', { document: RENDERING, offset: 1000 }],
+      ])('says nothing of it to %s', async (_what, args) => {
+        const result = await call(args);
+
+        expect(result.isError).toBeFalsy();
+        expect(bag(result.structuredContent).content).toBeTruthy();
+        expect(allText(result)).not.toContain('An earlier read');
+      });
+
+      it('says so when the offset is past the end of a shorter copy', async () => {
+        clearFilingCache();
+        vi.mocked(filingToExtract).mockImplementation((html: string) =>
+          html === RENDERED_HTML ? 'short' : RAW_TEXT,
+        );
+        archive[RENDERING] = null;
+        await call();
+        archive[RENDERING] = RENDERED_HTML;
+        await call();
+
+        const error = wireError(await call({ offset: 1000 }));
+        expect(error.data.reason).toBe('offset_out_of_range');
+        expect(error.message).toContain(MOVED);
+      });
+    });
+  });
+
   it('reads the primary it always has for a feed entry with no stylesheet path', async () => {
     mockApi.getSubmissions.mockResolvedValue(feed(RAW));
 

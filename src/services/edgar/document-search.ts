@@ -23,7 +23,7 @@ import {
   requestedReadNames,
   textExtractNames,
 } from './filing-documents.js';
-import { indexedRendering } from './indexed-rendering.js';
+import { indexedRendering, type LabeledCopy } from './indexed-rendering.js';
 
 type EdgarApiService = ReturnType<typeof getEdgarApiService>;
 
@@ -67,8 +67,8 @@ export interface OpenDirectory {
   /** The filing's primary document, by the name the listing gives it. */
   primary: string;
   records: FilingRecords;
-  /** SEC's rendering of the primary, only for a default text read. */
-  rendering: string | undefined;
+  /** SEC's rendering of the primary, only for a default text read of a form that may have one. */
+  rendering: LabeledCopy | undefined;
   /** The listed name of the document the caller asked for; absent when none was. */
   requested?: string | undefined;
   /** The names SEC may serve `requested` under, in the order to try them. */
@@ -149,11 +149,11 @@ export class DocumentSearch {
         ? requested.slice(requested.lastIndexOf('/') + 1)
         : undefined;
     const target = automatic ? primary : file;
-    let rendering: string | undefined;
+    let rendering: LabeledCopy | undefined;
     if (target && items.some(({ name }) => name === target)) {
-      rendering = renderingOf(target, accessionNumber, records);
-      if (
-        !rendering &&
+      const recorded = renderingOf(target, accessionNumber, records);
+      if (recorded) rendering = { kind: 'named', path: recorded };
+      else if (
         /\.xml$/i.test(target) &&
         items.some(({ name }) => name === `${accessionNumber}-index.json`)
       ) {
@@ -168,7 +168,12 @@ export class DocumentSearch {
       }
     }
     const requestedNames = requested
-      ? requestedReadNames(requested, accessionNumber, items, rendering)
+      ? requestedReadNames(
+          requested,
+          accessionNumber,
+          items,
+          rendering?.kind === 'named' ? rendering.path : undefined,
+        )
       : undefined;
     if (requested && !requestedNames) return;
 

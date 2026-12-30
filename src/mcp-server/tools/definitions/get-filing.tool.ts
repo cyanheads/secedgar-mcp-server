@@ -42,6 +42,17 @@ const MAX_LISTED_OCCURRENCES = 20;
 /** A proxy or information statement form: DEF 14A, DEFA14A, DEFM14A, PRE 14A, PREM14C, … */
 const PROXY_FORM_RE = /^(?:DEF|PRE)[ACMNR]? ?14[AC]\b/;
 
+/**
+ * Said on every page of a form read raw because its labeled copy, or the index that names one,
+ * could not be read. Not that this form has a copy: a few, such as Form C-W, have none (#393).
+ */
+const UNREAD_COPY_NOTICE =
+  "SEC's labeled copy of this form, which most XML forms have, could not be read, so this text is the raw XML, its values unlabeled. The same call without offset tries again.";
+
+/** Said to a call whose offset may count in the raw text an earlier read gave (#393). */
+const MOVED_TEXT_NOTICE =
+  'An earlier read of this filing gave its raw XML in place of this labeled copy. An offset from that text does not fit this one: if yours came from it, start again without offset.';
+
 /** `content_limit`: a page holds at most 200,000 characters (#197). */
 const contentLimit = limitClamp({
   tool: 'secedgar_get_filing',
@@ -67,7 +78,7 @@ export const getFilingTool = tool('secedgar_get_filing', {
       .string()
       .optional()
       .describe(
-        'Later filings amending this one; how to read the next page or list more occurrences of find; which file was read when the indexed primary is binary or not served; text missing from a very large document; a section landing on a document line; the detected-heading count when the outline lists fewer.',
+        'Later filings amending this one; how to read the next page or list more find occurrences; which file was read when the primary is binary or not served; an XML form read without its labels; text missing from a very large document; a section landing on a line; the heading count of a cut outline.',
       ),
     truncated: z
       .boolean()
@@ -203,9 +214,9 @@ export const getFilingTool = tool('secedgar_get_filing', {
     const document = input.document?.trim() ? input.document : undefined;
     const find = input.find?.trim() ? input.find : undefined;
 
-    const read = await readFiling(api, scope, accn, input.cik, document);
+    const read = await readFiling(api, scope, accn, input.cik, document, input.offset);
     if (!read.ok) throw filingReadFailure(ctx, accn, read);
-    const { filing, submissions } = read;
+    const { earlierRawLength = 0, filing, submissions } = read;
     const { headers, links, name, primary, text: fullText, textExtract, unservedPrimary } = filing;
 
     // Form, filing date, period, and file number come from the submissions feed's recent
@@ -232,6 +243,15 @@ export const getFilingTool = tool('secedgar_get_filing', {
     const laterNotice = laterCheck && laterFilingsNotice(laterCheck);
     const laterFilings =
       laterCheck?.kind === 'checked' && laterCheck.filings.length ? laterCheck.filings : undefined;
+
+    // The offset that starts a page or a search counts in one text; section uses none.
+    const copyNotice = filing.unreadCopy
+      ? UNREAD_COPY_NOTICE
+      : !input.section && input.offset > 0 && input.offset < earlierRawLength
+        ? MOVED_TEXT_NOTICE
+        : undefined;
+    // Clients reliably see only an error's message and hint, so a miss says it there.
+    const inThisText = (problem: string) => [problem, copyNotice].filter(Boolean).join(' ');
 
     // Where the page starts: section, else find, else offset. Under find, offset
     // is where the search starts (#238).
@@ -274,7 +294,7 @@ export const getFilingTool = tool('secedgar_get_filing', {
         const problem = blank
           ? `Section is blank: ${describeBlankSection(input.section)}, leaving nothing to match.`
           : `Section '${input.section}' not found in this document.`;
-        throw ctx.fail('section_not_found', `${problem}${outlineBlock}`, {
+        throw ctx.fail('section_not_found', `${inThisText(problem)}${outlineBlock}`, {
           section: input.section,
           outline,
           recovery: { hint },
@@ -297,7 +317,7 @@ export const getFilingTool = tool('secedgar_get_filing', {
                 `Phrase '${find}' does not occur at or after offset ${input.offset}; ${matches.before === 1 ? 'its one occurrence comes' : `all ${matches.before} occurrences come`} before it.`,
                 'Pass a smaller offset, or leave offset out, to search from the start of the document.',
               ];
-        throw ctx.fail('phrase_not_found', problem, {
+        throw ctx.fail('phrase_not_found', inThisText(problem), {
           find,
           offset: input.offset,
           occurrences_before: matches.before,
@@ -322,7 +342,9 @@ export const getFilingTool = tool('secedgar_get_filing', {
     if (effectiveOffset >= fullText.length && fullText.length > 0) {
       throw ctx.fail(
         'offset_out_of_range',
-        `Offset ${effectiveOffset} is beyond the end of this document (total length: ${fullText.length}).`,
+        inThisText(
+          `Offset ${effectiveOffset} is beyond the end of this document (total length: ${fullText.length}).`,
+        ),
         {
           offset: effectiveOffset,
           content_total_length: fullText.length,
@@ -350,7 +372,14 @@ export const getFilingTool = tool('secedgar_get_filing', {
     const unreadNotice = filing.unread
       ? `This document is too large to convert whole: the text of its last ${filing.unread} characters of markup is missing, and find and section cannot reach it.`
       : undefined;
-    const disclosures = [laterNotice, fallbackNotice, unreadNotice, sectionNotice, findNotice];
+    const disclosures = [
+      laterNotice,
+      fallbackNotice,
+      copyNotice,
+      unreadNotice,
+      sectionNotice,
+      findNotice,
+    ];
     if (truncated) {
       // section outranks offset, so a caller who keeps it reads this page again;
       // one who keeps find searches on from next_offset instead of reading it.
@@ -388,6 +417,7 @@ export const getFilingTool = tool('secedgar_get_filing', {
       inRecentWindow: idx >= 0,
       headersResolved: headers !== null,
       unservedPrimary,
+      unreadCopy: filing.unreadCopy?.kind,
       extractOf: textExtract?.primary,
     });
 
