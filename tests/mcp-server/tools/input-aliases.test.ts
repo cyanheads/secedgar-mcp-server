@@ -169,6 +169,15 @@ describe('parameter names across tools (#115)', () => {
     });
   });
 
+  it('aliases the two spellings that mean one input on their own tool alone (#397)', () => {
+    const aliasing = (spelling: string, target: string) =>
+      tools.filter(({ aliases }) => aliases[spelling] === target).map(({ name }) => name);
+    expect(aliasing('include_recent_filings', 'include_filings')).toEqual([
+      'secedgar_company_search',
+    ]);
+    expect(aliasing('query', 'sql')).toEqual(['secedgar_dataframe_query']);
+  });
+
   it('keeps every alias with the limit clamps switched off', () => {
     const off = buildToolDefinitions({ dropEnabled: true, clampOversizedLimits: false });
     for (const tool of tools) {

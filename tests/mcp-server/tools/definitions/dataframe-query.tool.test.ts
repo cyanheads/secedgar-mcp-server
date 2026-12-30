@@ -114,6 +114,31 @@ describe('dataframeQueryTool', () => {
     expect(blockText(result.content)).toContain(hint);
   });
 
+  it('runs the statement sent as query like the one sent as sql (#397)', async () => {
+    vi.mocked(getCanvasBridge).mockReturnValue(mockBridge as any);
+    mockBridge.query.mockResolvedValue({
+      result: { columns: ['n'], rowCount: 1, rows: [{ n: 7 }] },
+      meta: undefined,
+    });
+    const statement = 'SELECT count(*) AS n FROM df_ABCDE_FGHIJ';
+
+    const bySql = await runToolContract(dataframeQueryTool, { sql: statement });
+    const byQuery = await runToolContract(dataframeQueryTool, { query: statement } as never);
+
+    expect(byQuery.isError).toBeFalsy();
+    expect(byQuery.structuredContent).toEqual(bySql.structuredContent);
+    expect(byQuery.content).toEqual(bySql.content);
+    expect(mockBridge.query.mock.calls.map(([, sent]) => sent)).toEqual([statement, statement]);
+
+    const both = await runToolContract(dataframeQueryTool, {
+      sql: statement,
+      query: statement,
+    } as never);
+    expect(wireError(both).data.reason).toBe('invalid_arguments');
+    expect(blockText(both.content)).toContain('query is an alias of sql');
+    expect(mockBridge.query).toHaveBeenCalledTimes(2);
+  });
+
   it('declares system_catalog_access in errors contract (#22)', () => {
     const entry = dataframeQueryTool.errors?.find((e) => e.reason === 'system_catalog_access');
     expect(entry).toBeDefined();

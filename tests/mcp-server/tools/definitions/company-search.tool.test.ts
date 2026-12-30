@@ -993,6 +993,34 @@ describe('companySearchTool parameter names (#115)', () => {
     expect(blockText(result.content)).toContain('0000320193-23-000077');
   });
 
+  it.each([true, false, 'false'])(
+    'reads include_recent_filings: %j as include_filings (#397)',
+    async (value) => {
+      const byInput = await call({ query: 'AAPL', include_filings: value });
+      const byAlias = await call({ query: 'AAPL', include_recent_filings: value });
+
+      expect(byAlias.isError).toBeFalsy();
+      expect(byAlias.structuredContent).toEqual(byInput.structuredContent);
+      expect(byAlias.content).toEqual(byInput.content);
+      const { filings } = companySearchTool.output.parse(byAlias.structuredContent);
+      expect(filings !== undefined && filings.length > 0).toBe(value === true);
+    },
+  );
+
+  it('rejects include_recent_filings beside include_filings before any request (#397)', async () => {
+    const both = await call({
+      query: 'AAPL',
+      include_filings: true,
+      include_recent_filings: false,
+    });
+
+    expect(wireError(both).data.reason).toBe('invalid_arguments');
+    expect(blockText(both.content)).toContain(
+      'include_recent_filings is an alias of include_filings',
+    );
+    expect(mockApi.resolveCik).not.toHaveBeenCalled();
+  });
+
   it('still rejects an unrelated unknown key by name', async () => {
     const result = await call({ query: 'AAPL', bogus: true });
 

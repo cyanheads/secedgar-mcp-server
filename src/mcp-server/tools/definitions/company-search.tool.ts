@@ -332,6 +332,7 @@ export const companySearchTool = tool('secedgar_company_search', {
     date_from: 'filed_after',
     end_date: 'filed_before',
     date_to: 'filed_before',
+    include_recent_filings: 'include_filings',
   },
 
   output: z.object({

@@ -212,6 +212,8 @@ export const dataframeQueryTool = tool('secedgar_dataframe_query', {
     preview: previewLimit.schema(true),
     row_limit: rowLimit.schema(true),
   }),
+  // The name other tools give a free-text input; here `sql` is the only statement (#397).
+  inputAliases: { query: 'sql' },
 
   output: z.object({
     columns: z.array(z.string()).describe('Column names in projection order.'),
