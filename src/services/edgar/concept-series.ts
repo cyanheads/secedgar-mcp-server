@@ -103,6 +103,11 @@ export function isSnapshot({ frame, start }: FramedUnit): boolean {
   return INSTANT_FRAME.test(frame) && !start;
 }
 
+/** A duration SEC assigned an instant frame, readable by frame but never comparable as a full period. */
+export function isShortDuration({ frame, start }: FramedUnit): boolean {
+  return Boolean(start) && INSTANT_FRAME.test(frame);
+}
+
 /**
  * The latest-filed fact reporting the same period (`start` and `end`) as a
  * frame holder, from a form that is neither a proxy statement nor — when the
@@ -831,6 +836,8 @@ export const OR = new Intl.ListFormat('en', { type: 'disjunction' });
 interface NamedCall {
   /** Whether `secedgar_compare_companies` returns it too. Default true. */
   comparable?: boolean;
+  /** Tags already defined for a different period on the same line. */
+  defined?: readonly RelatedTag[];
   /** Its other inputs, written ` with period_type: "annual"`. */
   inputs?: string;
   /** What another input would reach, in parentheses after the verb. */
@@ -841,18 +848,18 @@ interface NamedCall {
 function definitionsAndCall(
   named: readonly RelatedTag[],
   parts: readonly string[],
-  { comparable = true, inputs = '', reach = '' }: NamedCall = {},
+  { comparable = true, inputs = '', reach = '', defined = [] }: NamedCall = {},
 ): string {
-  const [first] = named;
-  if (named.length === 1 && first) {
-    const { tag, note } = first;
-    const compare = comparable ? ', or in concepts to secedgar_compare_companies,' : '';
-    return `${tag} has a different definition and is never substituted for this concept: ${note} Pass "${tag}" as concept to secedgar_get_financials${compare}${inputs} to read it${reach}.`;
-  }
-  const compare = comparable
-    ? `, or ${named.length === 2 ? 'both' : 'all'} in concepts to secedgar_compare_companies,`
-    : '';
-  return `Each has a different definition, and none is substituted for this concept. ${relatedTagDefinitions(named, parts)} Pass ${OR.format(named.map(({ tag }) => `"${tag}"`))} as concept to secedgar_get_financials${compare}${inputs} to read them${reach}.`;
+  const fresh = named.filter(({ tag }) => !defined.some((prior) => prior.tag === tag));
+  const [first] = fresh;
+  const definition = !first
+    ? ''
+    : fresh.length === 1
+      ? `${first.tag} has a different definition and is never substituted for this concept: ${first.note} `
+      : `Each has a different definition, and none is substituted for this concept. ${relatedTagDefinitions(fresh, parts)} `;
+  const count = named.length === 1 ? '' : named.length === 2 ? 'both ' : 'all ';
+  const compare = comparable ? `, or ${count}in concepts to secedgar_compare_companies,` : '';
+  return `${definition}Pass ${OR.format(named.map(({ tag }) => `"${tag}"`))} as concept to secedgar_get_financials${compare}${inputs} to read ${named.length === 1 ? 'it' : 'them'}${reach}.`;
 }
 
 /**
@@ -878,6 +885,9 @@ function relatedTagCaveat(
   const lead = newest
     ? `This series ends at ${periodName(newest)} (period ending ${newest.end}), but this filer reports ${reach}.`
     : `None of this concept’s tags carries a standard-period value for this filer, but it reports ${reach}.`;
+  if (ahead.some((reading) => isShortDuration(reading.newest))) {
+    return `${lead} ${definitionsAndCall(ahead, parts, { comparable: false, inputs: ' with period_type: "all"' })}`;
+  }
   const quarters = ahead.filter((reading) => DURATION_QUARTER_FRAME.test(reading.newest.frame));
   const quarterly =
     quarters.length > 0
@@ -1023,6 +1033,8 @@ const PERIOD_TYPE_WORDS = {
 
 /** What {@link relatedTagPeriodCaveats} leaves to other text on the line, or adds to it. */
 export interface RelatedTagPeriodContext {
+  /** Tags defined in the preceding period's pointer. Their calls still differ. */
+  defined?: readonly RelatedTagPeriod[];
   /** The parts of the concept's total ({@link totalPartsFor}). */
   parts?: readonly string[];
   /** The tags the line's newer-tag pointer already names ({@link relatedTagsAhead}). */
@@ -1039,13 +1051,13 @@ export interface RelatedTagPeriodContext {
  * that type, its note, and the call that reads it; then one for each tag whose read failed.
  * Empty when there is neither.
  *
- * A tag the line's newer-tag pointer names keeps only what that pointer lacks, its newest
- * period of this type, and is left out when the pointer gives that too.
+ * A newer-tag pointer already defines the tag. It answers this request only if its
+ * default-unit frame also names this value. Other periods may require a different call.
  */
 export function relatedTagPeriodCaveats(
   missing: MissingPeriodType,
   periods: readonly RelatedTagPeriod[],
-  { parts = [], pointed = [], unit, unread = [] }: RelatedTagPeriodContext = {},
+  { defined = [], parts = [], pointed = [], unit, unread = [] }: RelatedTagPeriodContext = {},
 ): string[] {
   const { a, of } = PERIOD_TYPE_WORDS[missing];
   const failed = unread.map((tag) =>
@@ -1054,8 +1066,12 @@ export function relatedTagPeriodCaveats(
       : `Reading ${tag}, a related tag of this concept, failed, so whether it has ${of} values is unknown. Retry to check.`,
   );
   const named = periods.filter(
-    ({ period, tag }) =>
-      !pointed.some((reading) => reading.tag === tag && reading.newest.frame === period),
+    ({ defaultUnit, end, period, tag }) =>
+      !defaultUnit ||
+      !pointed.some(
+        (reading) =>
+          reading.tag === tag && reading.newest.frame === period && reading.newest.end === end,
+      ),
   );
   if (named.length === 0) return failed;
 
@@ -1066,14 +1082,23 @@ export function relatedTagPeriodCaveats(
   const balances = named.some(({ period }) => INSTANT_FRAME.test(period));
   const lead = `None of this concept’s tags carries ${a} value${balances ? ' (one dated on a fiscal-year end)' : ''} for this filer, but it reports ${AND.format(reach)}.`;
 
-  const fresh = named.filter(({ tag }) => !pointed.some((reading) => reading.tag === tag));
-  if (fresh.length === 0) return [lead, ...failed];
-  const otherUnit = fresh.find(({ defaultUnit }) => !defaultUnit)?.unit;
-  const call = definitionsAndCall(fresh, parts, {
-    comparable: missing !== 'ytd' && otherUnit === undefined,
-    inputs: ` with period_type: "${missing}"${otherUnit === undefined ? '' : ` and unit: "${otherUnit}"`}`,
-  });
-  return [`${lead} ${call}`, ...failed];
+  // The unqualified call in a newer-tag pointer already reads the default annual series.
+  const needsCall = named.filter(
+    ({ tag, defaultUnit }) =>
+      !defaultUnit || missing !== 'annual' || !pointed.some((reading) => reading.tag === tag),
+  );
+  const calls = [];
+  for (const [key, group] of Map.groupBy(needsCall, (reading) => reading.unit)) {
+    const explicit = group.some(({ defaultUnit }) => !defaultUnit);
+    calls.push(
+      definitionsAndCall(group, parts, {
+        defined: [...defined, ...pointed],
+        comparable: missing !== 'ytd' && !explicit,
+        inputs: ` with period_type: "${missing}"${explicit ? ` and unit: "${key}"` : ''}`,
+      }),
+    );
+  }
+  return [[lead, ...calls].join(' '), ...failed];
 }
 
 const ASC606_REVENUE_TAG = 'RevenueFromContractWithCustomerExcludingAssessedTax';

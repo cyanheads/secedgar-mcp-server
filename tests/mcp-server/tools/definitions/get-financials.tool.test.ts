@@ -7479,6 +7479,71 @@ describe('a related tag holds the period type the concept lacks (#395)', () => {
       expect(caveats?.filter((c) => c.startsWith(ANNUAL))).toHaveLength(1);
     });
 
+    const weeks: Row = ['CY2025Q4I', '2025-12-10', '2025-12-31'];
+    const related = [year(2025), quarter(2025, 3)];
+
+    it('keeps the requested currency beside the same newer frame in another unit (#404)', async () => {
+      serve({
+        NetIncomeLoss: [['CY2025Q2I', '2025-06-10', '2025-06-30']],
+        ProfitLoss: { USD: [year(2025)], CNY: [quarter(2026, 1), year(2025)] },
+      });
+      const { caveats } = await caveatsOf({ period_type: 'all', unit: 'usd' });
+      expect(caveats?.join(' ')).toContain('period_type: "annual" and unit: "USD"');
+      expect(caveats?.join(' ').match(/never substituted/g)).toHaveLength(1);
+      const retry = await run({ concept: 'ProfitLoss', period_type: 'annual', unit: 'USD' });
+      const output = getFinancialsTool.output.parse(retry.structuredContent);
+      expect(output.unit).toBe('USD');
+      expect(at(output.data).period).toBe('CY2025');
+    });
+
+    it('keeps the quarter reachable beside a newer annual definition (#404)', async () => {
+      serve({ NetIncomeLoss: [['CY2025Q2I', '2025-06-10', '2025-06-30']], ProfitLoss: related });
+      const { caveats } = await caveatsOf({ period_type: 'all' });
+      expect(caveats?.join(' ')).toContain('period_type: "quarterly"');
+      expect(caveats?.join(' ').match(/never substituted/g)).toHaveLength(1);
+      const followed = await caveatsOf({ concept: 'ProfitLoss', period_type: 'quarterly' });
+      expect(followed.periods).toEqual(['CY2025Q3']);
+    });
+
+    it('keeps the short row without a period pointer when both full periods exist (#404)', async () => {
+      serve({ NetIncomeLoss: [weeks, ...related], ProfitLoss: related });
+      const { caveats, periods } = await caveatsOf({ period_type: 'all' });
+      expect(periods).toContain('CY2025Q4I');
+      expect(caveats).toEqual([]);
+    });
+
+    it.each([
+      ['quarterly', [weeks], false],
+      ['all', [weeks], true],
+      ['all', [weeks, year(2025)], false],
+    ] as const)(
+      'names the missing periods under %s beside short rows (#404)',
+      async (period_type, own, annual) => {
+        serve({ NetIncomeLoss: own, ProfitLoss: related });
+        const { caveats } = await caveatsOf({ period_type, limit: 1 });
+        const text = caveats?.join(' ');
+        expect(text).toContain('quarterly ProfitLoss through CY2025Q3');
+        expect(text).toContain('period_type: "quarterly"');
+        expect(text?.includes('annual ProfitLoss through CY2025 ')).toBe(annual);
+        expect(text?.match(/never substituted/g)).toHaveLength(1);
+        expect(mockApi.tryGetCompanyConcept).toHaveBeenCalledTimes(2);
+      },
+    );
+
+    it('keeps both missing periods unknown when the related tag is unread (#404)', async () => {
+      serve({
+        NetIncomeLoss: [weeks],
+        ProfitLoss: new McpError(JsonRpcErrorCode.ServiceUnavailable, 'SEC answered HTTP 503'),
+      });
+      const result = await run({ period_type: 'all' });
+      const { caveats } = getFinancialsTool.output.parse(result.structuredContent);
+      for (const type of ['annual', 'quarterly']) {
+        const unknown = `whether it has ${type} values is unknown`;
+        expect(caveats).toContainEqual(expect.stringContaining(unknown));
+        expect(readCommonMark(blockText(result.content))).toContain(unknown);
+      }
+    });
+
     it('leaves a balance’s full series alone, which has no years to lack', async () => {
       serve({
         StockholdersEquity: [['CY2024Q1I', undefined, '2024-03-31', '10-Q']],

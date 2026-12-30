@@ -2159,6 +2159,33 @@ describe('a related tag holds the period type a line lacks (#395)', () => {
     expect(caveats.filter((c) => c.includes(NCI))).toEqual([]);
   });
 
+  const weeks = fact({ frame: 'CY2025Q4I', start: '2025-12-10', end: '2025-12-31' });
+
+  it('offers no full periods when both tags hold only weeks (#404)', async () => {
+    expect(
+      (await snapshot(filer({ NetIncomeLoss: [weeks], ProfitLoss: [weeks] }))).related,
+    ).toEqual([]);
+  });
+
+  it('keeps the quarter reachable beside a newer year (#404)', async () => {
+    const early = fact({ frame: 'CY2025Q2I', start: '2025-06-10', end: '2025-06-30' });
+    const { related } = await snapshot(
+      filer({ NetIncomeLoss: [early], ProfitLoss: [year(2025), quarter(2025, 3)] }),
+    );
+    expect(related.join(' ')).toContain('period_type: "quarterly"');
+    expect(related.join(' ').match(/never substituted/g)).toHaveLength(1);
+  });
+
+  it('offers both periods but defines the same tag once (#404)', async () => {
+    const { related } = await snapshot(
+      filer({ NetIncomeLoss: [weeks], ProfitLoss: [year(2025), quarter(2025, 3)] }),
+    );
+    expect(related).toContain(annual);
+    expect(related.join(' ')).toContain('quarterly ProfitLoss through CY2025Q3');
+    expect(related.join(' ')).toContain('period_type: "quarterly"');
+    expect(related.join(' ').match(/never substituted/g)).toHaveLength(1);
+  });
+
   it('names the years beside a first period of a few weeks, which SEC frames as an instant (BridgeBio)', async () => {
     const { related } = await snapshot(
       filer({

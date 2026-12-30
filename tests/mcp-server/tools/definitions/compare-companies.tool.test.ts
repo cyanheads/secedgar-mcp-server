@@ -6048,17 +6048,51 @@ describe('a related tag holds the period type a gap lacks (#395)', () => {
         ['annual', 'CY2025', 5_989],
         ['quarterly', 'CY2025Q4', 1_400],
       ] as const) {
-        const { cells } = await caveatsFor({
+        const { cells, caveats } = await caveatsFor({
           companies: ['AAA', 'IBM'],
           concepts: ['net_income'],
           period_type,
         });
+        expect(caveats.join(' ')).not.toContain('2025-12-23');
         expect(
           cells
             .filter((cell) => cell.company === 'AAA CO' && cell.period === period)
             .map((cell) => [cell.frame, cell.value]),
         ).toEqual([[period, value]]);
       }
+    });
+
+    it('keeps the quarter reachable beside a newer year (#404)', async () => {
+      wire(
+        filer({
+          NetIncomeLoss: [weeks('2025-06-10', '2025-06-30', 'CY2025Q2I')],
+          ProfitLoss: [decemberYear('a', 2025, 50), quarter('a', 2025, 3)],
+        }),
+      );
+      const { caveats } = await caveatsFor({
+        companies: ['AAA', 'IBM'],
+        concepts: ['net_income'],
+        period_type: 'quarterly',
+      });
+      expect(caveats.join(' ')).toContain('period_type: "quarterly"');
+      expect(caveats.join(' ').match(/never substituted/g)).toHaveLength(1);
+    });
+
+    it('keeps the quarterly pointer when the own tag holds only weeks (#404)', async () => {
+      wire(
+        filer({
+          NetIncomeLoss: [weeks('2025-12-10', '2025-12-31', 'CY2025Q4I')],
+          ProfitLoss: [quarter('a', 2025, 3)],
+        }),
+      );
+      const { caveats } = await caveatsFor({
+        companies: ['AAA', 'IBM'],
+        concepts: ['net_income'],
+        period_type: 'quarterly',
+      });
+      expect(caveats).toContainEqual(
+        expect.stringContaining('quarterly ProfitLoss through CY2025Q3'),
+      );
     });
 
     it('does not pass for the year when it ends on a fiscal-year end', async () => {
@@ -6072,11 +6106,110 @@ describe('a related tag holds the period type a gap lacks (#395)', () => {
         companies: ['AAA', 'IBM'],
         concepts: ['net_income'],
       });
-      expect(cells.find(({ company }) => company === 'AAA CO')).toMatchObject({
-        period: 'CY2025',
-        frame: 'CY2025Q4I',
+      expect(cells.find(({ company }) => company === 'AAA CO')).toBeUndefined();
+      expect(caveats.filter((c) => c.includes('ProfitLoss'))).toEqual([pointer]);
+      expect(caveats).toContainEqual(
+        expect.stringContaining('-1 USD from 2025-12-10 to 2025-12-31'),
+      );
+    });
+
+    const shortEps = {
+      facts: {
+        'us-gaap': {
+          EarningsPerShareBasic: {
+            label: 'Basic EPS',
+            units: {
+              'USD/shares': [{ ...weeks('2025-01-01', '2025-01-14', 'CY2024Q4I'), val: 24.74 }],
+            },
+          },
+        },
+      },
+    };
+
+    it('keeps short EPS out of both the matrix and dataframe (#405)', async () => {
+      const registerDataframe = vi.fn();
+      vi.mocked(getCanvasBridge).mockReturnValue({ registerDataframe } as never);
+      wireFilers({
+        VRM: { cik: '0001580864', name: 'VROOM', facts: shortEps },
+        BBB: {
+          cik: '0000000002',
+          name: 'BBB CO',
+          facts: filer({
+            NetIncomeLoss: [fact({ frame: 'CY2024Q4', start: '2024-10-01' })],
+            Assets: [decemberBalance('b', 2024, 58)],
+          }),
+        },
       });
-      expect(caveats.filter((c) => c.startsWith('AAA CO / net_income'))).toEqual([pointer]);
+      const { cells, caveats } = await caveatsFor({
+        companies: ['VRM', 'BBB'],
+        concepts: ['eps_basic', 'net_income', 'assets'],
+        period_type: 'quarterly',
+        periods: 1,
+      });
+      expect(cells.map((c) => c.concept)).toEqual(['net_income', 'assets']);
+      expect(at(registerDataframe.mock.calls)[1].rows).toHaveLength(2);
+      expect(caveats).toContainEqual(
+        expect.stringContaining('24.74 USD/shares from 2025-01-01 to 2025-01-14'),
+      );
+      expect(caveats.join(' ')).not.toContain('Period ends differ');
+    });
+
+    it('does not suggest comparing a related tag that holds only short rows (#405)', async () => {
+      wire(filer({ ProfitLoss: [weeks('2025-12-10', '2025-12-31', 'CY2025Q4I')] }));
+      const result = await runToolContract(compareCompaniesTool, {
+        companies: ['AAA', 'IBM'],
+        concepts: ['net_income'],
+        period_type: 'quarterly',
+      });
+      const { caveats } = compareCompaniesTool.output.parse(result.structuredContent);
+      const pointer = caveats.find((c) => c.includes('ProfitLoss'));
+      expect(pointer).toContain('secedgar_get_financials');
+      expect(pointer).not.toContain('secedgar_compare_companies');
+    });
+
+    it.each(['annual', 'quarterly'] as const)(
+      'redirects an empty %s matrix to short related values (#405)',
+      async (period_type) => {
+        const facts = filer({
+          ...(period_type === 'annual'
+            ? { NetIncomeLoss: [weeks('2025-06-10', '2025-06-30', 'CY2025Q2I')] }
+            : {}),
+          ProfitLoss: [weeks('2025-12-10', '2025-12-31', 'CY2025Q4I')],
+        });
+        wireFilers({
+          AAA: { cik: '0000000001', name: 'AAA CO', facts },
+          BBB: { cik: '0000000002', name: 'BBB CO', facts },
+        });
+        const result = await runToolContract(compareCompaniesTool, {
+          companies: ['AAA', 'BBB'],
+          concepts: ['net_income'],
+          period_type,
+        });
+        expect(bag(wireError(result).data.recovery).hint).not.toContain('"ProfitLoss" in concepts');
+        const call = '"ProfitLoss" as concept to secedgar_get_financials with period_type: "all"';
+        expect(bag(wireError(result).data.recovery).hint).toContain(call);
+        expect(readCommonMark(blockText(result.content))).toContain(
+          '"⟨code_inline:ProfitLoss⟩" as concept to secedgar_get_financials with period_type: "all"',
+        );
+      },
+    );
+
+    it('explains an all-short comparison in the error (#405)', async () => {
+      wireFilers({
+        AAA: { cik: '0000000001', name: 'AAA CO', facts: shortEps },
+        BBB: { cik: '0000000002', name: 'BBB CO', facts: shortEps },
+      });
+      const result = await runToolContract(compareCompaniesTool, {
+        companies: ['AAA', 'BBB'],
+        concepts: ['eps_basic'],
+        period_type: 'quarterly',
+      });
+      const error = wireError(result);
+      expect(error.data.reason).toBe('no_comparable_data');
+      expect(bag(error.data.recovery).hint).toContain('secedgar_get_financials');
+      expect(readCommonMark(blockText(result.content))).toContain(
+        '24.74 USD/shares from 2025-01-01 to 2025-01-14',
+      );
     });
   });
 });

@@ -851,6 +851,7 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
     const missingPeriod = (
       missing: MissingPeriodType,
       pointed: readonly RelatedTagReading[] = [],
+      defined: readonly RelatedTagPeriod[] = [],
     ): { caveats: string[]; periods: RelatedTagPeriod[] } => {
       if (missing === 'quarterly' && recastWithheldCaveat) return { caveats: [], periods: [] };
       const source = facts ?? relatedReads?.facts;
@@ -866,6 +867,7 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
           )
         : [];
       const caveats = relatedTagPeriodCaveats(missing, periods, {
+        defined,
         parts: totalPartsFor(effectiveConcept, input.taxonomy),
         pointed,
         unread: facts || pointed.length > 0 ? [] : (relatedReads?.unread ?? []),
@@ -1217,16 +1219,25 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
      * `all` asks for years and quarters, as a snapshot of both does, and SEC frames a duration
      * of a few weeks as an instant, so such rows pass for the annual view of one.
      */
-    const years = shown.filter(({ frame }) => frame && matchesPeriodType(frame, 'annual'));
-    let lacking: MissingPeriodType | undefined;
-    if (shown.some(({ start }) => start)) {
-      const asksForYears = effectivePeriodType === 'annual' || effectivePeriodType === 'all';
-      if (asksForYears && years.length === 0) lacking = 'annual';
-      if (effectivePeriodType === 'all' && years.length === shown.length) lacking = 'quarterly';
-    }
-    const lacked = lacking && missingPeriod(lacking, pointed);
+    const duration = shown.some(({ start }) => start);
+    const missingYears =
+      duration &&
+      (effectivePeriodType === 'annual' || effectivePeriodType === 'all') &&
+      !shown.some(({ frame }) => frame && matchesPeriodType(frame, 'annual'))
+        ? missingPeriod('annual', pointed)
+        : undefined;
+    const missingQuarters =
+      duration &&
+      (effectivePeriodType === 'quarterly' || effectivePeriodType === 'all') &&
+      !quarters?.rows.length
+        ? missingPeriod('quarterly', pointed, missingYears?.periods)
+        : undefined;
     const holes = annualHoleCaveat(annualRows, {
-      defined: [...pointed, ...(lacked?.periods ?? [])].map(({ tag }) => tag),
+      defined: [
+        ...pointed,
+        ...(missingYears?.periods ?? []),
+        ...(missingQuarters?.periods ?? []),
+      ].map(({ tag }) => tag),
       facts: allUnits,
       related: readings,
       unread: facts ? [] : (relatedReads?.unread ?? []),
@@ -1294,7 +1305,8 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
             )
           : [],
       ),
-      ...(lacked?.caveats ?? []),
+      ...(missingYears?.caveats ?? []),
+      ...(missingQuarters?.caveats ?? []),
       ...(revenueSubset ? [revenueSubset] : []),
       ...(otherUnits.length > 0
         ? [

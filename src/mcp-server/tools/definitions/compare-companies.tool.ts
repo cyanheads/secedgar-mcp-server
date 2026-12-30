@@ -49,9 +49,11 @@ import {
   companyFactsUnits,
   conceptLineCaveats,
   type FramedUnit,
+  isShortDuration,
   isSnapshot,
   newerTaxonomy,
   newestReportedPeriod,
+  OR,
   type RelatedTagPeriod,
   type RelatedTagReading,
   relatedTagDefinitions,
@@ -109,8 +111,6 @@ const QUARTERLY_SNAPSHOT_HINT =
 const ANNUAL_FRAME = /^CY(\d{4})$/;
 /** Single-quarter duration frame — `CY2024Q2`. */
 const QUARTER_FRAME = /^CY(\d{4}Q[1-4])$/;
-/** Point-in-time frame — `CY2024Q2I`. */
-const INSTANT_FRAME = /^CY(\d{4})(Q[1-4])I$/;
 
 /**
  * Ceiling on inline matrix cells. The caps multiply out to 10 companies x 8
@@ -319,30 +319,29 @@ function fiscalYearKeys(facts: CompanyFactsResponse): Map<string, string> {
   return new Map([...keys].map(([end, frame]) => [end, frame ?? frameYearOfFiscalYear(end)]));
 }
 
+/** The cell an instant frame points to. A balance fits there, a short duration does not. */
+function instantKey(
+  unit: FramedUnit,
+  periodType: 'annual' | 'quarterly',
+  fiscalYearKey: () => ReadonlyMap<string, string>,
+): string | undefined {
+  return periodType === 'annual' ? fiscalYearKey().get(unit.end) : unit.frame.slice(0, -1);
+}
+
 /**
- * Map a value to the period key the matrix aligns on, or undefined when it does
- * not belong in this period type.
- *
- * Duration frames key on themselves. Instant frames (balance-sheet and
- * entity-info concepts, which are only ever filed as point-in-time values) key
- * on the calendar quarter for a quarterly comparison. An annual comparison takes
- * only the instants on a fiscal-year end, under the key of that fiscal year's
- * annual duration — so a balance sits beside the income lines of the year it
- * closes, and an interim or cover-date snapshot stays out of the annual matrix
- * (#171).
+ * A full quarter or year keys on its frame. A balance keys on the calendar
+ * quarter or the fiscal year it closes, leaving interim and cover-date
+ * snapshots out of the annual matrix (#171). SEC also frames a few weeks as
+ * an instant, but the comparison can only name that value by its dates (#405).
  */
 function periodKey(
   unit: FramedUnit,
   periodType: 'annual' | 'quarterly',
   fiscalYearKey: () => ReadonlyMap<string, string>,
 ): string | undefined {
-  if (periodType === 'annual') {
-    if (ANNUAL_FRAME.test(unit.frame)) return unit.frame;
-    return INSTANT_FRAME.test(unit.frame) ? fiscalYearKey().get(unit.end) : undefined;
-  }
-  if (QUARTER_FRAME.test(unit.frame)) return unit.frame;
-  const instant = INSTANT_FRAME.exec(unit.frame);
-  return instant?.[1] && instant[2] ? `CY${instant[1]}${instant[2]}` : undefined;
+  const duration = periodType === 'annual' ? ANNUAL_FRAME : QUARTER_FRAME;
+  if (duration.test(unit.frame)) return unit.frame;
+  return isSnapshot(unit) ? instantKey(unit, periodType, fiscalYearKey) : undefined;
 }
 
 /** One value placed in the matrix; `frame` repeats `period` for a quarter SEC gives no frame. */
@@ -364,7 +363,8 @@ interface CheckedLine {
 
 /** A related tag a gap's company reports, with the period type that reaches it when the requested one cannot. */
 interface LeverTag extends RelatedTag {
-  periodType?: 'annual' | 'quarterly';
+  /** Only get_financials can read a short duration, under `all`. */
+  periodType?: 'annual' | 'quarterly' | 'all';
 }
 
 /** The related tags that answer a concept's gap, and the companies they answer it for. */
@@ -418,16 +418,22 @@ function relatedLeverSentences(
     const newest = newestLeverPeriods(lacked, compared);
     const reporters = `${AND.format(companies)} ${companies.length === 1 ? 'reports' : 'report'}`;
     const calls = [...Map.groupBy(tags, ({ periodType }) => periodType)].map(
-      ([periodType, group]) =>
-        `${AND.format(group.map(({ tag }) => `"${tag}"`))} in concepts${periodType ? ` with period_type: "${periodType}"` : ''}`,
+      ([periodType, group]) => {
+        const names = group.map(({ tag }) => `"${tag}"`);
+        if (periodType === 'all') {
+          return `${OR.format(names)} as concept to secedgar_get_financials with period_type: "all"`;
+        }
+        return `${AND.format(names)} in concepts${periodType ? ` with period_type: "${periodType}"` : ''}`;
+      },
     );
+    const action = tags.some(({ periodType }) => periodType === 'all') ? 'read' : 'compare';
     const [first] = tags;
     if (tags.length === 1 && first) {
-      return `${reporters} ${first.tag}, which has a different definition and is never substituted for ${concept}: ${first.note} Pass ${calls[0]} to compare it.${newest}`;
+      return `${reporters} ${first.tag}, which has a different definition and is never substituted for ${concept}: ${first.note} Pass ${calls[0]} to ${action} it.${newest}`;
     }
     const definitions = relatedTagDefinitions(tags, summed.has(concept) ? [] : parts);
     summed.add(concept);
-    return `${reporters} ${AND.format(tags.map(({ tag }) => tag))}. Each has a different definition, and none is substituted for ${concept}. ${definitions} Pass ${calls.join(', and ')}${calls.length > 1 ? ',' : ''} to compare them.${newest}`;
+    return `${reporters} ${AND.format(tags.map(({ tag }) => tag))}. Each has a different definition, and none is substituted for ${concept}. ${definitions} Pass ${calls.join(', and ')}${calls.length > 1 ? ',' : ''} to ${action} them.${newest}`;
   });
 }
 
@@ -838,6 +844,8 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
     const caveatSet = new Set<string>();
     /** Company-concept pairs an annual matrix left empty for holding only off-year-end snapshots. */
     const offYearEndPairs: string[] = [];
+    /** Values that would occupy an otherwise empty cell solely because of their instant frame. */
+    const shortPeriods: string[] = [];
     /**
      * What `no_comparable_data`'s hint names, since caveats never reach an error: the
      * companies each other taxonomy answers (#271), and the related tags the gaps'
@@ -1033,6 +1041,8 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
             const reached = series.some(
               (unit) => periodKey(unit, input.period_type, fiscalYearKey) !== undefined,
             );
+            if (!reached && !series.some((unit) => periodKey(unit, otherType, fiscalYearKey)))
+              return [{ tag, note, periodType: 'all' }];
             return [{ tag, note, ...(reached ? {} : { periodType: otherType }) }];
           },
         );
@@ -1100,13 +1110,16 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
           ...series.series,
           ...unframed,
         ].sort((a, b) => b.end.localeCompare(a.end));
-        const frames = new Set(values.map(({ frame }) => frame));
+        const short = new Map<string, FramedUnit>();
         for (const unit of values) {
+          if (isShortDuration(unit)) {
+            const key = instantKey(unit, input.period_type, fiscalYearKey);
+            if (key && !short.has(key)) short.set(key, unit);
+            continue;
+          }
           const period = periodKey(unit, input.period_type, fiscalYearKey);
           if (!period && input.period_type === 'annual' && isSnapshot(unit)) offYearEnd ??= unit;
           if (!period || seen.has(period)) continue;
-          // A few weeks framed as an instant leave the key to the value SEC frames under it.
-          if (unit.frame !== period && !isSnapshot(unit) && frames.has(period)) continue;
           seen.add(period);
           units.add(unit.unit);
           aligned.push({ ...unit, period });
@@ -1127,8 +1140,13 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
           });
         }
 
-        // A row of a few weeks takes a year's or a quarter's place without being one.
-        if (!aligned.some((row) => isSnapshot(row) || !INSTANT_FRAME.test(row.frame))) {
+        for (const [key, unit] of short) {
+          if (seen.has(key)) continue;
+          shortPeriods.push(
+            `${name} / ${concept}: ${unit.val} ${unit.unit} from ${unit.start} to ${unit.end} spans only a few weeks. SEC assigned frame ${unit.frame}, but the value cannot fill ${key}.`,
+          );
+        }
+        if (seen.size === 0) {
           checked.lacked = relatedTagPeriods(
             companyFactsUnits(facts, target.taxonomy, target.tags),
             facts,
@@ -1136,8 +1154,6 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
             input.period_type,
             (framed, unitFacts) => quarterlySeries(framed, unitFacts, recasts).rows,
           );
-        }
-        if (seen.size === 0) {
           gap(checked, effectiveConcept, usedFallback, series.tagsTried);
           // The gap alone would read as "never reported" for a cover-date or interim-only line.
           if (offYearEnd) {
@@ -1152,10 +1168,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
         unitsByConcept.set(concept, units);
         alignedLines.push({
           concept,
-          defined: [
-            ...relatedTagsAhead(checked.newest, checked.related),
-            ...(checked.lacked ?? []),
-          ].map(({ tag }) => tag),
+          defined: relatedTagsAhead(checked.newest, checked.related).map(({ tag }) => tag),
           facts,
           fiscalYearKey,
           name,
@@ -1204,14 +1217,15 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
       const unknownNote =
         unknownConcepts.length > 0 ? ` ${describeUnknownConcepts(unknownConcepts).message}` : '';
       /**
-       * Caveats never reach an error, so a matrix emptied only by leaving out
-       * cover-date and interim snapshots says so here — "report none of the
-       * concepts" would be false for those pairs (#171).
+       * Caveats never reach an error. Name excluded short periods and
+       * off-year-end snapshots here so neither reads as unreported.
        */
       const message =
-        offYearEndPairs.length > 0
-          ? `None of the ${included.length} resolved companies has a value an annual matrix can hold. Every value found is a point-in-time snapshot dated off its company’s fiscal-year ends — a cover-page or interim date, which an annual matrix cannot pair with fiscal-year-end income lines: ${offYearEndPairs.join('; ')}.`
-          : `None of the ${included.length} resolved companies report any of the requested concepts for ${input.period_type} periods.`;
+        shortPeriods.length > 0
+          ? `None of the ${included.length} resolved companies has a comparable ${input.period_type} value. ${shortPeriods.join(' ')}${offYearEndPairs.length ? ` Snapshots off fiscal-year ends: ${offYearEndPairs.join('; ')}.` : ''}`
+          : offYearEndPairs.length > 0
+            ? `None of the ${included.length} resolved companies has a value an annual matrix can hold. Every value found is a point-in-time snapshot dated off its company’s fiscal-year ends — a cover-page or interim date, which an annual matrix cannot pair with fiscal-year-end income lines: ${offYearEndPairs.join('; ')}.`
+            : `None of the ${included.length} resolved companies report any of the requested concepts for ${input.period_type} periods.`;
       /**
        * The levers the payloads support, in order: the other taxonomy (#271), the
        * related tags (#270), quarterly alignment of off-year-end snapshots (#171). Each
@@ -1224,6 +1238,9 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
         ),
         ...relatedLeverSentences([...relatedLevers.values()], input.period_type),
         ...(offYearEndPairs.length > 0 ? [QUARTERLY_SNAPSHOT_HINT] : []),
+        ...(shortPeriods.length > 0
+          ? ['Read the short periods with secedgar_get_financials and period_type: "all".']
+          : []),
       ];
       throw ctx.fail(
         'no_comparable_data',
@@ -1513,7 +1530,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
       gaps,
       unknown_concepts: unknownConcepts,
       ...deferred,
-      caveats: [...caveatSet],
+      caveats: [...caveatSet, ...shortPeriods],
       dataset,
     };
   },

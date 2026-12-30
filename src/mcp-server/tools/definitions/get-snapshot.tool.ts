@@ -27,9 +27,9 @@ import {
   conceptLineCaveats,
   type FramedUnit,
   isSnapshot,
-  type MissingPeriodType,
   newerTaxonomy,
   newestReportedPeriod,
+  type RelatedTagPeriod,
   type RelatedTagReading,
   relatedTagPeriodCaveats,
   relatedTagPeriods,
@@ -356,26 +356,28 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
       // A balance has neither period type to lack, and shows its latest date whatever was asked.
       const isBalance = series.series.some(isSnapshot);
       if (checked.newest && !isBalance && relatedTags.length > 0) {
-        const missing: MissingPeriodType[] = [
-          ...(wantAnnual && !annual ? (['annual'] as const) : []),
-          ...(wantQuarterly && !quarterly ? (['quarterly'] as const) : []),
-        ];
-        checked.lacked = missing.flatMap((type) =>
-          relatedTagPeriodCaveats(
+        const defined: RelatedTagPeriod[] = [];
+        for (const [type, missing] of [
+          ['annual', wantAnnual && !annual],
+          ['quarterly', wantQuarterly && !quarterly],
+        ] as const) {
+          if (!missing) continue;
+          const periods = relatedTagPeriods(
+            companyFactsUnits(facts, target.taxonomy, target.tags),
+            facts,
+            relatedTags,
             type,
-            relatedTagPeriods(
-              companyFactsUnits(facts, target.taxonomy, target.tags),
-              facts,
-              relatedTags,
-              type,
-              (framed, unitFacts) => quarterlySeries(framed, unitFacts, recasts).rows,
-            ),
-            {
+            (framed, unitFacts) => quarterlySeries(framed, unitFacts, recasts).rows,
+          );
+          checked.lacked.push(
+            ...relatedTagPeriodCaveats(type, periods, {
+              defined,
               parts: totalPartsFor(entry.name, input.taxonomy),
               pointed: relatedTagsAhead(checked.newest, checked.related),
-            },
-          ),
-        );
+            }),
+          );
+          defined.push(...periods);
+        }
       }
       if (!annual && !quarterly && !instant) {
         gap(entry.name, target.label, entry.group, series.tagsTried);

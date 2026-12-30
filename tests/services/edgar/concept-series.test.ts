@@ -2416,6 +2416,16 @@ describe('relatedTagPeriodCaveats (#395)', () => {
     ]);
   });
 
+  it('keeps a quarterly call for an already defined annual tag beside a new one (#404)', () => {
+    const quarters = ['A', 'B'].map((tag) => held(tag, 'CY2025Q3', '2025-09-30'));
+    const [caveat] = relatedTagPeriodCaveats('quarterly', quarters, { defined: [A] });
+    expect(caveat).toContain('quarterly A through CY2025Q3');
+    expect(caveat).not.toContain('note A.');
+    expect(caveat).toContain('note B.');
+    expect(caveat).toContain('Pass "A" or "B"');
+    expect(caveat).toContain('period_type: "quarterly"');
+  });
+
   it('says nothing when no tag has the type', () => {
     expect(relatedTagPeriodCaveats('annual', [])).toEqual([]);
   });
@@ -2442,6 +2452,50 @@ describe('relatedTagPeriodCaveats (#395)', () => {
   });
 
   describe('beside a newer-tag pointer', () => {
+    it.each([
+      ['quarterly', 'CY2025Q3', '2025-09-30'],
+      ['ytd', '2025-01-01/2025-09-30', '2025-09-30'],
+    ] as const)('keeps the %s call after the annual definition (#404)', (type, period, end) => {
+      const [text] = relatedTagPeriodCaveats(type, [held('A', period, end)], {
+        pointed: [pointer('A', 'CY2025', '2025-12-31')],
+      });
+      expect(text).toContain(`period_type: "${type}"`);
+      expect(text).not.toContain('note A.');
+      if (type === 'ytd') expect(text).not.toContain('secedgar_compare_companies');
+    });
+
+    it('keeps a unit override off other tags’ calls (#404)', () => {
+      const [text] = relatedTagPeriodCaveats(
+        'quarterly',
+        [
+          held('A', 'CY2025Q3', '2025-09-30', { defaultUnit: false, unit: 'EUR' }),
+          held('B', 'CY2025Q3', '2025-09-30'),
+        ],
+        { pointed: [pointer('A', 'CY2025', '2025-12-31')] },
+      );
+      expect(text).toContain(
+        'Pass "A" as concept to secedgar_get_financials with period_type: "quarterly" and unit: "EUR"',
+      );
+      expect(text).toContain(
+        'Pass "B" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, with period_type: "quarterly" to read it.',
+      );
+      expect(text).not.toContain('note A.');
+    });
+
+    it('keeps the same frame in another unit reachable (#404)', () => {
+      const [text] = relatedTagPeriodCaveats(
+        'annual',
+        [{ ...A, defaultUnit: false, unit: 'EUR' }],
+        {
+          pointed: [pointer('A', 'CY2025', '2025-12-31')],
+          unit: 'EUR',
+        },
+      );
+      expect(text).toContain('period_type: "annual" and unit: "EUR"');
+      expect(text).not.toContain('secedgar_compare_companies');
+      expect(text).not.toContain('note A.');
+    });
+
     it('gives a tag the pointer names its period alone', () => {
       expect(
         relatedTagPeriodCaveats('annual', [A], {
