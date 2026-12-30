@@ -83,8 +83,9 @@ SEC EDGAR filings, XBRL financials, and ownership data. Look up a company by tic
 
 ### `secedgar_search_filings` <sub>tool</sub>
 
-- `query` searches the text of filings since 2001, with quoted phrases, `OR` (which joins only the word or quoted phrase on each side), `-` or `NOT` to exclude, a trailing `*` wildcard, and `NEAR(5)`. Add one `ticker:` or `cik:` term to search a single company. A query EDGAR can't run fails as `unsupported_query_syntax`, with the searches to run instead
-- Leave `query` out to browse by `forms` or company. Filings from 1993 to 2000 come from EDGAR's archives, where a text search needs a `ticker:` or `cik:` term and reads up to 50 filings
+- `company` accepts a ticker, filer name or CIK. You can also use `ticker`, `cik` or `ticker_or_cik` as the field name. For a name shared by several filers, retry with a CIK from the matches
+- `query` searches the text of filings since 2001, with quoted phrases, `OR` (which joins only the word or quoted phrase on each side), `-` or `NOT` to exclude, a trailing `*` wildcard, and `NEAR(5)`. A single `ticker:` or `cik:` term in `query` can take the place of `company`. A query EDGAR can't run fails as `unsupported_query_syntax`, with the searches to run instead
+- Leave `query` out to browse by `forms` or `company`. Filings from 1993 to 2000 come from EDGAR's archives, where a text search needs `company` or one `ticker:` or `cik:` term and reads up to 50 filings
 - Returns one row per filing, up to 100 per page (default 20). `total` is a minimum unless `total_is_exact` is true, and sorting by date only orders the top 100 matches, so narrow a broad search or page through it with `sort: "relevance"`
 - Text such as `NVIDIA 10-K 2025` matches every filer's documents. When a query reads like a company and a form, the notice gives the same search limited to that company
 
@@ -157,7 +158,7 @@ SEC EDGAR filings, XBRL financials, and ownership data. Look up a company by tic
 
 - Ranks companies across the market by how many officers and directors bought (the default) or sold (`transaction_type`) in the open market, by trade date. The window is the 30 days up to the last filing date stored unless `traded_after` or `traded_before` say otherwise, and at most 366 days
 - `min_insiders` defaults to 3. Returns up to 100 companies (default 20), and `min_value_usd` sets a floor on the amount traded
-- People on one joint filing are one insider, a trade that several filings tie to one holder counts once, and filings by 10% owners alone are left out. `value_usd` is absent when a counted trade has no usable price
+- People on one joint filing are one insider, a trade that several filings tie to one holder counts once, and filings by 10% owners alone can connect reports of the same trade without adding trades or insiders. `value_usd` is absent when a counted trade has no usable price
 - Code `P` includes purchases under employee share plans, so a company with many small ones can rank high; raise `min_value_usd`. Filter `unpriced IS NULL` before summing prices in the dataframe
 - Reads the local mirror and sends nothing to SEC, so it is off unless `EDGAR_MIRROR_ENABLED=true`. Load it with `bun run mirror:init insiders`
 
@@ -204,7 +205,7 @@ SEC EDGAR filings, XBRL financials, and ownership data. Look up a company by tic
 ### `secedgar_fetch_frames` <sub>tool</sub>
 
 - One `concept` for one `period`: `CY2023` for a year, `CY2024Q2` for a quarter, or `CY2023Q4I` for a balance sheet date. Returns up to 100 companies per page (default 25), highest value first unless `sort: "asc"`
-- A joint filing can put the same consolidated figure under multiple CIKs. The server ranks it once, under the company that reports it, from a bundled index of joint reports. A report newer than the index goes by the same company's earlier ones. Ambiguous rows keep SEC's CIK, and so do a company's first joint report since the index was built and one under a parent's new name. A server reading from the local mirror can still list some joint filers twice, the second time under the subsidiary's own name
+- A joint filing can put the same consolidated figure under multiple CIKs. The server ranks it once, under the company that reports it, from a bundled index of joint reports. A report newer than the index goes by the same company's earlier ones. Ambiguous rows keep SEC's CIK, and so do a company's first joint report since the index was built and one under a parent's new name. On a mirror, a subsidiary’s name can hide a copy of the lead registrant’s figure. The server drops that copy only when the index identifies the lead and its row matches the amount and dates
 - `sic` cuts the frame to one four-digit industry code before anything is ranked. A company's code is the one at its newest XBRL filing, so close competitors can sit under other codes, and business development companies have none
 - Each call reads one XBRL tag, and companies that use another tag are missing from it. `unqueried_tags` lists tags with the same meaning to fetch as well; `related_tags` lists tags that are defined differently. Companies that report under IFRS are never included
 - SEC's annual net income ranking often holds a proxy statement's copy, sometimes in the wrong scale or sign. The ranks through the page returned (up to 200) are checked against each company's annual report, and `frame_value` keeps SEC's number where it was replaced
@@ -216,7 +217,7 @@ SEC EDGAR filings, XBRL financials, and ownership data. Look up a company by tic
 
 - 2–10 `companies` and 1–8 `concepts`, by fiscal year or calendar quarter (`period_type`), for up to 12 `periods` (default 4). Longer lists return the extra entries unread in `deferred_companies` and `deferred_concepts`
 - `taxonomy` applies to every company in the call, so compare IFRS and US GAAP companies separately
-- `failed_companies`, `gaps`, and `unknown_concepts` list what couldn't be compared without failing the rest. `caveats` point out different units or fiscal year ends
+- `failed_companies`, `gaps`, and `unknown_concepts` list what couldn't be compared without failing the rest. `caveats` point out different units or fiscal year ends. When SEC frames a short duration as an instant, its value and dates appear in the caveats if no full period fills that cell. The cell stays empty in the comparison and dataframe
 
 ---
 

@@ -122,7 +122,7 @@ An edit can break any of these without a type error. The evidence behind each on
 - Frames compete within one unit key. A 20-F filer reports the same year in its own currency and in a USD translation, and mixing them changes currency mid-series.
 - Never fill a gap from another definition, taxonomy, or unit. Name the tag, taxonomy, or period that would answer in `caveats`, `gaps`, or the error hint. Every value names its own source tag.
 - A line with no value of the period type asked for names each related tag that has one, with its newest such period and the call that reads it (`relatedTagPeriods`), however current the line's own series is. `relatedTagsAhead` answers a different question: which related tags run past the series. A tag both would name is defined once.
-- SEC frames a duration of a few weeks as an instant (`CY2025Q3I` for 2025-09-18 to 2025-09-30). Tell a balance by its missing `start`, never by the `I` alone.
+- SEC frames a duration of a few weeks as an instant (`CY2025Q3I` for 2025-09-18 to 2025-09-30). Tell a balance by its missing `start`, never by the `I` alone. In a comparison, a short duration belongs in a caveat with its dates when no full value fills the cell.
 - `ytd` rows are a series of their own, never mixed with framed quarters.
 - A fiscal Q4 has no framed value, because the 10-K gives only the year. `unframed-quarters.ts` derives it, and quarters given only year to date, as the difference of two reported durations. It does so only where `quarterSum` returns `always`, so never for EPS or averages, and only when both durations are on one reporting basis.
 - Mark every derived value with `derived_from`, on both surfaces and in the staged rows, and never let one replace or stand beside a reported value for the same dates. Name each quarter left out, with its dates and the reason (`quarterGapCaveats`).
@@ -130,13 +130,13 @@ An edit can break any of these without a type error. The evidence behind each on
 ### Frames — `fetch-frames.tool.ts`, `joint-filings.ts`
 
 - `data/joint-filings.json` decides which registrant a joint report's figure ranks under. Run `bun run gen:joint-filings` in the first release after mid-May, mid-August, and mid-November, when nearly all of the quarter's joint reports are in, and in every release from January through March, when an annual report a subsidiary files alone can read as a joint one on a mirror until the index lists it. Between runs, a company's first joint report, or one under a parent's new name, keeps SEC's CIK.
-- Frame rows from a mirror carry one name per CIK, its newest. Test a rule that reads `entityName` on both kinds of row.
+- Frame rows from a mirror carry one name per CIK, its newest. Only a matching lead row and an indexed joint report justify dropping a stored copy under a subsidiary’s own name. Test a rule that reads `entityName` on both kinds of row.
 
 ### Full-text search — `search-filings.tool.ts`, `search-*.ts`, `filing-query.ts`, `entity-token.ts`
 
 - A hit is a matching document, not a filing. Collapse by accession, and call a filing count exact only when one window held every match. A search with no query text matches primary documents alone, so there EDGAR's count is the filing count.
 - EDGAR ignores `size` and always returns 100 hits, refuses a `from` past 9,900 (`MAX_RELEVANCE_OFFSET`), and ignores a date range with one end missing.
-- Scope to a company with the plural `ciks` parameter. The singular `entity` is ignored.
+- Scope to a company with the plural `ciks` parameter. The singular `entity` is ignored. Resolve `company` through the filer lookup for unlisted names. Reject a query targeting token beside `company` before any request.
 - A base form in `forms` also matches its amendments, and an `/A` form matches only itself, so a list holding both kinds runs as two requests.
 - `OR` joins only the term on each side. Words that look like an unquoted phrase are never searched as one; the notice or refusal offers the quoted query (`phraseSearch`).
 - `filing-query.ts` reads the caller's text for both the full-text index (2001 on) and the archive scan (before 2001). Refuse syntax that one side can't evaluate instead of dropping it.
@@ -161,7 +161,7 @@ An edit can break any of these without a type error. The evidence behind each on
 - Whether 13F values are in thousands is `filedInThousands`'s call for each accession: thousands before 2023-01-03 and whole dollars since, unless the filing's share prices rule that out. The answer says when they do. An amendment too short to tell goes by the table it amends, if its own prices allow it. The live read and the mirror share this and `repeatsTable`, so change them in one place.
 - A 13F values a put or call at its underlying shares. Any total over holdings says how much of it is options.
 - A holder ranking (`ranked-holders.ts`) counts one unit. Never add shares, principal, and options.
-- Insider totals count a trade once when the Form 4s that report it tie it to one holder (`dropRepeatedTrades`), while `transactions` lists every report. Reports with different holdings match only through an organization that files on the trade itself. A wider match merges insiders who trade equal lots, so read every new pair over several quarters before loosening it.
+- Insider totals count a trade once when the Form 4s that report it tie it to one holder (`dropRepeatedTrades`), while `transactions` lists every report. Reports with different holdings match only through an organization that files on the trade itself. A filing by 10% owners alone can link eligible reports in the market screen, but contributes no row or insider. A wider match merges insiders who trade equal lots, so read every new pair over several quarters before loosening it.
 - A 4/A's row that continues from the holding an original row left is a trade it adds, not a correction (`follows` in `form4-amendments.ts`). `open_market_by_month` totals every Form 4 read, never the inline rows.
 - A trade without a usable price (`trade-price.ts`) or size leaves its total with no amount, since a partial sum would read as the whole.
 
@@ -444,7 +444,8 @@ src/
       cusip-issuer.ts                   # Whose security a CUSIP is, from 13D and 13G filings, SEC's description, and later listings
       fails-files.ts, cusip-tickers.ts  # Loads those files; the ticker a holding's CUSIP had
       # Industries, and shared by caches
-      joint-filings.ts                  # Rank a joint report's figure under the registrant it names
+      joint-filings.ts                  # Resolve a joint report’s figure before ranking
+      joint-filing-name.ts              # Compare registrant names in the generator and at query time
       filer-sic-codes.ts, sic-codes.ts  # Filers' SIC codes from SEC's data sets; the code list
       lru-map.ts, load-failure.ts       # Size-bounded eviction; what a failed shared load logs
       mirror/                           # Opt-in SQLite mirror: tickers, company facts, 13F, insider trades; refresh-schedule.ts
@@ -459,7 +460,7 @@ src/
       company-in-text.ts                # The scoped search an unscoped query probably means
       dataset-schema.ts                 # The dataset output field
       derived-from.ts                   # How a derived quarter is shown and staged
-      entity-token.ts                   # ticker: / cik: scope in a search query
+      entity-token.ts                   # One company field or ticker: / cik: term per filing search
       filing-dates.ts                   # Date fields and window checks
       filing-query.ts                   # The search_filings query grammar
       filing-inputs.ts                  # accession_number and cik, as every filing tool takes them
@@ -486,7 +487,8 @@ skills/
 scripts/
   edgar-mirror-*.ts                     # mirror:init, mirror:refresh, mirror:verify
   gen-former-names.ts, gen-former-tickers.ts   # Generators for data/, never part of the build
-  gen-joint-filings.ts                         # Periodic co-registrants from SEC's XBRL indexes
+  gen-joint-filings.ts                         # Quarterly XBRL index and reporting CIKs
+  joint-filing-leads.ts                        # Match each report to SEC’s lead registrant
 ```
 
 `docs/tree.md` lists every file. Regenerate it with `bun run tree`.
@@ -591,7 +593,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run mirror:verify` | Print mirror sync status and run sample reads |
 | `bun run gen:former-names` | Regenerate `data/former-names.json` from SEC |
 | `bun run gen:former-tickers` | Regenerate `data/former-tickers.json` from Wayback Machine captures of SEC's ticker file |
-| `bun run gen:joint-filings` | Refresh `src/services/edgar/data/joint-filings.json` from SEC's quarterly XBRL indexes |
+| `bun run gen:joint-filings` | Refresh `src/services/edgar/data/joint-filings.json` from SEC’s quarterly XBRL indexes, Financial Statement Data Sets and Assets frames |
 | `bun run start` | Production mode (transport from `.env`) |
 | `bun run start:stdio` | Production mode (stdio) |
 | `bun run start:http` | Production mode (HTTP) |
