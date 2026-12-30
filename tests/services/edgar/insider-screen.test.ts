@@ -147,6 +147,147 @@ describe('screenIssuer', () => {
     expect(screened([{ ...alone, owners: [holder, person('Partner')] }]).insiders).toBe(1);
   });
 
+  it('uses an excluded filing to connect the TKO directors without counting its owners', () => {
+    const shared = { indirect: true, shares: 1202, price: 155.42, sharesAfter: 1_629_080 };
+    const durban = by('Durban', {
+      ...shared,
+      sharesAfter: 1_688_170,
+      holders: ['endeavor group', 'endeavor operating'],
+    });
+    const emanuel = by('Emanuel', { ...shared, holders: ['endeavor operating'] });
+    const fund = by('fund', {
+      ...shared,
+      owners: [person('Endeavor Group Holdings, Inc.', '10% Owner')],
+      holders: ['endeavor operating'],
+    });
+    for (const [a, b] of [
+      [durban, emanuel],
+      [emanuel, durban],
+    ] as const) {
+      for (const rows of [
+        [a, b, fund],
+        [fund, a, b],
+        [a, fund, b],
+      ]) {
+        const issuer = screened(rows);
+        expect(issuer).toMatchObject({ insiders: 1, shares: 1202, valueUsd: 186_814.84 });
+        expect(issuer.counted.map(({ trade }) => trade)).toEqual([a]);
+      }
+    }
+    expect(screened([durban, emanuel]).insiders).toBe(2);
+    expect(screened([durban, emanuel, { ...fund, shares: 100 }]).insiders).toBe(2);
+  });
+
+  it('keeps the Alliance director’s detail when a fund links it to another director’s total', () => {
+    // Alliance HealthCare, 2010-11-01. One director adds other holdings to the largest balance.
+    const detail = [
+      [25_307, 1_759_258],
+      [5061, 351_899],
+      [2531, 175_949],
+      [342_101, 24_902_611],
+    ] as const;
+    const lane = detail.map(([shares, sharesAfter]) =>
+      by('Lane', { shares, sharesAfter, indirect: true, holders: ['oaktree'] }),
+    );
+    const fund = lane.map((row) => ({
+      ...row,
+      accession: 'fund',
+      owners: [person('Oaktree LLC', '10% Owner')],
+      sharesAfter: row.shares === 342_101 ? 23_782_451 : row.sharesAfter,
+    }));
+    const harmon = [
+      [342_101, 23_782_451],
+      [32_899, 2_287_106],
+    ] as const;
+    const totals = harmon.map(([shares, sharesAfter]) =>
+      by('Harmon', { shares, sharesAfter, indirect: true, holders: ['oaktree'] }),
+    );
+    for (const rows of [
+      [...fund, ...lane, ...totals],
+      [...totals, ...lane, ...fund],
+    ]) {
+      const issuer = screened(rows);
+      expect(issuer).toMatchObject({ insiders: 1, shares: 375_000 });
+      expect(issuer.counted.map(({ trade }) => trade)).toEqual(lane);
+    }
+  });
+
+  it('keeps both eligible lots when only an excluded filing breaks one down', () => {
+    const owners = [person('Alpine LLC', '10% Owner')];
+    const excluded = [300, 300, 400].map((shares) =>
+      by('fund', { owners, shares, sharesAfter: shares }),
+    );
+    const purchases = [500, 500].map((shares) =>
+      by('Lee', { shares, sharesAfter: shares, indirect: true, holders: ['alpine'] }),
+    );
+    expect(screened([...excluded, ...purchases]).counted.map(({ trade }) => trade)).toEqual(
+      purchases,
+    );
+  });
+
+  it('matches both Alliance subtotals only with the holders and a corroborating balance', () => {
+    const holders = ['alliance-mts i', 'alliance-mts ii', 'mts health'];
+    const lane = [
+      [40_491, 1_733_951, 'mts health'],
+      [8098, 346_838, 'alliance-mts i'],
+      [4049, 173_418, 'alliance-mts ii'],
+      [547_362, 24_560_510, 'oaktree'],
+    ] as const;
+    const detail = lane.map(([shares, sharesAfter, holder]) =>
+      by('Lane', { shares, sharesAfter, indirect: true, holders: [holder] }),
+    );
+    const fund = detail.map((row) => ({
+      ...row,
+      accession: 'fund',
+      owners: [...holders, 'oaktree'].map((name) => person(`${name} LLC`, '10% Owner')),
+      sharesAfter: row.shares === 547_362 ? 23_440_350 : row.sharesAfter,
+    }));
+    const summary = (name: string, sharesAfter: number, names: string[]) => [
+      by(name, { shares: 547_362, sharesAfter: 23_440_350, holders: ['oaktree'], indirect: true }),
+      by(name, { shares: 52_638, sharesAfter, holders: names, indirect: true }),
+    ];
+    const bendikson = summary('Bendikson', 22_254_207, holders);
+    const harmon = summary('Harmon', 2_254_207, holders);
+    const rows = [...detail, ...fund, ...bendikson, ...harmon];
+    expect(
+      screened([
+        ...detail,
+        ...fund,
+        ...harmon,
+        ...summary('Bendikson', 22_254_207, holders.toReversed()),
+      ]).shares,
+    ).toBe(600_000);
+    for (const input of [rows, rows.toReversed()]) {
+      expect(screened(input).shares).toBe(600_000);
+    }
+    expect(screened([...detail, ...fund, ...bendikson]).shares).toBe(652_638);
+    expect(
+      screened([...detail, ...fund, ...harmon, ...summary('Other', 22_254_207, ['mts health'])])
+        .shares,
+    ).toBe(652_638);
+  });
+
+  it('keeps eligible matches when a longer excluded filing reports the same lots', () => {
+    // Old Dominion Freight Line, 2010-10-13. Two reports repeat a lot and one lists a second.
+    const lot = { indirect: true, holders: ['trust one'], shares: 2650, sharesAfter: 133_179 };
+    const single = by('One', lot);
+    const pair = by('Two', lot);
+    const other = by('Three', { ...lot, owners: [person('Three', '10% Owner')] });
+    const rows = [single, pair, { ...pair }, other, { ...other }, { ...other, shares: 139 }];
+    expect(screened(rows)).toMatchObject({ insiders: 1, shares: 5300 });
+  });
+
+  it('keeps one eligible total when an excluded filing supplies the only breakdown', () => {
+    const owners = [person('Alpine LLC', '10% Owner')];
+    const excluded = [600, 400].map((shares) =>
+      by('fund', { owners, shares, sharesAfter: shares * 2 }),
+    );
+    const totals = ['Lee', 'Roe'].map((name) =>
+      by(name, { shares: 1000, sharesAfter: 2000, indirect: true, holders: ['alpine'] }),
+    );
+    expect(screened([...excluded, ...totals])).toMatchObject({ shares: 1000, insiders: 1 });
+  });
+
   it('has no value once a price can’t be used, whatever the others are worth', () => {
     const issuer = screened([
       by('One'),

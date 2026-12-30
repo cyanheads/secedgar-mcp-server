@@ -593,21 +593,122 @@ describe('dropRepeatedTrades', () => {
         }
       });
 
+      it('keeps direct purchases separate even when the total names the fund', () => {
+        const rows = [...parts, total()].map((row) => ({ ...row, indirect: false }));
+        expect(dropRepeatedTrades(rows).kept).toEqual(rows);
+      });
+
       it('counts them for another filing that repeats the total too', () => {
         const again = { ...total(), accession: 'partner', owners: owner('Roe Al') };
 
         expect(dropRepeatedTrades([again, total(), ...parts]).kept).toEqual(parts);
       });
 
+      it('matches at most one of two separate totals, including through a repeating filing', () => {
+        const first = total();
+        const second = total({ sharesAfter: 3_450_414 });
+        const copy = { ...first, accession: 'copy', owners: owner('Roe Al') };
+        for (const rows of [
+          [...parts, first, second, copy],
+          [copy, first, second, ...parts],
+          [second, first, ...parts, copy],
+        ]) {
+          const result = dropRepeatedTrades(rows);
+          expect(result.kept).toHaveLength(3);
+          expect(result.kept).toEqual(expect.arrayContaining(parts));
+          for (const { counted } of result.repeats) expect(result.kept).toContain(counted);
+        }
+      });
+
+      it('keeps the fund as evidence when the partner reports the parts first', () => {
+        const partner = parts.map((row) => ({
+          ...row,
+          accession: 'partner',
+          owners: owner('Summit GP LLC'),
+          holders: ['simcoe capital management'],
+        }));
+        for (const [first, next] of [
+          [parts, partner],
+          [partner, parts],
+        ] as const) {
+          for (const rows of [
+            [...first, ...next, total()],
+            [total(), ...first, ...next],
+          ]) {
+            const result = dropRepeatedTrades(rows);
+            expect(result.kept).toEqual(first);
+            for (const { counted } of result.repeats) expect(first).toContain(counted);
+          }
+        }
+      });
+
       it.each<[string, Change]>([
         ['of one share more', { shares: 75_208 }],
         ['whose row doesn’t name the fund', { holders: ['simcoe partners'] }],
-        ['held directly by someone who does', { indirect: false, holders: [] }],
+        ['held directly without naming a holder', { indirect: false, holders: [] }],
         ['that states no holding', { sharesAfter: undefined }],
         ['at another price', { price: 43.17 }],
         ['with an owner in common', { owners: owner('Simcoe Capital Management, LLC') }],
       ])('keeps a total %s apart', (_label, change) => {
         expect(dropRepeatedTrades([...parts, total(change)]).kept).toHaveLength(3);
+      });
+
+      it.each([
+        ['Common Stock', 'Series B Preferred'],
+        ['Class A Common Stock', 'Class B Common Stock'],
+        ['Series A Preferred', 'Series B Preferred'],
+        ['Class A-1 Common Stock', 'COMMON STOCK (Class A-3)'],
+        ['Class "B1" Preferred Shares', 'Class B2 Preferred Shares'],
+        ['Series II - Class E Shares', 'Series II - Class F Shares'],
+        ['Class B Reset Rate Cum Red Pref Stock, Series 2 (CHSCN)', 'Class B Pref Stock, Series 3'],
+      ])('keeps %s parts apart from a %s total', (title, other) => {
+        for (const sharesAfter of [3_211_800, 3_375_207]) {
+          const rows = [
+            ...parts.map((row) => ({ ...row, title })),
+            total({ title: other, sharesAfter }),
+          ];
+          expect(dropRepeatedTrades(rows).kept).toEqual(rows);
+        }
+      });
+
+      it('keeps two direct sides apart despite an indirect copy of the parts', () => {
+        const fund = parts.map((row) => ({ ...row, indirect: false }));
+        const partner = parts.map((row) => ({
+          ...row,
+          accession: 'gp',
+          owners: owner('Summit GP LLC'),
+          holders: ['simcoe capital management'],
+        }));
+        for (const sharesAfter of [3_211_800, 3_375_207]) {
+          const director = total({ indirect: false, sharesAfter });
+          for (const order of [
+            [...fund, ...partner],
+            [...partner, ...fund],
+          ]) {
+            for (const reports of [
+              [...order, director],
+              [director, ...order],
+            ]) {
+              const { kept } = dropRepeatedTrades(reports);
+              expect(kept).toContain(director);
+              expect(kept).toHaveLength(3);
+              expect(dropRepeatedTrades([...fund, director], reports).kept).toEqual([
+                ...fund,
+                director,
+              ]);
+            }
+          }
+        }
+      });
+
+      it.each([
+        ['Class A Common Stock', 'Class A Common Stockvv'],
+        ['COMMON STOCK (Class A-3)', 'COMMMON STOCK (Class A-3)'],
+        ['Class "B1" Preferred Shares', 'Preferred shares, class B1'],
+        ['Institutional Class Shares', 'Institutional Class Share'],
+      ])('does not infer a class conflict from %s and %s', (title, other) => {
+        const rows = parts.map((row) => ({ ...row, title }));
+        expect(dropRepeatedTrades([...rows, total({ title: other })]).kept).toEqual(rows);
       });
     });
 

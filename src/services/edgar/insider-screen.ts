@@ -67,8 +67,8 @@ function identity(trades: readonly InsiderTrade[]) {
  * One issuer's trades with each counted once, or `undefined` when no officer or director is behind
  * any of them. `trades` share an issuer and a code.
  *
- * Leaves out, in this order: filings by 10% owners alone; trades filed at zero shares, which mostly
- * give the size in a footnote; and trades another filing repeats. The owners of one filing are one
+ * Filings by 10% owners alone can connect eligible reports but never contribute rows or people.
+ * Trades filed at zero shares mostly give the size in a footnote. The owners of one filing are one
  * insider, and so are those of two filings that report one trade.
  */
 export function screenIssuer(trades: readonly InsiderTrade[]): ScreenedIssuer | undefined {
@@ -76,8 +76,10 @@ export function screenIssuer(trades: readonly InsiderTrade[]): ScreenedIssuer | 
   const [first] = byInsiders;
   if (!first) return;
   const sized = byInsiders.filter((trade) => trade.shares > 0);
-  // A fund that files as a 10% owner alone isn't counted, and still ties the directors who name it.
-  const { kept, repeats } = dropRepeatedTrades(sized, trades);
+  const { kept, repeats } = dropRepeatedTrades(
+    sized,
+    trades.filter((trade) => trade.shares > 0),
+  );
   const ciks = (trade: InsiderTrade) => trade.owners.map((owner) => owner.cik);
   const person = joinPeople([
     ...kept.map(ciks),

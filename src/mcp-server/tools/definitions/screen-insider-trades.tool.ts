@@ -317,7 +317,7 @@ export const screenInsiderTradesTool = tool('secedgar_screen_insider_trades', {
               .number()
               .optional()
               .describe(
-                'Trades without a usable price: none or zero filed, not in USD, per depositary share, too high for one share, or 50 times off its other trades.',
+                'Trades with no usable price: missing, zero, foreign currency, per depositary share, too high for one share, or an isolated day below 1/50 of the median and of prices before and after.',
               ),
             unsized_trades: z
               .number()

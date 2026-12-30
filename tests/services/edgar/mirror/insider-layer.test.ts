@@ -467,6 +467,27 @@ describe('the insider layer', () => {
       expect((await reasons('2026-08-18', '2026-08-18')).typo).toBeUndefined();
     });
 
+    it('keeps the BNED rights purchase despite later post-split trades and late filing', async () => {
+      post({
+        '2024q2': [],
+        '2024q3': [
+          {
+            accession: '0001634117-24-000063',
+            filed: '2024-07-16',
+            form: '4/A',
+            rows: [{ code: 'P', date: '2024-06-10', price: 0.05, shares: 208_200 }],
+          },
+          sale('first', '2024-07-08', 6.74),
+          sale('second', '2024-07-09', 7.29),
+          sale('third', '2024-07-10', 7.24),
+        ],
+      });
+      await sync();
+      const rows = await trades('P', '2024-06-10', '2024-06-10');
+      expect(rows).toMatchObject([{ price: 0.05, shares: 208_200 }]);
+      expect(rows[0]?.unpriced).toBeUndefined();
+    });
+
     it('calls no price under $100 too high, and still flags one far too low', async () => {
       // Basic Energy Services, December 2016: old stock near 0.42, and new stock at 36.11.
       const old = near.map(

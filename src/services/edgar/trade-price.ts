@@ -149,12 +149,6 @@ const costsThatMuch = (price: number, shares: number, title: string, footnotes: 
     PER_SHARE_ALONE.test(footnotes) ||
     (price <= HIGHEST_FUND_PREFERRED && /pref/i.test(title) && FUND_PREFERRED.test(title)));
 
-/** The side of the median a price is on when it is too far off to be one. */
-function sideOff(price: number, median: number): 'above' | 'below' | undefined {
-  if (price >= LOWEST_TOO_HIGH && price > median * MEDIAN_FACTOR) return 'above';
-  return price < median / MEDIAN_FACTOR ? 'below' : undefined;
-}
-
 /**
  * Why the filing itself gives no US dollar price per share, or `undefined` when it gives one.
  * `footnotes` is the text of every footnote on the price.
@@ -171,22 +165,19 @@ export function unstatedPrice(
 }
 
 /**
- * Why a trade's price can't be used, or `undefined` when it can: what the filing says of it, then
- * how far off it is. `median` is the median price of the issuer's trades in the same security
- * ({@link offMedian} takes it), absent when too few of them state one.
+ * Why the filing alone rules out a price, before {@link offMedian} compares nearby trades.
  */
 export function unpricedReason(
   trade: FiledPrice,
   footnotes = '',
-  median?: number,
-): UnpricedReason | undefined {
+): Exclude<UnpricedReason, 'off_median'> | undefined {
   const { price, shares = 0, title } = trade;
   const unstated = unstatedPrice(trade, footnotes);
   if (unstated || price === undefined) return unstated;
   if (price >= HIGHEST_PRICE && !costsThatMuch(price, shares, title, footnotes)) {
     return 'over_10000';
   }
-  return median && sideOff(price, median) ? 'off_median' : undefined;
+  return;
 }
 
 /** A trade with a price, and the date it is compared by. */
@@ -207,11 +198,26 @@ function sortedIndex(sorted: readonly number[], value: number): number {
   return low;
 }
 
+/** Both sides of the date need a much higher price. A second low day rules out an isolated dip. */
+function isolatedLowThreshold(nearby: readonly PricedTrade[], date: string, low: number): number {
+  let earlier = 0;
+  let later = 0;
+  for (const { traded, price } of nearby) {
+    if (traded === date) continue;
+    if (price < low) return 0;
+    if (traded < date) earlier = Math.max(earlier, price);
+    else later = Math.max(later, price);
+  }
+  return Math.min(earlier, later) / MEDIAN_FACTOR;
+}
+
 /**
  * The trades of one issuer whose price is far off the median of its trades in the same security
  * within `COMPARED_DAYS`, itself included, by the side it is on. `trades` are the issuer's trades
  * whose price is otherwise usable: a total among them would move the median. Goes through each
- * security's trades once, by date.
+ * security's trades by date. A reverse split can put every earlier price far below the median.
+ * Reject a low price only when confined to one date, with trades on both earlier and later days
+ * exceeding it by the same factor. A run of low prices can be the real prices among misfiled ones.
  */
 export function offMedian<T extends PricedTrade>(
   trades: Iterable<T>,
@@ -234,9 +240,16 @@ export function offMedian<T extends PricedTrade>(
       }
       if (near.length < MEDIAN_TRADES) continue;
       const median = near[Math.floor(near.length / 2)] as number;
+      const low = median / MEDIAN_FACTOR;
+      let surroundedBelow: number | undefined;
       for (const trade of ofDay) {
-        const side = sideOff(trade.price, median);
-        if (side) off[side].add(trade);
+        if (trade.price >= LOWEST_TOO_HIGH && trade.price > median * MEDIAN_FACTOR) {
+          off.above.add(trade);
+        }
+        if (trade.price >= low) continue;
+        // Only a low outlier needs this scan, shared by all the day's lots.
+        surroundedBelow ??= isolatedLowThreshold(alike.slice(first, next), date, low);
+        if (trade.price < surroundedBelow) off.below.add(trade);
       }
     }
   }

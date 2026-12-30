@@ -23,11 +23,9 @@ describe('unpricedReason', () => {
     expect(reason(10_000)).toBe('over_10000');
   });
 
-  it('reads the price only against a median the caller gives it', () => {
-    // Powell Industries' sale at 0.01, and Lucky Strike's purchase at 614 for 6.14.
-    expect(unpricedReason({ price: 0.01, title: COMMON }, '', 282.45)).toBe('off_median');
-    expect(unpricedReason({ price: 614, title: COMMON }, '', 6.23)).toBe('off_median');
-    expect(unpricedReason({ price: 311.4, title: COMMON }, '', 6.23)).toBeUndefined();
+  it('leaves possible decimal slips to the comparison with nearby trades', () => {
+    expect(reason(0.01)).toBeUndefined();
+    expect(reason(614)).toBeUndefined();
     expect(unstatedPrice({ price: 614, title: COMMON })).toBeUndefined();
   });
 
@@ -100,14 +98,6 @@ describe('unpricedReason', () => {
     const units = { price: 21_000, shares: 10, title: COMMON };
     expect(unpricedReason(units, 'New Taiwan Dollars')).toBe('other_currency');
     expect(unpricedReason({ ...units, shares: 1000 }, 'New Taiwan Dollars')).toBe('other_currency');
-  });
-
-  it('calls no price under $100 too high, however low the median is', () => {
-    // Basic Energy Services, 0001123292-16-003126: new stock at 36.11 after a restructuring, old at 0.42.
-    expect(unpricedReason({ price: 36.11, title: COMMON }, '', 0.42)).toBeUndefined();
-    expect(unpricedReason({ price: 99.99, title: COMMON }, '', 0.42)).toBeUndefined();
-    expect(unpricedReason({ price: 100, title: COMMON }, '', 0.42)).toBe('off_median');
-    expect(unpricedReason({ price: 100, title: COMMON }, '', 2)).toBeUndefined();
   });
 
   it.each([
@@ -199,6 +189,25 @@ describe('offMedian', () => {
   ];
   const slipped = trade('2026-09-01', 614);
 
+  it.each([
+    // Powell Industries, Synacor and Lucky Strike.
+    [0.01, 282.45, 'below'],
+    [0.05, 5, 'below'],
+    [614, 6.23, 'above'],
+    [311.4, 6.23, undefined],
+    // Basic Energy Services: new stock at 36.11 after a restructuring, old at 0.42.
+    [36.11, 0.42, undefined],
+    [99.99, 0.42, undefined],
+    [100, 0.42, 'above'],
+    [100, 2, undefined],
+    [0.05, 2.5, undefined],
+  ] as const)('judges %d against a median of %d', (price, median, side) => {
+    const target = trade('2026-09-01', price);
+    const { above, below } = offMedian([target, ...near.map((row) => trade(row.traded, median))]);
+    expect([...above]).toEqual(side === 'above' ? [target] : []);
+    expect([...below]).toEqual(side === 'below' ? [target] : []);
+  });
+
   it('tells a price far above the median from one far below it', () => {
     const low = trade('2026-09-01', 0.05);
     const { above, below } = offMedian([...near, slipped, low]);
@@ -209,6 +218,44 @@ describe('offMedian', () => {
 
   it('answers the same whatever order the trades come in', () => {
     expect([...offMedian([slipped, ...near.toReversed()]).above]).toEqual([slipped]);
+  });
+
+  it('requires a price over 50 times as high on both earlier and later days', () => {
+    const low = trade('2026-09-01', 0.05);
+    const sameDay = trade(low.traded, 5);
+    const before = trade('2026-08-02', 5);
+    const after = trade('2026-10-01', 5);
+    expect([...offMedian([low, sameDay, before, after]).below]).toEqual([low]);
+    for (const other of [
+      sameDay,
+      trade('2026-08-01', 5),
+      trade('2026-08-02', 2.5),
+      trade('2026-08-02', 5, 'Class B'),
+    ]) {
+      expect(offMedian([low, sameDay, other, after, after]).below.size).toBe(0);
+    }
+    expect(offMedian([low, sameDay, before, before]).below.size).toBe(0);
+    expect(offMedian([low, before, after]).below.size).toBe(0);
+  });
+
+  it('keeps a run of low prices even with much higher prices on the same dates', () => {
+    // MagneGas, 0001140361-10-040063 and 0001140361-10-043706. Codes S and P on each
+    // date, with identical sizes and balances despite the different prices.
+    const reports = [
+      trade('2010-09-29', 0.23),
+      trade('2010-09-30', 0.27),
+      trade('2010-10-01', 0.28),
+      trade('2010-09-29', 23.2),
+      trade('2010-09-30', 27.4),
+      trade('2010-10-01', 28.5),
+    ];
+    expect([...offMedian(reports).below]).toEqual([]);
+    const middle = trade('2010-09-30', 0.27);
+    const high = reports.slice(3);
+    expect([...offMedian([middle, ...high]).below]).toEqual([middle]);
+    expect(offMedian([middle, ...high, trade('2010-10-01', 0.27)]).below.size).toBe(0);
+    const sameDay = trade('2010-09-30', 0.28);
+    expect([...offMedian([middle, ...high, sameDay]).below]).toEqual([middle, sameDay]);
   });
 
   it('needs four trades, the one judged among them', () => {

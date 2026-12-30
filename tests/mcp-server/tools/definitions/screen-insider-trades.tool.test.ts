@@ -368,6 +368,75 @@ describe('the list', () => {
 });
 
 describe('the dataframe', () => {
+  it('stages only eligible TKO reports and includes a priced BNED purchase at the floor', async () => {
+    const registerDataframe = vi.fn(async (_ctx: unknown, { rows }: RegisterDataframeOptions) => ({
+      tableName: 'df_ABCDE_FGHIJ',
+      rowCount: rows.length,
+      expiresAt: '2026-10-01T00:00:00.000Z',
+      columnSchema: [],
+    }));
+    vi.mocked(getCanvasBridge).mockReturnValue({ registerDataframe } as never);
+    const reports = [
+      ['fund', 'Endeavor Group Holdings, Inc.', false],
+      ['durban', 'Durban Egon', true],
+      ['emanuel', 'Emanuel Ariel', true],
+    ] as const;
+    const purchases = [
+      [600, 154.58, 1_686_968],
+      [1202, 155.42, 1_629_080],
+      [9201, 156.85, 1_697_371],
+      [62_597, 157.78, 1_759_968],
+      [20_561, 158.47, 1_780_529],
+    ] as const;
+    const tko = reports.flatMap(([accession, name, officerOrDirector]) =>
+      purchases.map(([shares, price, balance]) => ({
+        ...TRADE,
+        accession,
+        issuerTicker: 'TKO',
+        issuerName: 'TKO Group Holdings, Inc.',
+        issuerCik: '0001973266',
+        owners: [
+          {
+            cik: accession,
+            name,
+            officerOrDirector,
+            relationship: officerOrDirector ? 'Director' : '10% Owner',
+          },
+        ],
+        indirect: true,
+        holders:
+          accession === 'durban'
+            ? ['endeavor operating', 'endeavor group']
+            : ['endeavor operating'],
+        shares,
+        price,
+        sharesAfter: accession === 'durban' && shares === 1202 ? 1_688_170 : balance,
+      })),
+    );
+    const bned = {
+      ...TRADE,
+      issuerCik: '0001634117',
+      issuerTicker: 'BNED',
+      issuerName: 'Barnes & Noble Education, Inc.',
+      shares: 208_200,
+      price: 0.05,
+    };
+    store([tko, [bned]]);
+    const result = await run({ min_insiders: 1, min_value_usd: 10_410 });
+    expect(result.structuredContent).toMatchObject({
+      issuers: [
+        { issuer_ticker: 'TKO', trades: 5, insiders: 1, shares: 94_161, value_usd: 14_857_596.02 },
+        { issuer_ticker: 'BNED', trades: 1, value_usd: 10_410 },
+      ],
+    });
+    expect(allText(result)).toContain('94,161 shares');
+    expect(allText(result)).toContain('$10,410');
+    const { rows } = at(at(registerDataframe.mock.calls), 1) as RegisterDataframeOptions;
+    expect(rows).toHaveLength(6);
+    expect(rows.slice(0, 5).map((r) => r.accession_number)).toEqual(Array(5).fill('durban'));
+    expect(rows[5]).toMatchObject({ price_per_share: 0.05, unpriced: null });
+  });
+
   it('stages the counted trades of every issuer found, past limit, with why a price is unusable', async () => {
     const registerDataframe = vi.fn(async (_ctx: unknown, { rows }: RegisterDataframeOptions) => ({
       tableName: 'df_ABCDE_FGHIJ',

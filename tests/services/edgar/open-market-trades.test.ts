@@ -359,6 +359,14 @@ describe('openMarketByMonth', () => {
       expect(totals([SALE]).repeats).toEqual([]);
     });
 
+    it('counts a director’s second equal sale separately from the fund’s parts', () => {
+      const first = { ...director('Director', '123'), shares_owned_after: 6_000_000 };
+      const second = { ...first, shares_owned_after: 880_901 };
+      const result = totals([...funds, first, second]);
+      expect(result.months).toMatchObject([{ sales: 4, sellers: 1, sold_usd: 441_880_625.68 }]);
+      expect(result.repeats).toEqual([{ counted: funds[0], repeat: first }]);
+    });
+
     it('reads who holds the shares from the footnote on the holding', () => {
       const cited = directors.map(
         (row): Row => ({

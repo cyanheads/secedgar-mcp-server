@@ -345,6 +345,25 @@ const tradeButHolding = (row: TradeFacts) =>
     [row.title, row.shares],
   ]);
 
+/** "Institutional Class Shares" and "Class of Beneficial Interest" state no class code. */
+const DESIGNATIONS = [
+  /\bclass\s+"?(?!shar(?:es?)?\b|of\b|units?\b)([a-z0-9]+(?:-[a-z0-9]+)*)\b/i,
+  /\bseries\s+"?([a-z0-9]+(?:-[a-z0-9]+)*)\b/i,
+];
+
+/** A missing designation is common, but two explicit and different ones identify different stock. */
+function conflictingTitles(a: string, b: string): boolean {
+  if (a === b) return false;
+  const common = /\bcommon\b/i;
+  const preferred = /\bpref(?:erred)?\b/i;
+  if ((common.test(a) && preferred.test(b)) || (common.test(b) && preferred.test(a))) return true;
+  return DESIGNATIONS.some((pattern) => {
+    const x = pattern.exec(a)?.[1]?.toLowerCase();
+    const y = pattern.exec(b)?.[1]?.toLowerCase();
+    return x !== undefined && y !== undefined && x !== y;
+  });
+}
+
 /** One report of a trade, with what ties it to another's. */
 interface TradeReport<T> {
   /** The organizations it names that file on the trade themselves. */
@@ -427,6 +446,84 @@ function joinOtherHoldings<T extends TradeFacts>(
 }
 
 /**
+ * A matched subtotal can corroborate an indirect report with a different closing balance.
+ * Require both sums to agree with all the lots naming those holders on one filing. At least
+ * two holders must themselves file on the lots. Never choose a subset to make a sum fit.
+ */
+function matchSubtotals<T extends TradeFacts>(
+  sides: readonly FilingSide<T>[],
+  reportsByPart: Map<T, T[]>,
+  repeated: Map<T, T>,
+  countedRow: (row: T) => T,
+  organizationsOf: OrganizationsOf,
+  eligible: ReadonlySet<T> | undefined,
+): void {
+  for (const [part, reports] of reportsByPart) {
+    if (reports.length < 2) continue;
+    for (const subtotal of reports) {
+      if (
+        !subtotal.indirect ||
+        subtotal.shares === part.shares ||
+        subtotal.holders.length < 2 ||
+        subtotal.sharesAfter === undefined
+      )
+        continue;
+      const holders = new Set(subtotal.holders);
+      const copies = [...reportsByPart.keys()].filter(
+        (row) =>
+          row.indirect &&
+          row.shares === subtotal.shares &&
+          row.title === subtotal.title &&
+          row.holders.length === holders.size &&
+          row.holders.every((name) => holders.has(name)),
+      );
+      if (!copies.length) continue;
+      for (const side of sides) {
+        if (side.rows.length < 2) continue;
+        const named = new Set<string>();
+        const lots = side.rows.filter((lot) => {
+          if (lot.title !== subtotal.title) return false;
+          const filings = reportsByPart.get(countedRow(lot));
+          const filers = filings
+            ?.filter((row) => row.shares === lot.shares)
+            .flatMap(organizationsOf);
+          const common = lot.holders.filter((name) => holders.has(name) && filers?.includes(name));
+          for (const name of common) named.add(name);
+          return common.length > 0;
+        });
+        if (lots.length < 2 || named.size < 2) continue;
+        const { shares, after } = filingSide(lots, side.names);
+        if (
+          after === undefined ||
+          !sameShares(shares, subtotal.shares) ||
+          !sameShares(after, subtotal.sharesAfter)
+        )
+          continue;
+        const counts = lots.map(countedRow);
+        if (
+          new Set(counts).size !== lots.length ||
+          counts.some((row) => eligible && !eligible.has(row))
+        )
+          continue;
+        const evidence = tradeReports([subtotal, ...lots], named, organizationsOf);
+        const target = counts[0] as T;
+        for (const copy of copies) {
+          const group = reportsByPart.get(copy);
+          if (!group || counts.includes(copy)) continue;
+          const candidate = tradeReports(group, named, organizationsOf);
+          if (separate(candidate, evidence)) continue;
+          repeated.set(copy, target);
+          evidence.push(...candidate);
+          reportsByPart.get(target)?.push(...group);
+          reportsByPart.delete(copy);
+        }
+        break;
+      }
+    }
+  }
+}
+
+/**
  * Leaves out trades other filings also report, so each counts once. Rows of two `related` filings
  * are one trade when they agree on issuer, code, date, title, shares, price, and shares owned after.
  * A filer may also report the group's total in one row where another lists each fund, so a whole
@@ -435,14 +532,14 @@ function joinOtherHoldings<T extends TradeFacts>(
  * shares owned after come last, with the same two shapes and a closer tie (`tied`): rows alike in all
  * else, then a row that gives another filing's total. A row stating no holding repeats none.
  *
- * `reports` are every report of the trades when `rows` leaves some out: they are read only for the
- * organizations that file on a trade.
+ * `reports` includes filings the screen excludes. A report can connect two eligible filings,
+ * but neither the counted row nor a repeat in the result can be an excluded report.
  *
  * Rows filed again with another price go first (`replacedRows`).
  */
 export function dropRepeatedTrades<T extends TradeFacts>(
   rows: readonly T[],
-  reports: readonly TradeFacts[] = rows,
+  reports: readonly T[] = rows,
 ): { kept: T[]; repeats: RepeatedTrade<T>[] } {
   /** The row each row left out repeats, which a later rule can leave out in turn. */
   const repeated = new Map<T, T>();
@@ -450,7 +547,7 @@ export function dropRepeatedTrades<T extends TradeFacts>(
     const counted = repeated.get(row);
     return counted ? countedRow(counted) : row;
   };
-  const filings = Map.groupBy(rows, (row) => row.accession);
+  const filings = Map.groupBy(reports, (row) => row.accession);
   for (const { counted, repeat } of replacedRows(rows, filings)) repeated.set(repeat, counted);
 
   const names = new Map<string, FilingNames>();
@@ -469,10 +566,26 @@ export function dropRepeatedTrades<T extends TradeFacts>(
     reports.filter((row) => organizationsOf(row).length > 0),
     tradeButHolding,
   );
+  const momentOf = (row: T) =>
+    JSON.stringify([row.issuerCik, row.code, row.traded, row.price ?? null]);
   const moments = Map.groupBy(
     rows.filter((row) => !repeated.has(row)),
-    (row) => JSON.stringify([row.issuerCik, row.code, row.traded, row.price ?? null]),
+    momentOf,
   );
+  const eligible = reports.length === rows.length ? undefined : new Set(rows);
+  if (eligible) {
+    /**
+     * Eligible rows go first even if the fund filed earlier. A single eligible filing has
+     * nothing to match, and its own rows must never be joined through an excluded filing.
+     */
+    for (const [key, moment] of moments) {
+      if (moment.every((row) => row.accession === moment[0]?.accession)) moments.delete(key);
+    }
+    for (const report of reports) {
+      if (!eligible.has(report)) moments.get(momentOf(report))?.push(report);
+    }
+  }
+  const canCount = (side: FilingSide<T>) => !eligible || eligible.has(side.rows[0] as T);
   for (const moment of moments.values()) {
     if (moment.length < 2) continue;
     const byFiling = Map.groupBy(moment, (row) => row.accession);
@@ -482,17 +595,48 @@ export function dropRepeatedTrades<T extends TradeFacts>(
     sides.sort((a, b) => b.rows.length - a.rows.length);
 
     const whole: FilingSide<T>[] = [];
+    const bridges: { detail: T[]; summary: T[] }[] = [];
     for (const side of sides) {
       const { after, shares } = side;
+      const eligibleSide = canCount(side);
       const twin =
         after !== undefined &&
-        whole.find(
-          (kept) =>
-            kept.after !== undefined &&
-            sameShares(kept.shares, shares) &&
-            sameShares(kept.after, after) &&
-            related(kept, side),
-        );
+        whole.find((kept) => {
+          if (
+            kept.after === undefined ||
+            !sameShares(kept.shares, shares) ||
+            !sameShares(kept.after, after) ||
+            side.rows.some((row) =>
+              kept.rows.some((part) => conflictingTitles(row.title, part.title)),
+            ) ||
+            !related(kept, side)
+          )
+            return false;
+          // An indirect copy of a direct breakdown cannot make a second direct trade its total.
+          if (
+            side.direct === shares &&
+            kept.rows.length > side.rows.length &&
+            sides.some(
+              (candidate) =>
+                candidate.direct === candidate.shares &&
+                candidate.rows.length === kept.rows.length &&
+                candidate.after !== undefined &&
+                sameShares(candidate.after, after) &&
+                sameShares(candidate.shares, shares) &&
+                related(candidate, kept),
+            )
+          )
+            return false;
+          /**
+           * An excluded breakdown can explain a director's summary only if eligible
+           * reports account for every part. The row matches below establish that.
+           */
+          if (eligibleSide && !canCount(kept)) {
+            bridges.push({ detail: kept.rows, summary: side.rows });
+            return false;
+          }
+          return true;
+        });
       if (twin) {
         // Each beside the row it equals, and a total beside the first of the rows it adds up.
         const left = [...twin.rows];
@@ -503,6 +647,16 @@ export function dropRepeatedTrades<T extends TradeFacts>(
       } else whole.push(side);
     }
 
+    /**
+     * A longer filing can explain a shorter one's total. For individual lots, however,
+     * even the longest excluded filing must not take priority over a director's report.
+     */
+    if (eligible) {
+      const eligibleFirst = (a: FilingSide<T>, b: FilingSide<T>) =>
+        Number(canCount(b)) - Number(canCount(a));
+      whole.sort(eligibleFirst);
+      sides.sort(eligibleFirst);
+    }
     const counted = new Map<string, FilingSide<T>[]>();
     for (const { rows: filed, names: filer } of whole) {
       // A filing's own rows never repeat each other, and each of them repeats one row at most.
@@ -527,10 +681,12 @@ export function dropRepeatedTrades<T extends TradeFacts>(
     );
     /** Each trade of `alike` that still counts, the row that counts first among its reports. */
     const tradesOf = (alike: readonly T[]) =>
-      [...Map.groupBy(alike, countedRow)].flatMap(([counts, ofTrade]) =>
-        // Not the reports that a row of another size counts for, as a total's parts do.
-        ofTrade[0] === counts ? [ofTrade] : [],
-      );
+      [...Map.groupBy(alike, countedRow)].flatMap(([counts, ofTrade]) => {
+        // A total points at a part of a different size. Only join like-sized reports.
+        if (ofTrade[0] === counts) return [ofTrade];
+        if (!ofTrade.includes(counts)) return [];
+        return [[counts, ...ofTrade.filter((row) => row !== counts)]];
+      });
     // Rows alike but for the holding.
     for (const [key, alike] of Map.groupBy(stated, tradeButHolding)) {
       const filers = new Set(byOrganizations.get(key)?.flatMap(organizationsOf));
@@ -543,18 +699,49 @@ export function dropRepeatedTrades<T extends TradeFacts>(
         for (const row of others) if (!repeated.has(row)) repeated.set(row, counts as T);
       }
     }
-    // A row that gives as a total what a fund's own filing lists in parts.
-    for (const { after, rows: listed, shares } of sides) {
-      if (after === undefined || listed.length < 2 || listed.some((row) => repeated.has(row))) {
-        continue;
+    for (const { detail, summary } of bridges) {
+      const counts = detail.map(countedRow);
+      if (!counts.every((row) => eligible?.has(row))) continue;
+      const target = counts.find((row) => !summary.includes(row));
+      if (!target) continue;
+      for (const row of summary) {
+        if (!counts.includes(row) && !repeated.has(row)) repeated.set(row, target);
       }
+    }
+    /**
+     * A fund can be the repeat of a partner's breakdown. Retain the evidence of every
+     * report of each part, including totals already assigned to these parts.
+     */
+    if (!sides.some((side) => side.rows.length > 1)) continue;
+    const reportsByPart = Map.groupBy(stated, countedRow);
+    matchSubtotals(sides, reportsByPart, repeated, countedRow, organizationsOf, eligible);
+    for (const { after, rows: listed, shares } of sides) {
+      if (after === undefined || listed.length < 2) continue;
       const filers = new Set(listed.flatMap(organizationsOf));
       if (filers.size === 0) continue;
-      const parts = tradeReports(listed, filers, organizationsOf);
+      const counts = listed.map(countedRow);
+      if (
+        (eligible && counts.some((row) => !eligible.has(row))) ||
+        new Set(counts).size !== listed.length ||
+        listed.some((row, i) => tradeButHolding(row) !== tradeButHolding(counts[i] as T))
+      )
+        continue;
+      const parts = tradeReports(
+        counts.flatMap((row) => reportsByPart.get(row) ?? []),
+        filers,
+        organizationsOf,
+      );
       for (const ofTotal of tradesOf(stated.filter((row) => sameShares(row.shares, shares)))) {
         const total = tradeReports(ofTotal, filers, organizationsOf);
+        if (total.some(({ row }) => !row.indirect) && parts.some(({ row }) => !row.indirect))
+          continue;
+        if (ofTotal.some((row) => listed.some((part) => conflictingTitles(row.title, part.title))))
+          continue;
         if (tied(total, parts) && !separate(total, parts)) {
-          repeated.set(ofTotal[0] as T, listed[0] as T);
+          const first = counts[0] as T;
+          repeated.set(ofTotal[0] as T, first);
+          parts.push(...total);
+          reportsByPart.get(first)?.push(...ofTotal);
         }
       }
     }
