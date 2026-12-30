@@ -17,7 +17,7 @@ import type {
   InsiderTradeQuery,
   TradeOwner,
 } from '../insider-trade.js';
-import { MEDIAN_TRADES, type UnpricedReason, unpricedReason } from '../trade-price.js';
+import { COMPARED_DAYS, offMedian, type UnpricedReason, unpricedReason } from '../trade-price.js';
 import { type DataSetLoad, type StoredDataSet, storedDataSets } from './data-set-mirror.js';
 import type { FiledRow, InsiderFiling, OpenMarketTrade } from './insider-filing.js';
 
@@ -268,14 +268,6 @@ export function readInsiderCoverage(db: SqliteHandle): InsiderCoverage | undefin
 // Reading trades
 // ---------------------------------------------------------------------------
 
-/**
- * Days either side of a trade whose prices its own is compared with. Two trades of one security a
- * year apart can differ fifty times over without an error, through a reverse split above all: over
- * three quarters of 2026, 90 days put a real price 49 times off and every stored trade put seven past
- * it, while 30 days left the nearest real one at 39 times and caught the same three typing errors.
- */
-const COMPARED_DAYS = 30;
-
 interface StoredFiling {
   accession: string;
   amends: string | null;
@@ -386,50 +378,25 @@ function restatedTrades(db: SqliteHandle) {
   };
 }
 
-/** Where `value` is, or would go, in `sorted`. */
-function sortedIndex(sorted: readonly number[], value: number): number {
-  let [low, high] = [0, sorted.length];
-  while (low < high) {
-    const middle = (low + high) >>> 1;
-    if ((sorted[middle] as number) < value) low = middle + 1;
-    else high = middle;
-  }
-  return low;
-}
-
 /**
- * The trades of one issuer whose price is `off_median`: far from the median of the issuer's trades
- * in the same security within `COMPARED_DAYS` of it, itself included. The answer is the trade's own,
- * whatever window a caller asks for. Goes through each security's trades once, by date.
+ * Why each trade's price can't be used, for those of one issuer that have a reason. A stored
+ * `over_10000` is judged again from what the row says of its size and security, so a row keeps no
+ * verdict of the rule it was loaded under. That comes before the median, which only usable prices make.
  */
-function offMedian(trades: readonly StoredTrade[]): ReadonlySet<StoredTrade> {
-  const off = new Set<StoredTrade>();
-  const priced = trades.flatMap((trade) =>
-    trade.price !== null && trade.unpriced === null ? { price: trade.price, trade } : [],
-  );
-  for (const [title, unordered] of Map.groupBy(priced, ({ trade }) => trade.title)) {
-    if (unordered.length < MEDIAN_TRADES) continue;
-    const alike = unordered.toSorted((a, b) => (a.trade.traded < b.trade.traded ? -1 : 1));
-    /** The prices of `alike` from `first` up to `next`, sorted. */
-    const near: number[] = [];
-    let first = 0;
-    let next = 0;
-    for (const [date, ofDay] of Map.groupBy(alike, ({ trade }) => trade.traded)) {
-      const [from, to] = [shiftDate(date, -COMPARED_DAYS), shiftDate(date, COMPARED_DAYS)];
-      for (let added = alike[next]; added && added.trade.traded <= to; added = alike[++next]) {
-        near.splice(sortedIndex(near, added.price), 0, added.price);
-      }
-      for (let past = alike[first]; past && past.trade.traded < from; past = alike[++first]) {
-        near.splice(sortedIndex(near, past.price), 1);
-      }
-      if (near.length < MEDIAN_TRADES) continue;
-      const median = near[Math.floor(near.length / 2)];
-      for (const { price, trade } of ofDay) {
-        if (unpricedReason({ price, title }, '', median)) off.add(trade);
-      }
-    }
-  }
-  return off;
+function unpricedTrades(trades: readonly StoredTrade[]): ReadonlyMap<StoredTrade, UnpricedReason> {
+  const reasons = new Map<StoredTrade, UnpricedReason>();
+  const usable = trades.flatMap((trade) => {
+    const { title, traded, unpriced } = trade;
+    const filed = { price: trade.price ?? undefined, shares: trade.shares ?? undefined, title };
+    const reason = unpriced === 'over_10000' ? unpricedReason(filed) : unpriced;
+    if (reason) reasons.set(trade, reason);
+    return reason || filed.price === undefined
+      ? []
+      : { ...filed, price: filed.price, trade, traded };
+  });
+  const { above, below } = offMedian(usable);
+  for (const { trade } of [...above, ...below]) reasons.set(trade, 'off_median');
+  return reasons;
 }
 
 /** Reads the open-market trades of one issuer that match a query, each issuer in one consistent view. */
@@ -453,7 +420,7 @@ function issuerTrades(db: SqliteHandle, { code, tradedFrom, tradedTo }: InsiderT
       const trades = near
         .all(issuer, from, to)
         .filter(({ filed, id, load }) => filed <= (visible.get(load) ?? '') && !restated.has(id));
-      const off = offMedian(trades);
+      const unpriced = unpricedTrades(trades);
       const issuerCik = String(issuer).padStart(10, '0');
       const ownersOf = new Map<number, TradeOwner[]>();
       return trades
@@ -461,7 +428,7 @@ function issuerTrades(db: SqliteHandle, { code, tradedFrom, tradedTo }: InsiderT
         .map((trade): InsiderTrade => {
           const owners = ownersOf.get(trade.filing) ?? storedOwners(trade.owners);
           ownersOf.set(trade.filing, owners);
-          const unpriced = trade.unpriced ?? (off.has(trade) ? 'off_median' : undefined);
+          const reason = unpriced.get(trade);
           return {
             accession: trade.accession,
             code: trade.code,
@@ -480,7 +447,7 @@ function issuerTrades(db: SqliteHandle, { code, tradedFrom, tradedTo }: InsiderT
             ...(trade.nature !== null && { nature: trade.nature }),
             ...(trade.price !== null && { price: trade.price }),
             ...(trade.shares_after !== null && { sharesAfter: trade.shares_after }),
-            ...(unpriced && { unpriced }),
+            ...(reason && { unpriced: reason }),
           };
         });
     });

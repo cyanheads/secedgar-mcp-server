@@ -76,7 +76,8 @@ export function screenIssuer(trades: readonly InsiderTrade[]): ScreenedIssuer | 
   const [first] = byInsiders;
   if (!first) return;
   const sized = byInsiders.filter((trade) => trade.shares > 0);
-  const { kept, repeats } = dropRepeatedTrades(sized);
+  // A fund that files as a 10% owner alone isn't counted, and still ties the directors who name it.
+  const { kept, repeats } = dropRepeatedTrades(sized, trades);
   const ciks = (trade: InsiderTrade) => trade.owners.map((owner) => owner.cik);
   const person = joinPeople([
     ...kept.map(ciks),

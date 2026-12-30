@@ -16,7 +16,7 @@ import {
   type RepeatedTrade,
   type TradeFacts,
 } from './repeated-trades.js';
-import { unstatedPrice } from './trade-price.js';
+import { offMedian, unpricedReason } from './trade-price.js';
 
 /** What a month's totals read of a transaction row. */
 interface TradeRow
@@ -44,7 +44,7 @@ interface TradeRow
   reporting_person_cik?: string;
 }
 
-/** One month's open-market trades. An amount is absent when one of its trades states no usable price or no size. */
+/** One month's open-market trades. An amount is absent when one of its trades has no usable price or no size. */
 export interface OpenMarketMonth {
   /** Distinct reporting persons, a joint filing counting as its first and the filers of one trade as one. */
   buyers: number;
@@ -57,7 +57,7 @@ export interface OpenMarketMonth {
   sold_usd?: number;
 }
 
-/** One side of a month, `usd` undefined once a trade without a price or share count joins it. */
+/** One side of a month, `usd` undefined once a trade without a usable price or a share count joins it. */
 interface Side {
   people: Set<string>;
   trades: number;
@@ -69,7 +69,8 @@ const emptySide = (): Side => ({ people: new Set(), trades: 0, usd: 0 });
 /** A sum of price × shares to the cent, dropping the binary noise of the addition. */
 export const cents = (usd: number) => Math.round(usd * 100) / 100;
 
-const personOf = (row: TradeRow) => row.reporting_person_cik ?? row.reporting_person;
+/** The reporting owner a row is under: the CIK, or the name when the row has none. */
+export const personOf = (row: TradeRow) => row.reporting_person_cik ?? row.reporting_person;
 
 /** A trade as `dropRepeatedTrades` reads it, beside the row it came from. */
 interface RowFacts<Row> extends TradeFacts {
@@ -84,6 +85,34 @@ interface TradeFilings {
   issuerName: string;
 }
 
+/** What the totals and the price rules read of a row, its shares zero when only a footnote gives them. */
+type CountedRow<Row> = Pick<
+  RowFacts<Row>,
+  'code' | 'issuerCik' | 'price' | 'row' | 'shares' | 'title' | 'traded'
+>;
+
+/**
+ * The price of each row that states one share's in US dollars. A stated price can still have lost its
+ * decimal point, so each is compared with the others of its issuer and security. One far below them
+ * stays: most are real, from before a reverse split or on a founder's shares.
+ */
+function usablePrices<Row extends TradeRow>(
+  trades: readonly CountedRow<Row>[],
+  footnotes: TradeFilings['footnotes'],
+): ReadonlyMap<Row, number> {
+  const usable = trades.flatMap((trade) => {
+    const { price, row } = trade;
+    const texts = footnotes.get(row.accession_number);
+    const notes = citedTexts(row.footnotes, texts, PRICE_FOOTNOTE_FIELDS);
+    return price === undefined || unpricedReason(trade, notes.join(' ')) ? [] : { ...trade, price };
+  });
+  const prices = new Map(usable.map(({ price, row }) => [row, price]));
+  for (const ofIssuer of Map.groupBy(usable, ({ issuerCik }) => issuerCik).values()) {
+    for (const { row } of offMedian(ofIssuer).above) prices.delete(row);
+  }
+  return prices;
+}
+
 /**
  * Totals of the code P and S rows by transaction month, newest first, and each row left out as a
  * trade another filing reports. Leaves out derivative rows, and rows a Form 4/A restates, whose
@@ -93,13 +122,22 @@ export function openMarketByMonth<Row extends TradeRow>(
   rows: Iterable<Row>,
   { footnotes, issuerName }: TradeFilings,
 ): { months: OpenMarketMonth[]; repeats: RepeatedTrade<Row>[] } {
-  const counted: Array<{ code: 'P' | 'S'; month: string; row: Row }> = [];
+  const counted: CountedRow<Row>[] = [];
   const facts: RowFacts<Row>[] = [];
   for (const row of rows) {
     const { transaction_code: code, transaction_date: traded, ownership_nature: nature } = row;
     if ((code !== 'P' && code !== 'S') || !traded || row.is_derivative || row.amended_by) continue;
-    counted.push({ code, month: traded.slice(0, 7), row });
-    if (!row.shares_traded) continue;
+    const trade: CountedRow<Row> = {
+      code,
+      issuerCik: row.issuer_cik ?? '',
+      price: row.price_per_share,
+      row,
+      shares: Math.abs(row.shares_traded ?? 0),
+      title: row.security_title,
+      traded,
+    };
+    counted.push(trade);
+    if (!trade.shares) continue;
     const notes = citedTexts(
       row.footnotes,
       footnotes.get(row.accession_number),
@@ -107,24 +145,18 @@ export function openMarketByMonth<Row extends TradeRow>(
     );
     const ownership = [nature ?? '', ...notes];
     facts.push({
-      row,
+      ...trade,
       accession: row.accession_number,
-      code,
       filed: row.filing_date,
       holderInExhibit: pointsToExhibit(ownership),
       holders: holderNames(ownership, row.issuer_name ?? issuerName),
       indirect: row.ownership_type === 'indirect',
-      issuerCik: row.issuer_cik ?? '',
       nature,
       owners: [
         { cik: personOf(row), name: row.reporting_person },
         ...(row.joint_filers ?? []).map(({ cik, name }) => ({ cik: cik ?? name, name })),
       ],
-      price: row.price_per_share,
-      shares: Math.abs(row.shares_traded),
       sharesAfter: row.shares_owned_after,
-      title: row.security_title,
-      traded,
     });
   }
 
@@ -137,9 +169,11 @@ export function openMarketByMonth<Row extends TradeRow>(
     repeats.map(({ counted: kept, repeat }) => [personOf(kept), personOf(repeat)]),
   );
 
+  const prices = usablePrices(counted, footnotes);
   const months = new Map<string, Record<'P' | 'S', Side>>();
-  for (const { code, month, row } of counted) {
+  for (const { code, row, shares, traded } of counted) {
     if (repeated.has(row)) continue;
+    const month = traded.slice(0, 7);
     let sides = months.get(month);
     if (!sides) {
       sides = { P: emptySide(), S: emptySide() };
@@ -148,20 +182,11 @@ export function openMarketByMonth<Row extends TradeRow>(
     const side = sides[code];
     side.trades++;
     side.people.add(person(personOf(row)));
-    const { price_per_share: price, shares_traded: shares } = row;
-    const notes = citedTexts(
-      row.footnotes,
-      footnotes.get(row.accession_number),
-      PRICE_FOOTNOTE_FIELDS,
-    );
+    const price = prices.get(row);
     side.usd =
-      side.usd === undefined ||
-      // Zero is a trade whose size is only in a footnote.
-      !shares ||
-      price === undefined ||
-      unstatedPrice({ price, title: row.security_title }, notes.join(' '))
+      side.usd === undefined || !shares || price === undefined
         ? undefined
-        : side.usd + Math.abs(shares) * price;
+        : side.usd + shares * price;
   }
   return {
     repeats,

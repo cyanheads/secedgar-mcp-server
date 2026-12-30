@@ -467,6 +467,98 @@ describe('the insider layer', () => {
       expect((await reasons('2026-08-18', '2026-08-18')).typo).toBeUndefined();
     });
 
+    it('calls no price under $100 too high, and still flags one far too low', async () => {
+      // Basic Energy Services, December 2016: old stock near 0.42, and new stock at 36.11.
+      const old = near.map(
+        ({ accession, filed }): FormFiling => ({
+          accession: `old ${accession}`,
+          filed,
+          rows: [{ code: 'S', shares: 100, price: 0.42, title: 'Stock' }],
+        }),
+      );
+      const fresh: FormFiling = {
+        accession: 'new stock',
+        filed: '2026-08-18',
+        rows: [{ code: 'S', shares: 100, price: 36.11, title: 'Stock' }],
+      };
+      post({ '2026q3': [...near, ...old, fresh, sale('typo', '2026-08-18', 0.4)] });
+      await sync();
+      expect(await reasons('2026-08-18', '2026-08-18')).toEqual({
+        'new stock': undefined,
+        typo: 'off_median',
+      });
+    });
+
+    describe('of $10,000 or more', () => {
+      /** Berkshire Hathaway, 0000919574-25-001778, and Scorpio Tankers, 0001969452-26-000010. */
+      const classA: FormFiling = {
+        accession: 'class a',
+        filed: '2026-08-18',
+        rows: [{ code: 'S', shares: 2, price: 775_883.3, title: 'Class A Common Stock' }],
+      };
+      const total: FormFiling = {
+        accession: 'total',
+        filed: '2026-08-18',
+        rows: [{ code: 'S', shares: 15_000, price: 1_230_435 }],
+      };
+
+      it('uses one that a few whole shares cost, and refuses a trade’s total', async () => {
+        post({ '2026q3': [classA, total] });
+        await sync();
+        expect(await reasons('2026-08-18', '2026-08-18')).toEqual({
+          'class a': undefined,
+          total: 'over_10000',
+        });
+      });
+
+      it('judges a stored reason again, before the median is taken', async () => {
+        const units = near.map(
+          ({ accession, filed }): FormFiling => ({
+            accession,
+            filed,
+            rows: [{ code: 'S', shares: 10, price: 21_000 }],
+          }),
+        );
+        post({ '2026q3': [...units, total, sale('slip', '2026-08-18', 1_050_100)] });
+        await sync();
+        // As a store holds them that was loaded when every price of $10,000 or more was refused.
+        const db = await mirror.insiders.raw();
+        db.exec("UPDATE trades SET unpriced = 'over_10000' WHERE price >= 10000");
+        db.exec('UPDATE trades SET shares = 10 WHERE price = 1050100');
+
+        expect(await reasons('2026-08-01', '2026-08-31')).toEqual({
+          'near-0': undefined,
+          'near-1': undefined,
+          'near-2': undefined,
+          'near-3': undefined,
+          total: 'over_10000',
+          // Ten shares can cost this much, but not where the others cost 21,000.
+          slip: 'off_median',
+        });
+      });
+
+      it('leaves every other stored reason as it was read off the footnotes', async () => {
+        post({
+          '2026q3': [
+            {
+              ...classA,
+              footnotes: { F1: 'New Taiwan Dollars' },
+              rows: [
+                {
+                  code: 'S',
+                  shares: 2,
+                  price: 12_000,
+                  notes: { TRANS_PRICEPERSHARE: 'F1' },
+                },
+              ],
+            },
+          ],
+        });
+        await sync();
+        expect(await reasons('2026-08-18', '2026-08-18')).toEqual({ 'class a': 'other_currency' });
+      });
+    });
+
     it('judges the corrected price, not the one a 4/A restated', async () => {
       post({
         '2026q3': [

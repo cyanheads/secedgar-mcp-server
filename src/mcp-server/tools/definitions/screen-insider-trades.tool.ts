@@ -311,13 +311,13 @@ export const screenInsiderTradesTool = tool('secedgar_screen_insider_trades', {
               .number()
               .optional()
               .describe(
-                'Shares times price over those trades. Absent when any of them has no usable price, so its size is unknown, not zero.',
+                'Shares times price over those trades. Absent when one has no usable price: unknown, not zero.',
               ),
             unpriced_trades: z
               .number()
               .optional()
               .describe(
-                'Trades without a usable price: none or zero filed, not in USD, per depositary share, $10,000 or more, or 50 times off its other trades.',
+                'Trades without a usable price: none or zero filed, not in USD, per depositary share, too high for one share, or 50 times off its other trades.',
               ),
             unsized_trades: z
               .number()

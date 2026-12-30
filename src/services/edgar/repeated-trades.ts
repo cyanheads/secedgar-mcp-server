@@ -3,9 +3,11 @@
  * fund, its general partner, and the director it appointed; an executive and a spouse) each file a
  * Form 4 for shares one of them traded, so a sum over filings counts one trade two or three times.
  * Every row left out claims that two filings are about the same shares, so a match needs the trade
- * to agree and the filings to tie it to one holder (`related`). Some don't, giving the holder's
- * initials alone or its name in a footnote on another field, and such trades count again. A filer can
- * also file its own Form 4 again to correct a price (`replacedRows`).
+ * to agree and the filings to tie it to one holder (`related`). When one of them counts another
+ * fund's shares too, their holdings differ, and the tie has to be a fund that files on the trade
+ * itself (`tied`). Some give the holder's initials alone or its name in a footnote on
+ * another field, and such trades count again. A filer can also file its own Form 4 again to correct a
+ * price (`replacedRows`).
  * @module services/edgar/repeated-trades
  */
 
@@ -36,7 +38,7 @@ export interface TradeFacts {
   traded: string;
 }
 
-/** A row left out because `counted`, on another filing, reports the same trade. */
+/** A row left out because `counted`, on another filing, reports the same trade. `counted` is never left out itself. */
 export interface RepeatedTrade<T> {
   counted: T;
   repeat: T;
@@ -69,6 +71,12 @@ const PROFESSIONAL_TRUSTEE =
 /** Characters read past a name to tell a professional trustee: ` Management`, `, as trustee`. */
 const TRUSTEE_LOOKAHEAD = 13;
 
+/**
+ * What a footnote says that lists the parties to an agreement to file jointly: two groups that
+ * coordinate and each trade for themselves. A form "filed jointly by" its owners does name holders.
+ */
+const JOINT_FILING_AGREEMENT = /\bjoint filing\b[^.]{0,40}\bagreement\b/i;
+
 /** One spelling of an organization's name: lowercase, without punctuation or its `closing` words. */
 function bareName(name: string, closing = CLOSING_WORDS): string {
   // The leading space lets a name that is only a closing word ("By Trust") come out empty.
@@ -83,9 +91,9 @@ function bareName(name: string, closing = CLOSING_WORDS): string {
 /**
  * The organizations a row's ownership text names, each once and in one spelling: `texts` are its
  * nature of ownership and the footnotes cited on who holds the shares. Leaves out the issuer, which
- * every filing about it can name, and professional trustees, which unrelated insiders share. An
- * affiliate that shares the issuer's name keeps the word that sets it apart: LandBridge Holdings LLC,
- * at LandBridge Co LLC.
+ * every filing about it can name, professional trustees, which unrelated insiders share, and whoever
+ * a footnote names on a joint filing agreement. An affiliate that shares the issuer's name keeps the
+ * word that sets it apart: LandBridge Holdings LLC, at LandBridge Co LLC.
  */
 export function holderNames(texts: Iterable<string>, issuerName: string): string[] {
   const issuer = bareName(issuerName);
@@ -93,6 +101,7 @@ export function holderNames(texts: Iterable<string>, issuerName: string): string
   const names = new Set<string>();
   for (const text of texts) {
     const line = text.replace(/\s+/g, ' ');
+    if (JOINT_FILING_AGREEMENT.test(line)) continue;
     for (const match of line.matchAll(ORGANIZATION_NAME)) {
       const [name] = match;
       const bare = bareName(name);
@@ -146,18 +155,24 @@ const wordsOf = (text: string) =>
     .split(/[^\p{L}\p{N}-]+/u)
     .filter(Boolean);
 
+/**
+ * The organizations among a filing's owners, in one spelling. In full too, as `holderNames` gives one
+ * that shares the issuer's name. A name that runs on past its closing word isn't read as one ("BTR
+ * 2012 GST Trust for Clara R. Williams"), which keeps a family's sibling trusts apart.
+ */
+const ownerOrganizations = ({ owners }: Pick<TradeFacts, 'owners'>) =>
+  owners
+    .filter(({ name }) => isOrganization(name))
+    .flatMap(({ name }) => [bareName(name), bareName(name, CLOSING_FORM)]);
+
 function filingNames(rows: readonly TradeFacts[]): FilingNames {
   const owners = rows[0]?.owners ?? [];
-  const names = owners.map((owner) => owner.name);
-  const people = names.filter((name) => !isOrganization(name)).map(wordsOf);
+  const people = owners.flatMap(({ name }) => (isOrganization(name) ? [] : [wordsOf(name)]));
   return {
     direct: rows.some((row) => !row.indirect),
     indirect: rows.some((row) => row.indirect),
     organizations: new Set([
-      // In full too, as `holderNames` gives an owner that shares the issuer's name.
-      ...names
-        .filter(isOrganization)
-        .flatMap((name) => [bareName(name), bareName(name, CLOSING_FORM)]),
+      ...ownerOrganizations({ owners }),
       ...rows.flatMap((row) => row.holders),
     ]),
     owners: new Set(owners.map((owner) => owner.cik)),
@@ -323,28 +338,120 @@ function replacedRows<T extends TradeFacts>(
   });
 }
 
+/** What two rows of one issuer have in common when they may report one trade with different holdings. */
+const tradeButHolding = (row: TradeFacts) =>
+  JSON.stringify([
+    [row.issuerCik, row.code, row.traded, row.price ?? null],
+    [row.title, row.shares],
+  ]);
+
+/** One report of a trade, with what ties it to another's. */
+interface TradeReport<T> {
+  /** The organizations it names that file on the trade themselves. */
+  filers: ReadonlySet<string>;
+  /** The reporting owners' CIKs. */
+  owners: ReadonlySet<string>;
+  row: T;
+}
+
+/** The organizations among the owners of the filing a row is on (`ownerOrganizations`). */
+type OrganizationsOf = (row: TradeFacts) => readonly string[];
+
+/** Reads `rows` as reports of a trade that the organizations `filers` file on. */
+const tradeReports = <T extends TradeFacts>(
+  rows: readonly T[],
+  filers: ReadonlySet<string>,
+  organizationsOf: OrganizationsOf,
+): TradeReport<T>[] =>
+  rows.map((row) => ({
+    filers: filers.intersection(new Set([...row.holders, ...organizationsOf(row)])),
+    owners: new Set(row.owners.map(({ cik }) => cik)),
+    row,
+  }));
+
+type Reports = readonly TradeReport<TradeFacts>[];
+
+/** Whether a report of one trade names the same filer as one of another, either on a holding of someone else's, with no owner in common. */
+const tied = (one: Reports, other: Reports) =>
+  one.some((a) =>
+    other.some(
+      (b) =>
+        (a.row.indirect || b.row.indirect) &&
+        !a.filers.isDisjointFrom(b.filers) &&
+        a.owners.isDisjointFrom(b.owners),
+    ),
+  );
+
+/** Whether reports can't all be of one trade: two are rows of one filing, or give one owner two holdings. */
+const separate = (one: Reports, other: Reports) =>
+  one.some((a) =>
+    other.some(
+      (b) =>
+        a.row.accession === b.row.accession ||
+        (a.row.sharesAfter !== b.row.sharesAfter && !a.owners.isDisjointFrom(b.owners)),
+    ),
+  );
+
+/**
+ * Joins trades that are one but for the holding their reports give, because one filer counts another
+ * fund's shares too. `trades` are alike in all else, each with its reports, in the order they count.
+ * `filers` are the organizations that file on the trade themselves.
+ *
+ * Two are one trade when their reports are `tied`. A name in common isn't enough: insiders can each
+ * sell equal lots out of one voting trust or partnership, which then files nothing. Two that only a
+ * third ties together are one trade too, unless they are `separate`: a fund can sell two equal lots of
+ * which a director reports one.
+ */
+function joinOtherHoldings<T extends TradeFacts>(
+  trades: Iterable<readonly T[]>,
+  filers: ReadonlySet<string>,
+  organizationsOf: OrganizationsOf,
+): T[][] {
+  const joined: TradeReport<T>[][] = [];
+  for (const rows of trades) {
+    const trade = tradeReports(rows, filers, organizationsOf);
+    const parts = [trade];
+    for (const other of joined) {
+      if (tied(trade, other) && !parts.some((part) => separate(part, other))) parts.push(other);
+    }
+    const [, first, ...others] = parts;
+    if (!first) {
+      joined.push(trade);
+      continue;
+    }
+    // Into the first of them, whose first row counts.
+    first.push(...others.flat(), ...trade);
+    for (const other of others) joined.splice(joined.indexOf(other), 1);
+  }
+  return joined.map((trade) => trade.map(({ row }) => row));
+}
+
 /**
  * Leaves out trades other filings also report, so each counts once. Rows of two `related` filings
  * are one trade when they agree on issuer, code, date, title, shares, price, and shares owned after.
  * A filer may also report the group's total in one row where another lists each fund, so a whole
  * filing repeats a related one when both sums match at one date, code, and price: shares, and shares
- * owned after. The sums run first and the filing with more rows stays. A row stating no holding
- * repeats none.
+ * owned after. The sums run first and the filing with more rows stays. Reports that differ in the
+ * shares owned after come last, with the same two shapes and a closer tie (`tied`): rows alike in all
+ * else, then a row that gives another filing's total. A row stating no holding repeats none.
  *
- * Rows filed again with another price go first (`replacedRows`). The row that replaces one can then
- * repeat a third filing's, so `counted` is kept or is itself a `repeat` of one that is.
+ * `reports` are every report of the trades when `rows` leaves some out: they are read only for the
+ * organizations that file on a trade.
+ *
+ * Rows filed again with another price go first (`replacedRows`).
  */
 export function dropRepeatedTrades<T extends TradeFacts>(
   rows: readonly T[],
+  reports: readonly TradeFacts[] = rows,
 ): { kept: T[]; repeats: RepeatedTrade<T>[] } {
-  const repeats: RepeatedTrade<T>[] = [];
-  const dropped = new Set<T>();
-  const drop = (repeat: T, counted: T) => {
-    dropped.add(repeat);
-    repeats.push({ counted, repeat });
+  /** The row each row left out repeats, which a later rule can leave out in turn. */
+  const repeated = new Map<T, T>();
+  const countedRow = (row: T): T => {
+    const counted = repeated.get(row);
+    return counted ? countedRow(counted) : row;
   };
   const filings = Map.groupBy(rows, (row) => row.accession);
-  for (const { counted, repeat } of replacedRows(rows, filings)) drop(repeat, counted);
+  for (const { counted, repeat } of replacedRows(rows, filings)) repeated.set(repeat, counted);
 
   const names = new Map<string, FilingNames>();
   const namesFor = (accession: string) => {
@@ -352,8 +459,18 @@ export function dropRepeatedTrades<T extends TradeFacts>(
     names.set(accession, known);
     return known;
   };
+  const organizations = new Map<string, readonly string[]>();
+  const organizationsOf: OrganizationsOf = (row) => {
+    const known = organizations.get(row.accession) ?? ownerOrganizations(row);
+    organizations.set(row.accession, known);
+    return known;
+  };
+  const byOrganizations = Map.groupBy(
+    reports.filter((row) => organizationsOf(row).length > 0),
+    tradeButHolding,
+  );
   const moments = Map.groupBy(
-    rows.filter((row) => !dropped.has(row)),
+    rows.filter((row) => !repeated.has(row)),
     (row) => JSON.stringify([row.issuerCik, row.code, row.traded, row.price ?? null]),
   );
   for (const moment of moments.values()) {
@@ -376,8 +493,14 @@ export function dropRepeatedTrades<T extends TradeFacts>(
             sameShares(kept.after, after) &&
             related(kept, side),
         );
-      if (twin) for (const row of side.rows) drop(row, twin.rows[0] as T);
-      else whole.push(side);
+      if (twin) {
+        // Each beside the row it equals, and a total beside the first of the rows it adds up.
+        const left = [...twin.rows];
+        for (const row of side.rows) {
+          const equal = left.findIndex((kept) => tradeButHolding(kept) === tradeButHolding(row));
+          repeated.set(row, (equal === -1 ? twin.rows[0] : left.splice(equal, 1)[0]) as T);
+        }
+      } else whole.push(side);
     }
 
     const counted = new Map<string, FilingSide<T>[]>();
@@ -393,11 +516,53 @@ export function dropRepeatedTrades<T extends TradeFacts>(
           counted.get(key)?.find((kept) => !taken.has(kept) && related(kept, side));
         if (twin) {
           taken.add(twin);
-          drop(row, twin.rows[0] as T);
+          repeated.set(row, twin.rows[0] as T);
         } else own.push([key, side]);
       }
       for (const [key, side] of own) counted.set(key, [...(counted.get(key) ?? []), side]);
     }
+
+    const stated = sides.flatMap((side) =>
+      side.rows.filter((row) => row.sharesAfter !== undefined),
+    );
+    /** Each trade of `alike` that still counts, the row that counts first among its reports. */
+    const tradesOf = (alike: readonly T[]) =>
+      [...Map.groupBy(alike, countedRow)].flatMap(([counts, ofTrade]) =>
+        // Not the reports that a row of another size counts for, as a total's parts do.
+        ofTrade[0] === counts ? [ofTrade] : [],
+      );
+    // Rows alike but for the holding.
+    for (const [key, alike] of Map.groupBy(stated, tradeButHolding)) {
+      const filers = new Set(byOrganizations.get(key)?.flatMap(organizationsOf));
+      if (filers.size === 0) continue;
+      for (const [counts, ...others] of joinOtherHoldings(
+        tradesOf(alike),
+        filers,
+        organizationsOf,
+      )) {
+        for (const row of others) if (!repeated.has(row)) repeated.set(row, counts as T);
+      }
+    }
+    // A row that gives as a total what a fund's own filing lists in parts.
+    for (const { after, rows: listed, shares } of sides) {
+      if (after === undefined || listed.length < 2 || listed.some((row) => repeated.has(row))) {
+        continue;
+      }
+      const filers = new Set(listed.flatMap(organizationsOf));
+      if (filers.size === 0) continue;
+      const parts = tradeReports(listed, filers, organizationsOf);
+      for (const ofTotal of tradesOf(stated.filter((row) => sameShares(row.shares, shares)))) {
+        const total = tradeReports(ofTotal, filers, organizationsOf);
+        if (tied(total, parts) && !separate(total, parts)) {
+          repeated.set(ofTotal[0] as T, listed[0] as T);
+        }
+      }
+    }
   }
-  return { kept: rows.filter((row) => !dropped.has(row)), repeats };
+  return {
+    kept: rows.filter((row) => !repeated.has(row)),
+    repeats: rows.flatMap((repeat) =>
+      repeated.has(repeat) ? { counted: countedRow(repeat), repeat } : [],
+    ),
+  };
 }

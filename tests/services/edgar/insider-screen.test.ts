@@ -113,6 +113,31 @@ describe('screenIssuer', () => {
     ]);
   });
 
+  it('counts once a trade directors tie to a fund that files as a 10% owner alone', () => {
+    // Loar Holdings, 2026-11-17: four directors and the fund's managers report one sale by Riva IV CV.
+    const names = { indirect: true, holders: ['abrams capital partners ii', 'riva iv cv'] };
+    const directors = [
+      by('Abrams', { ...names, sharesAfter: 32_013_454 }),
+      ...['Carpenito', 'Bomberg', 'Bobbili'].map((name) =>
+        by(name, { ...names, sharesAfter: 31_401_634 }),
+      ),
+    ];
+    const fund = by('fund', {
+      ...names,
+      owners: [
+        person('Abrams Capital, LLC', '10% Owner'),
+        person('Abrams Capital Partners II, L.P.', '10% Owner'),
+      ],
+      sharesAfter: 32_013_454,
+    });
+    const issuer = screened([...directors, fund]);
+
+    expect(issuer).toMatchObject({ insiders: 1, shares: 100, valueUsd: 1000 });
+    expect(issuer.counted.map(({ trade }) => trade.accession)).toEqual(['Abrams']);
+    // Without the fund's filing nothing says the two holdings are one sale's.
+    expect(screened(directors)).toMatchObject({ insiders: 2, shares: 200 });
+  });
+
   it('leaves out a filing by 10% owners alone, and keeps one a director is on', () => {
     const holder = person('Fund', '10% Owner');
     const alone = by('Fund', { owners: [holder] });

@@ -366,6 +366,292 @@ describe('dropRepeatedTrades', () => {
     });
   });
 
+  describe('one trade whose filers report different holdings', () => {
+    /** A filing of `name`'s, holding a balance no other here has unless `change` gives one. */
+    const filing = (accession: string, names: string | string[], change: Change = {}) => ({
+      ...SALE,
+      accession,
+      owners: [names].flat().flatMap(owner),
+      indirect: true,
+      sharesAfter: 1000 + accession.charCodeAt(0) * 10 + accession.length,
+      ...change,
+    });
+    /** For each trade counted, its accession and those of its repeats, in the order given. */
+    const counted = (rows: TradeFacts[], reports?: TradeFacts[]) => {
+      const { kept: left, repeats } = dropRepeatedTrades(rows, reports);
+      const repeatOf = new Map(repeats.map((pair) => [pair.repeat, pair.counted]));
+      return left.map((row) => [
+        row.accession,
+        ...rows.filter((other) => repeatOf.get(other) === row).map(({ accession }) => accession),
+      ]);
+    };
+    const fund = filing('fund', 'Abrams Capital Partners II, L.P.');
+    const names = { holders: ['abrams capital partners ii', 'riva capital partners iv'] };
+
+    it.each<[string, TradeFacts, TradeFacts]>([
+      [
+        'a fund’s own filing and a director who names it',
+        fund,
+        filing('director', 'Doe Jo', names),
+      ],
+      [
+        // J M Smucker, 0001104659-15-067397 and -067391: the seller's own shares, and its parents'.
+        'a fund that holds directly and its parents',
+        filing('fund', ['Blue Holdings GP, LLC', 'Blue Holdings I, L.P.'], { indirect: false }),
+        filing('parents', ['KRAVIS HENRY R', 'KKR & Co. L.P.'], {
+          holders: ['blue holdings gp', 'blue holdings i', 'kkr 2006'],
+          nature: 'Held through Blue Holdings I, L.P.',
+          sharesAfter: 0,
+        }),
+      ],
+      [
+        'two funds that each name the one that files',
+        filing('fund', 'Fund One, L.P.', { holders: ['fund two'] }),
+        filing('second', 'Fund Two, L.P.'),
+      ],
+    ])('counts once %s', (_label, a, b) => {
+      expect(counted([a, b])).toEqual([[a.accession, b.accession]]);
+      expect(counted([b, a])).toEqual([[b.accession, a.accession]]);
+    });
+
+    it.each<[string, TradeFacts, TradeFacts]>([
+      [
+        // Horizon Lines, 0001181431-06-052504 and -052524: each director's own shares in one voting trust.
+        'two directors who name one voting trust that files nothing',
+        filing('jungers', 'Jungers Francis', { holders: ['restated voting', 'voting'] }),
+        filing('colussy', 'COLUSSY DAN A', { holders: ['restated voting', 'voting'] }),
+      ],
+      [
+        // TPG Specialty Lending, 0000903423-18-000141 and -000142: each officer's part of a partnership's shares.
+        'two officers who name one partnership that files nothing',
+        filing('waxman', 'Waxman Alan', { holders: ['tsl advisers', 'tsl equity'] }),
+        filing('stanley', 'Stanley Robert J.', { holders: ['tsl advisers', 'tsl equity'] }),
+      ],
+      ['a fund and a director who doesn’t name it', fund, filing('director', 'Doe Jo')],
+      [
+        'a fund and a director who each hold directly',
+        { ...fund, indirect: false },
+        filing('director', 'Doe Jo', { ...names, indirect: false }),
+      ],
+      [
+        'two filings of one fund, whose holding moved between them',
+        fund,
+        filing('again', ['Abrams Capital Partners II, L.P.', 'Doe Jo'], names),
+      ],
+      [
+        'a director’s row that states no holding',
+        fund,
+        filing('director', 'Doe Jo', { ...names, sharesAfter: undefined }),
+      ],
+      ...(
+        [
+          ['date', { traded: '2026-08-11' }],
+          ['price', { price: 43.17 }],
+          ['share count', { shares: 1001 }],
+          ['side', { code: 'P' }],
+          ['issuer', { issuerCik: '0000320193' }],
+          ['security', { title: 'Class B' }],
+        ] satisfies [string, Change][]
+      ).map(([what, change]): [string, TradeFacts, TradeFacts] => [
+        `related rows of another ${what}`,
+        fund,
+        filing('director', 'Doe Jo', { ...names, ...change }),
+      ]),
+    ])('keeps %s apart', (_label, a, b) => {
+      expect(counted([a, b])).toEqual([[a.accession], [b.accession]]);
+    });
+
+    it('names one filing for all the repeats of a trade that five report', () => {
+      // Loar Holdings, 2026-11-17: three directors hold 31.4 million shares after it, and two filers 32.0 million.
+      const rows = [
+        filing('0001193125-26-467246', 'Abrams David', { ...names, sharesAfter: 32_013_454 }),
+        filing(
+          '0001193125-26-467247',
+          ['Abrams Capital, LLC', 'Abrams Capital Partners II, L.P.'],
+          {
+            ...names,
+            sharesAfter: 32_013_454,
+          },
+        ),
+        ...['Carpenito', 'Bomberg', 'Bobbili'].map((name) =>
+          filing(name, name, { ...names, sharesAfter: 31_401_634 }),
+        ),
+      ];
+      const [first, ...others] = rows.map((row) => row.accession);
+
+      expect(counted(rows)).toEqual([[first, ...others]]);
+    });
+
+    it('joins two reports that only a third ties together, whichever comes first', () => {
+      const [a, b] = [filing('first', 'Fund One, L.P.'), filing('second', 'Fund Two, L.P.')];
+      const both = filing('third', 'Doe Jo', { holders: ['fund one', 'fund two'] });
+      for (const rows of [
+        [a, b, both],
+        [a, both, b],
+        [both, a, b],
+      ]) {
+        const [first, ...others] = rows.map((row) => row.accession);
+        expect(counted(rows)).toEqual([[first, ...others]]);
+      }
+    });
+
+    it('joins them through a report that repeats one of them too', () => {
+      // Only the repeat of the first names the fund, and only its holding matches the first.
+      const first = filing('first', 'Doe Jo', { holders: ['riva'], sharesAfter: 500 });
+      const repeat = filing('repeat', 'Roe Al', {
+        holders: ['riva', 'fund one'],
+        sharesAfter: 500,
+      });
+      const own = filing('own', 'Fund One, L.P.');
+
+      expect(counted([first, repeat, own])).toEqual([['first', 'repeat', 'own']]);
+      expect(counted([own, first, repeat])).toEqual([['own', 'first', 'repeat']]);
+    });
+
+    it('does not join two trades of one owner that a third filing is tied to', () => {
+      // The fund sold two equal lots and the director reports one of them.
+      const lots = [900, 800].map((sharesAfter, i) =>
+        filing(`lot ${i + 1}`, 'Fund One, L.P.', { sharesAfter }),
+      );
+      const director = filing('director', 'Doe Jo', { holders: ['fund one'] });
+
+      expect(counted([...lots, director])).toEqual([['lot 1', 'director'], ['lot 2']]);
+      expect(counted([director, ...lots])).toEqual([['director', 'lot 1'], ['lot 2']]);
+    });
+
+    it('joins what one owner filed twice with one holding, once another filing ties both', () => {
+      // Elite Pharmaceuticals, 0001345568-12-000021, -22, and -25: a company, directly and through its
+      // affiliate, and a director who adds shares of his own.
+      const epic = { sharesAfter: 61_593_669 };
+      const direct = filing('direct', 'EPIC PHARMA LLC', { ...epic, indirect: false });
+      const through = filing('through', 'EPIC PHARMA LLC', {
+        ...epic,
+        nature: 'see footnote',
+        holders: ['epic investments', 'epic pharma'],
+      });
+      const potti = filing('potti', 'POTTI RAM', { holders: ['epic investments', 'epic pharma'] });
+
+      expect(counted([direct, through])).toHaveLength(2);
+      for (const rows of [
+        [direct, through, potti],
+        [direct, potti, through],
+        [potti, through, direct],
+      ]) {
+        expect(counted(rows)).toEqual([rows.map((row) => row.accession)]);
+      }
+    });
+
+    it('never joins two rows of one filing, though each gives its final holding', () => {
+      const lot = filing('fund', 'Fund One, L.P.');
+      const director = filing('director', 'Doe Jo', { holders: ['fund one'] });
+
+      expect(counted([lot, { ...lot }, director])).toEqual([['fund', 'director'], ['fund']]);
+    });
+
+    it('pairs equal lots one to one', () => {
+      const lots = (accession: string, name: string, change: Change = {}) =>
+        [900, 800].map((sharesAfter, i) =>
+          filing(accession, name, { ...change, sharesAfter: sharesAfter + accession.length + i }),
+        );
+      const rows = [
+        ...lots('fund', 'Fund One, L.P.'),
+        ...lots('director', 'Doe Jo', { holders: ['fund one'] }),
+      ];
+
+      expect(counted(rows)).toEqual([
+        ['fund', 'director'],
+        ['fund', 'director'],
+      ]);
+    });
+
+    describe('one giving as a total what the fund’s filing lists in parts', () => {
+      /** Donnelley Financial Solutions, 0000921895-22-001598 and 0001209191-22-028399, 2022-05-09. */
+      const parts = [
+        filing('simcoe', 'Simcoe Capital Management, LLC', {
+          shares: 71_439,
+          sharesAfter: 3_038_634,
+        }),
+        filing('simcoe', 'Simcoe Capital Management, LLC', { shares: 3768, sharesAfter: 173_166 }),
+      ];
+      const total = (change: Change = {}) =>
+        filing('jacobowitz', 'Jacobowitz Jeffrey', {
+          holders: ['simcoe', 'simcoe capital management'],
+          shares: 75_207,
+          sharesAfter: 3_375_207,
+          ...change,
+        });
+
+      it('counts the parts', () => {
+        for (const rows of [
+          [...parts, total()],
+          [total(), ...parts],
+        ]) {
+          expect(dropRepeatedTrades(rows).kept).toEqual(parts);
+          expect(dropRepeatedTrades(rows).repeats).toEqual([
+            { counted: parts[0], repeat: rows.find((row) => row.shares === 75_207) },
+          ]);
+        }
+      });
+
+      it('counts them for another filing that repeats the total too', () => {
+        const again = { ...total(), accession: 'partner', owners: owner('Roe Al') };
+
+        expect(dropRepeatedTrades([again, total(), ...parts]).kept).toEqual(parts);
+      });
+
+      it.each<[string, Change]>([
+        ['of one share more', { shares: 75_208 }],
+        ['whose row doesn’t name the fund', { holders: ['simcoe partners'] }],
+        ['held directly by someone who does', { indirect: false, holders: [] }],
+        ['that states no holding', { sharesAfter: undefined }],
+        ['at another price', { price: 43.17 }],
+        ['with an owner in common', { owners: owner('Simcoe Capital Management, LLC') }],
+      ])('keeps a total %s apart', (_label, change) => {
+        expect(dropRepeatedTrades([...parts, total(change)]).kept).toHaveLength(3);
+      });
+    });
+
+    it('keeps the filing with more rows, as it does for equal holdings', () => {
+      const director = filing('director', 'Doe Jo', { holders: ['fund one'] });
+      const rows = [
+        director,
+        filing('fund', 'Fund One, L.P.'),
+        filing('fund', 'Fund One, L.P.', { shares: 7, sharesAfter: 3 }),
+      ];
+
+      expect(counted(rows)).toEqual([['fund', 'director'], ['fund']]);
+    });
+
+    it('takes the fund’s filing from the reports when the rows leave it out', () => {
+      const directors = ['Doe Jo', 'Roe Al'].map((name) => filing(name, name, names));
+
+      expect(counted(directors)).toHaveLength(2);
+      expect(counted(directors, [...directors, fund])).toEqual([['Doe Jo', 'Roe Al']]);
+      // Its filing on another trade says nothing of this one.
+      for (const change of [{ shares: 1001 }, { price: 43.17 }, { title: 'Class B' }]) {
+        expect(counted(directors, [...directors, { ...fund, ...change }])).toHaveLength(2);
+      }
+    });
+
+    it('names the row counted for one that a later price replaced', () => {
+      // Filed again at another price, and then the same trade as the fund's.
+      const wrong = filing('wrong', 'Doe Jo', { ...names, filed: '2026-08-11', price: 431.6 });
+      const again = { ...wrong, accession: 'again', filed: '2026-08-12', price: 43.16 };
+
+      expect(counted([fund, again, wrong])).toEqual([['fund', 'again', 'wrong']]);
+    });
+
+    it('settles 500 filings alike but for their holdings, tied or not', () => {
+      const filers = (count: number, change: (i: number) => Change) =>
+        Array.from({ length: count }, (_, i) =>
+          filing(`f${i}`, `Fund ${i}, L.P.`, { sharesAfter: i, ...change(i) }),
+        );
+
+      expect(dropRepeatedTrades(filers(500, () => ({ holders: ['fund 0'] }))).kept).toHaveLength(1);
+      expect(dropRepeatedTrades(filers(500, () => ({}))).kept).toHaveLength(500);
+    });
+  });
+
   it('never leaves out a row for one it also leaves out', () => {
     // A total, its detail, and one fund’s own filing: every rule applies at once.
     const linked = { ...SALE, indirect: true, holders: ['x'] };
@@ -426,7 +712,44 @@ describe('holderNames', () => {
     expect(holderNames([text], issuer)).toEqual(names);
   });
 
-  it.each(['Aa ', 'Aa, ', '(Aa) ', '((', 'LLC ', 'Trust, ', 'The ', 'Aa\n'])(
+  it.each([
+    // LL&E Royalty Trust, 0001105838-09-000019: another group's funds, which hold units of their own.
+    'with Spruce House Partners LP ("SHP"), Spruce House Capital LLC, general partner of SHP, due to a Joint Filing Agreement dated as of September 2, 2009 among such persons.',
+    'The parties to the Joint Filing and Solicitation Agreement are Spruce House Partners LP and others.',
+    'Spruce House Partners LP is a party to that joint filing\nagreement.',
+  ])('reads no holder in a footnote about a joint filing agreement: %s', (note) => {
+    expect(holderNames([note], 'LL&E ROYALTY TRUST')).toEqual([]);
+    expect(holderNames(['By Ravenswood Investments III, L.P.', note], 'LL&E')).toEqual([
+      'ravenswood investments iii',
+    ]);
+  });
+
+  it.each([
+    // The filers of one joint form, which do hold its shares.
+    [
+      'This Form 4 is filed jointly by Olesen Value Fund GP LLC and Christian Olesen.',
+      ['olesen value fund gp'],
+    ],
+    [
+      'Each is held by FHM V, LLC, a joint filer. Under the partnership agreement it may vote them.',
+      ['fhm v'],
+    ],
+  ])('still reads the holders in %s', (note, names) => {
+    expect(holderNames([note], 'Issuer')).toEqual(names);
+  });
+
+  it.each([
+    'Aa ',
+    'Aa, ',
+    '(Aa) ',
+    '((',
+    'LLC ',
+    'Trust, ',
+    'The ',
+    'Aa\n',
+    'joint filing ',
+    'joint filing agreemen ',
+  ])(
     'reads a text of repeated %j in linear time',
     (part) => {
       expectLinearTime(

@@ -48,7 +48,7 @@ import {
   type ScannedForm4,
 } from '@/services/edgar/form4-amendments.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
-import { openMarketByMonth } from '@/services/edgar/open-market-trades.js';
+import { openMarketByMonth, personOf } from '@/services/edgar/open-market-trades.js';
 import { ownerRelationship } from '@/services/edgar/owner-relationship.js';
 import {
   type DerivativeTerms,
@@ -341,23 +341,36 @@ function repeatedTradesSentence(repeats: readonly RepeatedTrade<TransactionRow>[
   if (repeats.length === 0) return;
   const groups = [...Map.groupBy(repeats, ({ counted }) => counted.accession_number)].flatMap(
     ([counted, of]) => {
-      // A repeat at another price is the same filer's, which the counted filing corrects.
-      const { again = [], alike = [] } = Object.groupBy(of, (pair) =>
-        pair.counted.price_per_share === pair.repeat.price_per_share ? 'alike' : 'again',
-      );
+      // At another price a repeat is one its own filer has filed again: on the counted filing, or on
+      // one that repeats it.
+      const {
+        alike = [],
+        again = [],
+        corrected = [],
+      } = Object.groupBy(of, ({ counted: kept, repeat }) => {
+        if (kept.price_per_share === repeat.price_per_share) return 'alike';
+        return personOf(kept) === personOf(repeat) ? 'again' : 'corrected';
+      });
       const filings = (pairs: typeof of) => [
         ...new Set(pairs.map(({ repeat }) => repeat.accession_number)),
       ];
-      const [repeating, corrected] = [filings(alike), filings(again)];
+      const clause = (pairs: typeof of, say: (accessions: string[]) => string) =>
+        pairs.length > 0 ? [say(filings(pairs))] : [];
       return [
-        ...(repeating.length > 0
-          ? [`${AND.format(repeating)} ${repeating.length === 1 ? 'repeats' : 'repeat'} ${counted}`]
-          : []),
-        ...(corrected.length > 0
-          ? [
-              `${counted} files trades of ${AND.format(corrected)} again at another price, the one counted`,
-            ]
-          : []),
+        ...clause(
+          alike,
+          (by) => `${AND.format(by)} ${by.length === 1 ? 'repeats' : 'repeat'} ${counted}`,
+        ),
+        ...clause(
+          again,
+          (by) =>
+            `${counted} files trades of ${AND.format(by)} again at another price, the one counted`,
+        ),
+        ...clause(
+          corrected,
+          (by) =>
+            `${AND.format(by)} ${by.length === 1 ? 'reports' : 'report'} trades of ${counted} at another price`,
+        ),
       ];
     },
   );
@@ -730,22 +743,17 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
               .number()
               .optional()
               .describe(
-                'Shares times price, summed. Absent when a purchase has no size or no USD price.',
+                'Shares times price, summed. Absent when a purchase has no size, or its price is missing, not USD, or too high for one share (a narrow window reads few trades to judge that by).',
               ),
             sales: z.number().describe('Code S trades.'),
             sellers: z.number().describe('Distinct reporting persons selling.'),
-            sold_usd: z
-              .number()
-              .optional()
-              .describe(
-                'Shares times price, summed. Absent when a sale has no size or no USD price.',
-              ),
+            sold_usd: z.number().optional().describe('As purchased_usd, for sales.'),
           })
           .describe('One month.'),
       )
       .optional()
       .describe(
-        'Purchases and sales per month, newest first, in every Form 4 scanned, whatever transaction_type and limit. Excludes derivatives and rows with amended_by; a trade matched across filings counts once. Months up to that of history_scanned_through can be incomplete. Absent when there were none.',
+        'Purchases and sales per month, newest first, in every Form 4 scanned, whatever transaction_type and limit. Excludes derivatives and rows with amended_by; a trade matched across filings counts once. Months up to history_scanned_through can be incomplete. Absent when there were none.',
       ),
     footnote_texts: z
       .array(
@@ -1362,6 +1370,17 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
       for (const m of result.open_market_by_month) {
         lines.push(
           `${m.month}: ${side(m.purchases, 'purchase', count(m.buyers, 'buyer'), m.purchased_usd)} | ${side(m.sales, 'sale', count(m.sellers, 'seller'), m.sold_usd)}`,
+        );
+      }
+      if (
+        result.open_market_by_month.some(
+          (m) =>
+            (m.purchases > 0 && m.purchased_usd === undefined) ||
+            (m.sales > 0 && m.sold_usd === undefined),
+        )
+      ) {
+        lines.push(
+          "An amount is not stated where a trade has no size, or no price in USD that can be one share's.",
         );
       }
       lines.push('');

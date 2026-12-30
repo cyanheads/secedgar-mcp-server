@@ -1,11 +1,12 @@
 /**
  * @fileoverview When a filed Form 4 price can't be multiplied by its shares. Prices and footnotes
- *   are as filed in SEC's insider transactions data sets for the first three quarters of 2026.
+ *   are as filed in SEC's insider transactions data sets, most of them in the first three quarters
+ *   of 2026.
  * @module tests/services/edgar/trade-price
  */
 
 import { describe, expect, it } from 'vitest';
-import { unpricedReason, unstatedPrice } from '@/services/edgar/trade-price.js';
+import { offMedian, unpricedReason, unstatedPrice } from '@/services/edgar/trade-price.js';
 import { expectLinearTime } from '../../support/linear-time.js';
 
 const COMMON = 'Common Stock';
@@ -28,6 +29,85 @@ describe('unpricedReason', () => {
     expect(unpricedReason({ price: 614, title: COMMON }, '', 6.23)).toBe('off_median');
     expect(unpricedReason({ price: 311.4, title: COMMON }, '', 6.23)).toBeUndefined();
     expect(unstatedPrice({ price: 614, title: COMMON })).toBeUndefined();
+  });
+
+  it.each([
+    // Berkshire Hathaway, 0000919574-25-001778.
+    [2, 775_883.3, 'Class A Common Stock'],
+    // Cardinal Ethanol, 0001006020-24-000001.
+    [20, 21_000, 'Limited Liability Company Membership Units'],
+    [99, 10_000, COMMON],
+    // Funds' preferred shares, in the ways their holders title them.
+    [234, 25_008.57, 'Auction Preferred Stock'],
+    [2242, 24_781.25, 'Auction Rate Preferred'],
+    [366, 21_750, 'Series C Auction Preferred Shares'],
+    [458, 23_562.5, 'Series T Auction-Rate Preferred Shares'],
+    [1550, 100_000, 'MuniFund Preferred Shares'],
+    [2438, 100_000, 'Series W-7 Variable Rate Muni Term Preferred Shares'],
+    [5644, 25_000, 'Variable Rate MuniFund Term Preferred Shares'],
+    [2800, 25_000, 'Floating Rate Municipal Term Preferred Shares, Series 2018'],
+    [4880, 25_000, 'Variable Rate Demand Preferred Shares'],
+    [1250, 100_000, 'Variable Rate Term Preferred Shares'],
+  ])('uses the price of %d shares at %d: %s', (shares, price, title) => {
+    expect(unpricedReason({ price, shares, title })).toBeUndefined();
+  });
+
+  it.each([
+    // Scorpio Tankers, 0001969452-26-000010: the footnote gives the price of all 15,000.
+    [15_000, 1_230_435, 'Common Shares'],
+    // Eli Lilly, 0000316011-25-000073: 1,031.414 without its decimal point.
+    [55_908, 1_031_414, COMMON],
+    [100, 17_500, 'Limited Liability Company Membership Units'],
+    // Subscriptions to private funds, filed as their totals.
+    [49.93, 60_000, 'Units'],
+    [0.67, 92_000, 'LLC Membership Interest'],
+    // No size at all: the figure is the trade's total.
+    [0, 101_000, 'Pine Grove Alternative Institutional Fund'],
+    [undefined, 101_000, 'Auction Preferred Stock'],
+    // Companies' own preferred stock, which costs what any share does.
+    [1500, 50_000, 'Series D Preferred Stock'],
+    [2500, 50_000, 'Series A Convertible Preferred Stock'],
+    [1000, 80_000, 'Variable Rate Series A Perpetual Preferred Stock'],
+    [120, 50_000, 'Series A Variable Rate Convertible Preferred Stock'],
+    // No fund's preferred share costs more than 100,000.
+    [1550, 100_001, 'MuniFund Preferred Shares'],
+    // A fund's own name isn't its preferred shares.
+    [1862, 93_797.5, 'MFS MUNICIPAL INCOME TRUST'],
+    [1000, 50_000, 'Variable Rate Demand Notes'],
+  ])('refuses the price of %d shares at %d: %s', (shares, price, title) => {
+    expect(unpricedReason({ price, shares, title })).toBe('over_10000');
+  });
+
+  it('takes a high price a footnote gives as one unit’s, and no other wording for it', () => {
+    // Cardinal Ethanol, 0001691659-24-000001.
+    const units = {
+      price: 17_500,
+      shares: 100,
+      title: 'Limited Liability Company Membership Units',
+    };
+    expect(unpricedReason(units, 'Per unit.')).toBeUndefined();
+    expect(unpricedReason(units, ' per share ')).toBeUndefined();
+    expect(unpricedReason({ ...units, shares: 0 }, 'Per unit.')).toBe('over_10000');
+    // eGain, 0001351313-12-000002 and 0001236280-13-000001: the footnote's price isn't the one filed.
+    for (const note of ['All shares were sold at $6.00 per share.', 'Price per share was $8.00.']) {
+      expect(unpricedReason({ price: 21_000, shares: 3500, title: COMMON }, note)).toBe(
+        'over_10000',
+      );
+    }
+  });
+
+  it('says what a footnote says of a high price before how high it is', () => {
+    const units = { price: 21_000, shares: 10, title: COMMON };
+    expect(unpricedReason(units, 'New Taiwan Dollars')).toBe('other_currency');
+    expect(unpricedReason({ ...units, shares: 1000 }, 'New Taiwan Dollars')).toBe('other_currency');
+  });
+
+  it('calls no price under $100 too high, however low the median is', () => {
+    // Basic Energy Services, 0001123292-16-003126: new stock at 36.11 after a restructuring, old at 0.42.
+    expect(unpricedReason({ price: 36.11, title: COMMON }, '', 0.42)).toBeUndefined();
+    expect(unpricedReason({ price: 99.99, title: COMMON }, '', 0.42)).toBeUndefined();
+    expect(unpricedReason({ price: 100, title: COMMON }, '', 0.42)).toBe('off_median');
+    expect(unpricedReason({ price: 100, title: COMMON }, '', 2)).toBeUndefined();
   });
 
   it.each([
@@ -94,4 +174,69 @@ describe('unpricedReason', () => {
     },
     0,
   );
+
+  it.each([' ', '-', 'variable ', 'variable rate ', 'auctio ', 'muni'])(
+    'reads a title of repeated %j in linear time',
+    (part) => {
+      expectLinearTime(
+        (title) => unpricedReason({ price: 25_000, shares: 500, title }),
+        (chars) => `Pref variable${part.repeat(Math.ceil(chars / part.length))}`,
+        500,
+      );
+    },
+    0,
+  );
+});
+
+describe('offMedian', () => {
+  const trade = (traded: string, price: number, title = COMMON) => ({ price, title, traded });
+  /** Lucky Strike's purchases of August and September 2026. */
+  const near = [
+    trade('2026-08-28', 6.23),
+    trade('2026-08-28', 6.41),
+    trade('2026-08-31', 6.25),
+    trade('2026-09-09', 5.86),
+  ];
+  const slipped = trade('2026-09-01', 614);
+
+  it('tells a price far above the median from one far below it', () => {
+    const low = trade('2026-09-01', 0.05);
+    const { above, below } = offMedian([...near, slipped, low]);
+
+    expect([...above]).toEqual([slipped]);
+    expect([...below]).toEqual([low]);
+  });
+
+  it('answers the same whatever order the trades come in', () => {
+    expect([...offMedian([slipped, ...near.toReversed()]).above]).toEqual([slipped]);
+  });
+
+  it('needs four trades, the one judged among them', () => {
+    expect([...offMedian([...near.slice(0, 3), slipped]).above]).toEqual([slipped]);
+    expect(offMedian([...near.slice(0, 2), slipped]).above.size).toBe(0);
+    expect(offMedian([]).above.size).toBe(0);
+  });
+
+  it('compares trades of one security, up to 30 days apart', () => {
+    const at = (days: string) => trade(days, 614);
+    expect(offMedian([...near.slice(0, 3), at('2026-09-27')]).above.size).toBe(1);
+    // Two of the three are 31 days before it.
+    expect(offMedian([...near.slice(0, 3), at('2026-09-28')]).above.size).toBe(0);
+    expect(offMedian([...near, trade('2026-09-01', 614, 'Class B')]).above.size).toBe(0);
+  });
+
+  it('gives each trade its own month, not the first one’s', () => {
+    // A 1-for-100 reverse split between two runs of trades, and one slip in each.
+    const before = ['2026-01-05', '2026-01-06', '2026-01-07', '2026-01-08'];
+    const after = ['2026-06-01', '2026-06-02', '2026-06-03', '2026-06-04'];
+    const slips = [trade('2026-01-09', 150), trade('2026-06-05', 9000)];
+    const { above, below } = offMedian([
+      ...before.map((day) => trade(day, 1.5)),
+      ...after.map((day) => trade(day, 150)),
+      ...slips,
+    ]);
+
+    expect([...above]).toEqual(slips);
+    expect(below.size).toBe(0);
+  });
 });

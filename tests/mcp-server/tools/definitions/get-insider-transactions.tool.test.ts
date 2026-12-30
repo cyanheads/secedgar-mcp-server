@@ -445,6 +445,112 @@ describe('getInsiderTransactionsTool', () => {
     expect(allText(result)).toContain(sentence);
   });
 
+  describe('one trade whose filers report different holdings', () => {
+    /** SALE_XML as `owner` files it, holding `after` shares through `nature`, or directly without one. */
+    const reported = (
+      owner: string,
+      cik: string,
+      after: number,
+      nature?: string,
+      price = '175.50',
+    ) =>
+      SALE_XML.replace('LEVINSON ARTHUR D', owner)
+        .replace('0001214128', cik)
+        .replace('<value>500000</value>', `<value>${after}</value>`)
+        .replace('175.50', price)
+        .replace(
+          '<directOrIndirectOwnership><value>D</value></directOrIndirectOwnership>',
+          nature
+            ? `<directOrIndirectOwnership><value>I</value></directOrIndirectOwnership><natureOfOwnership><value>${nature}</value></natureOfOwnership>`
+            : '$&',
+        );
+    /** Serve one filing per entry, newest first. */
+    const serve = (filings: Record<string, string>) => {
+      mockApi.getSubmissions.mockResolvedValue(
+        submissionsWith(
+          Object.keys(filings).map((accession) => ({
+            accession,
+            date: accession.startsWith('early') ? '2024-03-15' : '2024-03-16',
+            doc: 'form4.xml',
+          })),
+        ),
+      );
+      mockApi.tryGetFilingDocument.mockImplementation(
+        async (_cik: string, accession: string) => filings[accession] ?? null,
+      );
+    };
+    const VIA = 'By Cypress Growth Fund, L.P.';
+    const closing =
+      'transactions lists every report, so a sum over its rows counts such a trade each time.';
+
+    it('counts it once, and names one filing for every repeat', async () => {
+      serve({
+        abrams: reported('Abrams David', '0001300000', 620_000, VIA),
+        carpenito: reported('Carpenito Anthony', '0001300001', 500_000, VIA),
+        bobbili: reported('Bobbili Raja', '0001300002', 500_000, VIA),
+        fund: reported('Cypress Growth Fund, L.P.', '0001999999', 480_000),
+      });
+      const sentence = `open_market_by_month counts once each trade it could match across Form 4s: carpenito, bobbili, and fund repeat abrams. ${closing}`;
+
+      const result = await runToolContract(getInsiderTransactionsTool, { company: 'AAPL' });
+
+      expect(result.structuredContent).toMatchObject({
+        open_market_by_month: [{ sales: 1, sellers: 1, sold_usd: 1_755_000 }],
+        notice: sentence,
+      });
+      expect(bag(result.structuredContent).transactions).toHaveLength(4);
+      expect(allText(result)).toContain(sentence);
+      expect(blockText(result.content)).toMatch(/1 sale by 1 seller, \S+ \(\$1,755,000\)/);
+    });
+
+    it('says when a repeat gives a price its filer has corrected since', async () => {
+      serve({
+        fund: reported('Cypress Growth Fund, L.P.', '0001999999', 480_000),
+        again: reported('Abrams David', '0001300000', 620_000, VIA),
+        'early wrong': reported('Abrams David', '0001300000', 620_000, VIA, '17.55'),
+      });
+
+      const result = await runToolContract(getInsiderTransactionsTool, { company: 'AAPL' });
+
+      expect(result.structuredContent).toMatchObject({
+        open_market_by_month: [{ sales: 1, sellers: 1, sold_usd: 1_755_000 }],
+        notice: `open_market_by_month counts once each trade it could match across Form 4s: again repeats fund; early wrong reports trades of fund at another price. ${closing}`,
+      });
+    });
+  });
+
+  it.each([
+    // Scorpio Tankers, 0001969452-26-000010, whose footnote gives the total of all 15,000 shares.
+    ['the total of all its shares', '1230435'],
+    ['missing its decimal point', '17550'],
+    ['0', '0'],
+  ])('states no monthly amount over a price that is %s, and says why', async (_label, price) => {
+    mockApi.tryGetFilingDocument.mockResolvedValue(SALE_XML.replace('175.50', price));
+
+    const result = await runToolContract(getInsiderTransactionsTool, { company: 'AAPL' });
+
+    const [month] = bag(result.structuredContent).open_market_by_month as unknown[];
+    expect(month).toMatchObject({ sales: 1, sellers: 1 });
+    expect(month).not.toHaveProperty('sold_usd');
+    const text = blockText(result.content);
+    expect(text).toContain('1 sale by 1 seller, amount not stated');
+    expect(text).toContain(
+      "An amount is not stated where a trade has no size, or no price in USD that can be one share's.",
+    );
+    // The row keeps the price it was filed with.
+    expect(result.structuredContent).toMatchObject({
+      transactions: [{ price_per_share: Number(price) }],
+    });
+  });
+
+  it('explains no missing amount when every month has one', async () => {
+    mockApi.tryGetFilingDocument.mockResolvedValue(SALE_XML);
+
+    const result = await runToolContract(getInsiderTransactionsTool, { company: 'AAPL' });
+
+    expect(blockText(result.content)).not.toContain('An amount is not stated');
+  });
+
   it('states no monthly amount when a trade is filed at a price of 0', async () => {
     mockApi.tryGetFilingDocument.mockResolvedValue(SALE_XML.replace('175.50', '0'));
 
