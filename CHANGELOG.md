@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.24.2](changelog/0.24.x/0.24.2.md) — 2026-12-29
+
+Insider totals leave out trade totals filed as per-share prices, and count a trade once when related filers report different holdings.
+
 ## [0.24.1](changelog/0.24.x/0.24.1.md) — 2026-12-27
 
 Frame rankings count confirmed joint-filer figures once, and XBRL breakdowns exclude repeated segment amounts while preserving both contexts.
