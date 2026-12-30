@@ -83,8 +83,8 @@ export function parseSubmissionTable(table: string): QuarterSicCodes {
   return { coRegistrants, filers };
 }
 
-/** Takes a data set's zip as it arrives, until its first entry is whole. */
-class SubmissionTableReader {
+/** Stream just the leading sub.txt for both SIC lookups and joint filing index generation. */
+export class SubmissionTableReader {
   #name: string | undefined;
   readonly #parts: Uint8Array[] = [];
   #whole = false;

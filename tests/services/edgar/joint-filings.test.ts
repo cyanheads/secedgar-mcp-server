@@ -19,7 +19,7 @@ const row = (cik: number, entityName: string, accn: string, val = 100): FrameEnt
   val,
 });
 /** Each row's CIK and accession after reconciling, in frame order. */
-const settled = (...data: FrameEntry[]) => {
+const settledFrame = (holderFormsResolved: boolean, ...data: FrameEntry[]) => {
   const frame = {
     ccp: 'CY2026Q3I',
     data,
@@ -28,10 +28,12 @@ const settled = (...data: FrameEntry[]) => {
     taxonomy: 'us-gaap',
     uom: 'USD',
   };
-  const result = reconcileJointFilings({ ...frame, pts: data.length });
+  const result = reconcileJointFilings({ ...frame, holderFormsResolved, pts: data.length });
   expect(result.pts).toBe(result.data.length);
   return result.data.map(({ accn, cik }) => [cik, accn]);
 };
+const settled = (...data: FrameEntry[]) => settledFrame(false, ...data);
+const stored = (...data: FrameEntry[]) => settledFrame(true, ...data);
 
 const NEXTERA = row(753308, 'NEXTERA ENERGY INC', '0000753308-26-000031');
 /** Florida Power & Light, which SEC names after its parent on their joint reports. */
@@ -73,6 +75,56 @@ describe('reconcileJointFilings — an accession the index lacks (#394)', () => 
 });
 
 /** A mirror gives every row of a CIK its newest name, which can be the parent's. */
+describe('reconcileJointFilings — stored company names (#399)', () => {
+  const ownName = { ...FPL, accn: '0000753308-26-000081', entityName: 'FLORIDA POWER & LIGHT CO' };
+
+  it('keeps the lead’s own row for equal amounts on indexed reports', () => {
+    expect(stored(ownName, NEXTERA)).toEqual([[753308, NEXTERA.accn]]);
+    const dow = row(1751788, 'Dow Inc.', '0001751788-26-000160', 58538000000);
+    const chemical = row(29915, 'DOW CHEMICAL CO /DE/', '0001751788-26-000147', 58538000000);
+    expect(stored(dow, chemical)).toEqual([[1751788, dow.accn]]);
+  });
+
+  it('uses each accession’s lead when the same parties took turns, leaving conflicting leads alone', () => {
+    const first = '0001144326-12-000017';
+    const second = '0001144326-12-000020';
+    const paper = row(1144326, 'APPLETON PAPERS INC/WI', first);
+    const holding = row(1166365, 'PAPERWEIGHT DEVELOPMENT CORP', second);
+    expect(stored(paper, { ...holding, accn: first })).toEqual([[1144326, first]]);
+    expect(stored({ ...paper, accn: second }, holding)).toEqual([[1166365, second]]);
+    expect(stored({ ...paper, accn: second }, { ...holding, accn: first })).toEqual([
+      [1144326, second],
+      [1166365, first],
+    ]);
+  });
+
+  it('keeps a lone subsidiary and an unindexed own-name row beside the parent', () => {
+    expect(stored(ownName)).toEqual([[37634, ownName.accn]]);
+    const unknown = { ...ownName, accn: FPL.accn };
+    expect(stored(unknown, NEXTERA)).toEqual([
+      [37634, FPL.accn],
+      [753308, NEXTERA.accn],
+    ]);
+  });
+
+  it('uses the same evidence for zero as for any other amount', () => {
+    const zero = { ...NEXTERA, val: 0 };
+    expect(stored({ ...ownName, val: 0 }, zero)).toEqual([[753308, zero.accn]]);
+    expect(stored({ ...ownName, val: 0, accn: FPL.accn }, zero)).toHaveLength(2);
+  });
+
+  it.each([{ val: 99 }, { start: '2026-01-01' }, { end: '2026-06-30' }, { cik: 7 }])(
+    'keeps distinct or unrelated facts %o',
+    (change) => {
+      const other = { ...ownName, ...change };
+      expect(stored(other, NEXTERA)).toEqual([
+        [other.cik, other.accn],
+        [753308, NEXTERA.accn],
+      ]);
+    },
+  );
+});
+
 describe('reconcileJointFilings — a report one party filed alone', () => {
   it('stays with that party in a year before the index’s newest', () => {
     const westar = row(54507, 'EVERGY, INC.', '0000054507-18-000012');
@@ -83,6 +135,10 @@ describe('reconcileJointFilings — a report one party filed alone', () => {
     const partnership = row(1492869, 'SL GREEN REALTY CORP', '0001628280-26-011290');
     const parent = row(1040971, 'SL GREEN REALTY CORP', '0001040971-25-000006');
     expect(settled(partnership, parent)).toEqual([
+      [1492869, partnership.accn],
+      [1040971, parent.accn],
+    ]);
+    expect(stored(partnership, parent)).toEqual([
       [1492869, partnership.accn],
       [1040971, parent.accn],
     ]);

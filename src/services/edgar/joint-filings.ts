@@ -1,22 +1,17 @@
 /**
  * @fileoverview Attribute a joint periodic report's consolidated frame row to the registrant
- * it names (#377, #394). The quarterly EDGAR XBRL indexes list every CIK and name on an accession,
+ * it names (#377, #394), or whose own row confirms a stored copy (#399).
+ * The quarterly EDGAR XBRL indexes list every CIK and name on an accession,
  * including reports newer than the Financial Statement Data Sets. A report filed since the bundled
  * index was built goes by its CIK's earlier joint reports. Regenerate the index with
  * bun run gen:joint-filings.
  * @module services/edgar/joint-filings
  */
 
-import {
-  foldNamePunctuation,
-  normalizeCompanySuffix,
-  withoutTrailingTag,
-} from './company-names.js';
 import filings from './data/joint-filings.json' with { type: 'json' };
+import { jointFilingName as nameKey } from './joint-filing-name.js';
 import type { FrameEntry, FramesResponse } from './types.js';
 
-const nameKey = (name: string) =>
-  normalizeCompanySuffix(foldNamePunctuation(withoutTrailingTag(name.toLowerCase())));
 /** One report's registrants: CIK to folded name. */
 type Parties = ReadonlyMap<number, string>;
 
@@ -26,7 +21,7 @@ const newestYear = (accessions: readonly string[]) => Math.max(...accessions.map
 
 /** The index holds every joint report numbered in an earlier year than this. */
 const indexYear = newestYear(filings.flatMap(({ accessions }) => accessions));
-const byAccession = new Map<string, Parties>();
+const byAccession = new Map<string, { parties: Parties; lead: number | undefined }>();
 /** CIK to the parties of each report it is on, the newest first. */
 const byCik = new Map<number, Parties[]>();
 // The index lists parties in the order they first filed together, so of two groups last seen in
@@ -34,9 +29,11 @@ const byCik = new Map<number, Parties[]>();
 const newestFirst = filings
   .toReversed()
   .sort((a, b) => newestYear(b.accessions) - newestYear(a.accessions));
-for (const { accessions, filers } of newestFirst) {
+for (const { accessions, filers, lead } of newestFirst) {
   const parties = new Map(filers.map(({ cik, name }) => [cik, nameKey(name)]));
-  for (const accn of accessions) byAccession.set(accn, parties);
+  for (const [i, accn] of accessions.entries()) {
+    byAccession.set(accn, { parties, lead: Array.isArray(lead) ? (lead[i] ?? undefined) : lead });
+  }
   for (const { cik } of filers) byCik.set(cik, [...(byCik.get(cik) ?? []), parties]);
 }
 
@@ -58,7 +55,7 @@ function reportingCik({ accn, cik, entityName }: FrameEntry): number {
   const key = nameKey(entityName);
   // Noble's parent now has the name its subsidiary had in 2014, so its own past names come first.
   if (known.some((parties) => parties.get(cik) === key)) return cik;
-  const own = byAccession.get(accn);
+  const own = byAccession.get(accn)?.parties;
   if (own) return (own.has(cik) ? partyNamed(own, key) : undefined) ?? cik;
   if (filingYear(accn) < indexYear) return cik;
   for (const parties of known) {
@@ -68,13 +65,15 @@ function reportingCik({ accn, cik, entityName }: FrameEntry): number {
   return cik;
 }
 
-function sameFact(a: FrameEntry, b: FrameEntry): boolean {
-  return (
-    a.val === b.val &&
-    a.start === b.start &&
-    a.end === b.end &&
-    nameKey(a.entityName) === nameKey(b.entityName)
-  );
+function sameFigure(a: FrameEntry, b: FrameEntry): boolean {
+  return a.val === b.val && a.start === b.start && a.end === b.end;
+}
+
+/** A stored name can be the subsidiary's own, so only a matching lead row can confirm a copy. */
+function otherLead(row: FrameEntry): number | undefined {
+  const report = byAccession.get(row.accn);
+  if (report && report.lead !== row.cik && report.parties.has(row.cik)) return report.lead;
+  return;
 }
 
 /**
@@ -83,23 +82,37 @@ function sameFact(a: FrameEntry, b: FrameEntry): boolean {
  */
 export function reconcileJointFilings(frame: FramesResponse): FramesResponse {
   const candidates = new Map<number, FrameEntry[]>();
+  const copies: [FrameEntry, number][] = [];
   for (const row of frame.data) {
     const issuer = reportingCik(row);
-    if (issuer === row.cik) continue;
+    if (issuer === row.cik) {
+      const lead = frame.holderFormsResolved ? otherLead(row) : undefined;
+      if (lead !== undefined) copies.push([row, lead]);
+      continue;
+    }
     const rows = candidates.get(issuer) ?? [];
     rows.push(row);
     candidates.set(issuer, rows);
   }
-  if (!candidates.size) return frame;
+  if (!candidates.size && !copies.length) return frame;
 
   const byCik = new Map(frame.data.map((row) => [row.cik, row]));
   const removed = new Set<FrameEntry>();
   const assigned = new Map<FrameEntry, number>();
+  for (const [row, lead] of copies) {
+    const own = byCik.get(lead);
+    if (own && otherLead(own) === undefined && reportingCik(own) === lead && sameFigure(row, own)) {
+      removed.add(row);
+    }
+  }
   for (const [issuer, rows] of candidates) {
     const own = byCik.get(issuer);
     const representative = own ?? rows[0];
     if (own && reportingCik(own) !== issuer) continue;
-    if (!representative || !rows.every((row) => sameFact(row, representative))) continue;
+    if (!representative) continue;
+    const key = nameKey(representative.entityName);
+    if (rows.some((row) => !sameFigure(row, representative) || nameKey(row.entityName) !== key))
+      continue;
     for (const row of rows) {
       if (row === representative) assigned.set(row, issuer);
       else removed.add(row);
