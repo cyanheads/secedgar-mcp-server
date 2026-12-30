@@ -15,7 +15,7 @@ import {
   eightKItemSchema,
   eightKItemText,
 } from '@/mcp-server/tools/definitions/get-material-events.tool.js';
-import { readEntityToken, resolveEntityToken } from '@/mcp-server/tools/entity-token.js';
+import { readEntityToken, resolveSearchScope } from '@/mcp-server/tools/entity-token.js';
 import { checkFilingDates, filingDateField } from '@/mcp-server/tools/filing-dates.js';
 import {
   foldDoubleQuotes,
@@ -272,7 +272,7 @@ const resultsLimit = limitClamp({
 
 export const searchFilingsTool = tool('secedgar_search_filings', {
   description:
-    "Search EDGAR filings since 1993. Full-text search covers 2001-present (the EFTS index floor); pre-2001 date ranges (to 1993) are served from the archives by form and entity/date. Pre-2001 free text needs entity scope (ticker:/cik:) — with it, the tool reads the entity's matching filings and matches the terms locally, which costs a few seconds (SEC's request rate caps the scan at roughly 5s for the 50-document maximum). A range crossing 2001-01-01 is split at the boundary and the two eras merged, each row tagged with its source. Supports exact phrases, boolean operators, wildcards, and entity targeting (ticker:AAPL or cik:320193 in query). 8-K rows carry their decoded item codes. When the match set outruns the inline list it is also staged as df_<id> — inspect it with secedgar_dataframe_describe, then analyze it with secedgar_dataframe_query.",
+    'Search EDGAR filings since 1993 by company, text, form and date. Full text from 2001 supports phrases, boolean operators and wildcards. Before 2001, browse the archives by form or filer. Text there requires company or a ticker:AAPL or cik:320193 term in query and scans up to 50 filings locally, which can take several seconds. A range crossing 2001-01-01 merges both sources and labels each row. 8-K rows include decoded items. Inspect extra rows staged as df_<id> with secedgar_dataframe_describe and secedgar_dataframe_query.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   // Agent-facing context for the success path — the query as EDGAR executed it and
@@ -283,7 +283,7 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
     effectiveQuery: z
       .string()
       .describe(
-        'The query as executed: "(entity scope: CIK …)" for a ticker:/cik: token, with any reading of the ticker; "(browse: forms …)" for a forms browse; a pre-2001 range\'s archive route, dates, and quarters read if capped; "(filed <after> to <before>)" if given one bound.',
+        'The query as executed: "(entity scope: CIK …)" for company or a ticker:/cik: token, with any reading; "(browse: forms …)" for a forms browse; a pre-2001 range\'s archive route, dates, and quarters read if capped; "(filed <after> to <before>)" if given one bound.',
       ),
     notice: z
       .string()
@@ -303,6 +303,13 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
 
   errors: [
     {
+      reason: 'company_not_found',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'The company input does not resolve to a filer',
+      recovery: 'Check the filer name with secedgar_company_search or set company to its CIK.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'unresolved_ticker',
       code: JsonRpcErrorCode.ValidationError,
       when: 'A ticker: targeting token in the query does not resolve to a known company',
@@ -313,7 +320,7 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
     {
       reason: 'ambiguous_company',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A ticker: targeting token in the query resolves to multiple companies and the target is ambiguous',
+      when: 'The company input or a ticker: term matches multiple filers',
       recovery:
         'Use ticker: or cik: with a ticker symbol or 10-digit CIK from the matches list for an exact match.',
       thrownBy: 'service',
@@ -321,7 +328,7 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
     {
       reason: 'invalid_cik',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A cik: targeting token in the query is not a 1-10 digit number',
+      when: 'A cik: term is not a 1–10 digit number or a numeric company exceeds ten digits',
       recovery:
         'Pass a numeric CIK such as cik:320193 — find it with secedgar_company_search if unknown.',
       thrownBy: 'service',
@@ -329,7 +336,7 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
     {
       reason: 'unsupported_entity_scope',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A ticker: or cik: token in the query is led by - or a NOT term, or follows another entity token',
+      when: 'A ticker: or cik: term is negated, repeated or combined with company',
       recovery:
         "Keep one ticker: or cik: token as its own term with no - or NOT before it. To leave a company out, drop the token and skip the result rows whose cik is that company's.",
       thrownBy: 'service',
@@ -337,7 +344,7 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
     {
       reason: 'entity_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'A cik: targeting token on a pre-2001 date range names a CIK with no EDGAR submissions history',
+      when: 'A CIK on a pre-2001 date range has no EDGAR submissions history',
       recovery:
         'Confirm the CIK with secedgar_company_search — an accession-number prefix names the filing agent, not the issuer.',
       thrownBy: 'service',
@@ -352,16 +359,16 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
     {
       reason: 'missing_criteria',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Neither a full-text query nor a forms filter was provided (a date range cannot stand alone)',
+      when: 'No company, search terms, targeting token or form filter was provided',
       recovery:
-        'Provide search terms, or browse by form type (forms: ["S-1"]) or entity (ticker:AAPL / cik:320193 in the query) — optionally narrowed by date.',
+        'Set company, provide search terms, or browse by form type (forms: ["S-1"]) or entity (ticker:AAPL / cik:320193 in the query) — optionally narrowed by date.',
     },
     {
       reason: 'pre2001_full_text_unscoped',
       code: JsonRpcErrorCode.ValidationError,
       when: 'A date range reaching before 2001-01-01 carries free-text terms with no entity scope — no pre-2001 full-text index exists, and nothing bounds a local scan',
       recovery:
-        'Add ticker: or cik: entity scope to the query, drop the text terms and browse by form type (forms: ["10-K"]) and date, or, for a range that reaches 2001, start the range at 2001-01-01.',
+        'Set company or add ticker: or cik: entity scope to the query, drop the text terms and browse by form type (forms: ["10-K"]) and date, or, for a range that reaches 2001, start the range at 2001-01-01.',
     },
     {
       reason: 'offset_out_of_range',
@@ -376,6 +383,14 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
 
   input: z
     .object({
+      company: z
+        .string()
+        .trim()
+        .min(1, 'Company cannot be blank')
+        .optional()
+        .describe(
+          "Limit to one filer by ticker, name or CIK (1–10 digits). Works alone. Names include unlisted filers via EDGAR's entity index. Use this field or one ticker:/cik: term in query.",
+        ),
       query: z
         .union([
           z.literal(''),
@@ -389,7 +404,7 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
         ])
         .optional()
         .describe(
-          'Full-text search terms. Omit or pass "" to browse by forms and/or ticker:/cik: scope instead; a date range alone is not a search. Full text covers 2001 onward: an earlier range needs ticker:/cik: scope, or no text terms and a forms filter. ticker: reads tickers as secedgar_company_search does.',
+          'Omit query or pass "" to browse by forms, company or a ticker:/cik: term. Dates alone do not suffice. Full text before 2001 needs company or a token. ticker: reads tickers as secedgar_company_search does.',
         ),
       forms: z
         .array(z.string())
@@ -417,13 +432,16 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
         .enum(['filing_date_desc', 'filing_date_asc', 'relevance'])
         .default('filing_date_desc')
         .describe(
-          '"filing_date_desc" (default, newest first), "filing_date_asc", or "relevance" (SEC\'s search score). Date sorts reorder the top 100 hits, so a broad search without ticker:/cik: scope can miss newer filings past them. A no-query browse and pre-2001 rows have no score; there relevance is newest first.',
+          '"filing_date_desc" (default, newest first), "filing_date_asc", or "relevance" (SEC\'s score). Date sorts reorder the top 100 hits and can miss newer filings. Narrow by company or ticker:/cik:. For a browse or pre-2001 rows, relevance means newest first.',
         ),
     })
     .superRefine(checkFilingDates),
   // This tool's former date spellings, and other spellings in use across tools (#115):
   // company_search names its filing count filing_limit (#212).
   inputAliases: {
+    ticker: 'company',
+    cik: 'company',
+    ticker_or_cik: 'company',
     start_date: 'filed_after',
     date_from: 'filed_after',
     end_date: 'filed_before',
@@ -583,17 +601,22 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
 
     // One reading of the query serves both eras (#333): quotes made straight, the entity
     // token taken out and shape-checked (#61, #243), and the rest parsed. No request yet.
-    const { text, token } = readEntityToken(foldDoubleQuotes(input.query ?? ''), ctx);
+    const { text, token } = readEntityToken(
+      foldDoubleQuotes(input.query ?? ''),
+      ctx,
+      input.company,
+    );
+    const target = token ?? input.company;
     const parsed = parseFilingQuery(text);
 
     // Browse mode (#79): EFTS accepts a forms-only or entity-scoped request with no
     // full-text term, but rejects one with neither ("Blank search not valid"). Guard the
     // shape with none of the three here, a query of bare operators or empty groups
     // included. A date range does not stand alone, and neither does a forms list of blanks.
-    if (!parsed.root && !parsed.tooDeep && !token && !forms) {
+    if (!parsed.root && !parsed.tooDeep && !target && !forms) {
       throw ctx.fail(
         'missing_criteria',
-        'A full-text query or a forms filter is required — a date range alone is not a valid search.',
+        'A company, full-text query or forms filter is required — a date range alone is not a valid search.',
       );
     }
 
@@ -635,7 +658,10 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
     const entity = token && `${token.kind}:${token.value}`;
     const refusal = queryRefusal(parsed, readers, entity);
     if (refusal) {
-      const { problem, hint, parts, phrases, searches } = refusal;
+      const { problem, parts, phrases, searches } = refusal;
+      const hint = input.company
+        ? `Keep company set when changing query. ${refusal.hint}`
+        : refusal.hint;
       throw ctx.fail(
         'unsupported_query_syntax',
         `${problem} ${hint}`,
@@ -646,10 +672,10 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
     }
     const query = queryText(parsed);
 
-    // Resolve the ticker:/cik: token to the CIK for the server-side ciks param (#61).
+    // Resolve the company or token to the CIK for the server-side ciks param (#61).
     const scope = new CallScope(ctx.signal);
-    const { entityCik, reading } = token
-      ? await resolveEntityToken(token, ctx, scope)
+    const { entityCik, reading } = target
+      ? await resolveSearchScope(target, ctx, scope)
       : { entityCik: undefined, reading: undefined };
     // The scope as effectiveQuery names it on every path: the CIK, and how a ticker spelling
     // EDGAR does not list was read (#235).
@@ -659,7 +685,8 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
     const notices = formNotices(ctx, input.forms);
     // ...and with how OR read words that may be phrases left unquoted, whatever else it says (#376).
     const unquoted = phraseNotice(parsed, readers, entity);
-    if (unquoted) notices.open(unquoted);
+    if (unquoted)
+      notices.open(input.company ? `${unquoted} Keep company set when changing query.` : unquoted);
 
     const hasFreeText = query !== '';
     if (dates && dates.startDate < EFTS_FULLTEXT_FLOOR) {
@@ -673,8 +700,8 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
       // at the floor is a way out only for a range that reaches it.
       if (hasFreeText && !entityCik) {
         const ways = straddles
-          ? `Add ticker:/cik: entity scope to match those filings by reading them, drop the text terms and browse by form type (forms: ["10-K"]) and date, or start the range at ${EFTS_FULLTEXT_FLOOR}.`
-          : 'Add ticker:/cik: entity scope to match those filings by reading them, or drop the text terms and browse by form type (forms: ["10-K"]) and date.';
+          ? `Set company or add ticker:/cik: entity scope to match those filings by reading them, drop the text terms and browse by form type (forms: ["10-K"]) and date, or start the range at ${EFTS_FULLTEXT_FLOOR}.`
+          : 'Set company or add ticker:/cik: entity scope to match those filings by reading them, or drop the text terms and browse by form type (forms: ["10-K"]) and date.';
         throw ctx.fail(
           'pre2001_full_text_unscoped',
           `Full-text search is unavailable before ${EFTS_FULLTEXT_FLOOR} (where the EFTS index starts), so the ${startDate}..${archiveEnd} part of this range has no index to search. ${ways}`,
@@ -682,7 +709,7 @@ export const searchFilingsTool = tool('secedgar_search_filings', {
             ? undefined
             : {
                 recovery: {
-                  hint: 'Add ticker: or cik: entity scope to the query, or drop the text terms and browse by form type (forms: ["10-K"]) and date.',
+                  hint: 'Set company or add ticker: or cik: entity scope to the query, or drop the text terms and browse by form type (forms: ["10-K"]) and date.',
                 },
               },
         );

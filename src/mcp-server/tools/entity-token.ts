@@ -1,12 +1,13 @@
 /**
- * @fileoverview The `ticker:` or `cik:` term that scopes a `secedgar_search_filings` query to one
- * company: read out of the query and shape-checked without a request, then resolved to a CIK.
+ * @fileoverview Resolve one filing-search scope from a company field or a ticker:/cik: term.
+ * Check for competing scopes before any request.
  * @module mcp-server/tools/entity-token
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
-import { validationError } from '@cyanheads/mcp-ts-core/errors';
+import { notFound, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { ambiguousMatches } from '@/mcp-server/tools/ambiguous-matches.js';
+import { resolveFiler } from '@/mcp-server/tools/resolve-filer.js';
 import type { CallScope } from '@/services/edgar/call-scope.js';
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
@@ -192,8 +193,17 @@ function stripEntityToken(query: string, start: number, end: number): string {
 export function readEntityToken(
   query: string,
   ctx: Context,
+  company: string | undefined,
 ): { text: string; token: EntityToken | undefined } {
   const tokens = entityTokens(query);
+  if (company && tokens.length) {
+    throw validationError('Both company and a query token scope this search.', {
+      reason: 'unsupported_entity_scope',
+      recovery: {
+        hint: 'Keep company and remove the ticker: or cik: terms from query, or omit company and use one positive token.',
+      },
+    });
+  }
   const negated = tokens.find((token) => token.negated);
   if (negated) {
     throw validationError(
@@ -227,7 +237,7 @@ export function readEntityToken(
 }
 
 /**
- * Resolve an entity token to a CIK, which the caller applies to EFTS's server-side `ciks` param,
+ * Resolve a company or token to a CIK, which the caller applies to EFTS's server-side `ciks` param,
  * so the scope is independent of the document's name text and filings made under a former company
  * name (same CIK) are matched (#35).
  *
@@ -239,11 +249,45 @@ export function readEntityToken(
  * caller to name beside the CIK in `effectiveQuery`; every page of a search resolves the token
  * again, so it reads the same each time.
  */
-export async function resolveEntityToken(
-  token: EntityToken,
+export async function resolveSearchScope(
+  token: EntityToken | string,
   ctx: Context,
   scope: CallScope,
 ): Promise<{ entityCik: string; reading?: string | undefined }> {
+  if (typeof token === 'string') {
+    // As with cik:, a number already identifies the filer. No ticker file is needed.
+    if (/^\d+$/.test(token)) {
+      if (token.length > 10) {
+        throw validationError('A numeric company CIK must have 1–10 digits.', {
+          reason: 'invalid_cik',
+          recovery: { hint: 'Pass a CIK such as 320193 in company.' },
+        });
+      }
+      return { entityCik: token.padStart(10, '0') };
+    }
+    // A multiword filer name can identify a manager or a person missing from the ticker file.
+    const { candidates, total } = await resolveFiler(getEdgarApiService(), token, scope);
+    if (candidates.length > 1) {
+      const { list, showing, data } = ambiguousMatches(candidates, { total });
+      throw validationError(
+        `The company input '${token}' matches multiple filers: ${list}.${showing}`,
+        {
+          reason: 'ambiguous_company',
+          recovery: { hint: 'Set company to one of the listed CIKs.' },
+          ...data,
+        },
+      );
+    }
+    const [match] = candidates;
+    if (!match) {
+      const note = nonUsListingNote(token);
+      throw notFound(`No filer matched company '${token}'.${note ? ` ${note}` : ''}`, {
+        reason: 'company_not_found',
+        ...ctx.recoveryFor('company_not_found'),
+      });
+    }
+    return { entityCik: match.cik, reading: match.reading };
+  }
   if (token.kind === 'cik') return { entityCik: token.value.padStart(10, '0') };
 
   const resolved = await getEdgarApiService().resolveCik(token.value, scope);

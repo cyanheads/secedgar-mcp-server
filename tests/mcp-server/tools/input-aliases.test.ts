@@ -100,6 +100,7 @@ describe('parameter names across tools (#115)', () => {
       'secedgar_screen_insider_trades.traded_after',
       'secedgar_screen_insider_trades.traded_before',
       'secedgar_search_concepts.company',
+      'secedgar_search_filings.company',
       'secedgar_search_filings.filed_after',
       'secedgar_search_filings.filed_before',
       'secedgar_search_filings.forms',

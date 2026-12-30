@@ -103,6 +103,8 @@ const mockEftsResponse: EftsResponse & { aggregations: unknown } = {
 const mockApi = {
   searchFilings: vi.fn(),
   resolveCik: vi.fn(),
+  resolveEntityByName: vi.fn(),
+  resolveNameFallback: vi.fn(),
   getSubmissions: vi.fn(),
   fetchArchivePage: vi.fn(),
   fetchFullIndexQuarter: vi.fn(),
@@ -2837,6 +2839,197 @@ describe('searchFilingsTool — a text query that names a company', () => {
   });
 });
 
+describe('searchFilingsTool — company scope (#398)', () => {
+  const apple = { cik: '0000320193', name: 'Apple Inc.', ticker: 'AAPL' };
+  const call = (args: Record<string, unknown>) => runToolContract(searchFilingsTool, args);
+
+  it.each(['company', 'ticker', 'ticker_or_cik', 'cik'])('can browse by %s alone', async (key) => {
+    mockApi.resolveCik.mockResolvedValue(apple);
+    const result = await call({ [key]: key === 'cik' ? 320193 : ' AAPL ' });
+    expect(result.structuredContent).toMatchObject({
+      total: 2,
+      effectiveQuery: '(entity scope: CIK 0000320193)',
+    });
+    expect(allText(result)).toContain('entity scope: CIK 0000320193');
+    expect(mockApi.searchFilings).toHaveBeenCalledWith(
+      expect.objectContaining({ ciks: ['0000320193'], query: '' }),
+      expect.any(CallScope),
+    );
+  });
+
+  it('keeps an unlisted filer and its reading on a page without hits', async () => {
+    mockApi.resolveCik.mockResolvedValue([]);
+    mockApi.resolveEntityByName.mockResolvedValue({
+      matches: [{ name: 'Elliott Investment Management L.P.', cik: '0001791786' }],
+    });
+    mockApi.resolveNameFallback.mockResolvedValue([]);
+    mockApi.searchFilings.mockResolvedValue({
+      hits: { total: { value: 0, relation: 'eq' }, hits: [] },
+    });
+    const result = await call({
+      company: 'Elliott Investment Management',
+      query: 'listed',
+      form_type: '13F-HR',
+      sort: 'relevance',
+      offset: 100,
+      filing_limit: 100,
+    });
+    expect(mockApi.searchFilings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        ciks: ['0001791786'],
+        forms: ['13F-HR'],
+        query: 'listed',
+        from: 100,
+        size: 100,
+      }),
+      expect.any(CallScope),
+    );
+    expect(result.structuredContent).toMatchObject({
+      effectiveQuery: expect.stringContaining("EDGAR's entity index"),
+      notice: expect.stringContaining('CIK 0001791786'),
+    });
+    expect(readCommonMark(allText(result))).toContain("EDGAR's entity index");
+  });
+
+  it('keeps company for a suggested phrase search and a page past the end', async () => {
+    const args = { company: '320193', query: 'fund risk OR material impact' };
+    const first = await call({ ...args, limit: 1 });
+    expect(first.structuredContent).toMatchObject({
+      next_offset: 1,
+      notice: expect.stringContaining('Keep company set'),
+    });
+    expect(allText(first)).toContain('"fund risk" OR "material impact"');
+    const past = await call({ ...args, limit: 100, offset: 2 });
+    expect(past.structuredContent).toMatchObject({
+      total: 2,
+      results: [],
+      effectiveQuery: 'fund risk OR material impact (entity scope: CIK 0000320193)',
+    });
+    expect(allText(past)).toContain('Offset (2)');
+    expect(mockApi.resolveCik).not.toHaveBeenCalled();
+    expect(mockApi.searchFilings).toHaveBeenCalledTimes(2);
+  });
+
+  it('rejects two spellings but treats a blank form field as unset', async () => {
+    const conflict = await call({ company: 'Apple', cik: '320193' });
+    expect(wireError(conflict).data.reason).toBe('invalid_arguments');
+    expect(mockApi.searchFilings).not.toHaveBeenCalled();
+    const blank = await call({ company: '', query: 'cik:320193' });
+    expect(blank.structuredContent).toMatchObject({
+      effectiveQuery: '(entity scope: CIK 0000320193)',
+    });
+  });
+
+  it.each(['1999-12-31', '2023-12-31'])(
+    'scopes archive text and any full-text half through %s',
+    async (end) => {
+      mockApi.resolveCik.mockResolvedValue(apple);
+      mockApi.getSubmissions.mockResolvedValue(
+        submissionsWith([{ accession: 'old', date: '1999-02-04' }]),
+      );
+      mockApi.tryGetFilingDocument.mockImplementation(documentBodies({ old: 'material weakness' }));
+      const result = await call({
+        ticker_or_cik: 'Apple Inc.',
+        query: 'weakness',
+        date_from: '1999-01-01',
+        end_date: end,
+        form_types: ['10-K'],
+        sort: 'filing_date_asc',
+      });
+      expect(mockApi.getSubmissions).toHaveBeenCalledWith(apple.cik, expect.any(CallScope));
+      expect(mockApi.fetchFullIndexQuarter).not.toHaveBeenCalled();
+      expect(at(records(bag(result.structuredContent).results))).toMatchObject({
+        accession_number: 'old',
+        cik: apple.cik,
+      });
+      expect(allText(result)).toContain('CIK 0000320193');
+      if (end === '1999-12-31') expect(mockApi.searchFilings).not.toHaveBeenCalled();
+      else
+        expect(mockApi.searchFilings).toHaveBeenCalledWith(
+          expect.objectContaining({
+            ciks: [apple.cik],
+            query: 'weakness',
+            startDate: '2001-01-01',
+          }),
+          expect.any(CallScope),
+        );
+    },
+  );
+
+  it.each(['ticker:AAPL', '“CIK:320193” revenue', 'NOT (ticker:IBM)', 'cik:bad'])(
+    'rejects company beside %s before any request',
+    async (query) => {
+      const result = await call({ ticker: 'AAPL', query });
+      expect(wireError(result).data.reason).toBe('unsupported_entity_scope');
+      expect(allText(result)).toContain('company');
+      expect(mockApi.resolveCik).not.toHaveBeenCalled();
+      expect(mockApi.searchFilings).not.toHaveBeenCalled();
+    },
+  );
+
+  it('does not broaden a missed name or turn an index failure into a miss', async () => {
+    mockApi.resolveCik.mockResolvedValue([]);
+    mockApi.resolveNameFallback.mockResolvedValue([]);
+    mockApi.resolveEntityByName.mockResolvedValueOnce({ matches: [] }).mockRejectedValueOnce(
+      new McpError(JsonRpcErrorCode.ServiceUnavailable, 'Index unavailable', {
+        reason: 'sec_unavailable',
+      }),
+    );
+    for (const reason of ['company_not_found', 'sec_unavailable']) {
+      const result = await call({ company: 'Unlisted Adviser', forms: ['13F-HR'] });
+      expect(wireError(result).data.reason).toBe(reason);
+      expect(allText(result)).toContain(reason);
+    }
+    expect(mockApi.searchFilings).not.toHaveBeenCalled();
+  });
+
+  it('lists ambiguous filers and keeps the index count', async () => {
+    mockApi.resolveCik.mockResolvedValue([]);
+    mockApi.resolveEntityByName.mockResolvedValue({
+      matches: [
+        { name: 'Green Partners', cik: '0000001000' },
+        { name: 'Green Advisers', cik: '0000002000' },
+      ],
+      total: { value: 12, relation: 'gte' },
+    });
+    const result = await call({ company: 'Green' });
+    expect(wireError(result).data).toMatchObject({
+      reason: 'ambiguous_company',
+      total_matches: 12,
+      total_matches_is_lower_bound: true,
+    });
+    expect(allText(result)).toContain('0000001000');
+    expect(allText(result)).toContain('0000002000');
+    expect(allText(result)).toContain('company');
+    expect(mockApi.searchFilings).not.toHaveBeenCalled();
+  });
+
+  it('keeps a separate company on syntax retries without looking it up', async () => {
+    const result = await call({ company: 'Apple Inc.', query: 'a1 OR (b1 c1)' });
+    const { data } = wireError(result);
+    expect(data).toMatchObject({ reason: 'unsupported_query_syntax', searches: ['a1', 'b1 c1'] });
+    expect(bag(data.recovery).hint).toContain('company');
+    expect(allText(result)).toContain('company');
+    expect(mockApi.resolveCik).not.toHaveBeenCalled();
+  });
+
+  it('refuses an overlong numeric CIK without a search', async () => {
+    const result = await call({ cik: '10000000001' });
+    expect(wireError(result).data.reason).toBe('invalid_cik');
+    expect(mockApi.searchFilings).not.toHaveBeenCalled();
+  });
+
+  it('keeps a token on each replacement search without looking it up', async () => {
+    const result = await runToolContract(searchFilingsTool, { query: 'ticker:AAPL a1 OR (b1 c1)' });
+    expect(wireError(result).data).toMatchObject({
+      reason: 'unsupported_query_syntax',
+      searches: ['ticker:AAPL a1', 'ticker:AAPL b1 c1'],
+    });
+    expect(mockApi.resolveCik).not.toHaveBeenCalled();
+    expect(mockApi.searchFilings).not.toHaveBeenCalled();
+  });
+});
+
 describe('searchFilingsTool parameter names (#115)', () => {
   const call = (args: Record<string, unknown>) => runToolContract(searchFilingsTool, args as never);
 
@@ -3141,7 +3334,7 @@ describe('searchFilingsTool date window (#185)', () => {
         (e) => e.reason === 'pre2001_full_text_unscoped',
       );
       expect(entry?.recovery).toBe(
-        'Add ticker: or cik: entity scope to the query, drop the text terms and browse by form type (forms: ["10-K"]) and date, or, for a range that reaches 2001, start the range at 2001-01-01.',
+        'Set company or add ticker: or cik: entity scope to the query, drop the text terms and browse by form type (forms: ["10-K"]) and date, or, for a range that reaches 2001, start the range at 2001-01-01.',
       );
     });
 
@@ -3771,7 +3964,7 @@ describe('searchFilingsTool form filter (#194)', () => {
 
     expect(wireError(result).data.reason).toBe('missing_criteria');
     expect(readCommonMark(allText(result))).toContain(
-      'A full-text query or a forms filter is required',
+      'A company, full-text query or forms filter is required',
     );
     expect(apiCalls()).toBe(0);
   });
@@ -5492,7 +5685,7 @@ describe('searchFilingsTool — the shapes an entity token takes (#243)', () => 
     expect(searchFilingsTool.errors?.find((e) => e.reason === 'unsupported_entity_scope')).toEqual({
       reason: 'unsupported_entity_scope',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A ticker: or cik: token in the query is led by - or a NOT term, or follows another entity token',
+      when: 'A ticker: or cik: term is negated, repeated or combined with company',
       recovery:
         "Keep one ticker: or cik: token as its own term with no - or NOT before it. To leave a company out, drop the token and skip the result rows whose cik is that company's.",
       thrownBy: 'service',

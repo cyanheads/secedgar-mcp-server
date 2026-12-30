@@ -124,8 +124,13 @@
       "type": "object",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "company": {
+          "description": "Limit to one filer by ticker, name or CIK (1–10 digits). Works alone. Names include unlisted filers via EDGAR's entity index. Use this field or one ticker:/cik: term in query.",
+          "type": "string",
+          "minLength": 1
+        },
         "query": {
-          "description": "Full-text search terms. Omit or pass \"\" to browse by forms and/or ticker:/cik: scope instead; a date range alone is not a search. Full text covers 2001 onward: an earlier range needs ticker:/cik: scope, or no text terms and a forms filter. ticker: reads tickers as secedgar_company_search does.",
+          "description": "Omit query or pass \"\" to browse by forms, company or a ticker:/cik: term. Dates alone do not suffice. Full text before 2001 needs company or a token. ticker: reads tickers as secedgar_company_search does.",
           "anyOf": [
             {
               "type": "string",
@@ -189,7 +194,7 @@
         },
         "sort": {
           "default": "filing_date_desc",
-          "description": "\"filing_date_desc\" (default, newest first), \"filing_date_asc\", or \"relevance\" (SEC's search score). Date sorts reorder the top 100 hits, so a broad search without ticker:/cik: scope can miss newer filings past them. A no-query browse and pre-2001 rows have no score; there relevance is newest first.",
+          "description": "\"filing_date_desc\" (default, newest first), \"filing_date_asc\", or \"relevance\" (SEC's score). Date sorts reorder the top 100 hits and can miss newer filings. Narrow by company or ticker:/cik:. For a browse or pre-2001 rows, relevance means newest first.",
           "type": "string",
           "enum": ["filing_date_desc", "filing_date_asc", "relevance"]
         }
@@ -1083,8 +1088,13 @@
       "type": "object",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "company": {
+          "description": "Limit to one filer by ticker, name or CIK (1–10 digits). Works alone. Names include unlisted filers via EDGAR's entity index. Use this field or one ticker:/cik: term in query.",
+          "type": "string",
+          "minLength": 1
+        },
         "query": {
-          "description": "Full-text search terms. Omit or pass \"\" to browse by forms and/or ticker:/cik: scope instead; a date range alone is not a search. Full text covers 2001 onward: an earlier range needs ticker:/cik: scope, or no text terms and a forms filter. ticker: reads tickers as secedgar_company_search does.",
+          "description": "Omit query or pass \"\" to browse by forms, company or a ticker:/cik: term. Dates alone do not suffice. Full text before 2001 needs company or a token. ticker: reads tickers as secedgar_company_search does.",
           "anyOf": [
             {
               "type": "string",
@@ -1148,7 +1158,7 @@
         },
         "sort": {
           "default": "filing_date_desc",
-          "description": "\"filing_date_desc\" (default, newest first), \"filing_date_asc\", or \"relevance\" (SEC's search score). Date sorts reorder the top 100 hits, so a broad search without ticker:/cik: scope can miss newer filings past them. A no-query browse and pre-2001 rows have no score; there relevance is newest first.",
+          "description": "\"filing_date_desc\" (default, newest first), \"filing_date_asc\", or \"relevance\" (SEC's score). Date sorts reorder the top 100 hits and can miss newer filings. Narrow by company or ticker:/cik:. For a browse or pre-2001 rows, relevance means newest first.",
           "type": "string",
           "enum": ["filing_date_desc", "filing_date_asc", "relevance"]
         }
