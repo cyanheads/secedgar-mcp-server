@@ -74,11 +74,25 @@ import {
 import type { FilingsRecent, SubmissionsResponse } from '@/services/edgar/types.js';
 
 /**
- * Periodic-report forms that mark an operating company (not an institutional manager).
+ * Periodic and current reports that mark an operating company (not an institutional manager),
+ * a foreign issuer's among them (#396): one newly listed has filed nothing but 6-Ks.
  * A filer with any of these and no 13F-HR is misrouted here — the caller wants
  * secedgar_get_financials / secedgar_search_filings, not a 13F (#86).
  */
-const OPERATING_COMPANY_FORMS = ['10-K', '10-K/A', '10-Q', '10-Q/A', '8-K', '8-K/A'];
+const OPERATING_COMPANY_FORMS = [
+  '10-K',
+  '10-K/A',
+  '10-Q',
+  '10-Q/A',
+  '8-K',
+  '8-K/A',
+  '20-F',
+  '20-F/A',
+  '40-F',
+  '40-F/A',
+  '6-K',
+  '6-K/A',
+];
 
 /**
  * The newest original 13F-HR among `rows` that closes a calendar quarter, which is the filing
@@ -1109,8 +1123,8 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
       }
       if (!filesThirteenF) {
         // Entity files no 13F-HR or notice at all. Classify from the recent-form list (#86): an
-        // entity filing 10-K/10-Q/8-K is an operating company, not an institutional
-        // manager — route the caller to the tools that fit. Use the submissions identity
+        // entity filing one of OPERATING_COMPANY_FORMS is an operating company, not an
+        // institutional manager — route the caller to the tools that fit. Use the submissions identity
         // so it works for CIKs absent from the ticker cache too.
         const recentForms = new Set(submissions.filings.recent.form);
         const operatingForms = OPERATING_COMPANY_FORMS.filter((f) => recentForms.has(f));

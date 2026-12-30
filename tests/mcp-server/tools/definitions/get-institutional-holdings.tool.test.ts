@@ -3393,6 +3393,60 @@ describe('getInstitutionalHoldingsTool — operating-company miss on both surfac
       'resolves to PRIVATE OPERATOR INC (CIK 0000999999), an operating company',
     );
   });
+
+  // A newly listed foreign issuer (MDA Space) has filed 6-Ks and nothing else yet.
+  it.each(['20-F', '20-F/A', '40-F', '40-F/A', '6-K', '6-K/A'])(
+    'routes a foreign issuer whose only report is a %s (#396)',
+    async (form) => {
+      mockApi.resolveCik.mockResolvedValue({ cik: '0001857047' });
+      mockApi.getSubmissions.mockResolvedValue(
+        buildSubmissions({
+          name: 'MDA Space Ltd.',
+          tickers: ['MDA'],
+          filings: [
+            { form, accessionNumber: 'a', filingDate: '2026-11-10', reportDate: '2026-09-30' },
+            { form: 'SCHEDULE 13G', accessionNumber: 'b', filingDate: '2026-11-13' },
+          ],
+        }),
+      );
+
+      const result = await call({ company: 'MDA' });
+
+      expect(blockText(result.content)).toContain(
+        `resolves to MDA Space Ltd. (MDA, CIK 0001857047), an operating company (files ${form}), not an institutional investment manager. To find which managers hold it, use secedgar_find_holders`,
+      );
+      const { data } = wireError(result);
+      expect(records(data.suggestions).map((s) => s.tool)).toEqual([
+        'secedgar_find_holders',
+        'secedgar_get_financials',
+        'secedgar_search_filings',
+      ]);
+      expect(bag(data.recovery).hint).toContain('secedgar_find_holders with issuer "MDA"');
+    },
+  );
+
+  it('keeps the notice answer for a foreign bank that files 6-Ks and 13F notices (#396)', async () => {
+    mockApi.resolveCik.mockResolvedValue({ cik: '0000312069' });
+    mockApi.getSubmissions.mockResolvedValue(
+      buildSubmissions({
+        name: 'BARCLAYS PLC',
+        filings: [
+          { form: '6-K', accessionNumber: 'a', filingDate: '2026-11-20' },
+          {
+            form: '13F-NT',
+            accessionNumber: 'b',
+            filingDate: '2026-11-13',
+            reportDate: '2026-09-30',
+          },
+        ],
+      }),
+    );
+
+    const text = blockText((await call({ company: '0000312069' })).content);
+
+    expect(text).toContain('it filed a 13F-NT notice');
+    expect(text).not.toContain('operating company');
+  });
 });
 
 describe('getInstitutionalHoldingsTool — filer_name entity decoding (#132)', () => {
