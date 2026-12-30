@@ -93,7 +93,7 @@ SEC EDGAR filings, XBRL financials, and ownership data. Look up a company by tic
 ### `secedgar_get_filing` <sub>tool</sub>
 
 - `accession_number` with or without dashes. `cik` is optional and speeds up the lookup. `document` reads an exhibit by its filename or SEC type (`EX-99.1`), both listed under `documents`; entries marked `binary`, such as scans and PDFs, have no readable text, and the refusal gives their SEC.gov link. `documents_url` is the filing's folder on SEC.gov
-- For XML forms such as ATS-N, the default read uses SEC's labeled copy when available and the raw file is at most 600,000 bytes. Pass the XML filename from `documents` to read it as filed
+- For XML forms such as ATS-N, the default read uses SEC's labeled copy when available and the raw file is at most 600,000 bytes. If the copy can't be read, the response says so and returns the raw text, and the same call without `offset` tries again. Pass the XML filename from `documents` to read it as filed
 - Ticked and unticked boxes on a form print as `[x]` and `[ ]`
 - Returns up to `content_limit` characters per page (default 50,000, max 200,000). `section` opens at a heading such as `item 7` or at a statement such as `income statement`, and `find` opens at a phrase and lists up to 20 places it occurs. To read on, pass `next_offset` as `offset` and leave `section` and `find` out
 - `later_filings` lists later amendments to an annual or quarterly report, and later amendments or withdrawals of a registration statement. When it's absent, the notice says what wasn't checked
@@ -204,7 +204,7 @@ SEC EDGAR filings, XBRL financials, and ownership data. Look up a company by tic
 ### `secedgar_fetch_frames` <sub>tool</sub>
 
 - One `concept` for one `period`: `CY2023` for a year, `CY2024Q2` for a quarter, or `CY2023Q4I` for a balance sheet date. Returns up to 100 companies per page (default 25), highest value first unless `sort: "asc"`
-- A joint filing can put the same consolidated figure under multiple CIKs. The server checks the accession against its bundled index of joint reports before ranking. Ambiguous and unindexed rows keep SEC's CIK
+- A joint filing can put the same consolidated figure under multiple CIKs. The server ranks it once, under the company that reports it, from a bundled index of joint reports. A report newer than the index goes by the same company's earlier ones. Ambiguous rows keep SEC's CIK, and so do a company's first joint report since the index was built and one under a parent's new name
 - `sic` cuts the frame to one four-digit industry code before anything is ranked. A company's code is the one at its newest XBRL filing, so close competitors can sit under other codes, and business development companies have none
 - Each call reads one XBRL tag, and companies that use another tag are missing from it. `unqueried_tags` lists tags with the same meaning to fetch as well; `related_tags` lists tags that are defined differently. Companies that report under IFRS are never included
 - SEC's annual net income ranking often holds a proxy statement's copy, sometimes in the wrong scale or sign. The ranks through the page returned (up to 200) are checked against each company's annual report, and `frame_value` keeps SEC's number where it was replaced

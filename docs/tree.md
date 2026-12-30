@@ -1,6 +1,6 @@
 # secedgar-mcp-server - Directory Structure
 
-Generated on: 2026-12-28 02:44:21
+Generated on: 2026-12-30 01:12:48
 
 ```text
 secedgar-mcp-server/
@@ -525,6 +525,7 @@ secedgar-mcp-server/
 │   │       ├── fails-to-deliver.test.ts
 │   │       ├── filer-name.test.ts
 │   │       ├── filer-sic-codes.test.ts
+│   │       ├── filing-archive.test.ts
 │   │       ├── filing-directories.test.ts
 │   │       ├── filing-documents.test.ts
 │   │       ├── filing-facts.test.ts
@@ -539,6 +540,7 @@ secedgar-mcp-server/
 │   │       ├── former-tickers.test.ts
 │   │       ├── insider-screen.test.ts
 │   │       ├── issuer-cusip.test.ts
+│   │       ├── joint-filings.test.ts
 │   │       ├── listing-codes.test.ts
 │   │       ├── nport-parser.test.ts
 │   │       ├── open-market-trades.test.ts
