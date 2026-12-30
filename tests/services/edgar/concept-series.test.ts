@@ -12,13 +12,18 @@ import {
   conceptLineCaveats,
   type FramedUnit,
   hasFramedValue,
+  type MissingPeriodType,
   matchesPeriodType,
   newerTaxonomy,
   newestReportedPeriod,
   newestXbrlAnnualReport,
   preferredTagIndex,
+  type QuarterReader,
+  type RelatedTagPeriod,
   type RelatedTagReading,
   rankSeriesUnits,
+  relatedTagPeriodCaveats,
+  relatedTagPeriods,
   relatedTagReadings,
   relatedTagsAhead,
   relatedTagsFor,
@@ -2174,6 +2179,317 @@ describe('relatedTagsAhead (#258, #319)', () => {
     ]);
     expect(relatedTagsAhead(framed('CY2025', '2025-12-31'), [earlier, later])).toEqual([later]);
     expect(relatedTagsAhead(framed('CY2026Q1', '2026-03-31'), [earlier, later])).toEqual([]);
+  });
+});
+
+/** One reported value: its frame (`''` for none), dates, and form. */
+type PeriodRow = readonly [frame: string, start: string | undefined, end: string, form?: string];
+
+const periodFact = ([frame, start, end, form = '10-K']: PeriodRow): CompanyConceptUnit => {
+  const annual = form === '10-K' || form === 'DEF 14A';
+  return fact({
+    accn: `${form} ${end}`,
+    end,
+    filed: annual ? `${Number(end.slice(0, 4)) + 1}-03-01` : `${end.slice(0, 4)}-12-31`,
+    form,
+    val: 7,
+    ...(frame ? { frame } : {}),
+    ...(start ? { start } : {}),
+  });
+};
+
+describe('relatedTagPeriods (#395)', () => {
+  const RELATED = [
+    { tag: 'A', note: 'note A.' },
+    { tag: 'B', note: 'note B.' },
+  ];
+  const YEAR_2024: PeriodRow = ['CY2024', '2024-01-01', '2024-12-31'];
+  const YEAR_2025: PeriodRow = ['CY2025', '2025-01-01', '2025-12-31'];
+  const Q3_2026: PeriodRow = ['CY2026Q3', '2026-07-01', '2026-09-30', '10-Q'];
+  const HALF_2026: PeriodRow = ['', '2026-01-01', '2026-06-30', '10-Q'];
+
+  const payload = (
+    tags: Record<string, readonly PeriodRow[] | Record<string, readonly PeriodRow[]>>,
+  ): CompanyFactsResponse => ({
+    facts: {
+      'us-gaap': Object.fromEntries(
+        Object.entries(tags).map(([tag, rows]) => [
+          tag,
+          {
+            label: tag,
+            units: Object.fromEntries(
+              Object.entries(
+                Array.isArray(rows)
+                  ? { USD: rows as readonly PeriodRow[] }
+                  : (rows as Record<string, readonly PeriodRow[]>),
+              ).map(([key, values]) => [key, values.map(periodFact)]),
+            ),
+          },
+        ]),
+      ),
+    },
+  });
+  /** The concept's own tag is `Own`; its quarters are the framed ones unless a test derives some. */
+  const periodsOf = (
+    facts: CompanyFactsResponse,
+    missing: MissingPeriodType,
+    { quarters, unit: asked }: { quarters?: QuarterReader; unit?: string } = {},
+  ) =>
+    relatedTagPeriods(
+      companyFactsUnits(facts, 'us-gaap', ['Own']),
+      facts,
+      RELATED,
+      missing,
+      quarters ??
+        ((series) =>
+          [...series]
+            .filter(({ frame }) => /^CY\d{4}Q\d$/.test(frame))
+            .map((value) => ({ ...value, period: value.frame }))),
+      asked,
+    ).map(({ defaultUnit, end, period, tag, unit: key }) => [tag, period, end, key, defaultUnit]);
+
+  it('gives each tag’s newest period of the type, however current the concept’s own values are', () => {
+    const facts = payload({ Own: [Q3_2026], A: [YEAR_2024, YEAR_2025, Q3_2026], B: [YEAR_2024] });
+    expect(periodsOf(facts, 'annual')).toEqual([
+      ['A', 'CY2025', '2025-12-31', 'USD', true],
+      ['B', 'CY2024', '2024-12-31', 'USD', true],
+    ]);
+  });
+
+  it('gives none for a tag with only the other type, or one the filer does not report', () => {
+    expect(periodsOf(payload({ Own: [Q3_2026], A: [Q3_2026] }), 'annual')).toEqual([]);
+    expect(periodsOf(payload({ Own: [YEAR_2025], A: [YEAR_2025] }), 'quarterly')).toEqual([]);
+    expect(periodsOf(payload({ Own: [YEAR_2025], A: [YEAR_2025] }), 'ytd')).toEqual([]);
+  });
+
+  it('gives none when the concept’s own tags hold the type, in the unit it is read in or another', () => {
+    expect(periodsOf(payload({ Own: [YEAR_2024, Q3_2026], A: [YEAR_2025] }), 'annual')).toEqual([]);
+    expect(
+      periodsOf(payload({ Own: { USD: [Q3_2026], CNY: [YEAR_2024] }, A: [YEAR_2025] }), 'annual'),
+    ).toEqual([]);
+  });
+
+  it('reads a proxy-held year as the filer’s own', () => {
+    const facts = payload({
+      Own: [Q3_2026],
+      A: [
+        ['CY2025', '2025-01-01', '2025-12-31', 'DEF 14A'],
+        ['', '2025-01-01', '2025-12-31'],
+      ],
+    });
+    expect(periodsOf(facts, 'annual')).toEqual([['A', 'CY2025', '2025-12-31', 'USD', true]]);
+  });
+
+  it('counts a year only a 10-Q holds when the payload shows it closes a fiscal year, and not when nothing can', () => {
+    const inTenQ: PeriodRow = ['CY2025', '2025-01-01', '2025-12-31', '10-Q'];
+    // Filed the following spring, as a comparative.
+    const heldByTenQ = (tags: Record<string, readonly PeriodRow[]>) => {
+      const facts = payload(tags);
+      for (const value of facts.facts['us-gaap']?.A?.units.USD ?? []) value.filed = '2026-05-01';
+      return facts;
+    };
+    expect(periodsOf(heldByTenQ({ Own: [Q3_2026], A: [inTenQ] }), 'annual')).toEqual([]);
+    expect(
+      periodsOf(heldByTenQ({ Own: [Q3_2026], A: [inTenQ], Other: [YEAR_2024] }), 'annual'),
+    ).toEqual([['A', 'CY2025', '2025-12-31', 'USD', true]]);
+    // A trailing twelve months to June in a December filer is no fiscal year.
+    const trailing: PeriodRow = ['CY2025', '2025-07-01', '2026-06-30', '10-Q'];
+    const facts = payload({ Own: [Q3_2026], A: [trailing], Other: [YEAR_2024] });
+    expect(periodsOf(facts, 'annual')).toEqual([]);
+  });
+
+  it('counts a balance as annual on a fiscal-year end alone, and never a duration SEC frames as an instant', () => {
+    const facts = payload({
+      Own: [['CY2026Q3I', undefined, '2026-09-30', '10-Q']],
+      A: [
+        ['CY2026Q3I', undefined, '2026-09-30', '10-Q'],
+        ['CY2025Q4I', undefined, '2025-12-31'],
+      ],
+      // NETSTREIT's shape: its first period, 2019-12-23 to 2019-12-31, is framed CY2019Q4I.
+      B: [['CY2025Q4I', '2025-12-23', '2025-12-31']],
+      Other: [YEAR_2025],
+    });
+    expect(periodsOf(facts, 'annual')).toEqual([['A', 'CY2025Q4I', '2025-12-31', 'USD', true]]);
+    // With no annual report to give the year ends, no balance is known to be one.
+    const { Other: _, ...rest } = facts.facts['us-gaap'] ?? {};
+    expect(periodsOf({ facts: { 'us-gaap': rest } }, 'annual')).toEqual([]);
+  });
+
+  it('takes quarters from the reader, a derived one included', () => {
+    const facts = payload({ Own: [YEAR_2025], A: [YEAR_2025, Q3_2026] });
+    const read: string[][] = [];
+    const quarters: QuarterReader = (series, behind) => {
+      const rows = [...series];
+      read.push([rows.map(({ frame }) => frame).join(), behind.map(({ end }) => end).join()]);
+      return rows.some(({ frame }) => frame === 'CY2026Q3')
+        ? [
+            { ...unit({ end: '2026-09-30' }), period: 'CY2026Q3' },
+            { ...unit({ end: '2026-12-31' }), period: 'CY2026Q4' },
+          ]
+        : [];
+    };
+    expect(periodsOf(facts, 'quarterly', { quarters })).toEqual([
+      ['A', 'CY2026Q4', '2026-12-31', 'USD', true],
+    ]);
+    // The concept's own line first, then the one related tag reported.
+    expect(read).toEqual([
+      ['CY2025', '2025-12-31'],
+      ['CY2025,CY2026Q3', '2025-12-31,2026-09-30'],
+    ]);
+  });
+
+  it('gives a year-to-date value by its interval, from a tag with no framed value at all', () => {
+    const facts = payload({
+      Own: [YEAR_2025],
+      A: [HALF_2026, ['', '2026-01-01', '2026-09-30', '10-Q']],
+    });
+    expect(periodsOf(facts, 'ytd')).toEqual([
+      ['A', '2026-01-01/2026-09-30', '2026-09-30', 'USD', true],
+    ]);
+  });
+
+  describe('a tag reported in several units', () => {
+    const facts = payload({
+      Own: { CNY: [Q3_2026] },
+      // CNY is newer, so it is the unit a call that names none reads.
+      A: { USD: [YEAR_2024], CNY: [YEAR_2025, Q3_2026] },
+      B: { USD: [YEAR_2025] },
+    });
+
+    it('reads its default unit when the caller names none, or one no tag has the type in', () => {
+      const byDefault = [
+        ['A', 'CY2025', '2025-12-31', 'CNY', true],
+        ['B', 'CY2025', '2025-12-31', 'USD', true],
+      ];
+      expect(periodsOf(facts, 'annual')).toEqual(byDefault);
+      expect(periodsOf(facts, 'annual', { unit: 'EUR' })).toEqual(byDefault);
+    });
+
+    it('reads the caller’s unit where any tag has the type in it, and only those tags', () => {
+      expect(periodsOf(facts, 'annual', { unit: 'USD' })).toEqual([
+        ['A', 'CY2024', '2024-12-31', 'USD', false],
+        ['B', 'CY2025', '2025-12-31', 'USD', true],
+      ]);
+      expect(periodsOf(facts, 'annual', { unit: 'CNY' })).toEqual([
+        ['A', 'CY2025', '2025-12-31', 'CNY', true],
+      ]);
+    });
+
+    it('gives none when the unit a call would read lacks the type', () => {
+      // The newest value is a USD quarter, so a call for the year that names no unit fails.
+      const split = payload({ Own: [Q3_2026], A: { USD: [Q3_2026], CNY: [YEAR_2025] } });
+      expect(periodsOf(split, 'annual')).toEqual([]);
+    });
+  });
+});
+
+describe('relatedTagPeriodCaveats (#395)', () => {
+  const held = (
+    tag: string,
+    period: string,
+    end: string,
+    overrides: Partial<RelatedTagPeriod> = {},
+  ): RelatedTagPeriod => ({
+    tag,
+    note: `note ${tag}.`,
+    period,
+    end,
+    unit: 'USD',
+    defaultUnit: true,
+    ...overrides,
+  });
+  const pointer = (tag: string, frame: string, end: string): RelatedTagReading => ({
+    tag,
+    note: `note ${tag}.`,
+    facts: [],
+    newest: framed(frame, end),
+    series: [framed(frame, end)],
+  });
+  const A = held('A', 'CY2025', '2025-12-31');
+  const FULL_A =
+    'None of this concept’s tags carries an annual value for this filer, but it reports annual A through CY2025 (period ending 2025-12-31). A has a different definition and is never substituted for this concept: note A. Pass "A" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, with period_type: "annual" to read it.';
+
+  it('names the tag, its newest period, its definition, and the call that reads it', () => {
+    expect(relatedTagPeriodCaveats('annual', [A])).toEqual([FULL_A]);
+    expect(relatedTagPeriodCaveats('quarterly', [held('A', 'CY2026Q3', '2026-09-30')])).toEqual([
+      'None of this concept’s tags carries a quarterly value for this filer, but it reports quarterly A through CY2026Q3 (period ending 2026-09-30). A has a different definition and is never substituted for this concept: note A. Pass "A" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, with period_type: "quarterly" to read it.',
+    ]);
+  });
+
+  it('says nothing when no tag has the type', () => {
+    expect(relatedTagPeriodCaveats('annual', [])).toEqual([]);
+  });
+
+  it('names no comparison for a year-to-date value, which secedgar_compare_companies has none of', () => {
+    expect(
+      relatedTagPeriodCaveats('ytd', [held('A', '2026-01-01/2026-09-30', '2026-09-30')]),
+    ).toEqual([
+      'None of this concept’s tags carries a year-to-date value for this filer, but it reports year-to-date A through 2026-01-01/2026-09-30 (period ending 2026-09-30). A has a different definition and is never substituted for this concept: note A. Pass "A" as concept to secedgar_get_financials with period_type: "ytd" to read it.',
+    ]);
+  });
+
+  it('says what an annual balance is, and gives the sum of a total’s parts', () => {
+    const parts = relatedTagsFor('notes_payable', 'us-gaap').map((related) =>
+      held(related.tag, 'CY2025Q4I', '2025-12-31', related),
+    );
+    expect(
+      relatedTagPeriodCaveats('annual', parts, {
+        parts: totalPartsFor('notes_payable', 'us-gaap'),
+      }),
+    ).toEqual([
+      'None of this concept’s tags carries an annual value (one dated on a fiscal-year end) for this filer, but it reports annual LongTermNotesPayable through CY2025Q4I (period ending 2025-12-31) and annual NotesPayableCurrent through CY2025Q4I (period ending 2025-12-31). Each has a different definition, and none is substituted for this concept. LongTermNotesPayable: Noncurrent notes payable only — excludes current maturities. NotesPayableCurrent: Current notes payable only — excludes noncurrent maturities. The combined amount is their sum at a period end both report, unless both carry the same value there: some filers tag one balance under both. Pass "LongTermNotesPayable" or "NotesPayableCurrent" as concept to secedgar_get_financials, or both in concepts to secedgar_compare_companies, with period_type: "annual" to read them.',
+    ]);
+  });
+
+  describe('beside a newer-tag pointer', () => {
+    it('gives a tag the pointer names its period alone', () => {
+      expect(
+        relatedTagPeriodCaveats('annual', [A], {
+          pointed: [pointer('A', 'CY2026Q3', '2026-09-30')],
+        }),
+      ).toEqual([
+        'None of this concept’s tags carries an annual value for this filer, but it reports annual A through CY2025 (period ending 2025-12-31).',
+      ]);
+    });
+
+    it('says nothing of a period the pointer gives too', () => {
+      expect(
+        relatedTagPeriodCaveats('annual', [A], { pointed: [pointer('A', 'CY2025', '2025-12-31')] }),
+      ).toEqual([]);
+    });
+
+    it('defines only the tags the pointer leaves out', () => {
+      expect(
+        relatedTagPeriodCaveats('annual', [A, held('B', 'CY2024', '2024-12-31')], {
+          pointed: [pointer('A', 'CY2026Q3', '2026-09-30')],
+        }),
+      ).toEqual([
+        'None of this concept’s tags carries an annual value for this filer, but it reports annual A through CY2025 (period ending 2025-12-31) and annual B through CY2024 (period ending 2024-12-31). B has a different definition and is never substituted for this concept: note B. Pass "B" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, with period_type: "annual" to read it.',
+      ]);
+    });
+  });
+
+  it('names the unit the call takes when it is not the tag’s default, which a comparison cannot read', () => {
+    const inUsd = held('A', 'CY2025', '2025-12-31', { defaultUnit: false });
+    expect(relatedTagPeriodCaveats('annual', [inUsd], { unit: 'USD' })).toEqual([
+      'None of this concept’s tags carries an annual value for this filer, but it reports annual A through CY2025 (period ending 2025-12-31). A has a different definition and is never substituted for this concept: note A. Pass "A" as concept to secedgar_get_financials with period_type: "annual" and unit: "USD" to read it.',
+    ]);
+  });
+
+  it('says which unit the value is in when it is not the one asked for', () => {
+    expect(relatedTagPeriodCaveats('annual', [A], { unit: 'CNY' })[0]).toContain(
+      'it reports annual A through CY2025 (period ending 2025-12-31) in USD. A has a different',
+    );
+  });
+
+  it('names a tag whose read failed as unknown, beside one that answered or alone', () => {
+    expect(relatedTagPeriodCaveats('annual', [A], { unread: ['B'] })).toEqual([
+      FULL_A,
+      'Reading B, another related tag of this concept, failed, so whether it has annual values too is unknown. Retry to check.',
+    ]);
+    expect(relatedTagPeriodCaveats('ytd', [], { unread: ['B'] })).toEqual([
+      'Reading B, a related tag of this concept, failed, so whether it has year-to-date values is unknown. Retry to check.',
+    ]);
   });
 });
 

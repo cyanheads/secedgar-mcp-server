@@ -2037,3 +2037,138 @@ describe('the filer’s SEC name (#340)', () => {
     );
   });
 });
+
+/**
+ * A line with no value of a period type the profile reports, while a related tag has one
+ * (#395): one caveat names the tag, from the payload in hand.
+ */
+describe('a related tag holds the period type a line lacks (#395)', () => {
+  const quarter = (y: number, q: 1 | 2 | 3) =>
+    fact({
+      frame: `CY${y}Q${q}`,
+      start: `${y}-0${q * 3 - 2}-01`,
+      end: `${y}-0${q * 3}-${q === 1 ? 31 : 30}`,
+      filed: `${y}-11-01`,
+      accn: `${y}q${q}`,
+      form: '10-Q',
+      fp: `Q${q}`,
+    });
+  const year = (y: number) =>
+    fact({
+      frame: `CY${y}`,
+      start: `${y}-01-01`,
+      end: `${y}-12-31`,
+      filed: `${y + 1}-03-01`,
+      accn: `${y}fy`,
+    });
+  const filer = (tags: Record<string, CompanyConceptUnit[]>): CompanyFactsResponse => ({
+    facts: {
+      'us-gaap': Object.fromEntries(
+        Object.entries(tags).map(([tag, USD]) => [tag, { label: tag, units: { USD } }]),
+      ),
+    },
+  });
+  const snapshot = async (facts: CompanyFactsResponse, period_type?: string) => {
+    mockApi.tryGetCompanyFacts.mockResolvedValue(facts);
+    const result = await runToolContract(getSnapshotTool, {
+      company: 'AAPL',
+      ...(period_type ? { period_type } : {}),
+    } as never);
+    const output = getSnapshotTool.output.parse(result.structuredContent);
+    const text = readCommonMark(blockText(result.content));
+    for (const caveat of output.caveats) expect(text).toContain(`Caveat: ${caveat}`);
+    expect(mockApi.tryGetCompanyFacts).toHaveBeenCalledTimes(1);
+    return { ...output, related: output.caveats.filter((c) => c.includes('ProfitLoss')) };
+  };
+  const annual =
+    'net_income: None of this concept’s tags carries an annual value for this filer, but it reports annual ProfitLoss through CY2025 (period ending 2025-12-31). ProfitLoss has a different definition and is never substituted for this concept: Net income including the portion attributable to noncontrolling interests; the primary line for filers that tag only the consolidated total. Pass "ProfitLoss" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, with period_type: "annual" to read it.';
+  /** PNC's shape: NetIncomeLoss in current quarters, the years under ProfitLoss alone. */
+  const PNC = filer({
+    NetIncomeLoss: [quarter(2026, 2), quarter(2026, 3)],
+    ProfitLoss: [year(2024), year(2025), quarter(2026, 3)],
+  });
+
+  it.each([
+    ['annual', [annual]],
+    ['both', [annual]],
+    ['quarterly', []],
+  ] as const)('under %s says what the line lacks of it', async (periodType, expected) => {
+    expect((await snapshot(PNC, periodType)).related).toEqual(expected);
+  });
+
+  it('names the quarters a related tag has, and nothing under "annual"', async () => {
+    const yearsOnly = filer({
+      NetIncomeLoss: [year(2024), year(2025)],
+      // Older than the line's own newest value, so no newer-tag pointer names it.
+      ProfitLoss: [year(2025), quarter(2025, 3)],
+    });
+    const { lines, related } = await snapshot(yearsOnly);
+    expect(lines.find(({ concept }) => concept === 'net_income')?.annual?.period).toBe('CY2025');
+    expect(related).toEqual([
+      annual
+        .replace('an annual value', 'a quarterly value')
+        .replace(
+          'annual ProfitLoss through CY2025 (period ending 2025-12-31)',
+          'quarterly ProfitLoss through CY2025Q3 (period ending 2025-09-30)',
+        )
+        .replace('period_type: "annual"', 'period_type: "quarterly"'),
+    ]);
+    mockApi.tryGetCompanyFacts.mockClear();
+    expect((await snapshot(yearsOnly, 'annual')).related).toEqual([]);
+  });
+
+  it('adds only the year to the newer-tag pointer of a line that stopped (Kyndryl)', async () => {
+    const stopped = { ...PNC.facts['us-gaap'] };
+    const { related } = await snapshot({
+      facts: {
+        'us-gaap': {
+          ...stopped,
+          NetIncomeLoss: { label: 'NetIncomeLoss', units: { USD: [quarter(2021, 3)] } },
+        },
+      },
+    });
+    expect(related).toEqual([
+      'net_income: This series ends at CY2021Q3 (period ending 2021-09-30), but this filer reports ProfitLoss through CY2026Q3 (period ending 2026-09-30). ProfitLoss has a different definition and is never substituted for this concept: Net income including the portion attributable to noncontrolling interests; the primary line for filers that tag only the consolidated total. Pass "ProfitLoss" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, to read it (period_type "quarterly" reaches CY2026Q3).',
+      'net_income: None of this concept’s tags carries an annual value for this filer, but it reports annual ProfitLoss through CY2025 (period ending 2025-12-31).',
+    ]);
+  });
+
+  it('says nothing when the related tag has no year either, or the line’s own tag has one', async () => {
+    const own = [quarter(2026, 2), quarter(2026, 3)];
+    expect(
+      (await snapshot(filer({ NetIncomeLoss: own, ProfitLoss: [quarter(2026, 3)] }))).related,
+    ).toEqual([]);
+    mockApi.tryGetCompanyFacts.mockClear();
+    expect(
+      (await snapshot(filer({ NetIncomeLoss: [year(2024), ...own], ProfitLoss: [year(2025)] })))
+        .related,
+    ).toEqual([]);
+  });
+
+  it('says nothing of a balance, which shows its latest date whatever period is asked for', async () => {
+    const NCI = 'StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest';
+    const { caveats, lines } = await snapshot(
+      filer({
+        StockholdersEquity: [fact({ frame: 'CY2026Q3I', end: '2026-09-30', form: '10-Q' })],
+        [NCI]: [fact({ frame: 'CY2025Q4I', end: '2025-12-31', filed: '2026-03-01' })],
+        Revenues: [year(2025)],
+      }),
+      'annual',
+    );
+    expect(lines.find(({ concept }) => concept === 'equity')?.instant?.period).toBe('CY2026Q3I');
+    expect(caveats.filter((c) => c.includes(NCI))).toEqual([]);
+  });
+
+  it('names the years beside a first period of a few weeks, which SEC frames as an instant (BridgeBio)', async () => {
+    const { related } = await snapshot(
+      filer({
+        NetIncomeLoss: [
+          fact({ frame: 'CY2019Q2I', start: '2019-05-18', end: '2019-06-30', form: '10-Q' }),
+          quarter(2026, 3),
+        ],
+        ProfitLoss: [year(2024), year(2025), quarter(2026, 3)],
+      }),
+    );
+    expect(related).toEqual([annual]);
+  });
+});

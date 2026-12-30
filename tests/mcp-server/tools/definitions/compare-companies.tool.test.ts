@@ -5816,3 +5816,267 @@ describe('annual interior holes (#344) and unit-aware rounding (#348)', () => {
     expect(mockApi.tryGetCompanyFacts).toHaveBeenCalledTimes(3);
   });
 });
+
+/**
+ * A company that reports a concept, but not for the period type compared, while a related
+ * tag has that period type (#395): its gap names the tag, from the payload in hand.
+ */
+describe('a related tag holds the period type a gap lacks (#395)', () => {
+  const quarter = (prefix: string, y: number, q: 1 | 2 | 3) =>
+    fact({
+      frame: `CY${y}Q${q}`,
+      start: `${y}-0${q * 3 - 2}-01`,
+      end: `${y}-0${q * 3}-${q === 1 ? 31 : 30}`,
+      filed: `${y}-11-01`,
+      accn: `${prefix}-${y}q${q}`,
+      form: '10-Q',
+      fp: `Q${q}`,
+      val: q,
+    });
+  const filer = (tags: Record<string, CompanyConceptUnit[]>): CompanyFactsResponse => ({
+    facts: {
+      'us-gaap': Object.fromEntries(
+        Object.entries(tags).map(([tag, USD]) => [tag, { label: tag, units: { USD } }]),
+      ),
+    },
+  });
+  /** PNC's shape: NetIncomeLoss in current quarters, the years under ProfitLoss alone. */
+  const quartersOnly = (prefix: string) =>
+    filer({
+      NetIncomeLoss: [quarter(prefix, 2026, 2), quarter(prefix, 2026, 3)],
+      ProfitLoss: [
+        decemberYear(prefix, 2024, 40),
+        decemberYear(prefix, 2025, 50),
+        quarter(prefix, 2026, 3),
+      ],
+    });
+  const note =
+    'Net income including the portion attributable to noncontrolling interests; the primary line for filers that tag only the consolidated total.';
+
+  beforeEach(() => {
+    vi.mocked(getCanvasBridge).mockReturnValue(undefined);
+    wireFilers({
+      PNC: { cik: '0000713676', name: 'PNC FINANCIAL', facts: quartersOnly('pnc') },
+      OII: { cik: '0000073756', name: 'OCEANEERING', facts: quartersOnly('oii') },
+      IBM: {
+        cik: '0000051143',
+        name: 'IBM CORP',
+        facts: filer({
+          NetIncomeLoss: [decemberYear('ibm', 2025, 9), quarter('ibm', 2026, 3)],
+          ProfitLoss: [decemberYear('ibm', 2025, 10), quarter('ibm', 2026, 3)],
+        }),
+      },
+    });
+  });
+
+  it('names ProfitLoss and its newest year on the gap alone, once, on both surfaces', async () => {
+    const result = await runToolContract(compareCompaniesTool, {
+      companies: ['PNC', 'IBM'],
+      concepts: ['net_income'],
+    });
+
+    const caveat = `PNC FINANCIAL / net_income: None of this concept’s tags carries an annual value for this filer, but it reports annual ProfitLoss through CY2025 (period ending 2025-12-31). ProfitLoss has a different definition and is never substituted for this concept: ${note} Pass "ProfitLoss" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, with period_type: "annual" to read it.`;
+    const { caveats, gaps } = compareCompaniesTool.output.parse(result.structuredContent);
+    expect(gaps.map(({ company }) => company)).toEqual(['PNC FINANCIAL']);
+    expect(caveats.filter((c) => c.includes('ProfitLoss'))).toEqual([caveat]);
+    expect(readCommonMark(blockText(result.content))).toContain(`Caveat: ${caveat}`);
+    expect(mockApi.tryGetCompanyFacts).toHaveBeenCalledTimes(2);
+  });
+
+  it('names it in the error hint when every pair is a gap', async () => {
+    const result = await runToolContract(compareCompaniesTool, {
+      companies: ['PNC', 'OII'],
+      concepts: ['net_income'],
+    });
+
+    const error = wireError(result);
+    expect(error.data.reason).toBe('no_comparable_data');
+    expect(bag(error.data.recovery).hint).toBe(
+      `PNC FINANCIAL and OCEANEERING report ProfitLoss, which has a different definition and is never substituted for net_income: ${note} Pass "ProfitLoss" in concepts to compare it. Newest annual ProfitLoss period: for PNC FINANCIAL and OCEANEERING, CY2025 (period ending 2025-12-31).`,
+    );
+
+    const recalled = await runToolContract(compareCompaniesTool, {
+      companies: ['PNC', 'OII'],
+      concepts: ['ProfitLoss'],
+    });
+    const { cells } = compareCompaniesTool.output.parse(recalled.structuredContent);
+    expect(cells.filter(({ period }) => period === 'CY2025').map((c) => c.period_end)).toEqual([
+      '2025-12-31',
+      '2025-12-31',
+    ]);
+  });
+
+  /** Beside {@link quartersOnly}, the other shapes a company's own and related tags come in. */
+  const caveatsFor = async (args: Record<string, unknown>) => {
+    const result = await runToolContract(compareCompaniesTool, args as never);
+    const { caveats, cells, gaps } = compareCompaniesTool.output.parse(result.structuredContent);
+    const text = readCommonMark(blockText(result.content));
+    for (const caveat of caveats) expect(text).toContain(`Caveat: ${caveat}`);
+    return { caveats, cells, gaps };
+  };
+  const wire = (facts: CompanyFactsResponse) =>
+    wireFilers({
+      AAA: { cik: '0000000001', name: 'AAA CO', facts },
+      IBM: {
+        cik: '0000051143',
+        name: 'IBM CORP',
+        facts: filer({
+          NetIncomeLoss: [decemberYear('ibm', 2025, 9), quarter('ibm', 2026, 3)],
+          LongTermDebtNoncurrent: [decemberBalance('ibm', 2025, 60)],
+        }),
+      },
+    });
+  const own = (period: 'an annual' | 'a quarterly') =>
+    `AAA CO / net_income: None of this concept’s tags carries ${period} value for this filer, but it reports`;
+  const read = (period: 'annual' | 'quarterly') =>
+    `ProfitLoss has a different definition and is never substituted for this concept: ${note} Pass "ProfitLoss" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, with period_type: "${period}" to read it.`;
+
+  it('names the quarters a related tag has when quarters are compared', async () => {
+    wire(
+      filer({
+        NetIncomeLoss: [decemberYear('a', 2025, 5), decemberYear('a', 2026, 6)],
+        ProfitLoss: [quarter('a', 2026, 3)],
+      }),
+    );
+    const { caveats, gaps } = await caveatsFor({
+      companies: ['AAA', 'IBM'],
+      concepts: ['net_income'],
+      period_type: 'quarterly',
+    });
+    expect(gaps.map(({ company }) => company)).toEqual(['AAA CO']);
+    expect(caveats.filter((c) => c.includes('ProfitLoss'))).toEqual([
+      `${own('a quarterly')} quarterly ProfitLoss through CY2026Q3 (period ending 2026-09-30). ${read('quarterly')}`,
+    ]);
+  });
+
+  it('adds only the year to the newer-tag pointer of a series that stopped, and in the error hint after it', async () => {
+    const stopped = filer({
+      NetIncomeLoss: [quarter('a', 2021, 3)],
+      ProfitLoss: [decemberYear('a', 2025, 50), quarter('a', 2026, 3)],
+    });
+    wire(stopped);
+    const { caveats } = await caveatsFor({ companies: ['AAA', 'IBM'], concepts: ['net_income'] });
+    expect(caveats.filter((c) => c.includes('ProfitLoss'))).toEqual([
+      `AAA CO / net_income: This series ends at CY2021Q3 (period ending 2021-09-30), but this filer reports ProfitLoss through CY2026Q3 (period ending 2026-09-30). ProfitLoss has a different definition and is never substituted for this concept: ${note} Pass "ProfitLoss" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, to read it (period_type "quarterly" reaches CY2026Q3).`,
+      `${own('an annual')} annual ProfitLoss through CY2025 (period ending 2025-12-31).`,
+    ]);
+
+    // Beside one that reports only ProfitLoss, whose sentence stays as it was, and a March year end.
+    wireFilers({
+      AAA: { cik: '0000000001', name: 'AAA CO', facts: stopped },
+      ITW: {
+        cik: '0000049826',
+        name: 'ITW INC',
+        facts: filer({ ProfitLoss: [decemberYear('itw', 2025, 3)] }),
+      },
+      KD: {
+        cik: '0001867072',
+        name: 'KD CO',
+        facts: filer({
+          NetIncomeLoss: [quarter('kd', 2026, 3)],
+          ProfitLoss: [fact({ frame: 'CY2025', start: '2025-04-01', end: '2026-03-31' })],
+        }),
+      },
+    });
+    const hintOf = async (companies: string[]) => {
+      const result = await runToolContract(compareCompaniesTool, {
+        companies,
+        concepts: ['net_income'],
+      });
+      return String(bag(wireError(result).data.recovery).hint);
+    };
+    const sentence = `report ProfitLoss, which has a different definition and is never substituted for net_income: ${note} Pass "ProfitLoss" in concepts to compare it.`;
+    expect(await hintOf(['ITW', 'AAA', 'KD'])).toBe(
+      `ITW INC, AAA CO, and KD CO ${sentence} Newest annual ProfitLoss period: for AAA CO, CY2025 (period ending 2025-12-31); for KD CO, CY2025 (period ending 2026-03-31).`,
+    );
+  });
+
+  it('names a balance on a fiscal-year end, beside the caveat that the concept’s own are interim', async () => {
+    const interim = fact({
+      frame: 'CY2026Q3I',
+      end: '2026-09-30',
+      filed: '2026-11-01',
+      form: '10-Q',
+      val: 4,
+    });
+    wire(
+      filer({
+        Revenues: [decemberYear('a', 2025, 90)],
+        LongTermDebtNoncurrent: [interim],
+        LongTermDebt: [decemberBalance('a', 2025, 5), interim],
+      }),
+    );
+    const { caveats } = await caveatsFor({ companies: ['AAA', 'IBM'], concepts: ['debt'] });
+    expect(caveats.filter((c) => c.startsWith('AAA CO / debt'))).toEqual([
+      'AAA CO / debt: every value is a point-in-time snapshot off the company’s fiscal-year ends (newest 2026-09-30, frame CY2026Q3I), so the annual matrix holds none — period_type "quarterly" aligns them on calendar quarters.',
+      'AAA CO / debt: None of this concept’s tags carries an annual value (one dated on a fiscal-year end) for this filer, but it reports annual LongTermDebt through CY2025Q4I (period ending 2025-12-31). LongTermDebt has a different definition and is never substituted for this concept: Long-term debt including current maturities; the primary line for filers with an unclassified balance sheet (banks) and others that tag only the total. Pass "LongTermDebt" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, with period_type: "annual" to read it.',
+    ]);
+  });
+
+  describe('a first period of a few weeks, which SEC frames as an instant', () => {
+    const weeks = (start: string, end: string, frame: string) =>
+      fact({ frame, start, end, filed: '2026-03-01', val: -1 });
+    const pointer = `${own('an annual')} annual ProfitLoss through CY2025 (period ending 2025-12-31). ${read('annual')}`;
+    const years = [decemberYear('a', 2025, 50), quarter('a', 2026, 3)];
+
+    it('is not called a snapshot off the fiscal-year ends (BridgeBio)', async () => {
+      wire(
+        filer({
+          NetIncomeLoss: [weeks('2019-05-18', '2019-06-30', 'CY2019Q2I'), quarter('a', 2026, 3)],
+          ProfitLoss: years,
+        }),
+      );
+      const { caveats } = await caveatsFor({ companies: ['AAA', 'IBM'], concepts: ['net_income'] });
+      expect(caveats.filter((c) => c.startsWith('AAA CO / net_income'))).toEqual([pointer]);
+    });
+
+    it('leaves the year and the quarter it falls in to the value SEC frames as one (NETSTREIT)', async () => {
+      // A predecessor's year to 2025-12-22, then the successor's first days to the year end.
+      wire(
+        filer({
+          NetIncomeLoss: [
+            weeks('2025-12-23', '2025-12-31', 'CY2025Q4I'),
+            fact({ frame: 'CY2025', start: '2025-01-01', end: '2025-12-22', val: 5_989 }),
+            fact({ frame: 'CY2025Q4', start: '2025-10-01', end: '2025-12-22', val: 1_400 }),
+            decemberYear('a', 2024, 4_000),
+          ],
+          // Another line runs the full year, so 2025-12-31 is a fiscal-year end.
+          Revenues: [decemberYear('a', 2025, 90)],
+        }),
+      );
+      for (const [period_type, period, value] of [
+        ['annual', 'CY2025', 5_989],
+        ['quarterly', 'CY2025Q4', 1_400],
+      ] as const) {
+        const { cells } = await caveatsFor({
+          companies: ['AAA', 'IBM'],
+          concepts: ['net_income'],
+          period_type,
+        });
+        expect(
+          cells
+            .filter((cell) => cell.company === 'AAA CO' && cell.period === period)
+            .map((cell) => [cell.frame, cell.value]),
+        ).toEqual([[period, value]]);
+      }
+    });
+
+    it('does not pass for the year when it ends on a fiscal-year end', async () => {
+      wire(
+        filer({
+          NetIncomeLoss: [weeks('2025-12-10', '2025-12-31', 'CY2025Q4I'), quarter('a', 2026, 3)],
+          ProfitLoss: years,
+        }),
+      );
+      const { caveats, cells } = await caveatsFor({
+        companies: ['AAA', 'IBM'],
+        concepts: ['net_income'],
+      });
+      expect(cells.find(({ company }) => company === 'AAA CO')).toMatchObject({
+        period: 'CY2025',
+        frame: 'CY2025Q4I',
+      });
+      expect(caveats.filter((c) => c.startsWith('AAA CO / net_income'))).toEqual([pointer]);
+    });
+  });
+});

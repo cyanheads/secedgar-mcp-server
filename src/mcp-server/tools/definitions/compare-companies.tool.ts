@@ -49,10 +49,14 @@ import {
   companyFactsUnits,
   conceptLineCaveats,
   type FramedUnit,
+  isSnapshot,
   newerTaxonomy,
   newestReportedPeriod,
+  type RelatedTagPeriod,
   type RelatedTagReading,
   relatedTagDefinitions,
+  relatedTagPeriodCaveats,
+  relatedTagPeriods,
   relatedTagReadings,
   relatedTagsAhead,
   relatedTagsFor,
@@ -90,6 +94,7 @@ import {
   newestValue,
   type QuarterlySeries,
   type QuarterRow,
+  quarterlySeries,
 } from '@/services/edgar/unframed-quarters.js';
 
 /** The taxonomies the `taxonomy` input accepts — the only ones a retry may name. */
@@ -346,6 +351,8 @@ type AlignedRow = FramedUnit & SeriesRow & Pick<QuarterRow, 'derivedFrom'>;
 /** One company-concept pair as read, held until the caveats about its series can be worded. */
 interface CheckedLine {
   concept: string;
+  /** For a concept with values but none of the period type compared, the related tags with one (#395). */
+  lacked?: RelatedTagPeriod[];
   /** The concept's own newest value; absent for a gap whose tags hold none. */
   newest: FramedUnit | QuarterRow | undefined;
   /** The related tags that are the parts of the concept's total ({@link totalPartsFor}). */
@@ -364,8 +371,37 @@ interface LeverTag extends RelatedTag {
 interface RelatedLever {
   companies: string[];
   concept: string;
+  /** Each company whose own tags hold only the other period type, with the tags that have this one. */
+  lacked: Array<{ company: string; periods: readonly RelatedTagPeriod[] }>;
   parts: readonly string[];
   tags: LeverTag[];
+}
+
+/**
+ * The newest period of the type compared under each related tag, for the companies whose own
+ * tags hold only the other type (#395): ` Newest annual ProfitLoss period: for A and B,
+ * CY2025 (period ending 2025-12-31); for C, CY2025 (period ending 2026-03-31).` Empty when
+ * a lever has no such company.
+ */
+function newestLeverPeriods(
+  lacked: RelatedLever['lacked'],
+  compared: 'annual' | 'quarterly',
+): string {
+  const rows = lacked.flatMap(({ company, periods }) =>
+    periods.map(({ end, period, tag }) => ({
+      company,
+      newest: `${period} (period ending ${end})`,
+      tag,
+    })),
+  );
+  return [...Map.groupBy(rows, ({ tag }) => tag)]
+    .map(([tag, held]) => {
+      const spans = [...Map.groupBy(held, ({ newest }) => newest)].map(
+        ([newest, group]) => `for ${AND.format(group.map(({ company }) => company))}, ${newest}`,
+      );
+      return ` Newest ${compared} ${tag} period: ${spans.join('; ')}.`;
+    })
+    .join('');
 }
 
 /**
@@ -373,9 +409,13 @@ interface RelatedLever {
  * related tags, what each covers, and the call that compares them. Several tags naming a
  * concept's whole total carry the sum once per concept, however many levers it has (#319).
  */
-function relatedLeverSentences(levers: readonly RelatedLever[]): string[] {
+function relatedLeverSentences(
+  levers: readonly RelatedLever[],
+  compared: 'annual' | 'quarterly',
+): string[] {
   const summed = new Set<string>();
-  return levers.map(({ companies, concept, parts, tags }) => {
+  return levers.map(({ companies, concept, lacked, parts, tags }) => {
+    const newest = newestLeverPeriods(lacked, compared);
     const reporters = `${AND.format(companies)} ${companies.length === 1 ? 'reports' : 'report'}`;
     const calls = [...Map.groupBy(tags, ({ periodType }) => periodType)].map(
       ([periodType, group]) =>
@@ -383,11 +423,11 @@ function relatedLeverSentences(levers: readonly RelatedLever[]): string[] {
     );
     const [first] = tags;
     if (tags.length === 1 && first) {
-      return `${reporters} ${first.tag}, which has a different definition and is never substituted for ${concept}: ${first.note} Pass ${calls[0]} to compare it.`;
+      return `${reporters} ${first.tag}, which has a different definition and is never substituted for ${concept}: ${first.note} Pass ${calls[0]} to compare it.${newest}`;
     }
     const definitions = relatedTagDefinitions(tags, summed.has(concept) ? [] : parts);
     summed.add(concept);
-    return `${reporters} ${AND.format(tags.map(({ tag }) => tag))}. Each has a different definition, and none is substituted for ${concept}. ${definitions} Pass ${calls.join(', and ')}${calls.length > 1 ? ',' : ''} to compare them.`;
+    return `${reporters} ${AND.format(tags.map(({ tag }) => tag))}. Each has a different definition, and none is substituted for ${concept}. ${definitions} Pass ${calls.join(', and ')}${calls.length > 1 ? ',' : ''} to compare them.${newest}`;
   });
 }
 
@@ -959,12 +999,13 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
       /**
        * A gap names the taxonomy that answers it — only for a concept with no framed
        * value under the requested one, so a gap the annual matrix or `period_type`
-       * emptied names none (#271) — and keeps every related tag the company reports past
-       * the concept for the error hint, each with the period type that reaches it when
-       * the requested one holds none of it, so the hint's call returns it (#270, #319).
+       * emptied names none (#271) — and keeps for the error hint every related tag the
+       * company reports past the concept, each with the period type that reaches it when
+       * the requested one holds none of it, so the hint's call returns it (#270, #319),
+       * and every one that has the period type the concept lacks (#395).
        */
       const gap = (
-        { concept, newest, related, parts }: CheckedLine,
+        { concept, lacked = [], newest, related, parts }: CheckedLine,
         effectiveConcept: string,
         usedFallback: boolean,
         tagsTried: string[],
@@ -983,20 +1024,32 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
         });
         if (retry) retryUnder(retry.input);
         const otherType = input.period_type === 'annual' ? 'quarterly' : 'annual';
-        const tags = relatedTagsAhead(newest, related).map(({ tag, note }) => {
-          const series = seriesFromCompanyFacts(facts, 'us-gaap', [tag])?.series ?? [];
-          const reached = series.some(
-            (unit) => periodKey(unit, input.period_type, fiscalYearKey) !== undefined,
-          );
-          return { tag, note, ...(reached ? {} : { periodType: otherType }) } satisfies LeverTag;
-        });
+        const ahead = relatedTagsAhead(newest, related);
+        const tags = relatedTagsFor(effectiveConcept, input.taxonomy).flatMap(
+          ({ tag, note }): LeverTag[] => {
+            if (lacked.some((period) => period.tag === tag)) return [{ tag, note }];
+            if (!ahead.some((reading) => reading.tag === tag)) return [];
+            const series = seriesFromCompanyFacts(facts, 'us-gaap', [tag])?.series ?? [];
+            const reached = series.some(
+              (unit) => periodKey(unit, input.period_type, fiscalYearKey) !== undefined,
+            );
+            return [{ tag, note, ...(reached ? {} : { periodType: otherType }) }];
+          },
+        );
         if (tags.length === 0) return;
         const key = [
           concept,
           ...tags.flatMap(({ tag, periodType }) => [tag, periodType ?? '']),
         ].join('\u0000');
-        const lever = relatedLevers.get(key) ?? { concept, tags, parts, companies: [] };
+        const lever = relatedLevers.get(key) ?? {
+          companies: [],
+          concept,
+          lacked: [],
+          parts,
+          tags,
+        };
         lever.companies.push(name);
+        if (lacked.length > 0) lever.lacked.push({ company: name, periods: lacked });
         relatedLevers.set(key, lever);
       };
       /**
@@ -1047,12 +1100,13 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
           ...series.series,
           ...unframed,
         ].sort((a, b) => b.end.localeCompare(a.end));
+        const frames = new Set(values.map(({ frame }) => frame));
         for (const unit of values) {
           const period = periodKey(unit, input.period_type, fiscalYearKey);
-          if (!period && input.period_type === 'annual' && INSTANT_FRAME.test(unit.frame)) {
-            offYearEnd ??= unit;
-          }
+          if (!period && input.period_type === 'annual' && isSnapshot(unit)) offYearEnd ??= unit;
           if (!period || seen.has(period)) continue;
+          // A few weeks framed as an instant leave the key to the value SEC frames under it.
+          if (unit.frame !== period && !isSnapshot(unit) && frames.has(period)) continue;
           seen.add(period);
           units.add(unit.unit);
           aligned.push({ ...unit, period });
@@ -1073,6 +1127,16 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
           });
         }
 
+        // A row of a few weeks takes a year's or a quarter's place without being one.
+        if (!aligned.some((row) => isSnapshot(row) || !INSTANT_FRAME.test(row.frame))) {
+          checked.lacked = relatedTagPeriods(
+            companyFactsUnits(facts, target.taxonomy, target.tags),
+            facts,
+            related,
+            input.period_type,
+            (framed, unitFacts) => quarterlySeries(framed, unitFacts, recasts).rows,
+          );
+        }
         if (seen.size === 0) {
           gap(checked, effectiveConcept, usedFallback, series.tagsTried);
           // The gap alone would read as "never reported" for a cover-date or interim-only line.
@@ -1088,7 +1152,10 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
         unitsByConcept.set(concept, units);
         alignedLines.push({
           concept,
-          defined: relatedTagsAhead(checked.newest, checked.related).map(({ tag }) => tag),
+          defined: [
+            ...relatedTagsAhead(checked.newest, checked.related),
+            ...(checked.lacked ?? []),
+          ].map(({ tag }) => tag),
           facts,
           fiscalYearKey,
           name,
@@ -1114,14 +1181,20 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
       const report = reports.get(company.cik);
       const reportGap = report && annualReportGapCaveat(facts, report, reference);
       if (reportGap) caveatSet.add(`${name}: ${reportGap}`);
-      for (const { concept, newest, related, parts, resolved } of checkedLines) {
+      for (const { concept, lacked = [], newest, related, parts, resolved } of checkedLines) {
         const staleness = resolved
           ? seriesStalenessCaveats(resolved.tag, resolved.label, newest, {
               date: reference,
               kind: 'reported-period',
             })
           : [];
-        for (const caveat of conceptLineCaveats(newest, related, staleness, parts)) {
+        for (const caveat of [
+          ...conceptLineCaveats(newest, related, staleness, parts),
+          ...relatedTagPeriodCaveats(input.period_type, lacked, {
+            parts,
+            pointed: relatedTagsAhead(newest, related),
+          }),
+        ]) {
           caveatSet.add(`${name} / ${concept}: ${caveat}`);
         }
       }
@@ -1149,7 +1222,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
           ([taxonomy, names]) =>
             `Retry with taxonomy: "${taxonomy}" — ${AND.format(names)} ${names.length === 1 ? 'reports' : 'report'} under ${taxonomy}.`,
         ),
-        ...relatedLeverSentences([...relatedLevers.values()]),
+        ...relatedLeverSentences([...relatedLevers.values()], input.period_type),
         ...(offYearEndPairs.length > 0 ? [QUARTERLY_SNAPSHOT_HINT] : []),
       ];
       throw ctx.fail(

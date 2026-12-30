@@ -45,10 +45,14 @@ import {
   conceptLineCaveats,
   describingTag,
   type FramedUnit,
+  type MissingPeriodType,
   matchesPeriodType,
   newestReportedPeriod,
+  type RelatedTagPeriod,
   type RelatedTagReading,
   rankSeriesUnits,
+  relatedTagPeriodCaveats,
+  relatedTagPeriods,
   relatedTagReadings,
   relatedTagsAhead,
   relatedTagsFor,
@@ -291,7 +295,8 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       reason: 'no_period_data',
       code: JsonRpcErrorCode.NotFound,
       when: 'Concept has data but the period_type filter excluded all of it — under "annual", an instant concept with no value dated on a fiscal-year end',
-      recovery: 'Switch period_type to "quarterly" or "all" to read every reported period.',
+      recovery:
+        'Read the related tag the hint names, or switch period_type to "quarterly" or "all" to read every reported period.',
     },
     {
       reason: 'no_unit_data',
@@ -797,15 +802,17 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
     const quartersByUnit = new Map<string, QuarterlySeries>();
     /** Net-income tags whose recast-check read failed, withholding derived quarters. */
     let recastFailedTags: string[] = [];
+    let recasts: readonly string[] = [];
     if (effectivePeriodType === 'quarterly' || effectivePeriodType === 'all') {
-      const recasts = await readRecastDates();
-      if (recasts.ok) {
+      const recastRead = await readRecastDates();
+      if (recastRead.ok) {
+        recasts = recastRead.dates;
         for (const [key, unitFacts] of unitsByKey(allUnits, tagSelection)) {
           const framed = byUnit.get(key)?.values() ?? [];
-          quartersByUnit.set(key, quarterlySeries(framed, unitFacts, recasts.dates));
+          quartersByUnit.set(key, quarterlySeries(framed, unitFacts, recasts));
         }
       } else {
-        recastFailedTags = recasts.failedTags;
+        recastFailedTags = recastRead.failedTags;
       }
     }
     const recastWithheldCaveat =
@@ -833,6 +840,50 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       (unitKey === undefined ? undefined : ytdByUnit.get(unitKey)) ?? new Map<string, YtdUnit>();
     const quarters = unitKey === undefined ? undefined : quartersByUnit.get(unitKey);
     const unframedQuarters = quarters?.rows.filter(({ frame }) => !frame) ?? [];
+
+    /**
+     * What a series with no value of one period type says of its related tags (#395), from
+     * the facts {@link relatedReadings} reads: the periods they have, and the caveats that
+     * name them and any tag whose read failed. `pointed` are the tags the newer-tag pointer
+     * names, which also names the failed reads. Nothing is said of quarters while the recast
+     * check is missing, since this concept's own may only be withheld.
+     */
+    const missingPeriod = (
+      missing: MissingPeriodType,
+      pointed: readonly RelatedTagReading[] = [],
+    ): { caveats: string[]; periods: RelatedTagPeriod[] } => {
+      if (missing === 'quarterly' && recastWithheldCaveat) return { caveats: [], periods: [] };
+      const source = facts ?? relatedReads?.facts;
+      const asked = input.unit === undefined ? undefined : unitKey;
+      const periods = source
+        ? relatedTagPeriods(
+            allUnits,
+            source,
+            related,
+            missing,
+            (framed, unitFacts) => quarterlySeries(framed, unitFacts, recasts).rows,
+            asked,
+          )
+        : [];
+      const caveats = relatedTagPeriodCaveats(missing, periods, {
+        parts: totalPartsFor(effectiveConcept, input.taxonomy),
+        pointed,
+        unread: facts || pointed.length > 0 ? [] : (relatedReads?.unread ?? []),
+        ...(asked === undefined ? {} : { unit: asked }),
+      });
+      return { caveats, periods };
+    };
+    /**
+     * The `no_period_data` hint. A related tag with the period type leads, and `elsewhere`,
+     * the period types to try for this concept's own values, follows it; with none, `alone`
+     * is the hint, and only a failed related read adds to it.
+     */
+    const missingPeriodHint = (missing: MissingPeriodType, elsewhere: string, alone: string) => {
+      const { caveats, periods } = missingPeriod(missing);
+      return periods.length > 0
+        ? [...caveats, `For this concept’s own values, try period_type: ${elsewhere}.`].join(' ')
+        : [alone, ...caveats].join(' ');
+    };
     /**
      * The concept is described by the tag behind its newest value: a successor
      * behind an older leader answers the recent frames (#125), and under a
@@ -952,7 +1003,11 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       if (!newest) {
         // Only an instant concept has no value with a start: it accumulates nothing.
         const hint = allUnits.some((unit) => unit.start)
-          ? 'No 10-Q, 10-QT, or 6-K value of this concept spans more than a quarter and less than a year. Try period_type: "quarterly" or "annual".'
+          ? missingPeriodHint(
+              'ytd',
+              '"quarterly" or "annual"',
+              'No 10-Q, 10-QT, or 6-K value of this concept spans more than a quarter and less than a year. Try period_type: "quarterly" or "annual".',
+            )
           : `${conceptTag} is an instant (balance-sheet) concept: its values are dated, not accumulated over a period, so it has no year-to-date values. Try period_type: "quarterly" or "all" for every reported date.`;
         throw ctx.fail('no_period_data', `No year-to-date data for '${conceptTag}'.`, {
           recovery: { hint },
@@ -1002,7 +1057,10 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
           filtered = Array.from(byFrameClean.values());
           resolvedPeriodType = 'all';
         } else {
-          let hint: string;
+          const missing = effectivePeriodType === 'quarterly' ? 'quarterly' : 'annual';
+          /** The period types that may hold this concept's own values, as an input would name them. */
+          let elsewhere = '"quarterly" or "all"';
+          let alone: string;
           if (hasInstant) {
             /**
              * An explicit annual view of an instant concept is its values dated on
@@ -1021,18 +1079,17 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
             filtered = yearEnds
               ? [...byFrameClean.values()].filter((u) => /I$/.test(u.frame) && yearEnds.has(u.end))
               : [];
-            hint = yearEnds
+            alone = yearEnds
               ? 'No value is dated on one of the filer\'s fiscal-year ends — a cover-page figure such as shares outstanding is dated after the year closes. Try period_type: "quarterly" or "all" for every reported date.'
               : 'The filer\'s fiscal-year ends could not be read from companyfacts, so its year-end values cannot be picked out — try period_type: "quarterly" or "all" for every reported date.';
           } else {
-            hint =
-              effectivePeriodType === 'annual'
-                ? 'No annual data found — try period_type: "quarterly" or "all".'
-                : ytdClean.size > 0
-                  ? 'No quarterly data found — try period_type: "ytd", "annual", or "all".'
-                  : 'No quarterly data found — try period_type: "annual" or "all".';
+            if (missing === 'quarterly') {
+              elsewhere = ytdClean.size > 0 ? '"ytd", "annual", or "all"' : '"annual" or "all"';
+            }
+            alone = `No ${missing} data found — try period_type: ${elsewhere}.`;
           }
           if (filtered.length === 0) {
+            const hint = missingPeriodHint(missing, elsewhere, alone);
             throw ctx.fail(
               'no_period_data',
               `No ${effectivePeriodType} data for '${conceptTag}'.`,
@@ -1148,14 +1205,28 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
      * related tag the pointer below already defines is named here without its note.
      */
     const readings = relatedReadings();
+    const pointed = relatedTagsAhead(seriesNewest, readings);
     const annualRows = shown.flatMap((row): FramedUnit[] =>
       row.frame &&
       (resolvedPeriodType === 'annual' || (row.start && matchesPeriodType(row.frame, 'annual')))
         ? [{ ...row, frame: row.frame }]
         : [],
     );
+    /**
+     * A duration's rows can answer the call and still lack a period type it asks for (#395):
+     * `all` asks for years and quarters, as a snapshot of both does, and SEC frames a duration
+     * of a few weeks as an instant, so such rows pass for the annual view of one.
+     */
+    const years = shown.filter(({ frame }) => frame && matchesPeriodType(frame, 'annual'));
+    let lacking: MissingPeriodType | undefined;
+    if (shown.some(({ start }) => start)) {
+      const asksForYears = effectivePeriodType === 'annual' || effectivePeriodType === 'all';
+      if (asksForYears && years.length === 0) lacking = 'annual';
+      if (effectivePeriodType === 'all' && years.length === shown.length) lacking = 'quarterly';
+    }
+    const lacked = lacking && missingPeriod(lacking, pointed);
     const holes = annualHoleCaveat(annualRows, {
-      defined: relatedTagsAhead(seriesNewest, readings).map(({ tag }) => tag),
+      defined: [...pointed, ...(lacked?.periods ?? [])].map(({ tag }) => tag),
       facts: allUnits,
       related: readings,
       unread: facts ? [] : (relatedReads?.unread ?? []),
@@ -1223,6 +1294,7 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
             )
           : [],
       ),
+      ...(lacked?.caveats ?? []),
       ...(revenueSubset ? [revenueSubset] : []),
       ...(otherUnits.length > 0
         ? [

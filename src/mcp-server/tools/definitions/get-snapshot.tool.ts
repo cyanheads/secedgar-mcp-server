@@ -23,12 +23,18 @@ import { CallScope } from '@/services/edgar/call-scope.js';
 import { listConcepts, resolveConceptTarget } from '@/services/edgar/concept-map.js';
 import {
   annualReportGapCaveat,
+  companyFactsUnits,
   conceptLineCaveats,
   type FramedUnit,
+  isSnapshot,
+  type MissingPeriodType,
   newerTaxonomy,
   newestReportedPeriod,
   type RelatedTagReading,
+  relatedTagPeriodCaveats,
+  relatedTagPeriods,
   relatedTagReadings,
+  relatedTagsAhead,
   relatedTagsFor,
   revenueSubsetCaveat,
   seriesFromCompanyFacts,
@@ -48,6 +54,7 @@ import {
   companyRecastDates,
   newestValue,
   type QuarterRow,
+  quarterlySeries,
 } from '@/services/edgar/unframed-quarters.js';
 
 /** The taxonomies the `taxonomy` input accepts — the only ones a retry may name. */
@@ -92,6 +99,19 @@ function pointOf(row: FramedUnit | QuarterRow): Point {
 function latest(series: readonly FramedUnit[], pattern: RegExp): Point | undefined {
   const hit = series.find((u) => pattern.test(u.frame));
   return hit && pointOf(hit);
+}
+
+/** One concept as read, held until the caveats about its series can be worded. */
+interface CheckedLine {
+  concept: string;
+  /** What its related tags have of each period type it has no value of, worded. */
+  lacked: string[];
+  /** Its own newest value; absent when its tags hold none. */
+  newest: FramedUnit | QuarterRow | undefined;
+  related: RelatedTagReading[];
+  /** The tag describing the line; absent for a gap. */
+  resolved?: { tag: string; label: string };
+  revenueSubset?: string;
 }
 
 export const getSnapshotTool = tool('secedgar_get_snapshot', {
@@ -297,16 +317,11 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
      * One entry per concept, held until every concept is read: a resolved line's
      * staleness is measured against the newest period this filer reports
      * anywhere in the same payload, which is only known once the loop ends
-     * (#102). A gap has no series to call stale and keeps only the related-tag
-     * pointer, read from the same payload (#258).
+     * (#102). A gap has no series to call stale and keeps only what the same payload
+     * says of its related tags: the pointer to a newer one (#258), and which has the
+     * period type the concept reports no value of (#395).
      */
-    const checkedLines: Array<{
-      concept: string;
-      newest: FramedUnit | QuarterRow | undefined;
-      related: RelatedTagReading[];
-      resolved?: { tag: string; label: string };
-      revenueSubset?: string;
-    }> = [];
+    const checkedLines: CheckedLine[] = [];
 
     for (const entry of listConcepts()) {
       const target = resolveConceptTarget(entry.name, input.taxonomy);
@@ -321,24 +336,49 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
           ? companyQuarterlySeries(facts, target, series, recasts)
           : undefined;
       const [newestQuarter] = quarters?.rows ?? [];
-      const checked = {
+      const relatedTags = relatedTagsFor(entry.name, input.taxonomy);
+      const checked: CheckedLine = {
         concept: entry.name,
+        lacked: [],
         newest: newestValue(series?.series[0], newestQuarter),
-        related: relatedTagReadings(facts, relatedTagsFor(entry.name, input.taxonomy)),
+        related: relatedTagReadings(facts, relatedTags),
       };
+      checkedLines.push(checked);
 
       if (!series) {
         gap(entry.name, target.label, entry.group, target.tags);
-        checkedLines.push(checked);
         continue;
       }
 
       const annual = wantAnnual ? latest(series.series, ANNUAL) : undefined;
       const quarterly = newestQuarter && pointOf(newestQuarter);
       const instant = latest(series.series, INSTANT);
+      // A balance has neither period type to lack, and shows its latest date whatever was asked.
+      const isBalance = series.series.some(isSnapshot);
+      if (checked.newest && !isBalance && relatedTags.length > 0) {
+        const missing: MissingPeriodType[] = [
+          ...(wantAnnual && !annual ? (['annual'] as const) : []),
+          ...(wantQuarterly && !quarterly ? (['quarterly'] as const) : []),
+        ];
+        checked.lacked = missing.flatMap((type) =>
+          relatedTagPeriodCaveats(
+            type,
+            relatedTagPeriods(
+              companyFactsUnits(facts, target.taxonomy, target.tags),
+              facts,
+              relatedTags,
+              type,
+              (framed, unitFacts) => quarterlySeries(framed, unitFacts, recasts).rows,
+            ),
+            {
+              parts: totalPartsFor(entry.name, input.taxonomy),
+              pointed: relatedTagsAhead(checked.newest, checked.related),
+            },
+          ),
+        );
+      }
       if (!annual && !quarterly && !instant) {
         gap(entry.name, target.label, entry.group, series.tagsTried);
-        checkedLines.push(checked);
         continue;
       }
 
@@ -361,11 +401,8 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
         lineTag === series.tag
           ? series.label
           : (facts.facts[series.taxonomy]?.[lineTag]?.label ?? '');
-      checkedLines.push({
-        ...checked,
-        resolved: { tag: lineTag, label: lineLabel },
-        ...(revenueSubset ? { revenueSubset } : {}),
-      });
+      checked.resolved = { tag: lineTag, label: lineLabel };
+      if (revenueSubset) checked.revenueSubset = revenueSubset;
 
       lines.push({
         concept: entry.name,
@@ -419,7 +456,7 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
       ...quarterGapCaveats(quarterGaps).map(
         ({ caveat, concepts }) => `${concepts.join(', ')}: ${caveat}`,
       ),
-      ...checkedLines.flatMap(({ concept, newest, related, resolved, revenueSubset }) =>
+      ...checkedLines.flatMap(({ concept, lacked, newest, related, resolved, revenueSubset }) =>
         [
           ...conceptLineCaveats(
             newest,
@@ -432,6 +469,7 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
               : [],
             totalPartsFor(concept, input.taxonomy),
           ),
+          ...lacked,
           ...(revenueSubset ? [revenueSubset] : []),
         ].map((caveat) => `${concept}: ${caveat}`),
       ),

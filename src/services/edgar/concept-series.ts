@@ -19,6 +19,7 @@ import {
   dayOfYear,
   daysBetween,
   filerFiscalYearEnds,
+  filerFiscalYearEndsWithComparatives,
   isProxyForm,
   isQuarterlyForm,
   isYearLong,
@@ -90,6 +91,18 @@ const ANNUAL_FRAME = /^CY\d{4}$/;
 /** Quarterly frame — `CY2023Q3` (duration) or `CY2023Q3I` (instant). */
 const QUARTERLY_FRAME = /^CY\d{4}Q\d/;
 
+/** Instant frame — `CY2023Q3I`. */
+const INSTANT_FRAME = /^CY\d{4}Q\dI$/;
+
+/**
+ * Whether a value is dated rather than accumulated. SEC frames a duration of a few weeks, such
+ * as a new company's first, as an instant too (`CY2025Q3I` for 2025-09-18 to 2025-09-30), and
+ * that one has a start.
+ */
+export function isSnapshot({ frame, start }: FramedUnit): boolean {
+  return INSTANT_FRAME.test(frame) && !start;
+}
+
 /**
  * The latest-filed fact reporting the same period (`start` and `end`) as a
  * frame holder, from a form that is neither a proxy statement nor — when the
@@ -130,14 +143,14 @@ export type FiscalYearEndsSource = () => readonly string[] | undefined;
  * year-long fact from a form that is neither a quarterly report nor a proxy.
  * When the series holds none (Amazon reports one exchange-rate tag only in a
  * single 10-Q), they come from the filer's annual reports ({@link
- * fiscalYearEnds}), and the fact is kept untested only when the filer has none
- * or the caller does not hold them (#148).
+ * fiscalYearEnds}). `undefined` when nothing can test it: the filer has none, or the
+ * caller does not hold them (#148).
  */
 function closesFiscalYear(
   holder: CompanyConceptUnit,
   sameSeries: readonly CompanyConceptUnit[],
   filerYearEnds?: FiscalYearEndsSource,
-): boolean {
+): boolean | undefined {
   if (holder.end >= holder.filed) return false;
   const holderDay = dayOfYear(holder.end);
   let sawFiscalYear = false;
@@ -150,7 +163,8 @@ function closesFiscalYear(
   }
   if (sawFiscalYear) return false;
   const ends = filerYearEnds?.();
-  return !ends?.length || ends.some((end) => onFiscalYearEnd(end, holderDay));
+  if (!ends?.length) return;
+  return ends.some((end) => onFiscalYearEnd(end, holderDay));
 }
 
 /**
@@ -166,8 +180,9 @@ function closesFiscalYear(
  *   same-period fact from a form that is neither a quarterly report nor a proxy
  *   statement (the 10-K, in practice), else the holder when it covers a
  *   closed fiscal year a later 10-Q happens to disclose ({@link closesFiscalYear}),
- *   else nothing — a trailing-twelve-month or unfinished-year figure is not an
- *   annual value. Quarterly and instant frames from 10-Qs are untouched.
+ *   or when nothing can test it, else nothing — a trailing-twelve-month or
+ *   unfinished-year figure is not an annual value. Quarterly and instant frames from
+ *   10-Qs are untouched.
  *
  * `sameSeries` is the holder's tag under its unit key. `filerYearEnds` is asked
  * only when that series holds nothing to test a 10-Q-held year against (#148).
@@ -181,7 +196,7 @@ export function frameHolderFact<T extends CompanyConceptUnit>(
   if (isQuarterlyForm(holder.form) && holder.frame && ANNUAL_FRAME.test(holder.frame)) {
     return (
       reportingFormTwin(holder, sameSeries) ??
-      (closesFiscalYear(holder, sameSeries, filerYearEnds) ? holder : undefined)
+      (closesFiscalYear(holder, sameSeries, filerYearEnds) === false ? undefined : holder)
     );
   }
   return holder;
@@ -812,6 +827,34 @@ export function relatedTagDefinitions(
 
 export const OR = new Intl.ListFormat('en', { type: 'disjunction' });
 
+/** What the call {@link definitionsAndCall} names takes besides the tag, and what it returns. */
+interface NamedCall {
+  /** Whether `secedgar_compare_companies` returns it too. Default true. */
+  comparable?: boolean;
+  /** Its other inputs, written ` with period_type: "annual"`. */
+  inputs?: string;
+  /** What another input would reach, in parentheses after the verb. */
+  reach?: string;
+}
+
+/** What each named related tag covers, that none stands in for the concept, and the call that reads them. */
+function definitionsAndCall(
+  named: readonly RelatedTag[],
+  parts: readonly string[],
+  { comparable = true, inputs = '', reach = '' }: NamedCall = {},
+): string {
+  const [first] = named;
+  if (named.length === 1 && first) {
+    const { tag, note } = first;
+    const compare = comparable ? ', or in concepts to secedgar_compare_companies,' : '';
+    return `${tag} has a different definition and is never substituted for this concept: ${note} Pass "${tag}" as concept to secedgar_get_financials${compare}${inputs} to read it${reach}.`;
+  }
+  const compare = comparable
+    ? `, or ${named.length === 2 ? 'both' : 'all'} in concepts to secedgar_compare_companies,`
+    : '';
+  return `Each has a different definition, and none is substituted for this concept. ${relatedTagDefinitions(named, parts)} Pass ${OR.format(named.map(({ tag }) => `"${tag}"`))} as concept to secedgar_get_financials${compare}${inputs} to read them${reach}.`;
+}
+
 /**
  * Pointer to the related tags {@link relatedTagsAhead} picks, or `undefined` for none. It
  * names each tag, its note, its newest period, and the call that reads it. That call's
@@ -825,9 +868,7 @@ function relatedTagCaveat(
   parts: readonly string[],
 ): string | undefined {
   const ahead = relatedTagsAhead(newest, related);
-  const [first] = ahead;
-  if (!first) return;
-  const several = ahead.length > 1;
+  if (ahead.length === 0) return;
 
   const reach = AND.format(
     ahead.map(
@@ -840,14 +881,9 @@ function relatedTagCaveat(
   const quarters = ahead.filter((reading) => DURATION_QUARTER_FRAME.test(reading.newest.frame));
   const quarterly =
     quarters.length > 0
-      ? ` (period_type "quarterly" reaches ${AND.format(quarters.map(({ tag, newest: last }) => (several ? `${last.frame} for ${tag}` : last.frame)))})`
+      ? ` (period_type "quarterly" reaches ${AND.format(quarters.map(({ tag, newest: last }) => (ahead.length > 1 ? `${last.frame} for ${tag}` : last.frame)))})`
       : '';
-
-  if (!several) {
-    const { tag, note } = first;
-    return `${lead} ${tag} has a different definition and is never substituted for this concept: ${note} Pass "${tag}" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, to read it${quarterly}.`;
-  }
-  return `${lead} Each has a different definition, and none is substituted for this concept. ${relatedTagDefinitions(ahead, parts)} Pass ${OR.format(ahead.map(({ tag }) => `"${tag}"`))} as concept to secedgar_get_financials, or ${ahead.length === 2 ? 'both' : 'all'} in concepts to secedgar_compare_companies, to read them${quarterly}.`;
+  return `${lead} ${definitionsAndCall(ahead, parts, { reach: quarterly })}`;
 }
 
 /**
@@ -868,6 +904,176 @@ export function conceptLineCaveats(
 ): string[] {
   const pointer = relatedTagCaveat(newest, related, parts);
   return pointer ? [pointer] : [...staleness];
+}
+
+/**
+ * One kind of period a line can have no value of. `get_financials`' `all` and a snapshot's
+ * `both` ask for the first two.
+ */
+export type MissingPeriodType = 'annual' | 'quarterly' | 'ytd';
+
+/** A related tag with its newest value of a period type the concept's own tags lack (#395). */
+export interface RelatedTagPeriod extends RelatedTag {
+  /** Whether a call that names no unit reads it: its unit is the tag's default. */
+  defaultUnit: boolean;
+  end: string;
+  /** A frame, or `start/end` for a value SEC gives none. */
+  period: string;
+  unit: string;
+}
+
+/**
+ * Reads the quarters of one unit's framed series and the facts behind it, those SEC gives no
+ * frame included, by the rules of the call that would return them.
+ */
+export type QuarterReader = (
+  framed: Iterable<FramedUnit>,
+  facts: readonly TagPrioritizedUnit[],
+) => readonly (SourcedUnit & { period: string })[];
+
+/**
+ * The values of one period type among `reported`, by unit key and period, and the unit a
+ * call that names none reads. An instant is annual when dated on one of the filer's
+ * fiscal-year ends; SEC frames a duration of a few weeks as an instant too, and that one is
+ * neither. A year held by a 10-Q that nothing in `facts` shows to be a fiscal year is left
+ * out, since it may be a trailing twelve months ({@link closesFiscalYear}).
+ */
+function valuesOfPeriodType(
+  reported: readonly TagPrioritizedUnit[],
+  periodType: MissingPeriodType,
+  facts: CompanyFactsResponse,
+  quarters: QuarterReader,
+): { byUnit: Map<string, ReadonlyMap<string, SourcedUnit>>; defaultUnit: string | undefined } {
+  if (periodType === 'ytd') {
+    const byUnit = resolveYtdSeriesByUnit(reported);
+    return { byUnit, defaultUnit: rankSeriesUnits(byUnit)[0] };
+  }
+  const yearEnds = () => filerFiscalYearEnds(facts);
+  const framed = resolveFrameSeriesByUnit(reported, 'priority', yearEnds);
+  const balanceDates = new Set(
+    periodType === 'annual' ? filerFiscalYearEndsWithComparatives(facts) : [],
+  );
+  const byUnit = new Map<string, ReadonlyMap<string, SourcedUnit>>();
+  for (const [unit, series] of framed) {
+    const unitFacts = reported.filter((fact) => fact.unit === unit);
+    if (periodType === 'quarterly') {
+      const rows = quarters(series.values(), unitFacts);
+      byUnit.set(unit, new Map(rows.map((row) => [row.period, row])));
+      continue;
+    }
+    const isAnnual = (value: FramedUnit) => {
+      if (isSnapshot(value)) return balanceDates.has(value.end);
+      if (!ANNUAL_FRAME.test(value.frame)) return false;
+      return !isQuarterlyForm(value.form) || closesFiscalYear(value, unitFacts, yearEnds) === true;
+    };
+    byUnit.set(unit, new Map([...series].filter(([, value]) => isAnnual(value))));
+  }
+  return { byUnit, defaultUnit: rankSeriesUnits(framed)[0] ?? rankSeriesUnits(byUnit)[0] };
+}
+
+/**
+ * The related tags with a value of the period type a concept's own tags have none of
+ * (#395), in the order given, each with its newest. It is asked for that period type alone
+ * and says nothing about how current the tag is, unlike {@link relatedTagsAhead}: PNC
+ * reports net income as `NetIncomeLoss` in every quarter and as `ProfitLoss` for the year.
+ * Empty when `own`, the values behind the concept's line, hold the period type in any unit,
+ * the line's or another.
+ *
+ * A related value counts only when a call that names the tag returns it, so each tag is read
+ * in its default unit, or in `unit`, the caller's, where any of them holds the period type in
+ * it. `facts` supplies the related tags and the filer's fiscal-year ends.
+ */
+export function relatedTagPeriods(
+  own: readonly TagPrioritizedUnit[],
+  facts: CompanyFactsResponse,
+  related: readonly RelatedTag[],
+  missing: MissingPeriodType,
+  quarters: QuarterReader,
+  unit?: string,
+): RelatedTagPeriod[] {
+  if (related.length === 0) return [];
+  const held = valuesOfPeriodType(own, missing, facts, quarters);
+  if (rankSeriesUnits(held.byUnit).length > 0) return [];
+
+  const read = related.map(({ note, tag }) => {
+    const reported = companyFactsUnits(facts, 'us-gaap', [tag]);
+    const { byUnit, defaultUnit } = valuesOfPeriodType(reported, missing, facts, quarters);
+    const newestIn = (key: string | undefined): RelatedTagPeriod[] => {
+      if (key === undefined) return [];
+      const [newest] = [...(byUnit.get(key) ?? [])].sort(
+        ([, a], [, b]) =>
+          b.end.localeCompare(a.end) || (b.start ?? '').localeCompare(a.start ?? ''),
+      );
+      if (!newest) return [];
+      const [period, { end }] = newest;
+      return [{ tag, note, defaultUnit: key === defaultUnit, end, period, unit: key }];
+    };
+    return { asked: newestIn(unit), byDefault: newestIn(defaultUnit) };
+  });
+  const inAskedUnit = read.flatMap(({ asked }) => asked);
+  return inAskedUnit.length > 0 ? inAskedUnit : read.flatMap(({ byDefault }) => byDefault);
+}
+
+/** How each period type is worded: of a value, and of the tag that has it. */
+const PERIOD_TYPE_WORDS = {
+  annual: { a: 'an annual', of: 'annual' },
+  quarterly: { a: 'a quarterly', of: 'quarterly' },
+  ytd: { a: 'a year-to-date', of: 'year-to-date' },
+} as const satisfies Record<MissingPeriodType, { a: string; of: string }>;
+
+/** What {@link relatedTagPeriodCaveats} leaves to other text on the line, or adds to it. */
+export interface RelatedTagPeriodContext {
+  /** The parts of the concept's total ({@link totalPartsFor}). */
+  parts?: readonly string[];
+  /** The tags the line's newer-tag pointer already names ({@link relatedTagsAhead}). */
+  pointed?: readonly RelatedTagReading[];
+  /** The unit key the caller asked for. */
+  unit?: string;
+  /** Related tags whose read failed. */
+  unread?: readonly string[];
+}
+
+/**
+ * What a line with no value of one period type says of its related tags (#395): one caveat
+ * naming those that have one ({@link relatedTagPeriods}), each with its newest period of
+ * that type, its note, and the call that reads it; then one for each tag whose read failed.
+ * Empty when there is neither.
+ *
+ * A tag the line's newer-tag pointer names keeps only what that pointer lacks, its newest
+ * period of this type, and is left out when the pointer gives that too.
+ */
+export function relatedTagPeriodCaveats(
+  missing: MissingPeriodType,
+  periods: readonly RelatedTagPeriod[],
+  { parts = [], pointed = [], unit, unread = [] }: RelatedTagPeriodContext = {},
+): string[] {
+  const { a, of } = PERIOD_TYPE_WORDS[missing];
+  const failed = unread.map((tag) =>
+    periods.length > 0
+      ? `Reading ${tag}, another related tag of this concept, failed, so whether it has ${of} values too is unknown. Retry to check.`
+      : `Reading ${tag}, a related tag of this concept, failed, so whether it has ${of} values is unknown. Retry to check.`,
+  );
+  const named = periods.filter(
+    ({ period, tag }) =>
+      !pointed.some((reading) => reading.tag === tag && reading.newest.frame === period),
+  );
+  if (named.length === 0) return failed;
+
+  const reach = named.map(({ end, period, tag, unit: key }) => {
+    const elsewhere = unit !== undefined && key !== unit ? ` in ${key}` : '';
+    return `${of} ${tag} through ${period} (period ending ${end})${elsewhere}`;
+  });
+  const balances = named.some(({ period }) => INSTANT_FRAME.test(period));
+  const lead = `None of this concept’s tags carries ${a} value${balances ? ' (one dated on a fiscal-year end)' : ''} for this filer, but it reports ${AND.format(reach)}.`;
+
+  const fresh = named.filter(({ tag }) => !pointed.some((reading) => reading.tag === tag));
+  if (fresh.length === 0) return [lead, ...failed];
+  const otherUnit = fresh.find(({ defaultUnit }) => !defaultUnit)?.unit;
+  const call = definitionsAndCall(fresh, parts, {
+    comparable: missing !== 'ytd' && otherUnit === undefined,
+    inputs: ` with period_type: "${missing}"${otherUnit === undefined ? '' : ` and unit: "${otherUnit}"`}`,
+  });
+  return [`${lead} ${call}`, ...failed];
 }
 
 const ASC606_REVENUE_TAG = 'RevenueFromContractWithCustomerExcludingAssessedTax';

@@ -7205,3 +7205,289 @@ describe('missing concept routing (#363)', () => {
     expect(mockApi.tryGetCompanyFacts).not.toHaveBeenCalled();
   });
 });
+
+/**
+ * A filer that reports a concept, but not for the period type asked for, while a related tag
+ * has that period type (#395): the failure names the tag, from the reads the call already made.
+ */
+describe('a related tag holds the period type the concept lacks (#395)', () => {
+  type Row = readonly [frame: string, start: string | undefined, end: string, form?: string];
+  const values = (rows: readonly Row[], accn = 'a'): CompanyConceptUnit[] =>
+    rows.map(([frame, start, end, form = '10-K']) => ({
+      accn: `${accn}-${end}`,
+      end,
+      filed: `${Number(end.slice(0, 4)) + (form === '10-K' ? 1 : 0)}-${form === '10-K' ? '03' : '12'}-15`,
+      form,
+      fp: form === '10-K' ? 'FY' : 'Q3',
+      fy: Number(end.slice(0, 4)),
+      val: 100,
+      ...(frame ? { frame } : {}),
+      ...(start ? { start } : {}),
+    }));
+  const quarter = (y: number, q: 1 | 2 | 3): Row => [
+    `CY${y}Q${q}`,
+    `${y}-0${q * 3 - 2}-01`,
+    `${y}-0${q * 3}-${q === 1 ? 31 : 30}`,
+    '10-Q',
+  ];
+  const year = (y: number): Row => [`CY${y}`, `${y}-01-01`, `${y}-12-31`];
+
+  /** Answer companyconcept from `tags`: rows, unit-keyed values, a failure, or a 404 for the rest. */
+  function serve(tags: Record<string, readonly Row[] | Record<string, readonly Row[]> | Error>) {
+    mockApi.resolveCik.mockResolvedValue({ cik: '0000713676', name: 'PNC', ticker: 'PNC' });
+    mockApi.tryGetCompanyConcept.mockImplementation(
+      async (_cik: string, _taxonomy: string, tag: string) => {
+        const answer = tags[tag];
+        if (answer instanceof Error) throw answer;
+        if (!answer) return null;
+        const units = Array.isArray(answer) ? { USD: answer } : answer;
+        return conceptPayload(
+          tag,
+          tag,
+          Object.fromEntries(
+            Object.entries(units as Record<string, readonly Row[]>).map(([unit, rows]) => [
+              unit,
+              values(rows, tag),
+            ]),
+          ),
+        );
+      },
+    );
+  }
+  const run = (args: Record<string, unknown> = {}) =>
+    runToolContract(getFinancialsTool, { company: 'PNC', concept: 'net_income', ...args });
+  const miss = async (args: Record<string, unknown> = {}) => {
+    const result = await run(args);
+    const error = wireError(result);
+    expect(error.data.reason).toBe('no_period_data');
+    const hint = String(bag(error.data.recovery).hint);
+    expect(readCommonMark(blockText(result.content))).toContain(`Recovery: ${hint}`);
+    return hint;
+  };
+  const definition =
+    'ProfitLoss has a different definition and is never substituted for this concept: Net income including the portion attributable to noncontrolling interests; the primary line for filers that tag only the consolidated total.';
+
+  /** PNC's shape: NetIncomeLoss in current quarters, the years under ProfitLoss alone. */
+  const PNC = {
+    NetIncomeLoss: [quarter(2024, 1), quarter(2023, 3), quarter(2023, 2)],
+    ProfitLoss: [quarter(2024, 1), year(2023), year(2022)],
+  };
+
+  it('names ProfitLoss and its newest year, though NetIncomeLoss is as current, and the call returns that year', async () => {
+    serve(PNC);
+    expect(await miss()).toBe(
+      `None of this concept’s tags carries an annual value for this filer, but it reports annual ProfitLoss through CY2023 (period ending 2023-12-31). ${definition} Pass "ProfitLoss" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, with period_type: "annual" to read it. For this concept’s own values, try period_type: "quarterly" or "all".`,
+    );
+    // The concept's tag and its related tag, each read once, and nothing else.
+    expect(mockApi.tryGetCompanyConcept.mock.calls.map(([, , tag]) => tag)).toEqual([
+      'NetIncomeLoss',
+      'ProfitLoss',
+    ]);
+    expect(mockApi.tryGetCompanyFacts).not.toHaveBeenCalled();
+
+    const followed = getFinancialsTool.output.parse(
+      (await run({ concept: 'ProfitLoss', period_type: 'annual' })).structuredContent,
+    );
+    expect(at(followed.data)).toMatchObject({ period: 'CY2023', end: '2023-12-31' });
+  });
+
+  it('keeps the hint word for word when the related tag has no year either (Tanger)', async () => {
+    serve({ NetIncomeLoss: PNC.NetIncomeLoss, ProfitLoss: [quarter(2024, 1)] });
+    expect(await miss()).toBe('No annual data found — try period_type: "quarterly" or "all".');
+    serve({ NetIncomeLoss: PNC.NetIncomeLoss });
+    expect(await miss()).toBe('No annual data found — try period_type: "quarterly" or "all".');
+  });
+
+  it('names the quarters a related tag has, one derived from reported totals included', async () => {
+    serve({ [OCF_TAG]: [year(2024), year(2025)] });
+    const answer = mockApi.tryGetCompanyConcept.getMockImplementation();
+    const continuing = `${OCF_TAG}ContinuingOperations`;
+    mockApi.tryGetCompanyConcept.mockImplementation(
+      async (cik: string, taxonomy: string, tag: string) =>
+        tag === continuing
+          ? conceptPayload(continuing, continuing, { USD: TSLA_OCF_FACTS })
+          : answer?.(cik, taxonomy, tag),
+    );
+
+    expect(await miss({ concept: 'operating_cash_flow', period_type: 'quarterly' })).toBe(
+      `None of this concept’s tags carries a quarterly value for this filer, but it reports quarterly ${continuing} through CY2026Q3 (period ending 2026-09-30). ${continuing} has a different definition and is never substituted for this concept: Continuing operations only — excludes discontinued operations; some filers report only this variant. Pass "${continuing}" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, with period_type: "quarterly" to read it. For this concept’s own values, try period_type: "annual" or "all".`,
+    );
+    const followed = getFinancialsTool.output.parse(
+      (await run({ concept: continuing, period_type: 'quarterly' })).structuredContent,
+    );
+    expect(at(followed.data)).toMatchObject({
+      period: 'CY2026Q3',
+      end: '2026-09-30',
+      derived_from: expect.anything(),
+    });
+  });
+
+  it('names the year-to-date values a related tag has, though none of them is framed', async () => {
+    serve({
+      NetIncomeLoss: [year(2023)],
+      ProfitLoss: [['', '2024-01-01', '2024-06-30', '10-Q']],
+    });
+    expect(await miss({ period_type: 'ytd' })).toBe(
+      `None of this concept’s tags carries a year-to-date value for this filer, but it reports year-to-date ProfitLoss through 2024-01-01/2024-06-30 (period ending 2024-06-30). ${definition} Pass "ProfitLoss" as concept to secedgar_get_financials with period_type: "ytd" to read it. For this concept’s own values, try period_type: "quarterly" or "annual".`,
+    );
+    const followed = getFinancialsTool.output.parse(
+      (await run({ concept: 'ProfitLoss', period_type: 'ytd' })).structuredContent,
+    );
+    expect(at(followed.data)?.period).toBe('2024-01-01/2024-06-30');
+  });
+
+  it('names a related balance dated on a fiscal-year end, from the companyfacts the call already read', async () => {
+    const NCI = 'StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest';
+    const balance = (y: number, q: 1 | 2 | 3 | 4, form = '10-Q'): Row => [
+      `CY${y}Q${q}I`,
+      undefined,
+      `${y}-${String(q * 3).padStart(2, '0')}-${q === 1 || q === 4 ? 31 : 30}`,
+      form,
+    ];
+    const own = [balance(2024, 1), balance(2023, 3)];
+    const withNci = [balance(2024, 1), balance(2023, 4, '10-K')];
+    serve({ StockholdersEquity: own, [NCI]: withNci });
+    mockApi.tryGetCompanyFacts.mockResolvedValue({
+      facts: {
+        'us-gaap': {
+          StockholdersEquity: { label: 'Equity', units: { USD: values(own) } },
+          [NCI]: { label: 'Equity with NCI', units: { USD: values(withNci) } },
+          Revenues: { label: 'Revenues', units: { USD: values([year(2023)]) } },
+        },
+      },
+    } satisfies CompanyFactsResponse);
+
+    const hint = await miss({ concept: 'equity', period_type: 'annual' });
+    expect(hint).toBe(
+      `None of this concept’s tags carries an annual value (one dated on a fiscal-year end) for this filer, but it reports annual ${NCI} through CY2023Q4I (period ending 2023-12-31). ${NCI} has a different definition and is never substituted for this concept: Total equity including noncontrolling interests; the primary line for filers with material minority interests. Pass "${NCI}" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, with period_type: "annual" to read it. For this concept’s own values, try period_type: "quarterly" or "all".`,
+    );
+    expect(mockApi.tryGetCompanyConcept).toHaveBeenCalledTimes(2);
+    expect(mockApi.tryGetCompanyFacts).toHaveBeenCalledTimes(1);
+  });
+
+  describe('when a related-tag read fails', () => {
+    const down = new McpError(JsonRpcErrorCode.ServiceUnavailable, 'SEC answered HTTP 503');
+
+    it('says whether the tag has the years is unknown, after the hint as it stands', async () => {
+      serve({ ...PNC, ProfitLoss: down });
+      expect(await miss()).toBe(
+        'No annual data found — try period_type: "quarterly" or "all". Reading ProfitLoss, a related tag of this concept, failed, so whether it has annual values is unknown. Retry to check.',
+      );
+    });
+
+    it('says so beside the part of a total that answered', async () => {
+      const interim: Row[] = [['CY2024Q1I', undefined, '2024-03-31', '10-Q']];
+      serve({
+        NotesPayable: interim,
+        LongTermNotesPayable: down,
+        NotesPayableCurrent: [['CY2023Q4I', undefined, '2023-12-31']],
+      });
+      // Companyfacts answers both tags where the call reads it, so nothing is unknown there.
+      mockApi.tryGetCompanyFacts.mockResolvedValue(null);
+      expect(await miss({ concept: 'notes_payable', period_type: 'annual' })).toBe(
+        'The filer\'s fiscal-year ends could not be read from companyfacts, so its year-end values cannot be picked out — try period_type: "quarterly" or "all" for every reported date. Reading LongTermNotesPayable, a related tag of this concept, failed, so whether it has annual values is unknown. Retry to check.',
+      );
+    });
+
+    it('says so on a series of quarters read under "all"', async () => {
+      serve({ ...PNC, ProfitLoss: down });
+      const { caveats } = getFinancialsTool.output.parse(
+        (await run({ period_type: 'all' })).structuredContent,
+      );
+      expect(caveats?.filter((c) => c.includes('ProfitLoss'))).toEqual([
+        'Reading ProfitLoss, a related tag of this concept, failed, so whether it has annual values is unknown. Retry to check.',
+      ]);
+    });
+  });
+
+  it('names no related quarters while this concept’s own are withheld for a failed recast check', async () => {
+    const OCF = 'NetCashProvidedByUsedInOperatingActivities';
+    serve({
+      [OCF]: [year(2023)],
+      [`${OCF}ContinuingOperations`]: [quarter(2024, 1)],
+      NetIncomeLoss: new McpError(JsonRpcErrorCode.ServiceUnavailable, 'SEC answered HTTP 503'),
+    });
+    expect(await miss({ concept: 'operating_cash_flow', period_type: 'quarterly' })).toBe(
+      'Unframed and derived quarters were withheld because reading NetIncomeLoss to check for restatements failed. Only reported framed periods are shown; retry to include derived quarters. No quarterly data found — try period_type: "annual" or "all".',
+    );
+  });
+
+  it('reads the unit asked for, and names it in the call when it is not the tag’s default', async () => {
+    serve({
+      NetIncomeLoss: { USD: [quarter(2023, 3)], CNY: [quarter(2024, 1)] },
+      ProfitLoss: { USD: [year(2022)], CNY: [year(2023), quarter(2024, 1)] },
+    });
+    const hint = await miss({ unit: 'usd' });
+    expect(hint).toContain(
+      'it reports annual ProfitLoss through CY2022 (period ending 2022-12-31).',
+    );
+    expect(hint).toContain(
+      'Pass "ProfitLoss" as concept to secedgar_get_financials with period_type: "annual" and unit: "USD" to read it.',
+    );
+    const followed = getFinancialsTool.output.parse(
+      (await run({ concept: 'ProfitLoss', period_type: 'annual', unit: 'USD' })).structuredContent,
+    );
+    expect(followed.unit).toBe('USD');
+    expect(at(followed.data)?.period).toBe('CY2022');
+  });
+
+  describe('a series that answers the call but lacks one of the period types it asks for', () => {
+    const caveatsOf = async (args: Record<string, unknown>) => {
+      const result = await run(args);
+      const output = getFinancialsTool.output.parse(result.structuredContent);
+      const text = readCommonMark(blockText(result.content));
+      for (const caveat of output.caveats ?? []) expect(text).toContain(`Caveat: ${caveat}`);
+      // What the line says of its related tags, apart from its own gaps and filing history.
+      const caveats = output.caveats?.filter(
+        (c) => c.includes('never substituted') || /None of this/.test(c),
+      );
+      return { caveats, periods: output.data.map(({ period }) => period) };
+    };
+    const ANNUAL = `None of this concept’s tags carries an annual value for this filer, but it reports annual ProfitLoss through CY2023 (period ending 2023-12-31).`;
+
+    it('names the years under "all" when only quarters are reported, and nothing under "quarterly"', async () => {
+      serve(PNC);
+      expect(await caveatsOf({ period_type: 'all' })).toEqual({
+        periods: ['CY2024Q1', 'CY2023Q3', 'CY2023Q2'],
+        caveats: [
+          `${ANNUAL} ${definition} Pass "ProfitLoss" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, with period_type: "annual" to read it.`,
+        ],
+      });
+      expect((await caveatsOf({ period_type: 'quarterly' })).caveats).toEqual([]);
+    });
+
+    it('adds only the year to the newer-tag pointer of a series that stopped (Kyndryl)', async () => {
+      serve({ NetIncomeLoss: [quarter(2023, 2)], ProfitLoss: PNC.ProfitLoss });
+      const pointer = `This series ends at CY2023Q2 (period ending 2023-06-30), but this filer reports ProfitLoss through CY2024Q1 (period ending 2024-03-31). ${definition} Pass "ProfitLoss" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, to read it (period_type "quarterly" reaches CY2024Q1).`;
+      expect((await caveatsOf({ period_type: 'quarterly' })).caveats).toEqual([pointer]);
+      expect((await caveatsOf({ period_type: 'all' })).caveats).toEqual([pointer, ANNUAL]);
+    });
+
+    it('says nothing of the quarters the pointer already gives', async () => {
+      serve({ NetIncomeLoss: [year(2023)], ProfitLoss: [year(2023), quarter(2024, 1)] });
+      const { caveats } = await caveatsOf({ period_type: 'all' });
+      expect(caveats).toHaveLength(1);
+      expect(caveats?.[0]).toMatch(/^This series ends at CY2023 .*reaches CY2024Q1\)\.$/);
+    });
+
+    it('names the years when the annual view holds only a first period of a few weeks', async () => {
+      // SEC frames 2023-12-10 to 2023-12-31 as an instant, so the series passes for a balance.
+      const firstWeeks: Row = ['CY2023Q4I', '2023-12-10', '2023-12-31'];
+      serve({ NetIncomeLoss: [firstWeeks, quarter(2024, 1)], ProfitLoss: PNC.ProfitLoss });
+      const { caveats, periods } = await caveatsOf({});
+      expect(periods).toEqual(['CY2024Q1', 'CY2023Q4I']);
+      expect(caveats?.filter((c) => c.startsWith(ANNUAL))).toHaveLength(1);
+    });
+
+    it('leaves a balance’s full series alone, which has no years to lack', async () => {
+      serve({
+        StockholdersEquity: [['CY2024Q1I', undefined, '2024-03-31', '10-Q']],
+        StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest: [
+          ['CY2023Q4I', undefined, '2023-12-31'],
+        ],
+      });
+      expect((await caveatsOf({ concept: 'equity', period_type: 'all' })).caveats).toEqual([]);
+      expect((await caveatsOf({ concept: 'equity' })).caveats).toEqual([]);
+    });
+  });
+});
