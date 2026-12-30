@@ -319,7 +319,7 @@ describe('secedgar_fetch_frames — joint periodic filings (#377)', () => {
       { ...child, end: '2025-12-30' },
       { ...child, entityName: 'FLORIDA POWER & LIGHT CO' },
       { ...child, entityName: 'Unrelated' },
-      { ...child, accn: '0000753308-26-999999' },
+      { ...child, accn: '0000753308-19-999999' },
       { ...child, cik: 7 },
       { ...child, accn: '0001493152-26-032942', cik: 2096204 },
     ]) {
@@ -333,10 +333,14 @@ describe('secedgar_fetch_frames — joint periodic filings (#377)', () => {
     }
   });
 
-  it.each([true, false])(
-    'ranks one copy and keeps its own accession (stored %s)',
-    async (stored) => {
-      const data = [child, parent, entry(1, 2), entry(2, 1)];
+  it.each([
+    [true, child.accn],
+    [false, child.accn],
+    [false, '0000753308-99-000001'],
+  ])(
+    'ranks one copy and keeps its own accession (stored %s, copy from %s)',
+    async (stored, accn) => {
+      const data = [{ ...child, accn }, parent, entry(1, 2), entry(2, 1)];
       api.tryGetFrames.mockResolvedValue({
         ...frame('Assets'),
         holderFormsResolved: stored,
