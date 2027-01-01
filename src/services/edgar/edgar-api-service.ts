@@ -5,7 +5,7 @@
  * @module services/edgar/edgar-api-service
  */
 
-import { McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import { McpError, serviceUnavailable, timeout } from '@cyanheads/mcp-ts-core/errors';
 import { isRecord, logger, requestContextService, withExtra } from '@cyanheads/mcp-ts-core/utils';
 import { parseDocument } from 'htmlparser2';
 import { getServerConfig } from '@/config/server-config.js';
@@ -64,12 +64,14 @@ import {
   withEarlierHolderMeta,
   withEarlierHolders,
 } from './former-tickers.js';
+import { FundNames } from './fund-names.js';
 import { cusipQuery, type ListedCusips, lookUpCusip, readsFails } from './issuer-cusip.js';
 import { listedSymbol, readTickerSpelling } from './listing-codes.js';
 import { failureFields } from './load-failure.js';
 import { LruMap } from './lru-map.js';
 import { MF_TICKERS_URL, parseTickerFile, TICKERS_URL } from './mirror/types.js';
 import type { HeadCutoff, StreamedBody, TakeChunk } from './response-body.js';
+import { sameCik } from './same-cik.js';
 import { unexpectedShape } from './sec-attempt.js';
 import { isBudgetEnded, SecClient } from './sec-client.js';
 import { trigramScorer } from './trigram-similarity.js';
@@ -428,11 +430,20 @@ export function suggestCompanies(query: string, allEntries: CikMatch[]): Company
   return suggestions;
 }
 
+/** Leave the resolved trust's budget for its filings, even when joining a primary load. */
+function fundDeadline() {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(timeout('Annual fund lookup timed out.')), 5_000);
+  return { signal: controller.signal, timer };
+}
+
 class EdgarApiService {
   /** Every request the service makes: one pacer and one rate-limit gate for the process. */
   readonly sec = new SecClient();
   private tickerCache: TickerCache | undefined;
   private tickerCacheLoad: SharedLoad<TickerCache> | undefined;
+  private funds: Cached<FundNames> | undefined;
+  private readonly fundLoads = new Map<'primary' | 'optional', SharedLoad<FundNames>>();
   /**
    * Per-CIK submissions doc cache, keyed by padded CIK (TTL = EDGAR_TICKER_CACHE_TTL), holding at
    * most `CACHE_BYTE_LIMITS.submissions`. Mirror point reads take each filer's recency from it
@@ -874,10 +885,55 @@ class EdgarApiService {
     );
   }
 
+  /** The preferred listing, excluding fund classes whose CIK identifies the whole trust. */
+  async listedCompany(cik: string, scope: CallScope): Promise<CikMatch | undefined> {
+    const cache = await this.getTickerCache(scope);
+    return cache.byCik.get(cik.padStart(10, '0'));
+  }
+
   /** Reverse lookup: CIK → ticker symbol. */
   async cikToTicker(cik: string, scope: CallScope): Promise<string | undefined> {
-    const cache = await this.getTickerCache(scope);
-    return cache.byCik.get(cik.padStart(10, '0'))?.ticker;
+    return (await this.listedCompany(cik, scope))?.ticker;
+  }
+
+  private async loadFundNames(scope: CallScope) {
+    const data = await FundNames.load(this.sec, scope);
+    this.funds = { at: Date.now(), data };
+    return data;
+  }
+
+  /** Only share a required download if it fits the caller's remaining SEC failure budget. */
+  async findFundNames(input: string, scope: CallScope, cik?: string) {
+    scope.signal.throwIfAborted();
+    if (this.funds && this.isFresh(this.funds.at)) return this.funds.data.lookup(input, cik);
+    // Only a known trust can share a load with the shorter enrichment deadline.
+    const key = cik && !this.fundLoads.has('primary') ? 'optional' : 'primary';
+    let shared = this.fundLoads.get(key);
+    if (!cik && scope.spentMs > 0 && (!shared || shared.scope.remainingMs > scope.remainingMs)) {
+      return (await this.loadFundNames(scope)).lookup(input);
+    }
+    if (!shared) {
+      const deadline = key === 'optional' ? fundDeadline() : undefined;
+      const load = deadline
+        ? new CallScope(deadline.signal, { sideRead: true, singleAttempt: true })
+        : CallScope.unowned();
+      const promise = this.loadFundNames(load).finally(() => {
+        clearTimeout(deadline?.timer);
+        this.fundLoads.delete(key);
+      });
+      shared = { promise, scope: load, waits: new Map() };
+      this.fundLoads.set(key, shared);
+    }
+    if (!cik) return (await awaitShared(shared, scope)).lookup(input);
+    if (key === 'optional')
+      return (await untilAborted(shared.promise, scope.signal)).lookup(input, cik);
+    const deadline = fundDeadline();
+    try {
+      const signal = AbortSignal.any([scope.signal, deadline.signal]);
+      return (await untilAborted(shared.promise, signal)).lookup(input, cik);
+    } finally {
+      clearTimeout(deadline.timer);
+    }
   }
 
   /**
@@ -1096,6 +1152,9 @@ class EdgarApiService {
   async searchFilings(
     params: {
       query: string;
+      sort?: 'asc' | 'desc' | undefined;
+      locationCodes?: string[] | undefined;
+      locationType?: 'business' | 'incorporated' | undefined;
       forms?: string[] | undefined;
       ciks?: string[] | undefined;
       startDate?: string | undefined;
@@ -1111,6 +1170,12 @@ class EdgarApiService {
     // the one place a query is sent, so a caller re-sending a phrase another tool
     // searched (find_holders' `search_key`) runs the same search (#205).
     if (params.query) url.searchParams.set('q', escapeEftsText(params.query));
+    if (params.sort) url.searchParams.set('sort', params.sort);
+    if (params.locationCodes?.length) {
+      url.searchParams.set('locationCodes', params.locationCodes.join(','));
+      if (params.locationType === 'incorporated')
+        url.searchParams.set('locationType', 'incorporated');
+    }
     if (params.forms?.length) url.searchParams.set('forms', params.forms.join(','));
     // Server-side entity scope by CIK, independent of the document's name text —
     // includes filings made under a former company name sharing the same CIK.
@@ -1359,15 +1424,23 @@ class EdgarApiService {
     scope: CallScope,
   ): Promise<CompanyConceptResponse | null> {
     const padded = cik.padStart(10, '0');
+    const url = `https://data.sec.gov/api/xbrl/companyconcept/CIK${padded}/${taxonomy}/${tag}.json`;
     const concept = await this.pointRead(
       padded,
       scope,
       (mirror) => mirror.getCompanyConcept(cik, taxonomy, tag),
-      () =>
-        this.sec.tryFetchJson<CompanyConceptResponse>(
-          `https://data.sec.gov/api/xbrl/companyconcept/CIK${padded}/${taxonomy}/${tag}.json`,
-          scope,
-        ),
+      async () => {
+        const data = await this.sec.tryFetchJson<CompanyConceptResponse>(url, scope);
+        // A different fact cannot support a correction or a sum. Let the mirror answer.
+        if (
+          scope.sideRead &&
+          data &&
+          (data.tag !== tag || data.taxonomy !== taxonomy || !sameCik(String(data.cik), cik))
+        ) {
+          throw unexpectedShape(url, 'the requested company, taxonomy and tag');
+        }
+        return data;
+      },
     );
     if (concept) concept.units = arrayUnits(concept.units);
     return concept;

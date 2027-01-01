@@ -76,6 +76,41 @@ describe('EdgarApiService.searchFilings — EFTS shape guard (#61)', () => {
     expect(err.data.upstreamError).toContain('Blank search not valid');
   });
 
+  it.each([
+    ['desc', 'incorporated', 'incorporated'],
+    ['asc', 'business', null],
+    [undefined, undefined, null],
+  ] as const)(
+    'sends date order %s and location mode %s only as needed (#409, #414)',
+    async (sort, locationType, expected) => {
+      const fetchMock = vi.fn(async (_input: unknown) =>
+        jsonResponse({ hits: { total: { value: 0, relation: 'eq' }, hits: [] } }),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+      await getEdgarApiService().searchFilings(
+        {
+          query: 'risk',
+          from: 200,
+          forms: ['10-K'],
+          ciks: ['0000320193'],
+          sort,
+          locationType,
+          locationCodes: locationType ? ['CA', 'NY'] : undefined,
+        },
+        scope(),
+      );
+      const params = new URL(String(fetchMock.mock.calls[0]?.[0])).searchParams;
+      expect(params.get('sort')).toBe(sort ?? null);
+      expect(params.get('locationCodes')).toBe(locationType ? 'CA,NY' : null);
+      expect(params.has('locationCode')).toBe(false);
+      expect(params.get('locationType')).toBe(expected);
+      expect(params.get('from')).toBe('200');
+      expect(params.get('ciks')).toBe('0000320193');
+      expect(params.get('forms')).toBe('10-K');
+      expect(params.get('q')).toBe('risk');
+    },
+  );
+
   it('throws structured ServiceUnavailable on an entirely empty 2xx body', async () => {
     vi.stubGlobal(
       'fetch',
