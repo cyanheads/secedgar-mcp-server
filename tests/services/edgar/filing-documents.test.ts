@@ -42,6 +42,20 @@ const DOCUMENTS = new Map([
 const HEADERS = { documents: DOCUMENTS, submission: {} };
 
 describe('categorizeDocuments — the files SEC adds to every filing', () => {
+  it('keeps a graphic primary, an explicitly typed exhibit and a PDF in their roles', () => {
+    const entries = [item('cover.gif'), item('ex99.jpg'), item('ex12.pdf')];
+    const headers = new Map([
+      ['cover.gif', { type: 'GRAPHIC' }],
+      ['ex99.jpg', { type: 'EX-99.1' }],
+    ]);
+    const docs = categorizeDocuments(entries, ACCN, 'cover.gif', headers, false);
+    expect(docs.primary).toMatchObject([{ name: 'cover.gif', binary: true }]);
+    expect(docs.exhibits).toMatchObject([
+      { name: 'ex99.jpg', type: 'EX-99.1', binary: true },
+      { name: 'ex12.pdf', type: 'exhibit', binary: true },
+    ]);
+  });
+
   it('leaves out the index pages and the zip, and keeps the full submission, labeled', () => {
     const { primary, exhibits, auxiliary } = categorizeDocuments(
       ITEMS,

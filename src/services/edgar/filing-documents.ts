@@ -38,8 +38,23 @@ export interface DocumentEntry {
 export interface CategorizedDocuments {
   auxiliary: DocumentEntry[];
   exhibits: DocumentEntry[];
+  images?: { count: number; bytes?: number | undefined } | undefined;
   primary: DocumentEntry[];
   xbrl?: DocumentEntry[] | undefined;
+}
+
+/** Hide graphics only in a read's response. Selection, saves and cached filings retain every file. */
+export function summarizeImages(documents: CategorizedDocuments): CategorizedDocuments {
+  let count = 0;
+  let bytes: number | undefined = 0;
+  const auxiliary = documents.auxiliary.filter((entry) => {
+    if (entry.type.toUpperCase() !== 'GRAPHIC') return true;
+    count++;
+    bytes = bytes === undefined || entry.size === undefined ? undefined : bytes + entry.size;
+    return false;
+  });
+  if (!count) return documents;
+  return { ...documents, auxiliary, images: bytes === undefined ? { count } : { count, bytes } };
 }
 
 /**
@@ -468,9 +483,10 @@ export function binaryType(name: string, type: string | undefined): string | und
 function inferTypeFromName(name: string, instances: ReadonlySet<string>): string {
   const xbrl = xbrlTypeFromName(name, instances);
   if (xbrl) return xbrl;
+  // Scanned pages often carry the exhibit number in their filename. An explicit
+  // SEC exhibit type still wins before filename inference.
+  const binary = binaryTypeFromName(name);
+  if (binary === 'GRAPHIC') return binary;
   if (EXHIBIT_NAME_PATTERN.test(name)) return 'exhibit';
-  // Last, so the named XBRL artifacts and exhibit filename patterns above keep
-  // their more specific labels. An entry's `binary` flag is derived separately,
-  // so a PDF exhibit is still marked unreadable while reading as an exhibit.
-  return binaryTypeFromName(name) ?? 'unknown';
+  return binary ?? 'unknown';
 }
