@@ -1019,13 +1019,15 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
 
     // Several filers match this name: list them for disambiguation by CIK, never auto-resolve
     // to the top hit (#73).
-    const { candidates, total } = await resolveFiler(api, input.company, callScope);
-    if (candidates.length > 1) {
+    const due =
+      quarter ?? parseQuarter(latestClosedQuarter(new Date().toISOString().slice(0, 10), 45));
+    const { candidates, total, feed } = await resolveFiler(api, input.company, callScope, due);
+    if (candidates.length > 1 || total?.lowerBound) {
       const { shown, showing, data } = ambiguousMatches(candidates, { total });
       const list = shown.map((c) => `${c.cik}${c.name ? ` (${c.name})` : ''}`).join(', ');
       throw ctx.fail(
         'ambiguous_entity',
-        `'${input.company}' matches multiple EDGAR entities: ${list}. Retry with the exact 10-digit CIK.${showing}`,
+        `'${input.company}' ${candidates.length === 1 ? 'has one confirmed candidate in an incomplete search' : 'matches multiple EDGAR entities'}: ${list}. Retry with the exact 10-digit CIK.${showing}`,
         data,
       );
     }
@@ -1039,7 +1041,7 @@ export const getInstitutionalHoldingsTool = tool('secedgar_get_institutional_hol
     }
     if (match.reading) ctx.enrich({ resolvedAs: match.reading });
 
-    const submissions = await readFilerFeed(api, match, callScope);
+    const submissions = feed ?? (await readFilerFeed(api, match, callScope));
     if (!submissions) {
       throw ctx.fail(
         'company_not_found',

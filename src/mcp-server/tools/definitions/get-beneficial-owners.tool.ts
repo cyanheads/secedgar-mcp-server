@@ -471,16 +471,16 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
     const scope = new CallScope(ctx.signal);
 
     // Under role filer the input names a 13D/G filer, seldom listed under a ticker (#309).
-    const { candidates, total }: FilerCandidates =
+    const { candidates, total, feed }: FilerCandidates =
       input.role === 'filer'
-        ? await resolveFiler(api, input.issuer, scope)
+        ? await resolveFiler(api, input.issuer, scope, 'filer')
         : { candidates: [await api.resolveCik(input.issuer, scope)].flat() };
-    if (candidates.length > 1) {
+    if (candidates.length > 1 || total?.lowerBound) {
       const { shown, showing, data } = ambiguousMatches(candidates, { total });
       const list = shown.map((c) => `${c.ticker ?? c.cik} (${c.name ?? 'Unknown'})`).join(', ');
       throw ctx.fail(
         'ambiguous_issuer',
-        `'${input.issuer}' matches multiple EDGAR companies: ${list}.${showing}`,
+        `'${input.issuer}' ${candidates.length === 1 ? 'has one confirmed candidate in an incomplete search' : 'matches multiple EDGAR companies'}: ${list}.${showing}`,
         data,
       );
     }
@@ -494,7 +494,7 @@ export const getBeneficialOwnersTool = tool('secedgar_get_beneficial_owners', {
     }
     if (match.reading) ctx.enrich({ resolvedAs: match.reading });
 
-    const submissions = await readFilerFeed(api, match, scope);
+    const submissions = feed ?? (await readFilerFeed(api, match, scope));
     if (!submissions) {
       throw ctx.fail(
         'issuer_not_found',

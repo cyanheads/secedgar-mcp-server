@@ -14,10 +14,13 @@ import { NAME_WORD_CHAR } from '@/services/edgar/company-names.js';
 import type { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
 import type { CikMatch, SubmissionsResponse } from '@/services/edgar/types.js';
+import { type FilingRole, filingParties } from './filing-parties.js';
 
 /** The filers an input names: none is a miss, one the filer, and several an ambiguity to list. */
 export interface FilerCandidates {
   candidates: readonly CikMatch[];
+  /** The sole candidate's feed, when it was already read to check the role. */
+  feed?: SubmissionsResponse;
   /** SEC's count of the index's hits, which exceeds the ten it returns (#230). */
   total?: MatchTotal | undefined;
 }
@@ -38,10 +41,23 @@ export async function resolveFiler(
   api: ReturnType<typeof getEdgarApiService>,
   input: string,
   scope: CallScope,
+  role?: FilingRole,
 ): Promise<FilerCandidates> {
   const local = [await api.resolveCik(input, scope, { nameFallback: false })].flat();
   const name = input.trim();
+  const refine = (result: FilerCandidates) =>
+    role ? filingParties(api, name, scope, result, role) : result;
   if (local.length > 0 || nonUsListingNote(name) || !NAME_WORD_CHAR.test(name)) {
+    // Listed spellings, former tickers and explicit CIKs identify the entity independently of role.
+    if (
+      role &&
+      local.length &&
+      !/^\d+$/.test(name) &&
+      !local.some(
+        (m) => m.ticker === name.toUpperCase().replace(/[./]/g, '-') || (m.reading && !m.listedAs),
+      )
+    )
+      return refine({ candidates: local });
     return { candidates: local };
   }
 
@@ -49,14 +65,14 @@ export async function resolveFiler(
   const [first] = matches;
   if (matches.length <= 1) {
     const listed = await api.resolveNameFallback(name, scope);
-    return {
+    return refine({
       candidates: first ? [withListedNamesakes(entityIndexMatch(name, first), listed)] : listed,
-    };
+    });
   }
-  return {
+  return refine({
     candidates: matches,
     total: total && { count: total.value, lowerBound: total.relation === 'gte' },
-  };
+  });
 }
 
 /**

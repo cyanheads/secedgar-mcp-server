@@ -819,15 +819,15 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
     // Several companies fail before any Form 4 is read: the first is often not the one meant — a
     // tie, a looser match, or the current holder of a name whose former holder filed the window
     // asked for (#223). A reporting owner is a filer, seldom listed under a ticker (#309).
-    const { candidates, total }: FilerCandidates =
+    const { candidates, total, feed }: FilerCandidates =
       input.role === 'reporting_owner'
-        ? await resolveFiler(api, input.company, scope)
+        ? await resolveFiler(api, input.company, scope, 'reporting_owner')
         : { candidates: [await api.resolveCik(input.company, scope)].flat() };
-    if (candidates.length > 1) {
+    if (candidates.length > 1 || total?.lowerBound) {
       const { list, showing, data } = ambiguousMatches(candidates, { total });
       throw ctx.fail(
         'ambiguous_company',
-        `'${input.company}' matches multiple companies: ${list}. Retry with one of these tickers or 10-digit CIKs.${showing}`,
+        `'${input.company}' ${candidates.length === 1 ? 'has one confirmed candidate in an incomplete search' : 'matches multiple companies'}: ${list}. Retry with one of these tickers or 10-digit CIKs.${showing}`,
         data,
       );
     }
@@ -871,7 +871,7 @@ export const getInsiderTransactionsTool = tool('secedgar_get_insider_transaction
       INSIDER_FILING_SCAN_CAP,
     );
 
-    const submissions = await readFilerFeed(api, match, scope);
+    const submissions = feed ?? (await readFilerFeed(api, match, scope));
     if (!submissions) {
       throw ctx.fail(
         'company_not_found',

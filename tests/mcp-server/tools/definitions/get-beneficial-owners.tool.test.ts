@@ -182,6 +182,7 @@ function stubBridge() {
 }
 
 const mockApi = {
+  searchFilings: vi.fn(),
   resolveCik: vi.fn(),
   resolveEntityByName: vi.fn(),
   resolveNameFallback: vi.fn(),
@@ -201,6 +202,9 @@ beforeEach(() => {
   mockApi.resolveEntityByName.mockRejectedValue(new Error('unexpected entity search'));
   // A name the index holds no hit for was never listed either, unless a test says so (#352).
   mockApi.resolveNameFallback.mockResolvedValue([]);
+  mockApi.searchFilings.mockResolvedValue({
+    hits: { total: { value: 0, relation: 'eq' }, hits: [] },
+  });
   vi.mocked(getCanvasBridge).mockReturnValue(undefined as never);
   vi.mocked(getEdgarApiService).mockReturnValue(mockApi as never);
   mockApi.resolveCik.mockResolvedValue({ cik: '0000320193', name: 'Apple Inc.', ticker: 'AAPL' });
@@ -3055,6 +3059,49 @@ describe('getBeneficialOwnersTool — EFTS entity fallback under role filer (#30
     );
   });
 
+  it('verifies the Schedule side and drops the subject even when both names match', async () => {
+    mockApi.resolveCik.mockResolvedValue([{ cik: '0000000001' }, { cik: '0000000002' }]);
+    mockApi.searchFilings.mockResolvedValueOnce({
+      hits: {
+        total: { relation: 'eq', value: 1 },
+        hits: [
+          {
+            _source: {
+              ciks: ['0000000001', '0000000002'],
+              display_names: [
+                'Third Point Trust (CIK 0000000001)',
+                'Third Point LLC (CIK 0000000002)',
+              ],
+            },
+          },
+        ],
+      },
+    });
+    mockApi.getSubmissions.mockImplementation(async (cik: string) => ({
+      name: 'Third Point LLC',
+      filings: {
+        files: [],
+        recent: recent([
+          {
+            form: 'SCHEDULE 13G/A',
+            accessionNumber: '0001067983-26-000001',
+            filingDate: '2026-03-10',
+            fileNumber: cik === '0000000001' ? '005-12345' : '',
+          },
+        ]),
+      },
+    }));
+    mockApi.tryGetFilingDocument.mockResolvedValue(thirteenG('Third Point LLC', 9.1));
+    const result = await runToolContract(getBeneficialOwnersTool, {
+      issuer: 'Third Point',
+      role: 'filer',
+    });
+    expect(result.structuredContent).toMatchObject({
+      issuer_cik: '0000000002',
+      resolvedAs: expect.stringContaining('Third Point LLC'),
+    });
+    expect(allText(result)).toContain('Third Point LLC');
+  });
   it('fails ambiguous_issuer with total_matches and lower-bound flag on multi-hit EFTS results', async () => {
     mockApi.resolveCik.mockResolvedValue([]);
     mockApi.resolveEntityByName.mockResolvedValue({

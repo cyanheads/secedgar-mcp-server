@@ -266,6 +266,9 @@ beforeEach(() => {
   });
   // A name the index holds no hit for was never listed either, unless a test says so (#352).
   mockApi.resolveNameFallback.mockResolvedValue([]);
+  mockApi.searchFilings.mockResolvedValue({
+    hits: { total: { value: 0, relation: 'eq' }, hits: [] },
+  });
   // Ticker-cache miss falls back to EFTS entity-autocomplete; default to no hit so tests
   // opt into name resolution explicitly.
   mockApi.resolveEntityByName.mockResolvedValue({
@@ -299,6 +302,83 @@ afterEach(() => {
 });
 
 describe('getInstitutionalHoldingsTool', () => {
+  it.each([
+    { relation: 'eq', value: 501 },
+    { relation: 'gte', value: 2 },
+  ])('never selects a lone partial name on a cut document page ($relation)', async (total) => {
+    mockApi.resolveCik.mockResolvedValue([{ cik: '0000000001' }, { cik: '0000000002' }]);
+    const hit = (cik: string, period: string) => ({
+      _source: {
+        form: '13F-HR/A',
+        period_ending: period,
+        ciks: [cik],
+        display_names: [`Visa Foundation (CIK ${cik})`],
+      },
+    });
+    mockApi.searchFilings.mockResolvedValueOnce({
+      hits: { total, hits: [hit('0001709478', '2024-12-31'), hit('0000000003', '2024-09-30')] },
+    });
+    const result = await runToolContract(getInstitutionalHoldingsTool, {
+      company: 'Visa',
+      quarter: '2024-Q4',
+    });
+    const error = wireError(result);
+    expect(error.data).toMatchObject({
+      reason: 'ambiguous_entity',
+      total_matches: 1,
+      total_matches_is_lower_bound: true,
+      matches: [{ cik: '0001709478' }],
+    });
+    expect(allText(result)).toContain('incomplete search');
+    expect(mockApi.getSubmissions).not.toHaveBeenCalled();
+  });
+  it('keeps an earlier manager when an empty period and a failed lookup could mislead', async () => {
+    mockApi.searchFilings.mockRejectedValue(new Error('unexpected search'));
+    const result = await runToolContract(getInstitutionalHoldingsTool, {
+      company: 'Vanguard Group',
+      quarter: '2025-Q1',
+    });
+    expect(wireError(result).data.reason).toBe('no_filings_found');
+    expect(mockApi.searchFilings).not.toHaveBeenCalled();
+    expect(mockApi.getSubmissions).toHaveBeenCalledTimes(1);
+  });
+  it('disambiguates the manager by its reporting period, even across a calendar year (#411)', async () => {
+    mockApi.resolveCik.mockResolvedValue([
+      { cik: '0000735286', name: 'VANGUARD GROUP INC' },
+      { cik: '0000102909', name: 'VANGUARD GROUP INC' },
+    ]);
+    mockApi.searchFilings.mockResolvedValueOnce({
+      hits: {
+        total: { value: 1, relation: 'eq' },
+        hits: [
+          {
+            _source: {
+              form: '13F-HR',
+              adsh: '0000102909-24-000001',
+              period_ending: '2024-12-31',
+              ciks: ['0000102909'],
+              display_names: ['VANGUARD GROUP INC (CIK 0000102909)'],
+            },
+          },
+        ],
+      },
+    });
+    const ctx = createMockContext({ errors: getInstitutionalHoldingsTool.errors });
+    const result = await getInstitutionalHoldingsTool.handler(
+      getInstitutionalHoldingsTool.input.parse({ company: 'Vanguard Group', quarter: '2024-Q4' }),
+      ctx,
+    );
+    expect(result.filer_cik).toBe('0000102909');
+    expect(mockApi.searchFilings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        query: '"Vanguard Group"',
+        forms: ['13F-HR'],
+        startDate: '2025-01-01',
+        endDate: '2025-03-31',
+      }),
+      expect.any(CallScope),
+    );
+  });
   it.each([
     null,
     '<edgarSubmission/>',

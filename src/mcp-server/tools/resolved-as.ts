@@ -15,7 +15,7 @@ export const resolvedAsField = z
   .string()
   .optional()
   .describe(
-    'How the input was read: ticker spelling, former ticker or name, earlier holder, or entity index.',
+    'How the input was read: ticker spelling, former ticker or name, earlier holder, entity index, filer role or fund series.',
   );
 
 /** `resolvedAs` reading for a match EDGAR's entity index made (#236, #309). */

@@ -176,6 +176,7 @@ const PURCHASE_XML = `<?xml version="1.0"?>
 </ownershipDocument>`;
 
 const mockApi = {
+  searchFilings: vi.fn(),
   resolveCik: vi.fn(),
   resolveEntityByName: vi.fn(),
   resolveNameFallback: vi.fn(),
@@ -195,6 +196,9 @@ beforeEach(() => {
   mockApi.resolveEntityByName.mockRejectedValue(new Error('unexpected entity search'));
   // A name the index holds no hit for was never listed either, unless a test says so (#352).
   mockApi.resolveNameFallback.mockResolvedValue([]);
+  mockApi.searchFilings.mockResolvedValue({
+    hits: { total: { value: 0, relation: 'eq' }, hits: [] },
+  });
   // Default to no canvas — individual tests opt in by returning a stub bridge.
   vi.mocked(getCanvasBridge).mockReturnValue(undefined as never);
   vi.mocked(getEdgarApiService).mockReturnValue(mockApi as any);
@@ -5527,6 +5531,49 @@ describe('getInsiderTransactionsTool — EFTS entity fallback under role reporti
     );
   });
 
+  it.each([true, false])(
+    'checks XML membership before selecting a surname-first owner (verified: %s)',
+    async (verified) => {
+      const owner = { cik: '0001197649', name: 'HUANG JEN HSUN' };
+      mockApi.resolveCik.mockResolvedValue([owner, { cik: '0001106277', name: 'HUANG JEN-HSUN' }]);
+      mockApi.searchFilings
+        .mockResolvedValueOnce({ hits: { total: { value: 0, relation: 'eq' }, hits: [] } })
+        .mockResolvedValueOnce({
+          hits: {
+            total: { value: 1, relation: 'eq' },
+            hits: [{ _source: { ciks: [owner.cik, '0001045810'] } }],
+          },
+        });
+      mockApi.getSubmissions.mockResolvedValue(
+        feedOf(owner, [
+          {
+            accession: '0001197649-26-000017',
+            date: '2026-12-28',
+            doc: 'form4.xml',
+            fileNumber: '001-09210',
+          },
+        ]),
+      );
+      mockApi.tryGetFilingDocument.mockResolvedValue(
+        verified
+          ? ownerForm4Xml({ cik: '0001045810', name: 'NVIDIA', ticker: 'NVDA' }, [
+              { ...owner, relationship: TEN_PERCENT },
+            ])
+          : null,
+      );
+      const result = await runToolContract(getInsiderTransactionsTool, {
+        company: 'Jen Hsun Huang',
+        role: 'reporting_owner',
+      });
+      if (verified) {
+        expect(result.structuredContent).toMatchObject({
+          issuer_cik: owner.cik,
+          resolvedAs: expect.stringContaining('HUANG JEN HSUN'),
+        });
+        expect(allText(result)).toContain('0001197649');
+      } else expect(wireError(result).data.reason).toBe('ambiguous_company');
+    },
+  );
   it('fails ambiguous_company with total_matches and lower-bound flag on multi-hit EFTS results', async () => {
     mockApi.resolveCik.mockResolvedValue([]);
     mockApi.resolveEntityByName.mockResolvedValue({
