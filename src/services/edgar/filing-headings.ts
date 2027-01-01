@@ -467,9 +467,9 @@ export function spaceRunInMarker(heading: string): string {
 const TERMINAL_PUNCTUATION_RE = /(?<![.,;:])[.,;:]+$/;
 
 /**
- * Comparison key for a heading, a line, or a `section` needle — the dedup key
- * for detected headings and the operand of `section`'s exact tiers.
- * {@link foldForHeadingMatch} covers the whitespace and quote differences a
+ * Identity of a printed heading. Two schedules in one filing can differ only
+ * by dash style. Keep both so copying either heading opens its own section.
+ * {@link foldPrintedHeading} covers the whitespace and quote differences a
  * filing prints between its TOC and its body. Two remain:
  * - Terminal sentence punctuation: C3is' 20-F writes "Item 16J Insider Trading
  *   Policies" in the TOC and "…Policies." in the body.
@@ -485,11 +485,16 @@ const TERMINAL_PUNCTUATION_RE = /(?<![.,;:])[.,;:]+$/;
  *
  * Key-only — the entry keeps the document's own heading text.
  */
-export function headingKey(heading: string): string {
+export function printedHeadingKey(heading: string): string {
   const key = printedKey(spaceRunInMarker(heading));
   const [, marker, title] = MARKER_TITLE_RE.exec(key) ?? [];
   if (marker === undefined) return key;
   return title ? `${marker} ${title}` : marker;
+}
+
+/** Section comparisons also accept a typed hyphen for a printed dash. */
+export function headingKey(heading: string): string {
+  return foldDashes(printedHeadingKey(heading));
 }
 
 /**
@@ -500,7 +505,7 @@ export function headingKey(heading: string): string {
  * and the TOC row, first of the pool, took the body heading's place.
  */
 function printedKey(heading: string): string {
-  return foldForHeadingMatch(heading).replace(TERMINAL_PUNCTUATION_RE, '');
+  return foldPrintedHeading(heading).replace(TERMINAL_PUNCTUATION_RE, '');
 }
 
 /**
@@ -715,7 +720,7 @@ export function detectHeadings(text: string): FilingHeading[] {
       if (!furniture.has(printed)) furniture.set(printed, { heading, offset: index });
       continue;
     }
-    byHeading.set(headingKey(heading), { heading, offset: index });
+    byHeading.set(printedHeadingKey(heading), { heading, offset: index });
   }
   // An all-caps marker line ("ITEM 2.02") matches the all-caps arm on its own
   // and also joins the title below it; when both survive dedup at one offset,
@@ -730,26 +735,34 @@ export function detectHeadings(text: string): FilingHeading[] {
   return dropBarePartsTitledLater(sorted);
 }
 
-/**
- * Fold a heading or a `section` needle into a comparison form: typographic
- * quotes become their ASCII counterparts and every Unicode whitespace run
- * (`\s` covers NBSP and the other space separators) collapses to one plain
- * space, then the result is trimmed and lowercased. EDGAR HTML routinely puts
- * NBSP runs and curly quotes inside headings, so a caller re-sending an
- * outline heading through a UI that normalizes either one otherwise never
- * byte-matches the heading it came from (#106). {@link detectHeadings} keys its
- * dedup on the same fold, for the same reason.
- *
- * Comparison-time only — {@link FilingHeading.heading}, the rendered outline,
- * and every character offset keep the document's own bytes.
- */
-export function foldForHeadingMatch(value: string): string {
+/** Shared by section comparisons and the offset-preserving phrase scan. */
+function foldDashes(value: string): string {
+  return value.replace(/[\p{Pd}−]/gu, '-');
+}
+
+function foldPrintedHeading(value: string): string {
   return value
     .replace(/[‘’]/g, "'")
     .replace(/[“”]/g, '"')
     .replace(/\s+/g, ' ')
     .trim()
     .toLowerCase();
+}
+
+/**
+ * Fold a heading or a `section` needle into a comparison form: typographic
+ * quotes, dashes and the minus sign become ASCII and every Unicode whitespace run
+ * (`\s` covers NBSP and the other space separators) collapses to one plain
+ * space, then the result is trimmed and lowercased. EDGAR HTML routinely puts
+ * NBSP runs and curly quotes inside headings, so a caller re-sending an
+ * outline heading through a UI that normalizes either one otherwise never
+ * byte-matches the heading it came from (#106). Deduplication keeps dash style.
+ *
+ * Comparison-time only — {@link FilingHeading.heading}, the rendered outline,
+ * and every character offset keep the document's own bytes.
+ */
+export function foldForHeadingMatch(value: string): string {
+  return foldDashes(foldPrintedHeading(value));
 }
 
 /** An Item or Part heading's opening, bare marker included. Non-global: a predicate. */

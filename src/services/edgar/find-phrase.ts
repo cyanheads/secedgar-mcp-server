@@ -1,23 +1,13 @@
 /**
- * @fileoverview Finds a phrase in a filing's text, ignoring case, whitespace runs, and quote style,
+ * @fileoverview Finds a phrase in a filing's text, ignoring case, whitespace runs, quote and dash style,
  * and reports where it occurs by offsets into the text as written.
  * @module services/edgar/find-phrase
  */
 
+import { foldForHeadingMatch } from './filing-headings.js';
+
 /** One whitespace code point, as `\s` reads it — the run {@link foldForHeadingMatch} collapses. */
 const WHITESPACE_CHAR_RE = /^\s$/u;
-
-/**
- * The {@link foldForHeadingMatch} fold of one code point that is not
- * whitespace: a typographic quote becomes its ASCII counterpart, anything else
- * its lowercase form, which can be longer than the source (U+0130 lowercases to
- * two code units).
- */
-function foldCodePoint(codePoint: number): string {
-  if (codePoint === 0x2018 || codePoint === 0x2019) return "'";
-  if (codePoint === 0x201c || codePoint === 0x201d) return '"';
-  return String.fromCodePoint(codePoint).toLowerCase();
-}
 
 /**
  * Feed `text` through the {@link foldForHeadingMatch} fold one code point at a
@@ -45,7 +35,7 @@ function foldEach(text: string, emit: (unit: number, offset: number, end: number
       if (!inSpace) emit(0x20, at, end);
       inSpace = true;
     } else {
-      const folded = foldCodePoint(codePoint);
+      const folded = foldForHeadingMatch(char);
       for (let k = 0; k < folded.length; k++) emit(folded.charCodeAt(k), at, end);
       inSpace = false;
     }
@@ -71,7 +61,7 @@ export interface PhraseMatches {
 
 /**
  * Every occurrence of `phrase` in `text` under the {@link foldForHeadingMatch}
- * fold (#238) — case, whitespace runs, and quote style ignored, so a phrase
+ * fold (#238) — case, whitespace runs, quote and dash style ignored, so a phrase
  * broken across a line or set with a non-breaking space matches — counted over
  * the whole text, with the first `limit` that start at or after `from` listed by
  * their document offsets. Substring matching; occurrences do not overlap.

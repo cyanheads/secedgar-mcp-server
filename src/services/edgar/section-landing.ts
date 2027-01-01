@@ -10,6 +10,7 @@ import {
   headingKey,
   isStructuralHeading,
   MARKER_TITLE_RE,
+  printedHeadingKey,
   spaceRunInMarker,
   withoutSubItemLabel,
 } from './filing-headings.js';
@@ -20,7 +21,7 @@ import { isTocHeading, linkedSectionStart } from './toc-rows.js';
 
 /**
  * A heading or `section` value folded for {@link sectionMatchRank}: Unicode
- * whitespace runs and typographic quotes folded on both operands, so a heading
+ * whitespace runs, dashes and typographic quotes folded on both operands, so a heading
  * re-sent from a rendered outline still matches the bytes it came from (#106),
  * with a space read in where a marker runs straight into its title
  * ({@link spaceRunInMarker}, #180) before the fold lowercases the capital that
@@ -275,13 +276,17 @@ function landValue(
     for (const h of headings) {
       const r = rank(h);
       if (r === undefined) continue;
-      const s = slot(r, isTocHeading(text, h) ? 1 : 0);
+      const s =
+        2 * slot(r, isTocHeading(text, h) ? 1 : 0) +
+        (printedNeedle && !printedHeadingKey(h.heading).includes(printedNeedle) ? 1 : 0);
       if (s === 0) return h;
       earliest[s] ??= h;
     }
     return earliest.find((h) => h !== undefined);
   };
+  // Resolve a tie within a tier by the spelling copied from the outline.
   const exactNeedle = headingKey(section);
+  const printedNeedle = exactNeedle.includes('-') ? printedHeadingKey(section) : undefined;
   // Tier 1: every body heading ahead of every TOC row, then the equal ahead of the labelled.
   const exact = best(
     (h) => {

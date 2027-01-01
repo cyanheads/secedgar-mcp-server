@@ -9,6 +9,7 @@
 import { describe, expect, it } from 'vitest';
 import { foldForHeadingMatch } from '@/services/edgar/filing-headings.js';
 import { findPhrase } from '@/services/edgar/find-phrase.js';
+import { expectLinearTime } from '../../support/linear-time.js';
 
 /** U+00A0, which `\s` reads as whitespace. */
 const NBSP = String.fromCharCode(0xa0);
@@ -49,7 +50,24 @@ describe('findPhrase — the fold', () => {
     expect(spans(folded, phrase)).toEqual([[0, folded.length]]);
   });
 
-  it('does not match a phrase whose characters differ beyond case, whitespace, and quotes', () => {
+  it.each(['‐', '‑', '‒', '–', '—', '―', '−', '﹣', '－'])(
+    'compares %s as a hyphen on either side',
+    (dash) => {
+      expect(spans(`😀 A${dash}B`, 'a-b')).toEqual([[3, 6]]);
+      expect(spans('“a-b”', `"A${dash}B"`)).toEqual([[0, 5]]);
+      expect(foldForHeadingMatch(`A${dash}B`)).toBe('a-b');
+    },
+  );
+
+  it('keeps both folds linear across long dash and whitespace runs', () => {
+    for (const unit of ['—', '‑ \r\n']) {
+      const build = (n: number) => `${unit.repeat(n / unit.length)}\nX`;
+      expectLinearTime(foldForHeadingMatch, build, 500);
+      expectLinearTime((text) => findPhrase(text, `${'-'.repeat(199)}y`, 0, 20), build, 600);
+    }
+  }, 0);
+
+  it('does not match a phrase with a space in place of a hyphen', () => {
     expect(findPhrase('net-revenue retention', 'net revenue retention', 0, 20).total).toBe(0);
   });
 });
