@@ -1,6 +1,6 @@
 # secedgar-mcp-server - Directory Structure
 
-Generated on: 2026-12-30 08:28:57
+Generated on: 2027-01-01 03:28:52
 
 ```text
 secedgar-mcp-server/
@@ -215,12 +215,14 @@ secedgar-mcp-server/
 │   │       ├── filing-dates.ts
 │   │       ├── filing-facts-result.ts
 │   │       ├── filing-inputs.ts
+│   │       ├── filing-parties.ts
 │   │       ├── filing-query.ts
 │   │       ├── filing-read-failure.ts
 │   │       ├── filing-result.ts
 │   │       ├── fixed-point.ts
 │   │       ├── form-filter.ts
 │   │       ├── format-usd.ts
+│   │       ├── fund-name-match.ts
 │   │       ├── limit-clamp.ts
 │   │       ├── position-tickers.ts
 │   │       ├── ranked-holders.ts
@@ -229,6 +231,7 @@ secedgar-mcp-server/
 │   │       ├── save-file-name.ts
 │   │       ├── search-archive.ts
 │   │       ├── search-full-text.ts
+│   │       ├── search-locations.ts
 │   │       ├── search-rows.ts
 │   │       └── sec-upstream-errors.ts
 │   ├── services/
@@ -260,6 +263,7 @@ secedgar-mcp-server/
 │   │       ├── body-text-decoder.ts
 │   │       ├── call-scope.ts
 │   │       ├── company-names.ts
+│   │       ├── company-profile.ts
 │   │       ├── company-tags.ts
 │   │       ├── concept-map.ts
 │   │       ├── concept-series.ts
@@ -292,6 +296,7 @@ secedgar-mcp-server/
 │   │       ├── form4-footnotes.ts
 │   │       ├── former-listed-names.ts
 │   │       ├── former-tickers.ts
+│   │       ├── fund-names.ts
 │   │       ├── gzip-body.ts
 │   │       ├── indexed-rendering.ts
 │   │       ├── insider-screen.ts
@@ -312,6 +317,7 @@ secedgar-mcp-server/
 │   │       ├── proxy-held-frames.ts
 │   │       ├── repeated-trades.ts
 │   │       ├── response-body.ts
+│   │       ├── revenue-subset.ts
 │   │       ├── same-cik.ts
 │   │       ├── sec-attempt.ts
 │   │       ├── sec-client.ts
@@ -519,6 +525,7 @@ secedgar-mcp-server/
 │   │       ├── edgar-api-service.filing-headers.test.ts
 │   │       ├── edgar-api-service.full-index.test.ts
 │   │       ├── edgar-api-service.fund-tickers.test.ts
+│   │       ├── edgar-api-service.listed-company.test.ts
 │   │       ├── edgar-api-service.mirror.test.ts
 │   │       ├── edgar-api-service.resolve-cik.test.ts
 │   │       ├── edgar-api-service.test.ts
@@ -541,6 +548,7 @@ secedgar-mcp-server/
 │   │       ├── form4-amendments.test.ts
 │   │       ├── former-listed-names.test.ts
 │   │       ├── former-tickers.test.ts
+│   │       ├── fund-names.test.ts
 │   │       ├── insider-screen.test.ts
 │   │       ├── issuer-cusip.test.ts
 │   │       ├── joint-filings.test.ts

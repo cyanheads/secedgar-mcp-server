@@ -4,7 +4,7 @@ description: Route SEC EDGAR research across the secedgar_* tools — which owne
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.15"
+  version: "1.16"
 ---
 
 ## Scope
@@ -24,7 +24,7 @@ Not here: market prices, quotes, or returns (the only prices are the per-share p
 | Frame period (`CY2024`, `CY2024Q2`, `CY2024Q4I`) | Write the key directly. SEC uses the `I` suffix for balances and some short durations | secedgar_fetch_frames |
 | Filer CIK | rows of secedgar_find_holders | secedgar_get_institutional_holdings, with the same quarter |
 | CUSIP (9 characters, one per share class) | positions returned by secedgar_get_institutional_holdings or secedgar_get_fund_holdings; secedgar_find_holders looks up the one in force that quarter and returns it in `search_key` and `resolvedAs` | secedgar_find_holders, or a quoted term in secedgar_search_filings |
-| Fund series ID (`S` plus 9 digits) | secedgar_company_search on a fund ticker, the `series_required` error, or the header of an NPORT-P report | secedgar_get_fund_holdings |
+| Fund series ID (`S` plus 9 digits) | secedgar_company_search on a fund ticker or full series name, the `series_required` error, or the header of an NPORT-P report | secedgar_get_fund_holdings |
 | 8-K item code (`2.02`; legacy `12`) | the `secedgar://filing-types` resource | secedgar_get_material_events for one company. To screen across companies, filter secedgar_search_filings's dataframe on `item_codes` |
 | `df_<id>` | the `dataset` handle on a data tool's response | secedgar_dataframe_describe, then secedgar_dataframe_query |
 
@@ -47,6 +47,8 @@ Not here: market prices, quotes, or returns (the only prices are the per-share p
 
 - **Label each value by its period end, never by `fiscal_year`.** On secedgar_get_financials rows, `fiscal_year` and `fiscal_period` (`source_filing_fy` / `source_filing_fp` in the dataframe) belong to the filing that reported the value, and a restated comparative carries the later filing's year. Key time on `end` (`period_end` in the dataframe). That dataframe also names `company` as `entity_name` and `start` as `period_start`.
 - **An annual net income ranking is right only as far as its caveat says.** SEC's frame often holds a proxy statement's copy, at times in the wrong scale or sign. secedgar_fetch_frames corrects the ranks it checked and keeps SEC's number in `frame_value`. The other rows of its dataframe are as SEC has them, so confirm the extremes with secedgar_get_financials before you total or average it.
+- **Check bank totals against their definitions.** `revenue` can cover only contract fees. Read `RevenuesNetOfInterestExpense` directly when the filer tags it. A sum in a caveat is a comparison, not a reported total. Use `group: "banking"` in secedgar_search_concepts for the five lines and their scope. A missing bank line in a snapshot may have no gap entry unless the company reports deposits.
+- **Check loan rankings against company facts.** A bank missing from a `loans_net` frame can still report that balance. Historical rankings use current listed names where available. Check CIKs and accessions before adding rows from joint reports, since conflicting evidence can leave more than one registrant in the ranking.
 - **Consecutive annual rows may not be consecutive years.** Before computing year-over-year change from secedgar_get_financials or secedgar_compare_companies, read its caveats: one names each span with no annual row or cell and where SEC's data has those years, if anywhere.
 - **A missing period type may sit under another tag.** For each missing period type, check the error hint or caveats for a related tag and the call that reads it. Its definition differs, so label the figure by that tag.
 - **A restatement can put neighboring values on different bases** (a spin-off, a split). When a caveat names such a pair, compute growth with the value it gives on the neighbor's basis. Where it gives only what the value was last, no like-for-like figure is on hand, so say the change may not be growth.
@@ -77,9 +79,13 @@ Not here: market prices, quotes, or returns (the only prices are the per-share p
 | Who holds 5% or more, and with what intent? | secedgar_get_beneficial_owners, the issuer | A 13D states a purpose; a 13G is passive and has none. Percent of class is per reporting person and never sums across a joint filing |
 | What 5% stakes has one holder filed? | secedgar_get_beneficial_owners with `role: "filer"`, the holder's name or CIK | Each filing names its subject. A co-reporting person on another filer's cover page is found by secedgar_search_filings on its quoted 10-digit CIK |
 | Which institutional managers hold it? | secedgar_find_holders, the issuer's ticker, or its CIK for a past quarter | A ticker searches whatever traded under it that quarter, which can be another company: check `resolved_issuer_name`. Pass a ticker rather than a remembered CUSIP, since a company's CUSIP can change. With `ranked_by`, every manager is ranked by position size; without it the list is unranked, so open a position with secedgar_get_institutional_holdings and the filer CIK for size |
-| What does one manager hold? | secedgar_get_institutional_holdings, the manager | Never the issuer: an operating company files no 13F. Pass `compare_to` (`YYYY-QN`, requires `consolidate: true`) to see prior shares/value on matched rows and `exited_positions` in one call; splits, CUSIP changes, and class-title renames look like trades |
-| What does one fund hold? | secedgar_get_fund_holdings, the fund ticker or series ID | One series per report; a multi-fund trust needs the series. A derivative's `value_usd` is its mark, not its exposure: read `derivative.notional` or the currency legs |
-| Which funds hold it? | secedgar_search_filings, the CUSIP in quotes as the query and forms `NPORT-P` | No dedicated tool, and the hits are a relevance-ordered sample, not a complete list. Each hit names the registrant trust; the report's header names the series for secedgar_get_fund_holdings |
+| What does one manager hold? | secedgar_get_institutional_holdings, the manager | Use the manager's name or CIK. Check `resolvedAs` before attributing a position. Pass `compare_to` (`YYYY-QN`, requires `consolidate: true`) to see prior shares/value on matched rows and `exited_positions` in one call. Splits, CUSIP changes, and class-title renames look like trades |
+| What does one fund hold? | secedgar_get_fund_holdings, the full fund name, ticker or series ID | One series per report; a multi-fund trust needs the series. A derivative's `value_usd` is its mark, not its exposure: read `derivative.notional` or the currency legs |
+| Which funds hold it? | secedgar_search_filings, the CUSIP in quotes as the query and forms `NPORT-P` | Page through the matches and check coverage. Each hit names the registrant trust; the report's header names the series for secedgar_get_fund_holdings |
+
+**Identifying the filer.** A quoted name can appear as a holding, issuer or reporting person. For a 13F manager, Schedule 13D/G filer or Form 4 reporting owner, use the corresponding ownership tool to check the filing role. A partial list can contain just one candidate. Check the name and retry with its CIK.
+
+**Finding a fund.** A trust can run many series. Use the series ID for positions, since the trust's recent filings can belong to other funds. A partial name can suggest a series without selecting it. SEC's annual series file can miss newer funds, so try a ticker or series ID before reporting a miss.
 
 **Reading a ranked holder answer.** `ranked_by` names the unit, shares or principal amount; options are counted in the notice and never added to a position. `amount_change` compares by CUSIP with the quarter before, is not adjusted for a split or a CUSIP change, and is absent when the manager reported the other unit then. Check a row marked `figures_disagree` against the filing. The notice gives the last filing date counted and names a quarter that can be ranked when yours can't.
 
@@ -89,7 +95,7 @@ Not here: market prices, quotes, or returns (the only prices are the per-share p
 
 | Need | Tool | Notes |
 |:-----|:-----|:------|
-| Prose, a statement, a section | secedgar_get_filing | `documents_url` is the filing's folder on SEC.gov, for a PDF or image that has no text |
+| Prose, a statement, a section | secedgar_get_filing | Ask for `include_images: true` to get graphic filenames. `documents_url` is the filing's folder on SEC.gov, for a PDF or image that has no text |
 | Its tagged figures, broken down | secedgar_get_filing_facts | `concept` and `axis` (`segment`, `product`, `geography`) narrow the rows. For a company-wide figure over years use secedgar_get_financials. After a 45-second wait the read continues. If it expires at 180 seconds, the next call starts it again |
 | The document itself as a file | secedgar_save_document | Listed only where the server runs on the user's machine with a save folder. Otherwise give the SEC.gov link |
 
@@ -99,11 +105,15 @@ Not here: market prices, quotes, or returns (the only prices are the per-share p
 
 **Where secedgar_get_filing's `section` lands.** Headings come before other lines, and a table-of-contents row is used only when nothing better matches. A value ending in a number matches only that number: `item 1` reaches Item 1 or Item 1A, never Item 10, and `part i` never reaches Part II. A heading copied from `outline` resolves as it is. A financial statement opens by its usual name whatever the filer titles it (`income statement`, `balance sheet`, `cash flow statement`), and `MD&A` works. A 10-Q numbers its Items from 1 in each Part, so name the Part: `Part II, Item 1A`. The notice says when the page starts somewhere other than a heading matching your value, or when the value was read as an Item. In a report with a multi-year summary, a statement name can open that summary: check the title at the top of the page. If it opened in the wrong place, pass an `offset` from `outline`, or use `find` with a phrase from the passage.
 
-**secedgar_get_filing's `find`.** The page opens just before the first occurrence at or after `offset`. The match is a plain substring that ignores case, line breaks, and quote style; there are no patterns or whole-word matches. The default 50,000-character page typically holds a 10-K's business overview, risk factors, and MD&A.
+**secedgar_get_filing's `find`.** The page opens just before the first occurrence at or after `offset`. The match is a plain substring that ignores case, line breaks, quote style and dash style. A plain hyphen also matches a typographic dash in `section`. Keep the hyphen in the phrase. There are no patterns or whole-word matches. The default 50,000-character page typically holds a 10-K's business overview, risk factors, and MD&A.
 
-**Scoping secedgar_search_filings.** A name in `query` searches filing text across companies. Put the name in `company` to search one filer, including a manager without a ticker. Check the CIK in `effectiveQuery`. A `ticker:` or `cik:` term already sets the scope, so leave `company` out with either term. For text before 2001, supply one of these scopes. Keep `company` set when retrying a suggested query.
+**Scoping secedgar_search_filings.** A name in `query` searches filing text across companies. Put the name in `company` to search one filer, including a manager without a ticker. Check the resolved name and CIK in `effectiveQuery`, especially for a former name. A `ticker:` or `cik:` term already sets the scope, so leave `company` out with either term. For text before 2001, supply one of these scopes. Keep `company` set when retrying a suggested query.
 
-**Paging and sorting secedgar_search_filings.** Page by `next_offset`, never by counting rows. Under `sort: "relevance"` from 2001 on, EDGAR pages by document up to offset 9,900, so a page can hold fewer filings than `limit` and a filing can recur on the next page. Date sorts reorder only the top 100 matches, so for the newest filings of a broad search set `company`, add a `ticker:` or `cik:` term, or narrow the query. Terms are ANDed unless joined by `OR`, which binds tighter and joins only the word or quoted phrase on each side (`"asset cap" OR "consent order"`), and from 2001 on a search takes one `OR` group. A query full-text search can't evaluate fails as `unsupported_query_syntax`: run the searches the error gives and combine their rows. Before 2001, `NEAR()` is not supported.
+**Places and parties.** From 2001 onward, use `location` for business addresses or add `location_type: "incorporated"`. Use state names for US searches. Canada includes the provinces. On a joint filing any party can satisfy the filter. Check the filing before assigning the first address or SIC to the first party. For a long `other_parties` list, read the aligned JSON arrays `other_party_names`, `other_party_ciks` and `other_party_tickers` in the staged table.
+
+**Paging and sorting secedgar_search_filings.** Follow `next_offset`. From 2001 onward EDGAR sorts before paging, newest first by default. Date and relevance searches page by document up to offset 9,900. One filing can match in several documents, so deduplicate by accession across pages. A range starting before 2001 or a base form paired with a different form's amendment pages by filing over the merged results. Split the range or forms to get beyond the first 100 full-text documents per group.
+
+**Search syntax.** Terms are ANDed unless joined by `OR`, which binds tighter and joins only the word or quoted phrase on each side (`"asset cap" OR "consent order"`), and from 2001 on a search takes one `OR` group. A query full-text search can't evaluate fails as `unsupported_query_syntax`: run the searches the error gives and combine their rows. Before 2001, `NEAR()` is not supported.
 
 **Concepts in secedgar_compare_companies.** Spellings of one concept count once toward the 8-concept cap, and an unrecognized name does not count.
 

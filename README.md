@@ -75,28 +75,32 @@ SEC EDGAR filings, XBRL financials, and ownership data. Look up a company by tic
 
 ### `secedgar_company_search` <sub>tool</sub>
 
-- `query` is a ticker (stocks, ETFs, and mutual funds), a current or former company name, or a CIK. A name several companies share fails as `ambiguous_company` and lists them. A miss fails as `no_match`: `data.suggestions` holds near matches, and `data.parents` holds the filers that name a private company as their subsidiary
+- `query` is a ticker (stocks, ETFs, and mutual funds), a current or former company name, a fund series name, or a CIK. A name several companies share fails as `ambiguous_company` and lists them. A miss can return `no_match`. `data.suggestions` holds near matches, and `data.parents` holds the filers that name a private company as their subsidiary
 - Returns the CIK, tickers, exchanges, SIC code, state of incorporation, and fiscal year end, plus `series_id` and `class_id` for a fund ticker
+- When SEC supplies them, the profile includes `former_names` with SEC's date ranges, `filer_category`, `business_address`, `phone` and `ein`. A series name can identify a fund without naming a share class. Filings cover the trust
 - `include_filings` (on by default) adds up to `filing_limit` filings (default 10, max 50), filtered by `forms`, `filed_after`, and `filed_before`. `forms` matches exactly, so list `10-K/A` beside `10-K` to get amendments
 
 ---
 
 ### `secedgar_search_filings` <sub>tool</sub>
 
-- `company` accepts a ticker, filer name or CIK. You can also use `ticker`, `cik` or `ticker_or_cik` as the field name. For a name shared by several filers, retry with a CIK from the matches
+- `company` accepts a ticker, filer name or CIK. You can also use `ticker`, `cik` or `ticker_or_cik` as the field name. For a name shared by several filers, retry with a CIK from the matches. Check the name and CIK in `effectiveQuery`, especially for a former name or a prefix
 - `query` searches the text of filings since 2001, with quoted phrases, `OR` (which joins only the word or quoted phrase on each side), `-` or `NOT` to exclude, a trailing `*` wildcard, and `NEAR(5)`. A single `ticker:` or `cik:` term in `query` can take the place of `company`. A query EDGAR can't run fails as `unsupported_query_syntax`, with the searches to run instead
 - Leave `query` out to browse by `forms` or `company`. Filings from 1993 to 2000 come from EDGAR's archives, where a text search needs `company` or one `ticker:` or `cik:` term and reads up to 50 filings
-- Returns one row per filing, up to 100 per page (default 20). `total` is a minimum unless `total_is_exact` is true, and sorting by date only orders the top 100 matches, so narrow a broad search or page through it with `sort: "relevance"`
+- Returns one row per filing on a page, up to 100 (default 20). `total` is a minimum unless `total_is_exact` is true. EDGAR sorts by filing date (newest first by default) or relevance before paging. Follow `next_offset` rather than counting rows. From 2001 on, it counts documents up to offset 9,900, so a filing can recur across pages. A range reaching before 2001 or a mix of base forms and another form's amendment uses filing offsets over the merged results, with one full-text window per forms group
+- From 2001 on, add `location: ["CA", "New York"]` for business addresses or set `location_type: "incorporated"` for incorporation. Any party can match, including another party on a company search
+- `other_parties` lists additional names, CIKs and available tickers in SEC order. Order, location and SIC don't identify the parties' roles. When a row shows five of a longer list, its dataframe holds the full list in aligned JSON arrays (`other_party_names`, `other_party_ciks`, `other_party_tickers`)
 - Text such as `NVIDIA 10-K 2025` matches every filer's documents. When a query reads like a company and a form, the notice gives the same search limited to that company
 
 ---
 
 ### `secedgar_get_filing` <sub>tool</sub>
 
-- `accession_number` with or without dashes. `cik` is optional and speeds up the lookup. `document` reads an exhibit by its filename or SEC type (`EX-99.1`), both listed under `documents`; entries marked `binary`, such as scans and PDFs, have no readable text, and the refusal gives their SEC.gov link. `documents_url` is the filing's folder on SEC.gov
+- `accession_number` with or without dashes. `cik` is optional and speeds up the lookup. `document` reads an exhibit by its filename or SEC type (`EX-99.1`), both listed under `documents`. Entries marked `binary`, such as scans and PDFs, have no readable text, and the refusal gives their SEC.gov link. `documents_url` is the filing's folder on SEC.gov
+- Graphics are summarized in `documents.images` with their count and total bytes when known. Set `include_images: true` to list them and `include_xbrl: true` for viewer and taxonomy files. A primary image or an image SEC identifies as an exhibit stays listed
 - For XML forms such as ATS-N, the default read uses SEC's labeled copy when available and the raw file is at most 600,000 bytes. If the copy can't be read, the response says so and returns the raw text, and the same call without `offset` tries again. Pass the XML filename from `documents` to read it as filed
 - Ticked and unticked boxes on a form print as `[x]` and `[ ]`
-- Returns up to `content_limit` characters per page (default 50,000, max 200,000). `section` opens at a heading such as `item 7` or at a statement such as `income statement`, and `find` opens at a phrase and lists up to 20 places it occurs. To read on, pass `next_offset` as `offset` and leave `section` and `find` out
+- Returns up to `content_limit` characters per page (default 50,000, max 200,000). `section` opens at a heading such as `item 7` or at a statement such as `income statement`, and `find` opens at a phrase and lists up to 20 places it occurs. Both accept a plain hyphen for a typographic dash and keep the original text and offsets. To read on, pass `next_offset` as `offset` and leave `section` and `find` out
 - `later_filings` lists later amendments to an annual or quarterly report, and later amendments or withdrawals of a registration statement. When it's absent, the notice says what wasn't checked
 
 ---
@@ -125,6 +129,7 @@ SEC EDGAR filings, XBRL financials, and ownership data. Look up a company by tic
 - `period_type` is `annual`, `quarterly`, `all`, or `ytd`. Each period has one value, newest first, with its tag, form, and accession number, plus `first_reported` where a later filing changed it. `limit` (max 100) shortens the list; without it, every period comes back
 - No filing states a company's fiscal fourth quarter, and most 10-Q cash flow lines are year to date. For amounts that add up, those quarters are computed from two reported totals and marked with `derived_from`
 - Date a value by `period` or `end`: `fiscal_year` belongs to the filing that reported it. `caveats` name missing years and quarters, other tags the company reports, and values that may not be comparable after a restatement
+- A bank's `revenue` can cover only contract fees. Check the caveat against `RevenuesNetOfInterestExpense` or the reported `net_interest_income` and `noninterest_income` for the same period and unit. Snapshots and comparisons use the same check
 
 ---
 
@@ -132,7 +137,7 @@ SEC EDGAR filings, XBRL financials, and ownership data. Look up a company by tic
 
 - `company`, `taxonomy` (`us-gaap` by default, or `ifrs-full`), and `period_type` (`annual`, `quarterly`, or `both`, the default)
 - Income, cash flow, and per-share lines carry the latest full year and latest quarter, which can be a computed one marked with `derived_from`. Balance sheet lines carry the latest reported date
-- Concepts with no value are listed under `gaps` with the tags tried, never as zero. `retry_taxonomy` names the taxonomy to use instead when the company reports the concept there
+- Concepts with no value are listed under `gaps` with the tags tried, never as zero. `retry_taxonomy` names the taxonomy to use instead when the company reports the concept there. Reported banking lines appear for any filer, but missing ones appear only for deposit reporters
 
 ---
 
@@ -166,6 +171,7 @@ SEC EDGAR filings, XBRL financials, and ownership data. Look up a company by tic
 
 ### `secedgar_get_institutional_holdings` <sub>tool</sub>
 
+- A manager name that matches several entities or a namesake can be resolved by its filings. Check `resolvedAs` or choose a CIK from the candidates. The same check uses the filing side for Schedule 13D/G filers and the reporting owner for Form 4
 - `company` is the manager that filed the 13F, never a company it holds. A CIK is the most reliable input. `quarter` is `YYYY-QN`; leave it out for the latest report. Pass `compare_to` (`YYYY-QN`, with `consolidate: true`) to attach that quarter's shares and values to each holding and list `exited_positions`
 - Positions come largest first, up to 500 per page (default 20), with amendments for the quarter already applied and listed in `amendments`. `total_market_value_usd` is the whole portfolio, not the page. `consolidate: false` returns the raw table rows
 - Form 13F values a put or call at its underlying shares. The notice says how much of the total is options
@@ -195,7 +201,8 @@ SEC EDGAR filings, XBRL financials, and ownership data. Look up a company by tic
 
 ### `secedgar_get_fund_holdings` <sub>tool</sub>
 
-- `fund` is a ticker, a series ID (`S000002839`), or a CIK. A CIK whose trust runs several funds fails as `series_required` and lists them; retry with `series_id`
+- `fund` accepts a ticker, series name, series ID (`S000002839`) or CIK. A CIK whose trust runs several funds fails as `series_required` and lists choices. Retry with `series_id`
+- SEC's annual series and class file includes funds without tickers. A partial or shared name can return several choices. Try a ticker or series ID for a newer fund
 - Positions come largest first by percent of net assets, up to 100 per page (default 20), with debt and derivative terms. A derivative's `value_usd` is its current mark, not its exposure
 - Holdings are as of `report_period_date`, about two months before the report was filed. Set `report_date` for an earlier period
 - Positions carry a `ticker` where SEC's fails-to-deliver files give one for the CUSIP
@@ -205,7 +212,8 @@ SEC EDGAR filings, XBRL financials, and ownership data. Look up a company by tic
 ### `secedgar_fetch_frames` <sub>tool</sub>
 
 - One `concept` for one `period`: `CY2023` for a year, `CY2024Q2` for a quarter, or `CY2023Q4I` for a balance sheet date. Returns up to 100 companies per page (default 25), highest value first unless `sort: "asc"`
-- A joint filing can put the same consolidated figure under multiple CIKs. The server ranks it once, under the company that reports it, from a bundled index of joint reports. A report newer than the index goes by the same company's earlier ones. Ambiguous rows keep SEC's CIK, and so do a company's first joint report since the index was built and one under a parent's new name. On a mirror, a subsidiary’s name can hide a copy of the lead registrant’s figure. The server drops that copy only when the index identifies the lead and its row matches the amount and dates
+- A joint filing can put the same consolidated figure under multiple CIKs. The server ranks it once, under the company that reports it, from a bundled index of joint reports. A report newer than the index goes by the same company's earlier ones. Ambiguous rows keep SEC's CIK, and so do a company's first joint report since the index was built and one under a parent's new name. On a mirror, a subsidiary’s name can hide a copy of the lead registrant’s figure. The server drops that copy only when the index identifies the lead and its row matches the amount and dates. A conflicting lead between reports naming the same other lead can leave both rows in place
+- Rankings use the current listed company name when available, even for historical periods. A `loans_net` ranking can miss banks that report the amount in company facts
 - `sic` cuts the frame to one four-digit industry code before anything is ranked. A company's code is the one at its newest XBRL filing, so close competitors can sit under other codes, and business development companies have none
 - Each call reads one XBRL tag, and companies that use another tag are missing from it. `unqueried_tags` lists tags with the same meaning to fetch as well; `related_tags` lists tags that are defined differently. Companies that report under IFRS are never included
 - SEC's annual net income ranking often holds a proxy statement's copy, sometimes in the wrong scale or sign. The ranks through the page returned (up to 200) are checked against each company's annual report, and `frame_value` keeps SEC's number where it was replaced
@@ -224,6 +232,7 @@ SEC EDGAR filings, XBRL financials, and ownership data. Look up a company by tic
 ### `secedgar_search_concepts` <sub>tool</sub>
 
 - Without `company`, searches the supported concepts by `search`, `group`, or `taxonomy`. Plain words (`diluted eps`, `net sales`) and raw tags such as `NetIncomeLoss` both find the friendly name
+- `group: "banking"` lists `deposits`, `loans_net`, `net_interest_income`, `noninterest_income` and `noninterest_expense`. The first three have IFRS tags. Check the scope of deposits and loans before comparing across taxonomies
 - A search with no match returns the closest names, or the formula for a derived figure such as free cash flow
 - With `company`, searches the XBRL tags that company has reported, up to 100 (default 50), most recently used first. Use it for industry-specific lines the friendly names don't cover
 

@@ -111,6 +111,7 @@ An edit can break any of these without a type error. The evidence behind each on
 - Tag order is semantic. Index 0 is the preferred total, and a tag SEC or filers moved to later goes behind it, where it fills only periods the first tag lacks. Promoting it would switch definitions partway through a series.
 - A tag that measures something different goes in `relatedTags`, never `tags`. `debt` is noncurrent debt, so `LongTermDebt`, which includes current maturities, is a related tag.
 - Add an `ifrsTags` entry only after finding the element in a live 20-F filer's companyfacts. Its presence in the taxonomy doesn't show that anyone uses it.
+- `banking` mixes instant balances (deposits, loans) and flows. Missing banking lines appear in snapshot gaps only for deposit reporters. Keep every reported value. Compare contract revenue to bank totals only for matching periods and units, and never insert the comparison into the series.
 - `coverage` tag selection stays the exception, for `stock_based_compensation` under IFRS alone. Everywhere else the array order decides.
 - Aliases come from a concept's label and must have one reading. `eps`, `total_debt`, and `ppe` stay unknown on purpose.
 - `searchConcepts` matches a query whole, and by its words in any order only when nothing holds it whole. Those word matches also lead the names an unknown concept suggests, so `net_sales` offers `revenue` first.
@@ -130,12 +131,13 @@ An edit can break any of these without a type error. The evidence behind each on
 ### Frames — `fetch-frames.tool.ts`, `joint-filings.ts`
 
 - `data/joint-filings.json` decides which registrant a joint report's figure ranks under. Run `bun run gen:joint-filings` in the first release after mid-May, mid-August, and mid-November, when nearly all of the quarter's joint reports are in, and in every release from January through March, when an annual report a subsidiary files alone can read as a joint one on a mirror until the index lists it. Between runs, a company's first joint report, or one under a parent's new name, keeps SEC's CIK.
-- Frame rows from a mirror carry one name per CIK, its newest. Only a matching lead row and an indexed joint report justify dropping a stored copy under a subsidiary’s own name. Test a rule that reads `entityName` on both kinds of row.
+- Frame rows from a mirror carry one name per CIK, its newest. Only a matching lead row and an indexed joint report justify dropping a stored copy under a subsidiary’s own name. Test a rule that reads `entityName` on both kinds of row. A disputed lead cannot establish a duplicate. Apply the current listing name after reconciliation.
 
 ### Full-text search — `search-filings.tool.ts`, `search-*.ts`, `filing-query.ts`, `entity-token.ts`
 
 - A hit is a matching document, not a filing. Collapse by accession, and call a filing count exact only when one window held every match. A search with no query text matches primary documents alone, so there EDGAR's count is the filing count.
-- EDGAR ignores `size` and always returns 100 hits, refuses a `from` past 9,900 (`MAX_RELEVANCE_OFFSET`), and ignores a date range with one end missing.
+- EDGAR ignores `size`, serves up to 100 hits and refuses `from` past 9,900. Send date sorts upstream. A single full-text request pages by document in every order. Merged groups and archive ranges page by filing.
+- `locationCodes` can match any party. Keep SEC order without assigning roles, addresses or industries by position. Preview other parties only when the complete list has been staged.
 - Scope to a company with the plural `ciks` parameter. The singular `entity` is ignored. Resolve `company` through the filer lookup for unlisted names. Reject a query targeting token beside `company` before any request.
 - A base form in `forms` also matches its amendments, and an `/A` form matches only itself, so a list holding both kinds runs as two requests.
 - `OR` joins only the term on each side. Words that look like an unquoted phrase are never searched as one; the notice or refusal offers the quoted query (`phraseSearch`).
@@ -151,6 +153,7 @@ An edit can break any of these without a type error. The evidence behind each on
 ### Ownership forms
 
 - Match XML elements by local name and read a row's own direct children (`xml-nodes.ts`). Filers use arbitrary namespace prefixes, and nested instruments repeat their parent's element names.
+- Disambiguate a manager or reporting person by the forms filed in that role. A search hit can name a holding or the subject instead. Preserve ticker and CIK choices and distinguish incomplete checks from confirmed absence.
 - A submissions row's `fileNumber` tells the two sides of a filing apart, with opposite meanings. A Form 4 row carries one in the reporting owner's feed; a 13D/G row carries one in the subject company's feed (`sideOf`).
 - Form 4 scans end on a whole filing date, because the way to continue is an earlier `filed_before`. 13D/G pages by `offset` as well, since one filer can put more schedules on a day than a call reads.
 - Percent of class and voting powers are per reporting person, and joint filers repeat the same shares. Never sum them.
@@ -168,6 +171,7 @@ An edit can break any of these without a type error. The evidence behind each on
 ### Funds — `get-fund-holdings.tool.ts`, `nport-parser.ts`
 
 - A fund ticker's CIK is a trust that can hold hundreds of series. Fund rows go in `byTicker`, never `byCik`.
+- Discover the annual series CSV through SEC's series and class page. A name can select a series without a share class. Suggest partial matches and keep company filings scoped to the trust.
 - One NPORT-P covers one series and names it only inside the document. Route by series ID, and never answer from the trust's own filing list unless the report names no series.
 - Order reports by period, not filing date. An amendment of an old quarter is filed after newer reports.
 
@@ -187,14 +191,14 @@ An edit can break any of these without a type error. The evidence behind each on
 
 ### Filing text — `filing-to-text.ts`, `filing-archive.ts`, `section-landing.ts`
 
-- Headings, outlines, and offsets keep the document's own characters. `foldForHeadingMatch` and `findPhrase` fold for comparison and report offsets in the original.
+- Headings, outlines, and offsets keep the document's own characters. `foldForHeadingMatch` and `findPhrase` fold for comparison and report offsets in the original. Keep headings that differ only in dash style distinct in the outline.
 - Every scan over filing text runs in linear time: one forward pass, fixed-width lookarounds, no lazy quantifier across a body. Test a new one with `expectLinearTime` (`tests/support/linear-time.ts`).
 - The heading and section rules were tuned on real filings, and a small change moves where `section` opens in unrelated ones. Before changing one, compare outlines and opening offsets over a sample of 10-K, 10-Q, 8-K, 20-F, S-1, proxy, and pre-2001 text filings.
 - `convert()` options hold for both runtimes. `maxDepth` stops deep markup from overflowing Node's stack, well before Bun's.
 - `convert()` gets at most 16,777,216 characters. Markup that prints nothing goes first (`stripUnprintedMarkup`), and a document still over the limit reports the rest as `unread`, which the notice states.
 - Tables print one row per line with tabs between cells, and heading detection and section matching read a tab as a cell boundary.
 - The primary document is the one SEC records (`recordedPrimaryNames`), not the largest. Never swap a document the caller named.
-- Detect a binary document by name and header type before reading it.
+- Detect a binary document by name and header type before reading it. Summarize auxiliary graphics only on the read response, never in the cache. A primary or explicitly typed exhibit stays listed.
 - `filing_not_found` means no EDGAR source lists the accession. SEC's archive sometimes answers 404 for a filing that exists, and that is `filing_not_served`, which is retryable.
 - A document read before is answered from memory, with its listing and header page (`FilingDocument`). Anything a page reports about the filing goes on that record, so a later page sends the archive nothing and says the same thing. The cache key holds `cik`, because each party's directory has its own copy. The one exception is an XML form read raw because its labeled copy failed (`unreadCopy`): a call with `offset` 0 looks for the copy again, and a failed look answers from memory.
 
@@ -389,6 +393,7 @@ src/
       types.ts                          # Domain types
       # Companies
       company-names.ts                  # Name folds, tiers, word-order key, trailing tags
+      company-profile.ts                # Sparse submissions fields, including SEC's former-name dates
       listing-codes.ts                  # Ticker spellings: venue codes, preferred classes, class roots
       former-tickers.ts                 # Which company used to hold a ticker
       former-listed-names.ts            # Names SEC's ticker file used to list
@@ -399,6 +404,7 @@ src/
       concept-map.ts                    # Friendly name → tags, aliases, taxonomy resolution
       company-tags.ts                   # Search over the tags one filer reports
       concept-series.ts                 # Frame dedup, tag and unit selection, staleness and related-tag caveats
+      revenue-subset.ts                 # Contract revenue compared with other reported amounts
       fact-periods.ts                   # Form tests, period lengths, fiscal-year ends
       fiscal-periods.ts                 # Which quarters are missing, and why
       unframed-quarters.ts              # Quarters SEC gives no frame, reported or derived
@@ -439,6 +445,7 @@ src/
       thirteen-f.ts                     # A manager's 13F filings for a quarter, composed with their amendments
       beneficial-ownership-parser.ts    # SCHEDULE 13D and 13G
       nport-parser.ts                   # NPORT-P header (series routing) and full report
+      fund-names.ts                     # SEC's annual series and class index
       fails-to-deliver.ts               # Parses SEC's fails-to-deliver files, which map tickers to CUSIPs
       issuer-cusip.ts                   # Which tickers to look up for a past month, and their CUSIPs
       cusip-issuer.ts                   # Whose security a CUSIP is, from 13D and 13G filings, SEC's description, and later listings
@@ -464,6 +471,8 @@ src/
       filing-dates.ts                   # Date fields and window checks
       filing-query.ts                   # The search_filings query grammar
       filing-inputs.ts                  # accession_number and cik, as every filing tool takes them
+      filing-parties.ts                 # Verify manager, schedule filer and reporting owner names
+      fund-name-match.ts                # Resolve or suggest series by name
       filing-read-failure.ts            # What a read, save, or facts call says when it gets nothing
       filing-result.ts                  # What get_filing returns, and how it prints
       filing-facts-result.ts            # The same for get_filing_facts
@@ -476,6 +485,7 @@ src/
       resolve-filer.ts                  # Filers and people who may have no ticker
       resolved-as.ts                    # The resolvedAs enrichment field
       search-rows.ts                    # One search_filings row per filing, inline and staged
+      search-locations.ts               # EDGAR place names and codes
       search-full-text.ts               # Its 2001-onward side, from EDGAR full-text search
       search-archive.ts                 # Its pre-2001 side, from submissions and the full index
       sec-upstream-errors.ts            # Shared SEC error-contract entries
