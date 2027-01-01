@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.25.0](changelog/0.25.x/0.25.0.md) — 2026-12-31 · ⚠️ Breaking
+
+EDGAR now sorts filings by date before paging. Filter by location and see the other parties on each filing.
+
 ## [0.24.3](changelog/0.24.x/0.24.3.md) — 2026-12-30
 
 Search one company’s SEC filings by ticker, name or CIK across the full-text index and the archives.
