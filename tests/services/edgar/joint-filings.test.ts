@@ -76,6 +76,33 @@ describe('reconcileJointFilings — an accession the index lacks (#394)', () => 
 
 /** A mirror gives every row of a CIK its newest name, which can be the parent's. */
 describe('reconcileJointFilings — stored company names (#399)', () => {
+  it.each([
+    [
+      108772,
+      'XEROX CORP',
+      1770450,
+      'Xerox Holdings Corp',
+      '0001770450-19-000006',
+      '0001770450-19-000014',
+    ],
+    [
+      92416,
+      'SOUTHWEST GAS CORP',
+      1692115,
+      'Southwest Gas Holdings, Inc.',
+      '0001193125-17-062419',
+      '0001193125-17-164213',
+    ],
+  ] as const)(
+    'preserves the handover from %s to its holding company',
+    (old, former, next, current, first, second) => {
+      expect(stored(row(old, former, first), row(next, current, first))).toEqual([[old, first]]);
+      expect(stored(row(old, former, second), row(next, current, second))).toEqual([
+        [next, second],
+      ]);
+    },
+  );
+
   const ownName = { ...FPL, accn: '0000753308-26-000081', entityName: 'FLORIDA POWER & LIGHT CO' };
 
   it('keeps the lead’s own row for equal amounts on indexed reports', () => {
@@ -85,12 +112,49 @@ describe('reconcileJointFilings — stored company names (#399)', () => {
     expect(stored(dow, chemical)).toEqual([[1751788, dow.accn]]);
   });
 
-  it('uses each accession’s lead when the same parties took turns, leaving conflicting leads alone', () => {
+  it.each([
+    ['0000922224-16-000130', 922224, 'PPL Corp', 55387, 'Kentucky Utilities Co'],
+    [
+      '0000813762-16-000057',
+      813762,
+      'ICAHN ENTERPRISES L.P.',
+      1034563,
+      'ICAHN ENTERPRISES HOLDINGS L.P.',
+    ],
+    [
+      '0000783280-16-000080',
+      783280,
+      'DUKE REALTY CORPORATION',
+      1003410,
+      'DUKE REALTY LIMITED PARTNERSHIP/',
+    ],
+    [
+      '0001407739-16-000178',
+      1407739,
+      'DUPONT FABROS TECHNOLOGY, INC.',
+      1418175,
+      'DUPONT FABROS TECHNOLOGY LP',
+    ],
+    ['0001085392-14-000025', 1085392, 'PUGET ENERGY INC', 81100, 'PUGET SOUND ENERGY INC'],
+  ] as const)(
+    'keeps both stored names on a disputed lead %s (#407)',
+    (accn, parent, name, subsidiary, other) => {
+      expect(stored(row(parent, name, accn), row(subsidiary, other, accn))).toEqual([
+        [parent, accn],
+        [subsidiary, accn],
+      ]);
+    },
+  );
+
+  it('treats the isolated Appleton lead as uncertain even beside a confirmed report', () => {
     const first = '0001144326-12-000017';
     const second = '0001144326-12-000020';
     const paper = row(1144326, 'APPLETON PAPERS INC/WI', first);
     const holding = row(1166365, 'PAPERWEIGHT DEVELOPMENT CORP', second);
-    expect(stored(paper, { ...holding, accn: first })).toEqual([[1144326, first]]);
+    expect(stored(paper, { ...holding, accn: first })).toEqual([
+      [1144326, first],
+      [1166365, first],
+    ]);
     expect(stored({ ...paper, accn: second }, holding)).toEqual([[1166365, second]]);
     expect(stored({ ...paper, accn: second }, { ...holding, accn: first })).toEqual([
       [1144326, second],

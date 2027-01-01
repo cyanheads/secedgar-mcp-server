@@ -22,6 +22,7 @@ const newestYear = (accessions: readonly string[]) => Math.max(...accessions.map
 /** The index holds every joint report numbered in an earlier year than this. */
 const indexYear = newestYear(filings.flatMap(({ accessions }) => accessions));
 const byAccession = new Map<string, { parties: Parties; lead: number | undefined }>();
+const disputedLeads = new Set<string>();
 /** CIK to the parties of each report it is on, the newest first. */
 const byCik = new Map<number, Parties[]>();
 // The index lists parties in the order they first filed together, so of two groups last seen in
@@ -31,8 +32,31 @@ const newestFirst = filings
   .sort((a, b) => newestYear(b.accessions) - newestYear(a.accessions));
 for (const { accessions, filers, lead } of newestFirst) {
   const parties = new Map(filers.map(({ cik, name }) => [cik, nameKey(name)]));
+  /**
+   * sub.txt sometimes puts a subsidiary first for one or several reports (#407).
+   * Keep the index's evidence, but don't discard a stored row on that basis if a
+   * more frequent lead for these exact parties occurs on both sides of the switch.
+   * A one-way move to a holding company leaves both stretches intact.
+   */
+  const spans = new Map<number, { first: number; last: number; count: number }>();
+  if (Array.isArray(lead)) {
+    for (const [i, cik] of lead.entries()) {
+      if (cik === null) continue;
+      const span = spans.get(cik) ?? { first: i, last: i, count: 0 };
+      span.last = i;
+      span.count++;
+      spans.set(cik, span);
+    }
+  }
   for (const [i, accn] of accessions.entries()) {
-    byAccession.set(accn, { parties, lead: Array.isArray(lead) ? (lead[i] ?? undefined) : lead });
+    const reporting = Array.isArray(lead) ? (lead[i] ?? undefined) : lead;
+    byAccession.set(accn, { parties, lead: reporting });
+    const own = reporting === undefined ? undefined : spans.get(reporting);
+    if (own && spans.size > 1) {
+      for (const span of spans.values()) {
+        if (span.first < i && i < span.last && span.count > own.count) disputedLeads.add(accn);
+      }
+    }
   }
   for (const { cik } of filers) byCik.set(cik, [...(byCik.get(cik) ?? []), parties]);
 }
@@ -87,7 +111,7 @@ export function reconcileJointFilings(frame: FramesResponse): FramesResponse {
     const issuer = reportingCik(row);
     if (issuer === row.cik) {
       const lead = frame.holderFormsResolved ? otherLead(row) : undefined;
-      if (lead !== undefined) copies.push([row, lead]);
+      if (lead !== undefined && !disputedLeads.has(row.accn)) copies.push([row, lead]);
       continue;
     }
     const rows = candidates.get(issuer) ?? [];
