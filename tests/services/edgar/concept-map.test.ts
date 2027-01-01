@@ -335,8 +335,9 @@ describe('ppe_net, pretax_income, and shares_diluted (#130)', () => {
     ]);
   });
 
-  it('brings the catalog to 37 concepts, with dividends_per_share (#278)', () => {
-    expect(listConcepts()).toHaveLength(37);
+  it('includes dividends_per_share and all five banking lines (#278, #417)', () => {
+    expect(listConcepts()).toHaveLength(42);
+    expect(listConcepts().some((c) => c.name === 'dividends_per_share')).toBe(true);
   });
 });
 
@@ -534,8 +535,11 @@ describe('resolveConcept — alternate-definition relatedTags (#36)', () => {
     );
   });
 
-  it('same-meaning multi-tag concepts have no relatedTags (revenue, assets)', () => {
-    expect(resolveConcept('revenue')?.relatedTags).toBeUndefined();
+  it('keeps net revenue related only and leaves assets without alternatives (#410)', () => {
+    expect(resolveConcept('revenue')?.relatedTags?.map((r) => r.tag)).toEqual([
+      'RevenuesNetOfInterestExpense',
+    ]);
+    expect(resolveConcept('revenue')?.tags).not.toContain('RevenuesNetOfInterestExpense');
     expect(resolveConcept('assets')?.relatedTags).toBeUndefined();
   });
 
@@ -618,20 +622,17 @@ describe('searchConcepts — by words when no spelling holds the query whole', (
     ['R&D', ['rd_expense']],
     ['SG&A', ['sga_expense']],
     ['PP&E', ['ppe_net']],
+    ['interest income', ['net_interest_income', 'noninterest_income']],
   ])('finds %s', (query, names) => {
     expect(searchConcepts(query).map((entry) => entry.name)).toEqual(names);
   });
 
-  it.each([
-    'interest income',
-    'minority interest',
-    'M&A',
-    'deferred revenue',
-    'total debt',
-    'free cash flow',
-  ])('finds nothing for %s, which no concept is', (query) => {
-    expect(searchConcepts(query)).toEqual([]);
-  });
+  it.each(['minority interest', 'M&A', 'deferred revenue', 'total debt', 'free cash flow'])(
+    'finds nothing for %s, which no concept is',
+    (query) => {
+      expect(searchConcepts(query)).toEqual([]);
+    },
+  );
 
   it('leaves a query some spelling holds whole to that match alone', () => {
     expect(searchConcepts('income tax').map((entry) => entry.name)).toEqual(['tax_expense']);
@@ -757,6 +758,11 @@ describe('findUnknownConcept (#128)', () => {
     expect(findUnknownConcept('capital_spending')?.suggestions).toEqual(['capex']);
   });
 
+  it('puts a punctuated catalog name ahead of longer names containing its words', () => {
+    expect(findUnknownConcept('Net Income!')?.suggestions[0]).toBe('net_income');
+    expect(findUnknownConcept('Net Interest Income?')?.suggestions[0]).toBe('net_interest_income');
+  });
+
   it('suggests nothing below the threshold, and still names secedgar_search_concepts', () => {
     const fcf = findUnknownConcept('fcf');
     expect(fcf?.suggestions).toEqual([]);
@@ -775,8 +781,8 @@ describe('findUnknownConcept (#128)', () => {
     ]);
     expect(findUnknownConcept('netincomeloss')?.suggestions).toEqual([
       'net_income',
+      'net_interest_income',
       'operating_income',
-      'pretax_income',
     ]);
   });
 
@@ -861,6 +867,7 @@ const ALIASES: ReadonlyArray<readonly [alias: string, name: string]> = [
   ['accounts_receivable_net', 'accounts_receivable'],
   ['income_tax_expense', 'tax_expense'],
   ['pre_tax_income', 'pretax_income'],
+  ['net_interest_income_expense', 'net_interest_income'],
 ];
 
 /** The formula table's keys, which no catalog spelling may shadow. */
@@ -1037,9 +1044,9 @@ describe('aliases (#240)', () => {
     }
   });
 
-  it('keeps the catalog at 37 concepts: an alias is a spelling, not an entry', () => {
-    expect(listConcepts()).toHaveLength(37);
-    expect(searchConcepts('')).toHaveLength(37);
+  it('keeps the catalog at 42 concepts: an alias is a spelling, not an entry', () => {
+    expect(listConcepts()).toHaveLength(42);
+    expect(searchConcepts('')).toHaveLength(42);
   });
 });
 
@@ -1072,8 +1079,8 @@ describe('camelCase input (#240)', () => {
   it('scores a camelCase miss on its split form', () => {
     expect(findUnknownConcept('netIncomeLoss')?.suggestions).toEqual([
       'net_income',
-      'pretax_income',
-      'operating_income',
+      'net_interest_income',
+      'noninterest_income',
     ]);
   });
 });

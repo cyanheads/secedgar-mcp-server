@@ -61,6 +61,7 @@ import { clearFilingCache } from '@/services/edgar/filing-archive.js';
 import { caught, rejection } from '../../../support/assertions.js';
 
 const mockApi = {
+  findFundNames: vi.fn().mockResolvedValue({ exact: false, funds: [] }),
   resolveCik: vi.fn(),
   getSubmissions: vi.fn(),
   getAllEntries: vi.fn().mockResolvedValue([]),

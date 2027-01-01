@@ -30,7 +30,6 @@ import {
   resolveFrameSeries,
   resolveFrameSeriesByUnit,
   resolveYtdSeriesByUnit,
-  revenueSubsetCaveat,
   seriesFromCompanyFacts,
   seriesStalenessCaveats,
   type TagPrioritizedUnit,
@@ -46,6 +45,7 @@ import {
   isQuarterlyForm,
   isYearToDate,
 } from '@/services/edgar/fact-periods.js';
+import { revenueSubsetCaveat } from '@/services/edgar/revenue-subset.js';
 import type {
   CompanyConceptUnit,
   CompanyFactsResponse,
@@ -2842,6 +2842,7 @@ describe('annualReportGapCaveat (#269)', () => {
 });
 
 describe('revenueSubsetCaveat (#290)', () => {
+  const dates = { start: '2025-01-01', end: '2025-12-31' };
   const ASC606 = 'RevenueFromContractWithCustomerExcludingAssessedTax';
   const revUnit = (overrides: Partial<TagPrioritizedUnit>, framed = true): TagPrioritizedUnit => {
     const base = unit({
@@ -2861,8 +2862,50 @@ describe('revenueSubsetCaveat (#290)', () => {
     return base;
   };
 
+  it.each([
+    ['aligned', { val: 80 }, true],
+    ['other start', { start: '2025-02-01', val: 80 }, false],
+    ['other end', { end: '2025-12-20', val: 80 }, false],
+    ['equal sum', { val: 60 }, false],
+    ['negative interest', { val: -50 }, false],
+  ] as const)(
+    'compares both component tags only on the same interval: %s (#410)',
+    (_label, net, warn) => {
+      const alt = revenueSubsetCaveat(
+        'revenue',
+        'us-gaap',
+        [{ ...dates, period: 'CY2025', tag: ASC606, unit: 'USD', val: 100 }],
+        {
+          kind: 'facts',
+          facts: {
+            facts: {
+              'us-gaap': {
+                NoninterestIncome: { label: '', units: { USD: [revUnit({ val: 40 })] } },
+                InterestIncomeExpenseNet: {
+                  label: '',
+                  units: { USD: [revUnit(net)], EUR: [revUnit({ val: 999 })] },
+                },
+              },
+            },
+          },
+        },
+      );
+      if (warn) expect(alt).toContain('120 USD');
+      else expect(alt).toBeUndefined();
+    },
+  );
+
+  it('does not treat two absent start dates as the same duration (#410)', () => {
+    const point = { end: '2025-12-31', period: 'CY2025', tag: ASC606, unit: 'USD', val: 100 };
+    const broader = revUnit({ val: 500 });
+    delete broader.start;
+    expect(
+      revenueSubsetCaveat('revenue', 'us-gaap', [point], { kind: 'units', units: [broader] }),
+    ).toBeUndefined();
+  });
+
   it('fires when Revenues strictly exceeds ASC 606 in the same unit and period (units and facts sources)', () => {
-    const point = { period: 'CY2025', tag: ASC606, unit: 'USD', val: 2_436_000_000 };
+    const point = { ...dates, period: 'CY2025', tag: ASC606, unit: 'USD', val: 2_436_000_000 };
     const fromUnits = revenueSubsetCaveat('revenue', 'us-gaap', [point], {
       kind: 'units',
       units: [revUnit({ val: 77_084_000_000 })],
@@ -2885,7 +2928,7 @@ describe('revenueSubsetCaveat (#290)', () => {
   });
 
   it('stays silent when Revenues is equal, smaller, absent, or in another unit', () => {
-    const point = { period: 'CY2025', tag: ASC606, unit: 'USD', val: 23_437_000_000 };
+    const point = { ...dates, period: 'CY2025', tag: ASC606, unit: 'USD', val: 23_437_000_000 };
     expect(
       revenueSubsetCaveat('revenue', 'us-gaap', [point], {
         kind: 'units',
@@ -2910,7 +2953,7 @@ describe('revenueSubsetCaveat (#290)', () => {
   });
 
   it('stays silent for non-us-gaap, raw tags, non-revenue concepts, or non-ASC606 winners', () => {
-    const point = { period: 'CY2025', tag: ASC606, unit: 'USD', val: 100 };
+    const point = { ...dates, period: 'CY2025', tag: ASC606, unit: 'USD', val: 100 };
     const source = { kind: 'units' as const, units: [revUnit({ val: 500 })] };
     expect(revenueSubsetCaveat('revenue', 'ifrs-full', [point], source)).toBeUndefined();
     expect(revenueSubsetCaveat('revenue', 'dei', [point], source)).toBeUndefined();
@@ -2943,7 +2986,16 @@ describe('revenueSubsetCaveat (#290)', () => {
       revenueSubsetCaveat(
         'revenue',
         'us-gaap',
-        [{ period: 'CY2025', tag: ASC606, unit: 'USD', val: 100_000_000 }],
+        [
+          {
+            start: '2024-07-01',
+            end: '2025-06-30',
+            period: 'CY2025',
+            tag: ASC606,
+            unit: 'USD',
+            val: 100_000_000,
+          },
+        ],
         { kind: 'units', units: [ttm, priorYear] },
       ),
     ).toBeUndefined();
@@ -2966,7 +3018,7 @@ describe('revenueSubsetCaveat (#290)', () => {
       revenueSubsetCaveat(
         'revenue',
         'us-gaap',
-        [{ period: 'CY2025', tag: ASC606, unit: 'USD', val: 100_000_000 }],
+        [{ ...dates, period: 'CY2025', tag: ASC606, unit: 'USD', val: 100_000_000 }],
         { kind: 'units', units: [proxy, twin10K] },
       ),
     ).toBeUndefined();
@@ -2974,6 +3026,8 @@ describe('revenueSubsetCaveat (#290)', () => {
 
   it('compares year-to-date intervals when ytd is true and skips malformed non-array units (#141)', () => {
     const ytdPoint = {
+      start: '2025-01-01',
+      end: '2025-06-30',
       period: '2025-01-01/2025-06-30',
       tag: ASC606,
       unit: 'USD',
@@ -3001,7 +3055,7 @@ describe('revenueSubsetCaveat (#290)', () => {
       revenueSubsetCaveat(
         'revenue',
         'us-gaap',
-        [{ period: 'CY2025', tag: ASC606, unit: 'USD', val: 100 }],
+        [{ ...dates, period: 'CY2025', tag: ASC606, unit: 'USD', val: 100 }],
         {
           kind: 'facts',
           facts: {
@@ -3013,8 +3067,15 @@ describe('revenueSubsetCaveat (#290)', () => {
   });
 
   it('returns at most one caveat for the first triggering point in snapshot order', () => {
-    const q1 = { period: 'CY2026Q1', tag: ASC606, unit: 'USD', val: 600_000_000 };
-    const fy = { period: 'CY2025', tag: ASC606, unit: 'USD', val: 2_436_000_000 };
+    const q1 = {
+      start: '2026-01-01',
+      end: '2026-03-31',
+      period: 'CY2026Q1',
+      tag: ASC606,
+      unit: 'USD',
+      val: 600_000_000,
+    };
+    const fy = { ...dates, period: 'CY2025', tag: ASC606, unit: 'USD', val: 2_436_000_000 };
     const caveat = revenueSubsetCaveat('revenue', 'us-gaap', [q1, fy], {
       kind: 'facts',
       facts: {

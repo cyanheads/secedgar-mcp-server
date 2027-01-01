@@ -13,6 +13,7 @@ import type { ConceptGroup } from '@/services/edgar/types.js';
 const GROUP_LABELS: Record<ConceptGroup, string> = {
   income_statement: 'Income Statement',
   balance_sheet: 'Balance Sheet',
+  banking: 'Banking',
   cash_flow: 'Cash Flow',
   per_share: 'Per Share',
   entity_info: 'Entity Info',
@@ -49,6 +50,7 @@ export const conceptsResource = resource('secedgar://concepts', {
       lines.push('|:------|:------|:----------|:---------|:-----|');
       for (const item of items) {
         const tagCell = item.tags.map((t) => `\`${t}\``).join(', ');
+        const scope = item.description ? `<br>${item.description}` : '';
         // A concept resolves to a different element set under ifrs-full, so a
         // menu listing only the us-gaap tags reads as the whole story.
         const ifrsCell = item.ifrsTags?.length
@@ -60,7 +62,7 @@ export const conceptsResource = resource('secedgar://concepts', {
               .join('; ')}`
           : '';
         lines.push(
-          `| \`${item.name}\` | ${item.label} | ${tagCell}${ifrsCell}${altCell} | ${item.taxonomy} | ${item.unit} |`,
+          `| \`${item.name}\` | ${item.label}${scope} | ${tagCell}${ifrsCell}${altCell} | ${item.taxonomy} | ${item.unit} |`,
         );
       }
       lines.push('');

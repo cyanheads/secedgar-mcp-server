@@ -198,7 +198,7 @@ describe('getSnapshotTool', () => {
     expect(result.concepts_total).toBeGreaterThan(result.concepts_resolved);
   });
 
-  it('attempts all 37 catalog concepts, the three #130 additions included', async () => {
+  it('lists all 37 general concepts without banking gaps for Apple (#130, #417)', async () => {
     const ctx = createMockContext({ errors: getSnapshotTool.errors });
     const result = await getSnapshotTool.handler(
       getSnapshotTool.input.parse({ company: 'AAPL' }),
@@ -210,6 +210,74 @@ describe('getSnapshotTool', () => {
     for (const concept of ['ppe_net', 'pretax_income', 'shares_diluted']) {
       expect(gapNames).toContain(concept);
     }
+  });
+
+  it.each([true, false])(
+    'keeps reported bank lines but gates their gaps on deposits (%s, #417)',
+    async (deposits) => {
+      const year = (val: number) => ({
+        label: '',
+        units: { USD: [fact({ frame: 'CY2025', start: '2025-01-01', end: '2025-12-31', val })] },
+      });
+      mockApi.tryGetCompanyFacts.mockResolvedValue({
+        facts: {
+          'us-gaap': {
+            RevenueFromContractWithCustomerIncludingAssessedTax: year(100),
+            InterestIncomeExpenseNet: year(125),
+            NoninterestIncome: year(90),
+            ...(deposits
+              ? {
+                  Deposits: {
+                    label: '',
+                    units: { USD: [fact({ frame: 'CY2025Q4I', end: '2025-12-31', val: 0 })] },
+                  },
+                }
+              : {}),
+          },
+        },
+      });
+      const r = await runToolContract(getSnapshotTool, { company: 'AAA' });
+      const out = getSnapshotTool.output.parse(r.structuredContent);
+      expect(out.concepts_total).toBe(deposits ? 42 : 39);
+      expect(out.gaps.filter((x) => x.group === 'banking').map((x) => x.concept)).toEqual(
+        deposits ? ['loans_net', 'noninterest_expense'] : [],
+      );
+      expect(out.lines.find((x) => x.concept === 'net_interest_income')).toMatchObject({
+        annual: { value: 125 },
+        label: 'Net Interest Income (Expense)',
+      });
+      expect(out.caveats).toContainEqual(expect.stringContaining('215 USD'));
+      expect(allText(r)).toContain('215 USD');
+      expect(allText(r).includes('loans_net')).toBe(deposits);
+      expect(mockApi.tryGetCompanyFacts).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('shows IFRS customer balances and reported currencies, including for a quarterly request (#417)', async () => {
+    const balance = (val: number) => ({
+      label: '',
+      units: { GBP: [fact({ frame: 'CY2025Q4I', end: '2025-12-31', form: '20-F', val })] },
+    });
+    mockApi.tryGetCompanyFacts.mockResolvedValue({
+      facts: {
+        'ifrs-full': {
+          DepositsFromCustomers: balance(200),
+          LoansAndAdvancesToCustomers: balance(150),
+        },
+      },
+    });
+    const r = await runToolContract(getSnapshotTool, {
+      company: 'LYG',
+      taxonomy: 'ifrs-full',
+      period_type: 'quarterly',
+    });
+    const out = getSnapshotTool.output.parse(r.structuredContent);
+    expect(out.lines).toMatchObject([
+      { unit: 'GBP', concept: 'deposits', instant: { value: 200 } },
+      { unit: 'GBP', concept: 'loans_net', instant: { value: 150 } },
+    ]);
+    expect(out.concepts_total).toBe(42);
+    expect(allText(r)).toContain('ifrs-full:LoansAndAdvancesToCustomers, GBP');
   });
 
   it('omits the quarterly slot when period_type is annual', async () => {

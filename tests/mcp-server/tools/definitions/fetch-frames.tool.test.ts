@@ -79,24 +79,71 @@ const mockFramesResponse: FramesResponse = {
 const mockApi = {
   tryGetCompanyConcept: vi.fn(),
   tryGetFrames: vi.fn(),
-  cikToTicker: vi.fn(),
+  listedCompany: vi.fn(),
 };
 
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(getEdgarApiService).mockReturnValue(mockApi as any);
   mockApi.tryGetFrames.mockResolvedValue(mockFramesResponse);
-  mockApi.cikToTicker.mockImplementation(async (cik: string) => {
+  mockApi.listedCompany.mockImplementation(async (cik: string) => {
     const map: Record<string, string> = {
       '0000320193': 'AAPL',
       '0001018724': 'AMZN',
       '0001652044': 'GOOGL',
     };
-    return map[cik];
+    return map[cik] ? { cik, ticker: map[cik] } : undefined;
   });
 });
 
 describe('fetchFramesTool', () => {
+  it.each([
+    ['deposits', 'CY2025', 'Deposits', 'CY2025Q4I', false],
+    ['Deposits', 'CY2025Q1', 'Deposits', 'CY2025Q1I', false],
+    [
+      'loansNet',
+      'CY2025Q3',
+      'FinancingReceivableExcludingAccruedInterestAfterAllowanceForCreditLoss',
+      'CY2025Q3I',
+      true,
+    ],
+    [
+      'FinancingReceivableExcludingAccruedInterestAfterAllowanceForCreditLoss',
+      'CY2025Q4I',
+      'FinancingReceivableExcludingAccruedInterestAfterAllowanceForCreditLoss',
+      'CY2025Q4I',
+      true,
+    ],
+    ['NotesReceivableNet', 'CY2025', 'NotesReceivableNet', 'CY2025Q4I', false],
+    ['net interest income', 'CY2025', 'InterestIncomeExpenseNet', 'CY2025', false],
+    ['noninterest-expense', 'CY2025Q1', 'NoninterestExpense', 'CY2025Q1', false],
+    ['noninterest_income', 'CY2025Q1', 'NoninterestIncome', 'CY2025Q1', false],
+  ] as const)(
+    'reads %s with the right period and coverage warning past the last page (#417)',
+    async (concept, period, tag, ccp, warn) => {
+      const result = await runToolContract(fetchFramesTool, { concept, period, offset: 5000 });
+      const out = fetchFramesTool.output.parse(result.structuredContent);
+      expect(mockApi.tryGetFrames).toHaveBeenCalledWith(
+        'us-gaap',
+        tag,
+        'USD',
+        ccp,
+        expect.any(CallScope),
+      );
+      expect(out.data).toEqual([]);
+      expect(out.caveats.some((x) => x.includes('loan frames'))).toBe(warn);
+      expect(blockText(result.content).includes('loan frames')).toBe(warn);
+    },
+  );
+
+  it('names net revenue only as an alternative in a revenue ranking (#410)', async () => {
+    const r = await runToolContract(fetchFramesTool, { concept: 'revenue', period: 'CY2025' });
+    expect(r.structuredContent).toMatchObject({
+      related_tags: [{ tag: 'RevenuesNetOfInterestExpense' }],
+    });
+    expect(blockText(r.content)).toContain('RevenuesNetOfInterestExpense');
+    expect(mockApi.tryGetFrames).toHaveBeenCalledTimes(1);
+  });
   it('returns ranked companies for a metric', async () => {
     const ctx = createMockContext({ errors: fetchFramesTool.errors });
     const input = fetchFramesTool.input.parse({ concept: 'revenue', period: 'CY2023' });
@@ -308,7 +355,7 @@ describe('fetchFramesTool', () => {
   });
 
   it('handles ticker lookup returning undefined', async () => {
-    mockApi.cikToTicker.mockResolvedValue(undefined);
+    mockApi.listedCompany.mockResolvedValue(undefined);
     const ctx = createMockContext({ errors: fetchFramesTool.errors });
     const input = fetchFramesTool.input.parse({ concept: 'revenue', period: 'CY2023' });
     const result = await fetchFramesTool.handler(input, ctx);
@@ -484,9 +531,9 @@ describe('fetchFramesTool', () => {
     expect((await read('dei')).related_tags).toEqual([]);
   });
 
-  it('returns empty related_tags for multi-tag concepts without alternates (revenue) (#36)', async () => {
+  it('returns empty related_tags for multi-tag concepts without alternates (assets) (#36)', async () => {
     const ctx = createMockContext({ errors: fetchFramesTool.errors });
-    const input = fetchFramesTool.input.parse({ concept: 'revenue', period: 'CY2023' });
+    const input = fetchFramesTool.input.parse({ concept: 'assets', period: 'CY2023' });
     const result = await fetchFramesTool.handler(input, ctx);
 
     expect(result.related_tags).toEqual([]);
@@ -1273,7 +1320,7 @@ const rowIds = (result: { data: Array<{ cik: string; value: number }> }) =>
 describe('fetchFramesTool offset pagination (#89)', () => {
   beforeEach(() => {
     mockApi.tryGetFrames.mockResolvedValue(framesWith(12));
-    mockApi.cikToTicker.mockResolvedValue(undefined);
+    mockApi.listedCompany.mockResolvedValue(undefined);
   });
 
   it('pages contiguously — two half pages reconstruct the double page exactly', async () => {
@@ -1667,7 +1714,7 @@ describe('concept names that are neither a friendly name nor an XBRL tag (#128)'
   });
 
   const edgarCalls = () =>
-    mockApi.tryGetFrames.mock.calls.length + mockApi.cikToTicker.mock.calls.length;
+    mockApi.tryGetFrames.mock.calls.length + mockApi.listedCompany.mock.calls.length;
 
   it.each([
     ['free_cash_flow', 'operating_cash_flow − capex'],
@@ -1896,7 +1943,7 @@ describe('fetchFramesTool — SEC strings read back from content[] (#221)', () =
         },
       ],
     });
-    mockApi.cikToTicker.mockResolvedValue(undefined);
+    mockApi.listedCompany.mockResolvedValue(undefined);
 
     const result = await runToolContract(fetchFramesTool, { concept: 'revenue', period: 'CY2023' });
     const output = fetchFramesTool.output.parse(result.structuredContent);
@@ -1918,7 +1965,7 @@ describe('fetchFramesTool — SEC strings read back from content[] (#221)', () =
 describe('fetchFramesTool — limit above the 100 cap (#197)', () => {
   beforeEach(() => {
     mockApi.tryGetFrames.mockResolvedValue(framesWith(150));
-    mockApi.cikToTicker.mockResolvedValue(undefined);
+    mockApi.listedCompany.mockResolvedValue(undefined);
   });
 
   const args = { concept: 'assets', period: 'CY2025Q4I' };

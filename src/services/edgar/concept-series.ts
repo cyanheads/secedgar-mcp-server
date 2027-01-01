@@ -1101,92 +1101,9 @@ export function relatedTagPeriodCaveats(
   return [[lead, ...calls].join(' '), ...failed];
 }
 
-const ASC606_REVENUE_TAG = 'RevenueFromContractWithCustomerExcludingAssessedTax';
-const BROAD_REVENUE_TAG = 'Revenues';
-
-/** One resolved revenue point checked against the broader `Revenues` tag (#290). */
-export interface RevenuePoint {
-  /** Calendar frame (`CY2025`, `CY2025Q3`) or year-to-date interval (`start/end`). */
-  period: string;
-  /** XBRL tag that produced this value. */
-  tag: string;
-  /** Unit key (`USD`, etc.). */
-  unit: string;
-  /** Reported value. */
-  val: number;
-}
-
-/** Source of already-fetched `Revenues` facts for {@link revenueSubsetCaveat}. */
-export type RevenueComparisonSource =
-  | {
-      kind: 'units';
-      units: readonly TagPrioritizedUnit[];
-      ytd?: boolean;
-      filerYearEnds?: FiscalYearEndsSource;
-    }
-  | { kind: 'facts'; facts: CompanyFactsResponse };
-
 /** Exact grouped number string with all fractional digits preserved. */
 export function formatExactAmount(value: number): string {
   return value.toLocaleString('en-US', { maximumFractionDigits: 20 });
-}
-
-/**
- * Caveat when `us-gaap` `revenue` resolves a shown period to
- * `RevenueFromContractWithCustomerExcludingAssessedTax` and `Revenues` carries a
- * strictly larger value in the same unit for that same period after holder-form
- * rules (#290). Checks `points` in order and returns at most one caveat, for the
- * first point where `Revenues` exceeds the ASC 606 value.
- *
- * Reads only facts already in hand (`allUnits` from `get_financials`' concurrent
- * tag reads, or `companyfacts` from `get_snapshot` / `compare_companies`), so it
- * adds zero upstream requests and keeps `revenue`'s tag priority and empty
- * `relatedTags` untouched.
- */
-export function revenueSubsetCaveat(
-  concept: string,
-  taxonomy: ConceptTaxonomy,
-  points: readonly RevenuePoint[],
-  source: RevenueComparisonSource,
-): string | undefined {
-  if (taxonomy !== 'us-gaap' || resolveConcept(concept) !== resolveConcept('revenue')) return;
-  const candidates = points.filter((p) => p.tag === ASC606_REVENUE_TAG);
-  if (candidates.length === 0) return;
-
-  const byUnit = new Map<string, ReadonlyMap<string, SourcedUnit>>();
-  const revenuesForUnit = (unit: string): ReadonlyMap<string, SourcedUnit> => {
-    let resolved = byUnit.get(unit);
-    if (resolved) return resolved;
-    if (source.kind === 'units') {
-      const revUnits = source.units.filter((u) => u.tag === BROAD_REVENUE_TAG && u.unit === unit);
-      resolved = source.ytd
-        ? (resolveYtdSeriesByUnit(revUnits, 'priority').get(unit) ?? new Map())
-        : resolveUnitFrames(revUnits, source.filerYearEnds);
-    } else {
-      const raw = source.facts.facts['us-gaap']?.[BROAD_REVENUE_TAG]?.units?.[unit];
-      if (!Array.isArray(raw)) {
-        resolved = new Map();
-      } else {
-        const revUnits: TagPrioritizedUnit[] = raw.map((v) => ({
-          ...v,
-          tag: BROAD_REVENUE_TAG,
-          tagIndex: 0,
-          unit,
-        }));
-        resolved = resolveUnitFrames(revUnits, () => filerFiscalYearEnds(source.facts));
-      }
-    }
-    byUnit.set(unit, resolved);
-    return resolved;
-  };
-
-  for (const point of candidates) {
-    const broader = revenuesForUnit(point.unit).get(point.period);
-    if (broader && broader.val > point.val) {
-      return `For ${point.period}, this filer reports ${BROAD_REVENUE_TAG} of ${formatExactAmount(broader.val)} ${point.unit} against ${ASC606_REVENUE_TAG} of ${formatExactAmount(point.val)} ${point.unit}. ${ASC606_REVENUE_TAG} covers only ASC 606 contract revenue, which can be a subset of consolidated revenue for insurers, conglomerates, and multi-segment filers. Pass "${BROAD_REVENUE_TAG}" as concept to secedgar_get_financials, or in concepts to secedgar_compare_companies, to read the broader line.`;
-    }
-  }
-  return;
 }
 
 /**

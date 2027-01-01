@@ -47,6 +47,25 @@ beforeEach(() => {
 });
 
 describe('searchConceptsTool', () => {
+  it('lists the five banking lines with taxonomies and scope (#417)', async () => {
+    const r = await runToolContract(searchConceptsTool, { group: 'banking' });
+    const out = searchConceptsTool.output.parse(r.structuredContent);
+    expect(out.concepts.map((x) => x.name)).toEqual([
+      'deposits',
+      'loans_net',
+      'net_interest_income',
+      'noninterest_expense',
+      'noninterest_income',
+    ]);
+    const text = allText(r);
+    expect(text).toContain('InterestRevenueExpense');
+    expect(text).toContain('DepositsFromCustomers');
+    expect(text).toContain('LoansAndAdvancesToCustomers');
+    expect(text).toContain('negative');
+    expect(searchConceptsTool.input.safeParse({ company: 'BAC', group: 'banking' }).success).toBe(
+      false,
+    );
+  });
   it('returns concepts for a keyword match', async () => {
     const ctx = mockCtx();
     const input = searchConceptsTool.input.parse({ search: 'revenue' });
@@ -110,7 +129,7 @@ describe('searchConceptsTool', () => {
     [
       'a match the filters hide with its name',
       { search: 'revenue', group: 'cash_flow', taxonomy: 'us-gaap' },
-      'No concepts matched "revenue" with filters (group=cash_flow, taxonomy=us-gaap). Without them it matches cogs, revenue.',
+      'No concepts matched "revenue" with filters (group=cash_flow, taxonomy=us-gaap). Without them it matches net_interest_income, cogs, revenue.',
     ],
     [
       'filters no concept fits, without a search',
@@ -165,13 +184,19 @@ describe('searchConceptsTool', () => {
     );
   });
 
-  it('omits related_tags for concepts without an alternate (revenue) (#36)', async () => {
+  it('lists the bank alternate for revenue and omits related_tags for assets (#36, #410)', async () => {
     const ctx = mockCtx();
     const input = searchConceptsTool.input.parse({ search: 'revenue' });
     const result = await searchConceptsTool.handler(input, ctx);
 
     const revenue = result.concepts.find((c) => c.name === 'revenue');
-    expect(revenue?.related_tags).toBeUndefined();
+    expect(revenue?.related_tags?.map((r) => r.tag)).toEqual(['RevenuesNetOfInterestExpense']);
+    const assets = await runToolContract(searchConceptsTool, { search: 'assets' });
+    expect(
+      searchConceptsTool.output
+        .parse(assets.structuredContent)
+        .concepts.find((c) => c.name === 'assets')?.related_tags,
+    ).toBeUndefined();
   });
 
   it('lists no related tag under ifrs-full, where none applies (#258)', async () => {

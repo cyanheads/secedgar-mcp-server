@@ -131,6 +131,47 @@ async function page(args: Record<string, unknown>) {
 /** Filler of exactly `length` characters, with no line break and no phrase in it. */
 const filler = (length: number) => 'word '.repeat(Math.ceil(length / 5)).slice(0, length);
 
+it('keeps punctuation distinct from a missing character and a word boundary', async () => {
+  serve('MD 11 and MD11 and MD-11');
+  const { sc } = await page({ find: 'MD-11' });
+  expect(sc.occurrences_total).toBe(1);
+  expect(records(sc.occurrences)[0]?.offset).toBe(19);
+});
+
+it('finds mixed dashes past an expanding lowercase form and pages by original offset', async () => {
+  serve('İ G‑SIB and G-SIB');
+  const { sc, read } = await page({ find: 'g–sib', offset: 3 });
+  expect(sc.occurrences_total).toBe(2);
+  expect(sc.occurrences).toEqual([{ offset: 12, context: 'İ G‑SIB and G-SIB' }]);
+  expect(read).toContain('[12] İ G‑SIB and G-SIB');
+  expect(wireError(await call({ find: 'G-SIB', offset: 13 })).data).toMatchObject({
+    reason: 'phrase_not_found',
+    occurrences_before: 2,
+  });
+});
+
+it('keeps separately printed schedules in the outline and opens each by its spelling', async () => {
+  const one = 'OPTION CERTIFICATE - SCHEDULE';
+  const two = 'OPTION CERTIFICATE – SCHEDULE';
+  serve(`${one}\n\nFirst certificate.\n\n${two}\n\nSecond certificate.\n\n${filler(1200)}`);
+  const { sc } = await page({ content_limit: 1000 });
+  expect(records(sc.outline).map((row) => row.heading)).toEqual([one, two]);
+  for (const section of [one, two]) {
+    expect(String((await page({ section })).sc.content).startsWith(section)).toBe(true);
+  }
+});
+
+it('opens a proxy proposal by a typed hyphen without changing the printed heading', async () => {
+  const heading = 'PROPOSAL NO. 1 — ELECTION OF DIRECTORS';
+  serve(`First line\n\n${heading}\n\nAt the meeting`);
+  const { sc, read } = await page({
+    section: 'Proposal No. 1 - Election of Directors',
+    find: 'missing',
+  });
+  expect(sc.content).toBe(`${heading}\n\nAt the meeting`);
+  expect(read).toContain(heading);
+});
+
 // ── The motivating S-1/A, laid out at its extraction's offsets ───────────────
 
 /**
@@ -218,7 +259,7 @@ describe('find — the motivating filing (#238)', () => {
     expect(error.message).toBe("Phrase 'gross revenue retention' does not occur in this document.");
     expect(error.data).toMatchObject({ reason: 'phrase_not_found', occurrences_before: 0 });
     expect(bag(error.data.recovery).hint).toBe(
-      'Check the spelling, or pass a shorter part of the phrase: find ignores case, whitespace runs, and quote style, and matches every other character as given.',
+      'Check the spelling or pass a shorter phrase. The search ignores case, whitespace runs, quote and dash style. Keep hyphens where the document has them.',
     );
   });
 

@@ -39,6 +39,7 @@ import type { ConceptGroup } from '@/services/edgar/types.js';
 const GROUP_VALUES = [
   'income_statement',
   'balance_sheet',
+  'banking',
   'cash_flow',
   'per_share',
   'entity_info',
@@ -103,7 +104,7 @@ export const searchConceptsTool = tool('secedgar_search_concepts', {
         .enum(GROUP_VALUES)
         .optional()
         .describe(
-          'Statement group (offline catalog only; invalid with company): income_statement, balance_sheet (instant periods in secedgar_fetch_frames), cash_flow, per_share (EPS, diluted shares, dividends per share), or entity_info (DEI items).',
+          'Statement group (offline catalog only, invalid with company): income_statement, balance_sheet (instant periods), banking (deposits, loans and interest), cash_flow, per_share (EPS, diluted shares, dividends per share), or entity_info (DEI items).',
         ),
       taxonomy: z
         .enum(TAXONOMY_VALUES)
@@ -164,6 +165,10 @@ export const searchConceptsTool = tool('secedgar_search_concepts', {
                 'Friendly name to pass as `concept` to secedgar_get_financials or secedgar_fetch_frames, or in `concepts` to secedgar_compare_companies.',
               ),
             label: z.string().describe('Human-readable concept label.'),
+            description: z
+              .string()
+              .optional()
+              .describe('Scope or sign convention where the label alone is ambiguous.'),
             tags: z
               .array(z.string())
               .describe(
@@ -202,11 +207,7 @@ export const searchConceptsTool = tool('secedgar_search_concepts', {
               .describe(
                 'Unit of measure (USD, USD/shares, shares, pure); secedgar_fetch_frames also takes the dashed form.',
               ),
-            group: z
-              .enum(GROUP_VALUES)
-              .describe(
-                'Statement section: income_statement, balance_sheet, cash_flow, per_share, or entity_info.',
-              ),
+            group: z.enum(GROUP_VALUES).describe('Catalog group for this line.'),
           })
           .describe('One XBRL concept mapping with its friendly name, tags, and grouping.'),
       )
@@ -418,6 +419,7 @@ export const searchConceptsTool = tool('secedgar_search_concepts', {
         return {
           name: c.name,
           label: c.label,
+          ...(c.description && { description: c.description }),
           tags: c.tags,
           ...(c.ifrsTags?.length ? { ifrs_tags: c.ifrsTags } : {}),
           ...(related.length ? { related_tags: [...related] } : {}),
@@ -477,6 +479,7 @@ export const searchConceptsTool = tool('secedgar_search_concepts', {
         }
         const tagList = c.tags.map((t) => `\`${t}\``).join(', ');
         lines.push(`- \`${c.name}\` — ${c.label} (${c.taxonomy}, ${c.unit}) → ${tagList}`);
+        if (c.description) lines.push(`    ${c.description}`);
         if (c.ifrs_tags?.length) {
           lines.push(`    ifrs-full: ${c.ifrs_tags.map((t) => `\`${t}\``).join(', ')}`);
         }

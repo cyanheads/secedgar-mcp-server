@@ -765,7 +765,7 @@ describe('a document the filing does not give', () => {
     expect(error.message).toContain("Document 'ex-22.htm' not found in this filing.");
     expect(error.message).toContain('slides.pdf [EX-99.1, binary]');
     expect(error.hint).toBe(
-      'Set document to a filename listed above, or leave it out to save the primary document, a10-k.htm. secedgar_get_filing with include_xbrl=true lists every document of the filing.',
+      'Set document to a filename listed above, or leave it out to save the primary document, a10-k.htm. secedgar_get_filing with include_images=true and include_xbrl=true lists every document of the filing.',
     );
   });
 

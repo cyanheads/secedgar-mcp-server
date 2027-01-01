@@ -58,7 +58,6 @@ import {
   relatedTagsFor,
   resolveFrameSeriesByUnit,
   resolveYtdSeriesByUnit,
-  revenueSubsetCaveat,
   type SourcedUnit,
   type StalenessReference,
   seriesStalenessCaveats,
@@ -81,6 +80,7 @@ import { filerName } from '@/services/edgar/filer-name.js';
 import { quarterGapCaveats, quarterSum } from '@/services/edgar/fiscal-periods.js';
 import { earlierHolderHint, newRegistrantCaveat } from '@/services/edgar/former-tickers.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
+import { financialRevenueCaveat } from '@/services/edgar/revenue-subset.js';
 import { annualHoleCaveat } from '@/services/edgar/series-holes.js';
 import {
   basisBreakCaveat,
@@ -93,7 +93,6 @@ import type {
   CompanyFactsConcept,
   CompanyFactsResponse,
   ConceptTaxonomy,
-  RelatedTag,
 } from '@/services/edgar/types.js';
 import {
   companyRecastDates,
@@ -172,20 +171,22 @@ interface RelatedReads {
 /**
  * The filer's related-tag facts (#258), one companyconcept read per tag. Best-effort:
  * each read gets one attempt as a side read, yielding its pacer slot to primary reads
- * (#283), under its own deadline beside the caller's signal, so a 404, a failure, a
+ * (#283), within the remaining budget beside the caller's signal, so a 404, a failure, a
  * stall, or a wait for a slot that outlasts the deadline only leaves that tag out — a
  * cancelled call still fails. `undefined` when the concept has no related tags.
  */
 async function readRelatedFacts(
   cik: string,
-  related: readonly RelatedTag[],
+  tags: readonly string[],
   ctx: Context,
+  deadlineMs = RELATED_READ_DEADLINE_MS,
 ): Promise<RelatedReads | undefined> {
-  if (related.length === 0) return;
+  ctx.signal.throwIfAborted();
+  if (tags.length === 0 || deadlineMs <= 0) return;
   const deadline = new AbortController();
   const timer = setTimeout(
     () => deadline.abort(new DOMException('Related-tag read deadline passed', 'TimeoutError')),
-    RELATED_READ_DEADLINE_MS,
+    deadlineMs,
   );
   const scope = new CallScope(AbortSignal.any([ctx.signal, deadline.signal]), {
     singleAttempt: true,
@@ -193,17 +194,15 @@ async function readRelatedFacts(
   });
   try {
     const reads = await Promise.allSettled(
-      related.map(({ tag }) =>
-        getEdgarApiService().tryGetCompanyConcept(cik, 'us-gaap', tag, scope),
-      ),
+      tags.map((tag) => getEdgarApiService().tryGetCompanyConcept(cik, 'us-gaap', tag, scope)),
     );
+    ctx.signal.throwIfAborted();
     // Keyed by the catalog's own tag names, never by a string from the response.
     const namespace: Record<string, CompanyFactsConcept> = {};
     const unread: string[] = [];
-    for (const [index, { tag }] of related.entries()) {
+    for (const [index, tag] of tags.entries()) {
       const read = reads[index];
       if (read?.status === 'rejected') {
-        if (ctx.signal.aborted) throw read.reason;
         unread.push(tag);
         ctx.log.warning('related-tag companyconcept read failed', {
           cik,
@@ -356,7 +355,7 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       .string()
       .optional()
       .describe(
-        'Taxonomy description of the tag. Often absent for extension tags and older concepts.',
+        'Tag definition and any catalog notes on scope or sign. The definition is often absent for extension tags and older concepts.',
       ),
     unit: z
       .string()
@@ -436,7 +435,7 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       .array(z.string())
       .optional()
       .describe(
-        'Warnings, absent when none: an annual report missing XBRL statements; recent quarters with no value, and why; years with no annual row; rows on mixed reporting bases; a stale series or related tag; ASC 606 revenue below Revenues; other units.',
+        'Warnings, absent when none: annual reports missing XBRL statements, missing recent quarters and why, missing years, mixed reporting bases, stale series, related tags, ASC 606 revenue below a broader measure or other units.',
       ),
   }),
 
@@ -596,7 +595,11 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       Promise.allSettled(
         tags.map((tag) => api.tryGetCompanyConcept(match.cik, taxonomy, tag, scope)),
       ),
-      readRelatedFacts(match.cik, related, ctx),
+      readRelatedFacts(
+        match.cik,
+        related.map((r) => r.tag),
+        ctx,
+      ),
     ]).then(([settled, relatedRead]) => [unwrapSettled(settled), relatedRead] as const);
     const reportReads = new AnnualReportReads([match.cik], taxonomy, ctx);
     const [[conceptReads, primaryRelatedReads], reports] = await reportReads.settle(ownReads);
@@ -628,7 +631,11 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
                 : api.tryGetCompanyConcept(match.cik, taxonomy, tag, scope),
             ),
           ),
-          readRelatedFacts(match.cik, related, ctx),
+          readRelatedFacts(
+            match.cik,
+            related.map((r) => r.tag),
+            ctx,
+          ),
         ]);
         const fbReads = unwrapSettled(fbSettled);
         relatedReads = fbRelatedReads;
@@ -1179,24 +1186,18 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
     /** The newest reported row: a derived one has no broader revenue tag to be read against. */
     const newestShown = shown.find(({ derivedFrom }) => !derivedFrom);
     const resolvedFacts = !yearEndsUnread && facts ? facts : undefined;
+    const componentDeadline = Date.now() + RELATED_READ_DEADLINE_MS;
     const revenueSubset = newestShown
-      ? revenueSubsetCaveat(
+      ? await financialRevenueCaveat(
           effectiveConcept,
           taxonomy,
-          [
-            {
-              period: newestShown.period,
-              tag: newestShown.tag,
-              unit: shownUnit,
-              val: newestShown.val,
-            },
-          ],
-          {
-            kind: 'units',
-            units: allUnits,
-            ytd,
-            ...(resolvedFacts ? { filerYearEnds: () => filerFiscalYearEnds(resolvedFacts) } : {}),
-          },
+          newestShown,
+          { kind: 'units', units: allUnits, ytd, facts: resolvedFacts ?? relatedReads?.facts },
+          resolvedFacts
+            ? undefined
+            : async (tag) =>
+                (await readRelatedFacts(match.cik, [tag], ctx, componentDeadline - Date.now()))
+                  ?.facts,
         )
       : undefined;
 
@@ -1410,7 +1411,10 @@ export const getFinancialsTool = tool('secedgar_get_financials', {
       cik: match.cik,
       concept: conceptTag,
       label: conceptResponse.label || label,
-      description: conceptResponse.description || undefined,
+      description:
+        [conceptResponse.description, resolveConcept(effectiveConcept)?.description]
+          .filter(Boolean)
+          .join(' ') || undefined,
       unit: shownUnit,
       data: inlineData,
       tags_tried: tagsTried.length > 1 ? tagsTried : undefined,

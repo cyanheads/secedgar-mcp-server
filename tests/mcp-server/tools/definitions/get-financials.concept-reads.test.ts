@@ -86,7 +86,7 @@ type ConceptAnswer = { delayMs: number; years?: number[]; status?: number };
 /**
  * Stub SEC: the ticker files answer at once, and each tag's companyconcept read answers
  * per `answers` (a 404 for a tag without an entry, as SEC answers an unreported tag).
- * Records each companyconcept request as `sent <tag>` and each answer as `answered <tag>`.
+ * Records primary revenue requests as `sent <tag>` and their answers as `answered <tag>`.
  */
 function stubSec(answers: Partial<Record<Tag, ConceptAnswer>>) {
   const events: string[] = [];
@@ -102,6 +102,8 @@ function stubSec(answers: Partial<Record<Tag, ConceptAnswer>>) {
         Response.json({ fields: ['cik', 'seriesId', 'classId', 'symbol'], data: [] }),
       );
     }
+    if (url.pathname.endsWith('/RevenuesNetOfInterestExpense.json'))
+      return Promise.resolve(new Response('', { status: 404 }));
     const tag = byPath.get(url.pathname);
     if (!tag) return Promise.reject(new Error(`unrouted fetch: ${input}`));
     const answer = answers[tag] ?? { delayMs: 0, status: 404 };
@@ -747,7 +749,7 @@ describe('getFinancialsTool — annual report missing from SEC’s XBRL data (#2
   });
 });
 
-describe('getFinancialsTool — zero extra requests for #290 and no submissions side-read for #301', () => {
+describe('getFinancialsTool — revenue comparisons and no submissions side-read for #301', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-12-03T12:00:00Z'));
@@ -759,7 +761,156 @@ describe('getFinancialsTool — zero extra requests for #290 and no submissions 
     vi.unstubAllGlobals();
   });
 
-  it('emits revenue subset caveat with zero extra SEC requests beyond the 5 revenue tags (#290)', async () => {
+  it.each(['Excluding', 'Including'])(
+    'checks both bank components when %s is the only ASC 606 tag (#410)',
+    async (variant) => {
+      const year = (v: number): Fact[] => [['CY2025', '2025-01-01', '2025-12-31', v, '10-K']];
+      const { sent } = stubFiler({
+        [`us-gaap/RevenueFromContractWithCustomer${variant}AssessedTax`]: year(1657),
+        'us-gaap/NoninterestIncome': year(2742),
+        'us-gaap/InterestIncomeExpenseNet': year(6948),
+      });
+      const result = await getRevenue();
+      const out = getFinancialsTool.output.parse(result.structuredContent);
+      expect(out.data[0]?.value).toBe(1657);
+      expect(out.caveats).toEqual([expect.stringContaining('9,690 USD')]);
+      expect(blockText(result.content)).toContain('InterestIncomeExpenseNet');
+      expect(blockText(result.content)).toContain('NoninterestIncome');
+      expect(sent).toEqual([
+        ...TAGS.map((tag) => `us-gaap/${tag}`),
+        'us-gaap/RevenuesNetOfInterestExpense',
+        'us-gaap/NoninterestIncome',
+        'us-gaap/InterestIncomeExpenseNet',
+      ]);
+    },
+  );
+
+  it.each([
+    { answer: 404 },
+    { answer: 503 },
+    { answer: 'stall' },
+    { answer: [['CY2025', '2025-02-01', '2025-12-31', 40, '10-K']] },
+  ] satisfies { answer: Answer }[])(
+    'avoids net interest on absent, failed or mismatched noninterest data ($answer, #410)',
+    async ({ answer }) => {
+      const { sent } = stubFiler({
+        'us-gaap/RevenueFromContractWithCustomerExcludingAssessedTax': [
+          ['CY2025', '2025-01-01', '2025-12-31', 100, '10-K'],
+        ],
+        'us-gaap/NoninterestIncome': answer,
+      });
+      const result = await getRevenue();
+      expect(getFinancialsTool.output.parse(result.structuredContent).caveats).toBeUndefined();
+      expect(sent.at(-1)).toBe('us-gaap/NoninterestIncome');
+      expect(sent).toHaveLength(7);
+    },
+  );
+
+  it.each([
+    { tag: 'RevenueFromContractWithCustomerExcludingAssessedTax' },
+    { cik: 2 },
+    { taxonomy: 'ifrs-full' },
+  ])('omits a mismatched comparison fact (%j)', async (identity) => {
+    const year: Fact[] = [['CY2025', '2025-01-01', '2025-12-31', 100, '10-K']];
+    const { sent } = stubFiler({
+      'us-gaap/RevenueFromContractWithCustomerExcludingAssessedTax': year,
+      'us-gaap/NoninterestIncome': year,
+      'us-gaap/InterestIncomeExpenseNet': year,
+    });
+    const serve = globalThis.fetch;
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      const response = await serve(url, init);
+      if (!url.endsWith('/NoninterestIncome.json')) return response;
+      return Response.json({ ...bag(await response.json()), ...identity });
+    });
+    const result = await getRevenue();
+    const out = getFinancialsTool.output.parse(result.structuredContent);
+    expect(out.data[0]?.value).toBe(100);
+    expect(out.caveats).toBeUndefined();
+    expect(blockText(result.content)).not.toContain('calculated sum');
+    expect(sent.at(-1)).toBe('us-gaap/NoninterestIncome');
+  });
+
+  it('does not absorb cancellation during the second component read (#410)', async () => {
+    const { sent } = stubFiler({
+      'us-gaap/RevenueFromContractWithCustomerIncludingAssessedTax': [
+        ['CY2025', '2025-01-01', '2025-12-31', 100, '10-K'],
+      ],
+      'us-gaap/NoninterestIncome': [['CY2025', '2025-01-01', '2025-12-31', 0, '10-K']],
+      'us-gaap/InterestIncomeExpenseNet': 'stall',
+    });
+    const controller = new AbortController();
+    const ctx = createMockContext({ signal: controller.signal, errors: getFinancialsTool.errors });
+    const input = getFinancialsTool.input.parse({ company: 'AAA', concept: 'revenue' });
+    const settled = Promise.resolve(getFinancialsTool.handler(input, ctx)).then(
+      () => 'returned',
+      (reason: unknown) => reason,
+    );
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(sent.at(-1)).toBe('us-gaap/InterestIncomeExpenseNet');
+    controller.abort('cancelled comparison');
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(await settled).toBe('cancelled comparison');
+  });
+
+  it('compares YTD income on exact intervals after a raw Revenue miss (#410)', async () => {
+    const ytd = (val: number): Fact[] => [['', '2026-01-01', '2026-09-30', val, '10-Q']];
+    const { sent } = stubFiler({
+      'us-gaap/RevenueFromContractWithCustomerExcludingAssessedTax': ytd(1298),
+      'us-gaap/NoninterestIncome': ytd(2172),
+      'us-gaap/InterestIncomeExpenseNet': ytd(5337),
+    });
+    const pending = runToolContract(getFinancialsTool, {
+      company: 'AAA',
+      concept: 'Revenue',
+      period_type: 'ytd',
+    });
+    await vi.advanceTimersByTimeAsync(30000);
+    const r = await pending;
+    const out = getFinancialsTool.output.parse(r.structuredContent);
+    expect(out.caveats).toContainEqual(expect.stringContaining('7,509 USD'));
+    expect(blockText(r.content)).toContain('2026-01-01/2026-09-30');
+    expect(sent).toHaveLength(9);
+  });
+
+  it('points a missing revenue series at the bank tag in recovery and text (#410)', async () => {
+    const netRevenue: Fact[] = [['CY2025', '2025-01-01', '2025-12-31', 58283, '10-K']];
+    stubFiler(
+      { 'us-gaap/RevenuesNetOfInterestExpense': netRevenue },
+      {
+        facts: {
+          'us-gaap': { RevenuesNetOfInterestExpense: { units: { USD: netRevenue.map(served) } } },
+        },
+      },
+    );
+    const result = await getRevenue();
+    expect(wireError(result)).toMatchObject({
+      data: {
+        reason: 'no_concept_data',
+        recovery: { hint: expect.stringContaining('RevenuesNetOfInterestExpense') },
+      },
+    });
+    expect(blockText(result.content)).toContain('RevenuesNetOfInterestExpense');
+  });
+
+  it('uses the net revenue alternative without requesting components (#410)', async () => {
+    const { sent } = stubFiler({
+      'us-gaap/RevenueFromContractWithCustomerExcludingAssessedTax': [
+        ['CY2025', '2025-01-01', '2025-12-31', 41304, '10-K'],
+      ],
+      'us-gaap/RevenuesNetOfInterestExpense': [
+        ['CY2025', '2025-01-01', '2025-12-31', 72229, '10-K'],
+      ],
+    });
+    const r = await getRevenue();
+    expect(sent).toHaveLength(6);
+    expect(getFinancialsTool.output.parse(r.structuredContent).caveats).toContainEqual(
+      expect.stringContaining('72,229 USD'),
+    );
+    expect(blockText(r.content)).toContain('RevenuesNetOfInterestExpense');
+  });
+
+  it('uses no bank component reads after a Revenues warning (#290, #410)', async () => {
     const { sent } = stubFiler({
       'us-gaap/RevenueFromContractWithCustomerExcludingAssessedTax': [
         ['CY2025', '2025-01-01', '2025-12-31', 2_436_000_000, '10-K'],
@@ -772,7 +923,10 @@ describe('getFinancialsTool — zero extra requests for #290 and no submissions 
     const result = await pending;
     const output = getFinancialsTool.output.parse(result.structuredContent);
 
-    expect(sent).toEqual(TAGS.map((tag) => `us-gaap/${tag}`));
+    expect(sent).toEqual([
+      ...TAGS.map((tag) => `us-gaap/${tag}`),
+      'us-gaap/RevenuesNetOfInterestExpense',
+    ]);
     expect(output.data[0]?.value).toBe(2_436_000_000);
     expect(output.caveats).toHaveLength(1);
     expect(output.caveats?.[0]).toContain('77,084,000,000 USD');

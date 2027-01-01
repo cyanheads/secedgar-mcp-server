@@ -64,6 +64,11 @@ function stubSec(folded: object) {
       return Response.json({ fields: ['cik', 'seriesId', 'classId', 'symbol'], data: [] });
     }
     const name = url.searchParams.get('keysTyped');
+    // Neither the quoted name nor the candidates' CIKs establish a filing
+    // role here, so the entity-index ambiguity must survive both checks.
+    if (url.pathname === '/LATEST/search-index' && url.searchParams.has('forms')) {
+      return Response.json(NO_HITS);
+    }
     if (name === null) throw new Error(`unexpected fetch: ${input}`);
     typed.push(name);
     return Response.json(name === 'vanguard group' ? folded : NO_HITS);

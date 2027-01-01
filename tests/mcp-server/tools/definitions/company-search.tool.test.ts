@@ -198,6 +198,7 @@ const mockArchivePage: FilingsRecent = {
 };
 
 const mockApi = {
+  findFundNames: vi.fn(),
   resolveCik: vi.fn(),
   getSubmissions: vi.fn(),
   getAllEntries: vi.fn(),
@@ -221,10 +222,193 @@ beforeEach(() => {
     total: { value: 0, relation: 'eq' },
   });
   mockApi.findSubsidiaryParents.mockResolvedValue([]);
+  mockApi.findFundNames.mockResolvedValue({ funds: [], exact: false });
   mockApi.resolveNameFallback.mockResolvedValue([]);
 });
 
 describe('companySearchTool', () => {
+  it('returns SEC calendar dates and sparse profile fields on both surfaces without another read', async () => {
+    mockApi.resolveCik.mockResolvedValue({ cik: '0001326801', reading: 'former listing' });
+    mockApi.getSubmissions.mockResolvedValue({
+      ...mockMetaSubmissions,
+      formerNames: [
+        { name: 'A *B*', from: '2005-05-06T23:00:00-05:00', to: '2021-10-27T04:00:00.000Z' },
+        { name: 'Legacy', from: '2006-01-01', to: null },
+        { name: ' ' },
+        null,
+      ],
+      category: 'Non-accelerated filer<br />Smaller reporting company',
+      ein: '001665019',
+      phone: '(123) 456-7890',
+      addresses: {
+        business: {
+          street1: '1 META WAY',
+          city: 'MENLO PARK',
+          stateOrCountry: 'CA',
+          zipCode: '94025',
+        },
+      },
+    });
+    const result = await runToolContract(companySearchTool, {
+      query: 'Facebook Inc',
+      include_filings: false,
+    });
+    expect(result.structuredContent).toMatchObject({
+      resolvedAs: 'former listing',
+      former_names: [
+        { name: 'A *B*', from: '2005-05-06', to: '2021-10-27' },
+        { name: 'Legacy', from: '2006-01-01' },
+      ],
+      filer_category: 'Non-accelerated filer, Smaller reporting company',
+      ein: '00-1665019',
+      phone: '(123) 456-7890',
+      business_address: '1 META WAY, MENLO PARK, CA 94025',
+    });
+    const rendered = readCommonMark(allText(result));
+    for (const value of [
+      'A *B*',
+      '2005-05-06',
+      '2021-10-27',
+      'Legacy',
+      'Non-accelerated filer, Smaller reporting company',
+      '00-1665019',
+      '(123) 456-7890',
+      '1 META WAY, MENLO PARK, CA 94025',
+    ])
+      expect(rendered).toContain(value);
+    expect(mockApi.getSubmissions).toHaveBeenCalledTimes(1);
+  });
+  it('keeps a resolved trust on a file outage but does not absorb cancellation', async () => {
+    mockApi.resolveCik.mockResolvedValue({ cik: '0000036405', name: 'Vanguard Index Funds' });
+    mockApi.getSubmissions.mockResolvedValue(mockVanguardSubmissions);
+    mockApi.findFundNames.mockRejectedValueOnce(
+      new McpError(JsonRpcErrorCode.ServiceUnavailable, 'unavailable'),
+    );
+    const result = await runToolContract(companySearchTool, { query: 'Vanguard Index Funds' });
+    expect(result.structuredContent).toMatchObject({ cik: '0000036405' });
+    expect(allText(result)).toContain('annual fund series file was unavailable');
+    const controller = new AbortController();
+    const cancel = new DOMException('cancelled', 'AbortError');
+    mockApi.findFundNames.mockImplementationOnce(() => {
+      controller.abort(cancel);
+      throw cancel;
+    });
+    const ctx = createMockContext({ errors: companySearchTool.errors, signal: controller.signal });
+    await expect(
+      companySearchTool.handler(
+        companySearchTool.input.parse({ query: 'Vanguard Index Funds' }),
+        ctx,
+      ),
+    ).rejects.toBe(cancel);
+  });
+  it.each([undefined, ['N-PORT'], ['10-K']])(
+    'keeps a trust lookup warning beside the filings notice for %j',
+    async (forms) => {
+      mockApi.resolveCik.mockResolvedValue({ cik: '0000036405', name: 'Vanguard Index Funds' });
+      const recent = mockVanguardSubmissions.filings.recent;
+      mockApi.getSubmissions.mockResolvedValue({
+        ...mockVanguardSubmissions,
+        filings: {
+          recent: {
+            ...recent,
+            accessionNumber: ['0000036405-24-000001', '0000036405-24-000002'],
+            filingDate: ['2024-01-15', '2024-01-14'],
+            form: ['N-PORT', 'N-PORT'],
+            primaryDocument: ['voo-nport.htm', 'vt-nport.htm'],
+            reportDate: ['2023-12-31', '2023-12-31'],
+          },
+          files: [],
+        },
+      });
+      mockApi.findFundNames.mockRejectedValueOnce(
+        new McpError(JsonRpcErrorCode.ServiceUnavailable, 'unavailable'),
+      );
+      const result = await runToolContract(companySearchTool, {
+        query: 'Vanguard Index Funds',
+        forms,
+        filing_limit: 1,
+      });
+      for (const text of [bag(result.structuredContent).notice, allText(result)]) {
+        expect(text).toContain('annual fund series file was unavailable');
+        expect(text).toContain(forms?.[0] === '10-K' ? 'No filings matched' : 'Showing 1 of 2');
+      }
+    },
+  );
+  it('keeps the same trust and reading when the exact series has multiple classes', async () => {
+    mockApi.resolveCik.mockResolvedValue({ cik: '0000024238', reading: 'trust match' });
+    mockApi.getSubmissions.mockResolvedValue({
+      ...mockVanguardSubmissions,
+      entityType: 'investment',
+      sic: '',
+      name: 'FIDELITY CONTRAFUND',
+    });
+    mockApi.findFundNames.mockResolvedValue({
+      exact: true,
+      funds: [
+        {
+          name: 'Fidelity Contrafund',
+          cik: '0000024238',
+          seriesId: 'S000006037',
+          tickers: ['FCNTX', 'FCNKX'],
+        },
+      ],
+    });
+    const result = await runToolContract(companySearchTool, { query: 'Fidelity Contrafund' });
+    expect(mockApi.findFundNames).toHaveBeenCalledWith(
+      'Fidelity Contrafund',
+      expect.any(CallScope),
+      '0000024238',
+    );
+    expect(result.structuredContent).toMatchObject({
+      cik: '0000024238',
+      series_id: 'S000006037',
+      resolvedAs: expect.stringContaining('trust match'),
+    });
+    expect(bag(result.structuredContent).class_id).toBeUndefined();
+    expect(allText(result)).toContain('Series ID: S000006037');
+  });
+  it('lists exact series ties even when the entity index finds several weaker company names', async () => {
+    mockApi.resolveCik.mockResolvedValue([]);
+    mockApi.resolveEntityByName.mockResolvedValue({
+      matches: [
+        { cik: '0000000003', name: 'ROYAL BALANCED FUND' },
+        { cik: '0000000004', name: 'TCG Balanced Fund LP' },
+      ],
+    });
+    mockApi.findFundNames.mockResolvedValue({
+      exact: true,
+      funds: [
+        { name: 'Balanced Fund', cik: '0000000001', seriesId: 'S000000001', tickers: ['X'] },
+        { name: 'Balanced Fund', cik: '0000000002', seriesId: 'S000000002', tickers: [] },
+      ],
+    });
+    const result = await runToolContract(companySearchTool, { query: 'Balanced Fund' });
+    const error = wireError(result);
+    expect(error.data.reason).toBe('ambiguous_company');
+    expect(records(error.data.series).map((x) => x.series_id)).toEqual([
+      'S000000001',
+      'S000000002',
+    ]);
+    expect(allText(result)).toContain('S000000002');
+  });
+  it('keeps the trust reading and omits class identity for an entity-index name', async () => {
+    mockApi.resolveCik.mockResolvedValue([]);
+    mockApi.resolveEntityByName.mockResolvedValue({
+      matches: [{ cik: '0000036405', name: 'Vanguard Index Funds' }],
+      total: { value: 1, relation: 'eq' },
+    });
+    mockApi.getSubmissions.mockResolvedValue(mockVanguardSubmissions);
+    const result = await runToolContract(companySearchTool, {
+      query: 'Vanguard Index Funds',
+      include_filings: false,
+    });
+    expect(result.structuredContent).toMatchObject({
+      cik: '0000036405',
+      resolvedAs: expect.stringContaining('entity index'),
+    });
+    expect(bag(result.structuredContent).class_id).toBeUndefined();
+    expect(mockApi.getSubmissions).toHaveBeenCalledTimes(1);
+  });
   // --- Existing behaviour (regression) ---
 
   it('returns company info for a single match', async () => {
@@ -476,6 +660,8 @@ describe('companySearchTool', () => {
     expect(hint.startsWith('Check `data.suggestions` for near matches. ')).toBe(true);
     // The ETF/mutual-fund ticker guidance survives the rewrite.
     expect(hint).toContain('VOO');
+    expect(hint).toContain('exchange symbol');
+    expect(hint).toContain('full legal name');
     expect(err.data.suggestions).toHaveLength(1);
     expect(err.message).toContain('CSW INDUSTRIALS, INC.');
   });
@@ -2113,11 +2299,13 @@ const respond = (answer: SecAnswer, signal: AbortSignal | undefined): Promise<Re
  */
 function stubSec({
   index,
+  annualFile,
   fullText,
   submissions = {},
   tickers = INDEX_TICKER_FILE,
 }: {
   index?: SecAnswer;
+  annualFile?: SecAnswer;
   fullText?: SecAnswer;
   submissions?: Record<string, SubmissionsResponse>;
   tickers?: Record<string | number, { cik_str: number; ticker: string; title: string }>;
@@ -2127,6 +2315,17 @@ function stubSec({
   vi.stubGlobal('fetch', (input: string, init: RequestInit = {}) => {
     const url = new URL(input);
     requested.push(url);
+    if (url.pathname.endsWith('/investment-company-series-class-information')) {
+      return Promise.resolve(new Response('<a href="/files/series-2026.csv">2026</a>'));
+    }
+    if (url.pathname === '/files/series-2026.csv') {
+      if (annualFile !== undefined) return respond(annualFile, init.signal ?? undefined);
+      return Promise.resolve(
+        new Response(
+          'CIK Number,Series ID,Series Name,Class Ticker\n123,S000000123,Example Series,EX',
+        ),
+      );
+    }
     if (url.pathname === '/files/company_tickers.json') {
       return Promise.resolve(Response.json(tickers));
     }
@@ -2163,7 +2362,7 @@ const searchFilingsPointer = (query: string) =>
   ` No 10-K subsidiaries exhibit (EX-21) names it either; for filings that mention it, call secedgar_search_filings with ${JSON.stringify({ query: `"${query}"` })}.`;
 
 const NO_MATCH_HINT =
-  'SEC\'s ticker index reflects the filer\'s own submissions record, which can differ from the exchange-listed symbol. ETFs and mutual funds resolve only by ticker (e.g. "VOO"); operating companies also resolve by full legal name or 10-digit CIK.';
+  'SEC’s ticker may differ from the exchange symbol. Try the company’s full legal name or 10-digit CIK. A fund may be newer than the annual series file. Try its SEC ticker (e.g. "VOO").';
 
 /**
  * A name every local pass misses goes to EDGAR's entity index, and, when no index hit
@@ -2202,6 +2401,40 @@ describe('companySearchTool — a name SEC’s ticker file misses (#236)', () =>
     return call;
   }
 
+  it('bounds a stalled annual download without spending the trust filing budget', async () => {
+    const sec = stubSec({
+      annualFile: (signal: AbortSignal) =>
+        new Promise<Response>((_, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        }),
+      tickers: { 0: { cik_str: 36405, ticker: 'TEST', title: 'Vanguard Index Funds' } },
+      submissions: { '/submissions/CIK0000036405.json': mockVanguardSubmissions },
+    });
+    const result = await search({ query: 'Vanguard Index Funds', include_filings: true });
+    expect(result.structuredContent).toMatchObject({
+      cik: '0000036405',
+      filings: [{ accession_number: '0000036405-24-000001' }],
+      notice: expect.stringContaining('annual fund series file was unavailable'),
+    });
+    expect(sec.requested.filter((url) => url.pathname.endsWith('.csv'))).toHaveLength(1);
+  });
+  it.each([403, 404, 422, 429, 503])(
+    'preserves trust filings if the annual file returns %i',
+    async (annualFile) => {
+      stubSec({
+        annualFile,
+        tickers: { 0: { cik_str: 36405, ticker: 'TEST', title: 'Vanguard Index Funds' } },
+        submissions: { '/submissions/CIK0000036405.json': mockVanguardSubmissions },
+      });
+      const result = await search({ query: 'Vanguard Index Funds', include_filings: true });
+      expect(result.structuredContent).toMatchObject({
+        cik: '0000036405',
+        filings: [{ accession_number: '0000036405-24-000001' }],
+        notice: expect.stringContaining('annual fund series file was unavailable'),
+      });
+      expect(allText(result)).toContain('annual fund series file was unavailable');
+    },
+  );
   describe('the entity index', () => {
     it.each([
       [
@@ -3037,7 +3270,8 @@ describe('companySearchTool — a name SEC’s ticker file misses (#236)', () =>
     expect(records(error.data.parents).map((p) => p.cik)).toEqual(['0000882835']);
     expect(sec.efts()).toEqual(['index', 'full-text']);
     // Strict mode read its tickers from the mirror: the ticker files were never requested.
-    expect(sec.requested.filter((url) => url.hostname === 'www.sec.gov')).toEqual([]);
+    expect(sec.requested.filter((url) => url.pathname.includes('company_tickers'))).toEqual([]);
+    expect(sec.requested.map((url) => url.pathname)).toContain('/files/series-2026.csv');
   });
 });
 

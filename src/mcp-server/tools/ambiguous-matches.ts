@@ -7,7 +7,7 @@
  */
 
 /** Candidates named per ambiguous resolution. */
-const MAX_SHOWN = 10;
+export const MAX_AMBIGUITY_MATCHES = 10;
 
 /** One candidate an ambiguous resolution names. */
 export interface AmbiguousCandidate {
@@ -54,16 +54,16 @@ export interface AmbiguousMatches {
    * for a single-token input).
    */
   showing: string;
-  /** The first {@link MAX_SHOWN} candidates, in the order given. */
+  /** The first {@link MAX_AMBIGUITY_MATCHES} candidates, in the order given. */
   shown: readonly AmbiguousCandidate[];
 }
 
-/** Cut `candidates` to {@link MAX_SHOWN} and describe the cut. */
+/** Cut `candidates` to {@link MAX_AMBIGUITY_MATCHES} and describe the cut. */
 export function ambiguousMatches(
   candidates: readonly AmbiguousCandidate[],
   { total = { count: candidates.length }, singleToken = false }: AmbiguousMatchesOptions = {},
 ): AmbiguousMatches {
-  const shown = candidates.slice(0, MAX_SHOWN);
+  const shown = candidates.slice(0, MAX_AMBIGUITY_MATCHES);
   const lowerBound = total.lowerBound === true;
   const of = `${lowerBound ? 'at least ' : ''}${total.count.toLocaleString('en-US')}`;
   const retry = singleToken ? 'its ticker or CIK' : 'a fuller name, its ticker, or its CIK';

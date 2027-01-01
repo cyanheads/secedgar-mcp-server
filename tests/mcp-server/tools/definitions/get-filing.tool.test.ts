@@ -494,6 +494,7 @@ describe('back-compat (no new params)', () => {
       accession_number: ACCN,
       cik: '93751',
       document: 'not-a-real-document.xml',
+      include_images: true,
     });
     const err = await caught(getFilingTool.handler(input, ctx));
 
@@ -501,13 +502,13 @@ describe('back-compat (no new params)', () => {
     // An error has to stay actionable. Unbounded, this message was ~15.7 KB.
     expect(err.message.length).toBeLessThan(2000);
     // The caller is told what was withheld, so the sample never reads as the catalog.
-    expect(err.message).toContain('Exhibits (450 total)');
+    expect(err.message).toContain('Auxiliary (450 total)');
     expect(err.message).toContain('+440 more');
     // Only the bound's worth of scans is rendered.
     expect(err.message).toContain('g000001ex99_1.jpg');
     expect(err.message).not.toContain('g000011ex99_1.jpg');
     // Structured data stays complete — the bound is a message-rendering policy.
-    expect(records(bag(err.data.documents).exhibits)).toHaveLength(450);
+    expect(records(bag(err.data.documents).auxiliary)).toHaveLength(450);
     // And the route to the complete list is named.
     expect(recoveryHint(err)).toContain('no document argument');
   });
@@ -628,7 +629,8 @@ describe('back-compat (no new params)', () => {
       'd123456dex991.htm',
     ]);
     expect(result.documents.exhibits.every((d) => d.type === 'exhibit')).toBe(true);
-    expect(result.documents.auxiliary.map((d) => d.name)).toEqual(['logo.jpg']);
+    expect(result.documents.auxiliary).toEqual([]);
+    expect(result.documents.images).toEqual({ count: 1, bytes: 5000 });
   });
 
   it('document_not_found error data lists exhibit-named files under exhibits without headers (#67)', async () => {
@@ -716,8 +718,7 @@ describe('binary documents (#96)', () => {
   /**
    * A filing whose index mixes scans and PDF exhibits with its readable
    * documents — the shape a large 10-K takes when signed exhibits are filed as
-   * per-page images. Every one of those filenames is rendered as a named,
-   * selectable key.
+   * per-page images. Asking for the images lists their filenames.
    */
   const scanHeavyIndex: FilingIndex = {
     directory: {
@@ -764,6 +765,85 @@ describe('binary documents (#96)', () => {
     mockApi.tryGetFilingHeaders.mockResolvedValue({ documents: scanHeavyHeaders, submission: {} });
   });
 
+  it('summarizes images independently of XBRL on each read of a cached filing', async () => {
+    for (const [images, xbrl] of [
+      [false, true],
+      [true, true],
+      [true, false],
+      [false, false],
+    ] as const) {
+      const result = await runToolContract(getFilingTool, {
+        accession_number: ACCN,
+        cik: '93751',
+        include_images: images,
+        include_xbrl: xbrl,
+      });
+      const sc = bag(result.structuredContent);
+      const docs = bag(sc.documents);
+      const text = readCommonMark(allText(result));
+      expect(records(docs.exhibits).map((entry) => entry.name)).toContain('ex-99pdf.pdf');
+      expect(Boolean(docs.xbrl)).toBe(xbrl);
+      expect(text.includes('Financial_Report.xlsx')).toBe(xbrl);
+      expect(text.includes('stt-20241231_g1.jpg')).toBe(images);
+      if (images) {
+        expect(docs.images).toBeUndefined();
+        expect(docs.auxiliary).toMatchObject([{ name: 'stt-20241231_g1.jpg', binary: true }]);
+      } else {
+        expect(docs.images).toEqual({ count: 1, bytes: 73161 });
+        expect(docs.auxiliary).toEqual([]);
+        expect(text).toContain('73161 bytes');
+        expect(text).toContain('include_images=true');
+        expect(sc.notice).toContain('include_images=true');
+      }
+    }
+    expect(mockApi.tryGetFilingDocument).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['not-here.htm', 'stt-20241231_g1.jpg'])(
+    'summarizes images on a failed read of %s',
+    async (document) => {
+      const result = await runToolContract(getFilingTool, {
+        accession_number: ACCN,
+        cik: '93751',
+        document,
+      });
+      const error = wireError(result);
+      expect(error.data.documents).toMatchObject({
+        auxiliary: [],
+        images: { count: 1, bytes: 73161 },
+      });
+      const text = readCommonMark(allText(result));
+      expect(text).toContain('73161 bytes');
+      expect(text).toContain('include_images=true');
+      if (document === 'not-here.htm') expect(text).not.toContain('stt-20241231_g1.jpg');
+      else expect(error.data.document_url).toContain('/stt-20241231_g1.jpg');
+    },
+  );
+
+  it('recognizes untyped image filenames before exhibit patterns and omits an unknown byte total', async () => {
+    const files = ['jpg', 'JPEG', 'png', 'gif', 'bmp', 'tif', 'tiff'].map((ext, i) => ({
+      name: `ex99.${ext}`,
+      type: 'text.gif',
+      size: i ? '80' : '',
+      'last-modified': '',
+    }));
+    mockApi.tryGetFilingIndex.mockResolvedValue({
+      directory: { name: ACCN_NO_DASHES, item: [...mockIndex.directory.item, ...files] },
+    });
+    mockApi.tryGetFilingHeaders.mockResolvedValue(null);
+    const hidden = await runToolContract(getFilingTool, { accession_number: ACCN, cik: CIK });
+    expect(bag(bag(hidden.structuredContent).documents).images).toEqual({ count: 7 });
+    expect(allText(hidden)).not.toContain('ex99.');
+    const shown = await runToolContract(getFilingTool, {
+      accession_number: ACCN,
+      cik: CIK,
+      include_images: true,
+    });
+    const docs = bag(bag(shown.structuredContent).documents);
+    expect(records(docs.auxiliary).map((doc) => doc.name)).toEqual(files.map((file) => file.name));
+    expect(docs.exhibits).toMatchObject([{ name: 'ex-21.htm' }]);
+  });
+
   it('rejects a document the header page types GRAPHIC whatever its extension, before the fetch', async () => {
     const oddScan = 'stt-20241231_p1.jp2';
     mockApi.tryGetFilingIndex.mockResolvedValue({
@@ -784,6 +864,7 @@ describe('binary documents (#96)', () => {
       accession_number: ACCN,
       cik: '93751',
       document: oddScan,
+      include_images: true,
     });
 
     expect(wireError(result).data).toMatchObject({
@@ -872,6 +953,7 @@ describe('binary documents (#96)', () => {
       accession_number: ACCN,
       cik: '93751',
       include_xbrl: true,
+      include_images: true,
     });
     const result = await getFilingTool.handler(input, ctx);
 
@@ -896,7 +978,11 @@ describe('binary documents (#96)', () => {
   it('infers GRAPHIC from the extension when the submission header is unavailable', async () => {
     mockApi.tryGetFilingHeaders.mockResolvedValue(null);
     const ctx = createMockContext({ errors: getFilingTool.errors });
-    const input = getFilingTool.input.parse({ accession_number: ACCN, cik: '93751' });
+    const input = getFilingTool.input.parse({
+      accession_number: ACCN,
+      cik: '93751',
+      include_images: true,
+    });
     const result = await getFilingTool.handler(input, ctx);
 
     const jpg = result.documents.auxiliary.find((d) => d.name === 'stt-20241231_g1.jpg');
@@ -937,6 +1023,7 @@ describe('binary documents (#96)', () => {
       accession_number: ACCN,
       cik: '93751',
       document: 'nope.htm',
+      include_images: true,
     });
 
     await expect(getFilingTool.handler(input, ctx)).rejects.toMatchObject({
@@ -4371,7 +4458,7 @@ describe('primary document selection (#161)', () => {
   it('answers a cache hit with the same primary and no fallback notice', async () => {
     await readBefore(() => call());
 
-    const result = await call();
+    const result = await call({ include_images: true });
 
     expect(mockApi.tryGetFilingDocument).not.toHaveBeenCalled();
     const sc = bag(result.structuredContent);
@@ -4381,7 +4468,7 @@ describe('primary document selection (#161)', () => {
   });
 
   it('types the document_not_found catalog from the header page already read', async () => {
-    const result = await call({ document: 'nope.htm' });
+    const result = await call({ document: 'nope.htm', include_images: true });
 
     const error = wireError(result);
     expect(error.data.reason).toBe('document_not_found');
@@ -4414,7 +4501,9 @@ describe('primary document selection (#161)', () => {
     const result = await call();
 
     expect(wireError(result).data.reason).toBe('no_documents');
+    expect(bag(wireError(result).data.documents).images).toEqual({ count: 1, bytes: 26748 });
     const text = readCommonMark(allText(result));
+    expect(text).toContain('include_images=true');
     expect(text).toContain(`Primary (1 total): ${FORM_DOC} [8-K]`);
     expect(text).toContain(`Exhibits (1 total): ${EXHIBIT_DOC} [EX-99.1]`);
   });

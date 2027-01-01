@@ -11,6 +11,26 @@ import { resolveFiler } from '@/mcp-server/tools/resolve-filer.js';
 import type { CallScope } from '@/services/edgar/call-scope.js';
 import { getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
+import type { CikMatch } from '@/services/edgar/types.js';
+
+/** A former-name index hit carries only its historical name and CIK. Unlike an unlisted
+ * entity-index hit it has no reading. The listing cache used to find it also knows its
+ * current name if it is still listed. */
+async function namedScope(match: CikMatch, scope: CallScope) {
+  const { cik, name, reading } = match;
+  if (name && !match.ticker && !reading) {
+    const listed = await getEdgarApiService().listedCompany(cik, scope);
+    return {
+      entityCik: cik,
+      reading: listed?.name ? `${listed.name}, former name ${name}` : `former name ${name}`,
+    };
+  }
+  const identity = name && !reading?.includes(name) ? name : undefined;
+  return {
+    entityCik: cik,
+    reading: identity && reading ? `${identity}, ${reading}` : (identity ?? reading),
+  };
+}
 
 /** A `ticker:` or `cik:` term in a query (#243). */
 export interface EntityToken {
@@ -286,7 +306,7 @@ export async function resolveSearchScope(
         ...ctx.recoveryFor('company_not_found'),
       });
     }
-    return { entityCik: match.cik, reading: match.reading };
+    return namedScope(match, scope);
   }
   if (token.kind === 'cik') return { entityCik: token.value.padStart(10, '0') };
 
@@ -311,5 +331,5 @@ export async function resolveSearchScope(
       { reason: 'unresolved_ticker', ...ctx.recoveryFor('unresolved_ticker') },
     );
   }
-  return { entityCik: match.cik, reading: match.reading };
+  return namedScope(match, scope);
 }

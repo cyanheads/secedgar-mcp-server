@@ -52,6 +52,12 @@ const CONCEPT_MAP: Record<string, ConceptMapping> = {
       'SalesRevenueNet',
       'SalesRevenueGoodsNet',
     ],
+    relatedTags: [
+      {
+        tag: 'RevenuesNetOfInterestExpense',
+        note: 'Revenue after interest expense, often the top line for banks and brokers.',
+      },
+    ],
     /**
      * IFRS tag verified against Spotify (SPOT, 20-F IFRS filer).
      * Tag-array order is semantically meaningful — index 0 is the preferred total.
@@ -624,6 +630,65 @@ const CONCEPT_MAP: Record<string, ConceptMapping> = {
     aliases: ['intangible_assets_net'],
   },
 
+  // Banking (#417). The loan tags differ even for the same bank on the same date.
+  deposits: {
+    group: 'banking',
+    label: 'Deposits',
+    description: 'All deposit liabilities under US GAAP. IFRS covers deposits from customers.',
+    tags: ['Deposits'],
+    ifrsTags: ['DepositsFromCustomers'],
+    taxonomy: 'us-gaap',
+    unit: 'USD',
+  },
+  net_interest_income: {
+    group: 'banking',
+    label: 'Net Interest Income (Expense)',
+    aliases: ['net_interest_income_expense'],
+    description:
+      'Interest income less interest expense, including for nonbanks. The amount is negative when expense exceeds income.',
+    tags: ['InterestIncomeExpenseNet'],
+    ifrsTags: ['InterestRevenueExpense'],
+    taxonomy: 'us-gaap',
+    unit: 'USD',
+  },
+  noninterest_income: {
+    group: 'banking',
+    label: 'Noninterest Income',
+    tags: ['NoninterestIncome'],
+    taxonomy: 'us-gaap',
+    unit: 'USD',
+  },
+  noninterest_expense: {
+    group: 'banking',
+    label: 'Noninterest Expense',
+    tags: ['NoninterestExpense'],
+    taxonomy: 'us-gaap',
+    unit: 'USD',
+  },
+  loans_net: {
+    group: 'banking',
+    label: 'Loans (Net)',
+    description:
+      'US GAAP financing receivables after the credit loss allowance, excluding accrued interest. IFRS covers loans and advances to customers.',
+    tags: ['FinancingReceivableExcludingAccruedInterestAfterAllowanceForCreditLoss'],
+    ifrsTags: ['LoansAndAdvancesToCustomers'],
+    relatedTags: [
+      {
+        tag: 'NotesReceivableNet',
+        note: 'Net financing receivables excluding those covered by loss sharing agreements. May cover only notes.',
+      },
+      {
+        tag: 'LoansAndLeasesReceivableNetReportedAmount',
+        note: 'Net portfolio loans and leases excluding those covered by loss sharing agreements.',
+      },
+      {
+        tag: 'LoansAndLeasesReceivableNetReportedAmountCoveredAndNotCovered',
+        note: 'Net portfolio loans and leases including those covered by loss sharing agreements.',
+      },
+    ],
+    taxonomy: 'us-gaap',
+    unit: 'USD',
+  },
   // Cash flow
   dividends_paid: {
     group: 'cash_flow',
@@ -801,6 +866,9 @@ function nearestConcepts(key: string): string[] {
     .sort((a, b) => b.score - a.score || a.name.localeCompare(b.name))
     .map((candidate) => candidate.name);
   const byWords = wordMatches(key, listConcepts()).map((entry) => entry.name);
+  // Punctuation alone should not put net_interest_income ahead of "Net Income!".
+  const exact = normalizeForSearch(key).replaceAll(' ', '_');
+  if (byWords.includes(exact)) byWords.unshift(exact);
   return [...new Set([...byWords, ...byLetters])].slice(0, SUGGESTION_LIMIT);
 }
 

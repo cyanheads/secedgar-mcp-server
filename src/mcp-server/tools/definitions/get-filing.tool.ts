@@ -26,7 +26,7 @@ import {
   readSubmissionHeader,
   type TextExtractRead,
 } from '@/services/edgar/filing-archive.js';
-import { categorizeDocuments } from '@/services/edgar/filing-documents.js';
+import { categorizeDocuments, summarizeImages } from '@/services/edgar/filing-documents.js';
 import { detectHeadings, foldForHeadingMatch } from '@/services/edgar/filing-headings.js';
 import { outlineCutNote, renderOutline, selectOutline } from '@/services/edgar/filing-outline.js';
 import { findPhrase } from '@/services/edgar/find-phrase.js';
@@ -166,6 +166,12 @@ export const getFilingTool = tool('secedgar_get_filing', {
       .describe(
         'Filename within the filing ("ex-21.htm"), or its SEC type when one document has it ("EX-99.1"). Omitted or blank: the primary document, or EDGAR\'s text extract of a PDF one. The response lists both under documents; entries marked binary hold no text and are rejected.',
       ),
+    include_images: z
+      .boolean()
+      .default(false)
+      .describe(
+        'List graphics under documents.auxiliary instead of summarizing them in documents.images. A primary image or an image filed as an exhibit stays listed. Independent of include_xbrl.',
+      ),
     include_xbrl: z
       .boolean()
       .default(false)
@@ -185,14 +191,14 @@ export const getFilingTool = tool('secedgar_get_filing', {
       .min(1)
       .optional()
       .describe(
-        "Open the page at a heading or document line, ignoring case, whitespace, and quote style: 'risk factors', 'item 7', 'Part II, Item 1A', 'MD&A', or a statement by its usual name ('income statement'). For any other phrase use find. Outranks find and offset, so leave it out when paging with next_offset.",
+        "Open at a heading or line, ignoring case, whitespace runs, quote and dash style: 'risk factors', 'item 7', 'Part II, Item 1A', 'MD&A', or a statement by its usual name ('income statement'). For other phrases use find. Outranks find and offset, so omit when paging with next_offset.",
       ),
     find: z
       .string()
       .max(MAX_FIND_CHARS)
       .optional()
       .describe(
-        "Open the page at a phrase (e.g. 'net revenue retention') and list up to 20 occurrences from there. A substring match ignoring case, whitespace runs, and quote style; no patterns. The search starts at offset, so leave find out when paging with next_offset; section outranks it. Blank is omitted.",
+        "Open at a phrase (e.g. 'net revenue retention') and list up to 20 occurrences from there. Substring match ignoring case, whitespace runs, quote and dash style. No patterns. Starts at offset, so omit find when paging with next_offset. Section outranks it. Blank is omitted.",
       ),
   }),
   inputAliases: {
@@ -215,7 +221,13 @@ export const getFilingTool = tool('secedgar_get_filing', {
     const find = input.find?.trim() ? input.find : undefined;
 
     const read = await readFiling(api, scope, accn, input.cik, document, input.offset);
-    if (!read.ok) throw filingReadFailure(ctx, accn, read);
+    if (!read.ok) {
+      const miss =
+        !input.include_images && 'documents' in read
+          ? { ...read, documents: summarizeImages(read.documents) }
+          : read;
+      throw filingReadFailure(ctx, accn, miss);
+    }
     const { earlierRawLength = 0, filing, submissions } = read;
     const { headers, links, name, primary, text: fullText, textExtract, unservedPrimary } = filing;
 
@@ -311,7 +323,7 @@ export const getFilingTool = tool('secedgar_get_filing', {
           matches.total === 0
             ? [
                 `Phrase '${find}' does not occur in this document.`,
-                'Check the spelling, or pass a shorter part of the phrase: find ignores case, whitespace runs, and quote style, and matches every other character as given.',
+                'Check the spelling or pass a shorter phrase. The search ignores case, whitespace runs, quote and dash style. Keep hyphens where the document has them.',
               ]
             : [
                 `Phrase '${find}' does not occur at or after offset ${input.offset}; ${matches.before === 1 ? 'its one occurrence comes' : `all ${matches.before} occurrences come`} before it.`,
@@ -372,7 +384,16 @@ export const getFilingTool = tool('secedgar_get_filing', {
     const unreadNotice = filing.unread
       ? `This document is too large to convert whole: the text of its last ${filing.unread} characters of markup is missing, and find and section cannot reach it.`
       : undefined;
+    const catalog = categorizeDocuments(
+      filing.items,
+      accn,
+      primary,
+      headers?.documents ?? null,
+      input.include_xbrl,
+    );
+    const documents = input.include_images ? catalog : summarizeImages(catalog);
     const disclosures = [
+      documents.images && 'Set include_images=true to list the omitted images.',
       laterNotice,
       fallbackNotice,
       copyNotice,
@@ -398,16 +419,6 @@ export const getFilingTool = tool('secedgar_get_filing', {
     } else if (disclosures.some(Boolean)) {
       ctx.enrich.notice(disclosures.filter(Boolean).join(' '));
     }
-
-    // Headers give canonical document types; without them categorization falls
-    // back to name-pattern inference.
-    const documents = categorizeDocuments(
-      filing.items,
-      accn,
-      primary,
-      headers?.documents ?? null,
-      input.include_xbrl,
-    );
 
     ctx.log.info('Filing retrieved', {
       accessionNumber: accn,

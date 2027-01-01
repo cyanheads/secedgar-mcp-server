@@ -328,7 +328,7 @@ describe('searchFilingsTool — one reading across a range spanning 2001-01-01 (
 describe('searchFilingsTool — phrases typed without quotation marks beside an OR (#376)', () => {
   /** `count` 10-K full-text hits filed from 2003 on, one per filing. */
   const serveFullText = (count: number) =>
-    mockApi.searchFilings.mockResolvedValue({
+    mockApi.searchFilings.mockImplementation(async ({ from }: { from: number }) => ({
       hits: {
         total: { value: count, relation: 'eq' },
         hits: Array.from({ length: count }, (_, i) => ({
@@ -340,10 +340,10 @@ describe('searchFilingsTool — phrases typed without quotation marks beside an 
             display_names: ['APPLE COMPUTER INC'],
             ciks: [APPLE.cik],
           },
-        })),
+        })).slice(from),
       },
       query: { from: 0, size: 100, query: '' },
-    });
+    }));
   const serveCanvas = () =>
     vi.mocked(getCanvasBridge).mockReturnValue({
       registerDataframe: vi.fn(async (_ctx: unknown, { rows }: { rows: unknown[] }) => ({
@@ -365,7 +365,7 @@ describe('searchFilingsTool — phrases typed without quotation marks beside an 
     const search = 'ticker:WFC "data breach" OR "ransomware attack"';
     expect(bag(result.structuredContent)).toMatchObject({
       total: 3,
-      effectiveQuery: 'data breach OR ransomware attack (entity scope: CIK 0000320193)',
+      effectiveQuery: 'data breach OR ransomware attack (entity scope: CIK 0000320193, Apple Inc.)',
       notice: `OR joins only the word or quoted phrase on each side: this search matched breach or ransomware, and required data and attack. If you meant phrases, search \`${search}\`.`,
     });
     expect(sentQueries()).toEqual(['data breach OR ransomware attack']);
@@ -452,7 +452,14 @@ describe('searchFilingsTool — phrases typed without quotation marks beside an 
   ])('on a range %s', (_range, window) => {
     it.each([
       ['a page holding every match', {}, () => serveFullText(5), undefined],
-      ['a second page', { limit: 2, offset: 2 }, () => serveFullText(5), /Page on with offset 4\./],
+      [
+        'a second page',
+        { limit: 2, offset: 2 },
+        () => serveFullText(5),
+        window === FROM_2001
+          ? /page on with offset 4, which counts documents under filing_date_desc/
+          : /Page on with offset 4\./,
+      ],
       ['an offset past the matches', { offset: 90 }, () => serveFullText(5), /^Offset \(90\)/],
       [
         'a staged dataframe',

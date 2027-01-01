@@ -36,7 +36,6 @@ import {
   relatedTagReadings,
   relatedTagsAhead,
   relatedTagsFor,
-  revenueSubsetCaveat,
   seriesFromCompanyFacts,
   seriesStalenessCaveats,
   taxonomyRetry,
@@ -48,6 +47,7 @@ import { filerName } from '@/services/edgar/filer-name.js';
 import { type QuarterGap, quarterGapCaveats } from '@/services/edgar/fiscal-periods.js';
 import { newRegistrantCaveat } from '@/services/edgar/former-tickers.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
+import { revenueSubsetCaveat } from '@/services/edgar/revenue-subset.js';
 import type { ConceptTaxonomy } from '@/services/edgar/types.js';
 import {
   companyQuarterlySeries,
@@ -116,7 +116,7 @@ interface CheckedLine {
 
 export const getSnapshotTool = tool('secedgar_get_snapshot', {
   description:
-    'Build a company financial profile in one call: the latest value of every supported XBRL concept, grouped by statement. Reads the filer\'s complete companyfacts payload once rather than one request per concept, so it replaces a run of secedgar_get_financials calls when the question is "what do this company\'s financials look like right now". Values use the same frame dedup and tag priority as secedgar_get_financials, so the two agree for any concept they both cover. Duration concepts (income statement, cash flow, per-share) report their latest full year and latest single quarter, which is derived from two reported totals and marked with derived_from when no filing states it; balance-sheet and entity-info concepts report their latest point-in-time value, since that is the only form they are filed in. A concept the filer does not report is listed under gaps with the XBRL tags that were tried — never zero-filled or interpolated. Use secedgar_get_financials for a full time series of one concept, and secedgar_compare_companies to put several companies side by side.',
+    'Build a company financial profile in one call from the filer’s companyfacts. Each line uses the same tag priority and frame selection as secedgar_get_financials. Balances, including deposits and loans, show the latest reported date. Flows and per-share amounts show the latest full year and single quarter. A quarter derived from two reported totals is marked with derived_from. Missing lines appear in gaps with the tags tried. Banking gaps appear only for deposit reporters. Use secedgar_get_financials for one line’s history or secedgar_compare_companies to compare filers.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   enrichment: {
@@ -177,7 +177,7 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
     taxonomy: z.string().describe('Taxonomy the concepts resolved under, echoed from input.'),
     period_type: z.string().describe('Duration periods reported, echoed from input.'),
     concepts_resolved: z.number().describe('Concepts that produced at least one value.'),
-    concepts_total: z.number().describe('Concepts in the catalog that were attempted.'),
+    concepts_total: z.number().describe('Displayed lines plus gaps.'),
     lines: z
       .array(
         z
@@ -187,7 +187,7 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
             group: z
               .string()
               .describe(
-                'Statement group: income_statement, balance_sheet, cash_flow, per_share, or entity_info.',
+                'Statement group: income_statement, balance_sheet, banking, cash_flow, per_share, or entity_info.',
               ),
             taxonomy: z.string().describe('Taxonomy the value was read from.'),
             tag: z.string().describe('XBRL tag behind the newest value; each point names its own.'),
@@ -232,11 +232,13 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
           })
           .describe('One concept the filer does not report.'),
       )
-      .describe('Concepts with no value for this filer, never zero-filled or interpolated.'),
+      .describe(
+        'Concepts with no value, never zero-filled or interpolated. Banking gaps appear only for deposit reporters.',
+      ),
     caveats: z
       .array(z.string())
       .describe(
-        'Warnings, else empty: a newer taxonomy to retry; an annual report missing XBRL statements; a quarter closed since the latest one shown, and why it has no value; concept-prefixed stale lines, related tags, or ASC 606 revenue below Revenues.',
+        'Warnings, else empty: a newer taxonomy to retry, annual reports missing XBRL statements, quarters closed since the latest shown and why they lack values, and concept-prefixed stale lines, related tags or ASC 606 revenue below a broader measure.',
       ),
   }),
 
@@ -322,6 +324,13 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
      * period type the concept reports no value of (#395).
      */
     const checkedLines: CheckedLine[] = [];
+    const reportsDeposits = TAXONOMIES.some((taxonomy) =>
+      resolveConceptTarget('deposits', taxonomy).tags.some((tag) =>
+        Object.values(facts.facts[taxonomy]?.[tag]?.units ?? {}).some(
+          (values) => values.length > 0,
+        ),
+      ),
+    );
 
     for (const entry of listConcepts()) {
       const target = resolveConceptTarget(entry.name, input.taxonomy);
@@ -336,6 +345,12 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
           ? companyQuarterlySeries(facts, target, series, recasts)
           : undefined;
       const [newestQuarter] = quarters?.rows ?? [];
+      const annualRow = wantAnnual ? series?.series.find((u) => ANNUAL.test(u.frame)) : undefined;
+      const annual = annualRow && pointOf(annualRow);
+      const quarterly = newestQuarter && pointOf(newestQuarter);
+      const instant = latest(series?.series ?? [], INSTANT);
+      if (entry.group === 'banking' && !reportsDeposits && !annual && !quarterly && !instant)
+        continue;
       const relatedTags = relatedTagsFor(entry.name, input.taxonomy);
       const checked: CheckedLine = {
         concept: entry.name,
@@ -350,9 +365,6 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
         continue;
       }
 
-      const annual = wantAnnual ? latest(series.series, ANNUAL) : undefined;
-      const quarterly = newestQuarter && pointOf(newestQuarter);
-      const instant = latest(series.series, INSTANT);
       // A balance has neither period type to lack, and shows its latest date whatever was asked.
       const isBalance = series.series.some(isSnapshot);
       if (checked.newest && !isBalance && relatedTags.length > 0) {
@@ -385,10 +397,13 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
       }
 
       const unit = series.unit || target.unit || '';
-      const shownDuration = [annual, quarterly]
-        .filter((p): p is Point => p !== undefined && !p.derived_from)
-        .sort((a, b) => b.period_end.localeCompare(a.period_end))
-        .map((p) => ({ period: p.period, tag: p.tag, unit, val: p.value }));
+      const shownDuration = [annualRow, newestQuarter]
+        .flatMap((row) =>
+          row && !('derivedFrom' in row && row.derivedFrom)
+            ? [{ ...row, period: 'period' in row ? row.period : row.frame }]
+            : [],
+        )
+        .sort((a, b) => b.end.localeCompare(a.end));
       const revenueSubset = revenueSubsetCaveat(entry.name, target.taxonomy, shownDuration, {
         kind: 'facts',
         facts,
@@ -408,7 +423,7 @@ export const getSnapshotTool = tool('secedgar_get_snapshot', {
 
       lines.push({
         concept: entry.name,
-        label: lineLabel || target.label,
+        label: entry.group === 'banking' ? target.label : lineLabel || target.label,
         group: entry.group,
         taxonomy: series.taxonomy,
         tag: lineTag,

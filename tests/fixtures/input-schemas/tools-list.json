@@ -67,7 +67,7 @@
         "query": {
           "type": "string",
           "minLength": 1,
-          "description": "Company ticker (\"AAPL\"; equities, ETFs, and mutual funds), name (\"Apple\"), or CIK (\"320193\"). Tickers resolve in feed spellings (\"BRK.B\", \"UEC.N\") and former tickers. Names match current and former names; the corporate suffix can be left off, but one you include must match."
+          "description": "Company or fund ticker (\"AAPL\", \"VOO\"), name (\"Apple\", \"Fidelity Contrafund\"), or CIK (\"320193\"). Tickers resolve in feed spellings (\"BRK.B\", \"UEC.N\") and former tickers. Names match current and former names; the corporate suffix can be left off, but one you include must match."
         },
         "include_filings": {
           "default": true,
@@ -150,6 +150,18 @@
             "type": "string"
           }
         },
+        "location": {
+          "description": "From 2001, match any party by SEC code, state or country name ([\"CA\", \"China\"], case-insensitive). Georgia is GA, the country 2Q. Canada includes provinces. Name US states individually. Even with company, another party can match.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "location_type": {
+          "description": "Use business address (default) or place of incorporation. Requires location.",
+          "type": "string",
+          "enum": ["business", "incorporated"]
+        },
         "filed_after": {
           "description": "Only include filings filed on or after this date (YYYY-MM-DD). Use alone or with filed_before; alone, the search runs through today (UTC).",
           "anyOf": [
@@ -187,14 +199,14 @@
         },
         "offset": {
           "default": 0,
-          "description": "Where the page starts; pass next_offset to page on. It counts documents (a filing can recur; max 9900) under sort=relevance on a 2001-onward search with no base form beside another form's /A, else this call's filings. The notice says when only narrowing reaches more.",
+          "description": "Pass next_offset to page on. It counts documents (a filing can recur; max 9900) in all orders from 2001 on. With a base form beside another form's /A, or a range reaching before 2001, it counts filings assembled by this call.",
           "type": "integer",
           "minimum": 0,
           "maximum": 9999
         },
         "sort": {
           "default": "filing_date_desc",
-          "description": "\"filing_date_desc\" (default, newest first), \"filing_date_asc\", or \"relevance\" (SEC's score). Date sorts reorder the top 100 hits and can miss newer filings. Narrow by company or ticker:/cik:. For a browse or pre-2001 rows, relevance means newest first.",
+          "description": "\"filing_date_desc\" (default, newest first), \"filing_date_asc\" (oldest first), or \"relevance\" (SEC's score). For a browse or pre-2001 rows, relevance means newest first. Mixed forms groups and cross-2001 ranges merge one full-text window per group.",
           "type": "string",
           "enum": ["filing_date_desc", "filing_date_asc", "relevance"]
         }
@@ -226,6 +238,11 @@
           "description": "Filename within the filing (\"ex-21.htm\"), or its SEC type when one document has it (\"EX-99.1\"). Omitted or blank: the primary document, or EDGAR's text extract of a PDF one. The response lists both under documents; entries marked binary hold no text and are rejected.",
           "type": "string"
         },
+        "include_images": {
+          "default": false,
+          "description": "List graphics under documents.auxiliary instead of summarizing them in documents.images. A primary image or an image filed as an exhibit stays listed. Independent of include_xbrl.",
+          "type": "boolean"
+        },
         "include_xbrl": {
           "default": false,
           "description": "List XBRL viewer artifacts and taxonomy files (R*.htm, linkbase and instance .xml, .xsd, MetaLinks.json, FilingSummary.xml, Show.js, report.css, *-xbrl.zip, Financial_Report.xlsx, EX-101.* exhibits) under documents.xbrl. Off by default: about 100 entries on a typical 10-K, rarely needed to read it.",
@@ -239,12 +256,12 @@
           "maximum": 9007199254740991
         },
         "section": {
-          "description": "Open the page at a heading or document line, ignoring case, whitespace, and quote style: 'risk factors', 'item 7', 'Part II, Item 1A', 'MD&A', or a statement by its usual name ('income statement'). For any other phrase use find. Outranks find and offset, so leave it out when paging with next_offset.",
+          "description": "Open at a heading or line, ignoring case, whitespace runs, quote and dash style: 'risk factors', 'item 7', 'Part II, Item 1A', 'MD&A', or a statement by its usual name ('income statement'). For other phrases use find. Outranks find and offset, so omit when paging with next_offset.",
           "type": "string",
           "minLength": 1
         },
         "find": {
-          "description": "Open the page at a phrase (e.g. 'net revenue retention') and list up to 20 occurrences from there. A substring match ignoring case, whitespace runs, and quote style; no patterns. The search starts at offset, so leave find out when paging with next_offset; section outranks it. Blank is omitted.",
+          "description": "Open at a phrase (e.g. 'net revenue retention') and list up to 20 occurrences from there. Substring match ignoring case, whitespace runs, quote and dash style. No patterns. Starts at offset, so omit find when paging with next_offset. Section outranks it. Blank is omitted.",
           "type": "string",
           "maxLength": 200
         }
@@ -740,7 +757,7 @@
         "fund": {
           "type": "string",
           "minLength": 1,
-          "description": "Fund ticker (\"VOO\"), series ID (\"S000002839\"), or 10-digit CIK. A ticker routes to its series; a CIK names the registrant, which needs series_id when it runs several funds. Trusts index by ticker and series, so a name resolves only for a fund trading under it (\"SPDR S&P 500 ETF Trust\")."
+          "description": "Fund ticker (\"VOO\"), series name (\"Fidelity Contrafund\"), series ID (\"S000002839\"), or 10-digit CIK. A ticker routes to its series. A CIK names the registrant, which needs series_id when it runs several funds. Partial series names return choices."
         },
         "series_id": {
           "description": "SEC fund series identifier (\"S000002839\"), naming which fund of the registrant to report. Takes precedence over any series the fund input implies. Series IDs come back on fund results from secedgar_company_search and in the series list of a series_required error.",
@@ -884,9 +901,16 @@
           "type": "string"
         },
         "group": {
-          "description": "Statement group (offline catalog only; invalid with company): income_statement, balance_sheet (instant periods in secedgar_fetch_frames), cash_flow, per_share (EPS, diluted shares, dividends per share), or entity_info (DEI items).",
+          "description": "Statement group (offline catalog only, invalid with company): income_statement, balance_sheet (instant periods), banking (deposits, loans and interest), cash_flow, per_share (EPS, diluted shares, dividends per share), or entity_info (DEI items).",
           "type": "string",
-          "enum": ["income_statement", "balance_sheet", "cash_flow", "per_share", "entity_info"]
+          "enum": [
+            "income_statement",
+            "balance_sheet",
+            "banking",
+            "cash_flow",
+            "per_share",
+            "entity_info"
+          ]
         },
         "taxonomy": {
           "description": "Filter to a single XBRL taxonomy. us-gaap for US filers, ifrs-full for foreign filers, dei for entity info.",
@@ -1031,7 +1055,7 @@
         "query": {
           "type": "string",
           "minLength": 1,
-          "description": "Company ticker (\"AAPL\"; equities, ETFs, and mutual funds), name (\"Apple\"), or CIK (\"320193\"). Tickers resolve in feed spellings (\"BRK.B\", \"UEC.N\") and former tickers. Names match current and former names; the corporate suffix can be left off, but one you include must match."
+          "description": "Company or fund ticker (\"AAPL\", \"VOO\"), name (\"Apple\", \"Fidelity Contrafund\"), or CIK (\"320193\"). Tickers resolve in feed spellings (\"BRK.B\", \"UEC.N\") and former tickers. Names match current and former names; the corporate suffix can be left off, but one you include must match."
         },
         "include_filings": {
           "default": true,
@@ -1114,6 +1138,18 @@
             "type": "string"
           }
         },
+        "location": {
+          "description": "From 2001, match any party by SEC code, state or country name ([\"CA\", \"China\"], case-insensitive). Georgia is GA, the country 2Q. Canada includes provinces. Name US states individually. Even with company, another party can match.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "location_type": {
+          "description": "Use business address (default) or place of incorporation. Requires location.",
+          "type": "string",
+          "enum": ["business", "incorporated"]
+        },
         "filed_after": {
           "description": "Only include filings filed on or after this date (YYYY-MM-DD). Use alone or with filed_before; alone, the search runs through today (UTC).",
           "anyOf": [
@@ -1151,14 +1187,14 @@
         },
         "offset": {
           "default": 0,
-          "description": "Where the page starts; pass next_offset to page on. It counts documents (a filing can recur; max 9900) under sort=relevance on a 2001-onward search with no base form beside another form's /A, else this call's filings. The notice says when only narrowing reaches more.",
+          "description": "Pass next_offset to page on. It counts documents (a filing can recur; max 9900) in all orders from 2001 on. With a base form beside another form's /A, or a range reaching before 2001, it counts filings assembled by this call.",
           "type": "integer",
           "minimum": 0,
           "maximum": 9999
         },
         "sort": {
           "default": "filing_date_desc",
-          "description": "\"filing_date_desc\" (default, newest first), \"filing_date_asc\", or \"relevance\" (SEC's score). Date sorts reorder the top 100 hits and can miss newer filings. Narrow by company or ticker:/cik:. For a browse or pre-2001 rows, relevance means newest first.",
+          "description": "\"filing_date_desc\" (default, newest first), \"filing_date_asc\" (oldest first), or \"relevance\" (SEC's score). For a browse or pre-2001 rows, relevance means newest first. Mixed forms groups and cross-2001 ranges merge one full-text window per group.",
           "type": "string",
           "enum": ["filing_date_desc", "filing_date_asc", "relevance"]
         }
@@ -1190,6 +1226,11 @@
           "description": "Filename within the filing (\"ex-21.htm\"), or its SEC type when one document has it (\"EX-99.1\"). Omitted or blank: the primary document, or EDGAR's text extract of a PDF one. The response lists both under documents; entries marked binary hold no text and are rejected.",
           "type": "string"
         },
+        "include_images": {
+          "default": false,
+          "description": "List graphics under documents.auxiliary instead of summarizing them in documents.images. A primary image or an image filed as an exhibit stays listed. Independent of include_xbrl.",
+          "type": "boolean"
+        },
         "include_xbrl": {
           "default": false,
           "description": "List XBRL viewer artifacts and taxonomy files (R*.htm, linkbase and instance .xml, .xsd, MetaLinks.json, FilingSummary.xml, Show.js, report.css, *-xbrl.zip, Financial_Report.xlsx, EX-101.* exhibits) under documents.xbrl. Off by default: about 100 entries on a typical 10-K, rarely needed to read it.",
@@ -1203,12 +1244,12 @@
           "maximum": 9007199254740991
         },
         "section": {
-          "description": "Open the page at a heading or document line, ignoring case, whitespace, and quote style: 'risk factors', 'item 7', 'Part II, Item 1A', 'MD&A', or a statement by its usual name ('income statement'). For any other phrase use find. Outranks find and offset, so leave it out when paging with next_offset.",
+          "description": "Open at a heading or line, ignoring case, whitespace runs, quote and dash style: 'risk factors', 'item 7', 'Part II, Item 1A', 'MD&A', or a statement by its usual name ('income statement'). For other phrases use find. Outranks find and offset, so omit when paging with next_offset.",
           "type": "string",
           "minLength": 1
         },
         "find": {
-          "description": "Open the page at a phrase (e.g. 'net revenue retention') and list up to 20 occurrences from there. A substring match ignoring case, whitespace runs, and quote style; no patterns. The search starts at offset, so leave find out when paging with next_offset; section outranks it. Blank is omitted.",
+          "description": "Open at a phrase (e.g. 'net revenue retention') and list up to 20 occurrences from there. Substring match ignoring case, whitespace runs, quote and dash style. No patterns. Starts at offset, so omit find when paging with next_offset. Section outranks it. Blank is omitted.",
           "type": "string",
           "maxLength": 200
         }
@@ -1704,7 +1745,7 @@
         "fund": {
           "type": "string",
           "minLength": 1,
-          "description": "Fund ticker (\"VOO\"), series ID (\"S000002839\"), or 10-digit CIK. A ticker routes to its series; a CIK names the registrant, which needs series_id when it runs several funds. Trusts index by ticker and series, so a name resolves only for a fund trading under it (\"SPDR S&P 500 ETF Trust\")."
+          "description": "Fund ticker (\"VOO\"), series name (\"Fidelity Contrafund\"), series ID (\"S000002839\"), or 10-digit CIK. A ticker routes to its series. A CIK names the registrant, which needs series_id when it runs several funds. Partial series names return choices."
         },
         "series_id": {
           "description": "SEC fund series identifier (\"S000002839\"), naming which fund of the registrant to report. Takes precedence over any series the fund input implies. Series IDs come back on fund results from secedgar_company_search and in the series list of a series_required error.",
@@ -1848,9 +1889,16 @@
           "type": "string"
         },
         "group": {
-          "description": "Statement group (offline catalog only; invalid with company): income_statement, balance_sheet (instant periods in secedgar_fetch_frames), cash_flow, per_share (EPS, diluted shares, dividends per share), or entity_info (DEI items).",
+          "description": "Statement group (offline catalog only, invalid with company): income_statement, balance_sheet (instant periods), banking (deposits, loans and interest), cash_flow, per_share (EPS, diluted shares, dividends per share), or entity_info (DEI items).",
           "type": "string",
-          "enum": ["income_statement", "balance_sheet", "cash_flow", "per_share", "entity_info"]
+          "enum": [
+            "income_statement",
+            "balance_sheet",
+            "banking",
+            "cash_flow",
+            "per_share",
+            "entity_info"
+          ]
         },
         "taxonomy": {
           "description": "Filter to a single XBRL taxonomy. us-gaap for US filers, ifrs-full for foreign filers, dei for entity info.",

@@ -17,6 +17,7 @@ import { datasetSchema } from '@/mcp-server/tools/dataset-schema.js';
 import { calendarDateString, isCalendarDate } from '@/mcp-server/tools/filing-dates.js';
 import { fixedPoint } from '@/mcp-server/tools/fixed-point.js';
 import { formatUsd, groupedDigits } from '@/mcp-server/tools/format-usd.js';
+import { fundNameMatch } from '@/mcp-server/tools/fund-name-match.js';
 import {
   type LimitClampOptions,
   limitClamp,
@@ -577,7 +578,7 @@ const positionsLimit = limitClamp({
 export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
   title: 'Get Fund Holdings',
   description:
-    "List what an ETF or mutual fund holds, parsed from the NPORT-P portfolio report it files with the SEC every quarter. The input is the fund — a ticker like VOO, a fund series ID, or the registrant trust — which is the opposite direction from the ownership tools: secedgar_get_institutional_holdings and secedgar_find_holders answer who owns a company, this answers what a fund owns. Each position carries the security name, CUSIP/ISIN/LEI where the filer reports them, ticker, share balance, market value in USD, percent of the fund's net assets, and any debt or derivative terms, alongside fund-level net assets and total assets. Positions are returned largest-first by percent of net assets, one page of limit rows starting at offset; the full report registers as df_<id> when a canvas is available — inspect it with secedgar_dataframe_describe, then analyze it with secedgar_dataframe_query, which is how a fund running to thousands of positions is aggregated or joined against the 13F and insider dataframes. An NPORT-P covers exactly one fund series and a registrant trust files one report per series, so a trust with several funds needs the specific fund named — pass its ticker or series_id. Reports publish roughly two months after the period they cover, so every result is dated: the holdings are the portfolio as of report_period_date, not as of today.",
+    "List what an ETF or mutual fund holds, parsed from the NPORT-P portfolio report it files with the SEC every quarter. The input is the fund — a ticker like VOO, series name or ID, or the registrant trust — which is the opposite direction from the ownership tools: secedgar_get_institutional_holdings and secedgar_find_holders answer who owns a company, this answers what a fund owns. Each position carries the security name, CUSIP/ISIN/LEI where the filer reports them, ticker, share balance, market value in USD, percent of the fund's net assets, and any debt or derivative terms, alongside fund-level net assets and total assets. Positions are returned largest-first by percent of net assets, one page of limit rows starting at offset; the full report registers as df_<id> when a canvas is available — inspect it with secedgar_dataframe_describe, then analyze it with secedgar_dataframe_query, which is how a fund running to thousands of positions is aggregated or joined against the 13F and insider dataframes. An NPORT-P covers exactly one fund series and a registrant trust files one report per series, so a trust with several funds needs the specific fund named — pass its ticker or series_id. Reports publish roughly two months after the period they cover, so every result is dated: the holdings are the portfolio as of report_period_date, not as of today.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   errors: [
@@ -590,7 +591,7 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
     {
       reason: 'ambiguous_fund',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The fund name matches several EDGAR companies',
+      when: 'The fund name matches multiple EDGAR companies or series, or only part of a series name',
       recovery: 'Retry with the fund ticker or the 10-digit CIK from the matches list.',
     },
     {
@@ -615,7 +616,7 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
       .trim()
       .min(1, 'Fund cannot be blank')
       .describe(
-        'Fund ticker ("VOO"), series ID ("S000002839"), or 10-digit CIK. A ticker routes to its series; a CIK names the registrant, which needs series_id when it runs several funds. Trusts index by ticker and series, so a name resolves only for a fund trading under it ("SPDR S&P 500 ETF Trust").',
+        'Fund ticker ("VOO"), series name ("Fidelity Contrafund"), series ID ("S000002839"), or 10-digit CIK. A ticker routes to its series. A CIK names the registrant, which needs series_id when it runs several funds. Partial series names return choices.',
       ),
     series_id: z
       .string()
@@ -920,46 +921,75 @@ export const getFundHoldingsTool = tool('secedgar_get_fund_holdings', {
           data,
         );
       }
-      const match = candidates[0];
+      let match = candidates[0];
+      if (!match) {
+        const named = await fundNameMatch(api, input.fund, scope);
+        if (named?.ambiguity)
+          throw ctx.fail('ambiguous_fund', named.ambiguity.message, named.ambiguity.data);
+        match = named?.match;
+      }
       if (!match) {
         const note = nonUsListingNote(input.fund.trim());
         throw ctx.fail(
           'fund_not_found',
           `Fund '${input.fund}' not found in EDGAR.${note ? ` ${note}` : ''}`,
+          note
+            ? {}
+            : {
+                recovery: {
+                  hint: `The fund may be newer than SEC’s annual series file. Try its ticker or series ID. ${ctx.recoveryFor('fund_not_found').recovery.hint}`,
+                },
+              },
         );
       }
-      if (match.reading) ctx.enrich({ resolvedAs: match.reading });
+      if (match.reading) {
+        const resolvedAs =
+          targetSeries && match.seriesId && targetSeries !== match.seriesId
+            ? `${match.reading}; holdings use the explicit series_id ${targetSeries}`
+            : match.reading;
+        ctx.enrich({ resolvedAs });
+      }
       registrantCik = match.cik;
       targetSeries ??= match.seriesId?.toUpperCase();
       isBareCikFallback = !match.name && !match.ticker && !input.series_id;
-    }
-
-    // A registrant naming no series is only answerable when it runs exactly one fund. The
-    // fund ticker file settles that without a request; a trust whose series carry no listed
-    // ticker returns nothing here and falls through to the header scan below.
-    if (!targetSeries && registrantCik) {
-      const listed = await api.listFundSeries(registrantCik, scope);
-      if (listed.length === 1 && listed[0]) {
-        targetSeries = listed[0].seriesId;
-        isBareCikFallback = false;
-      } else if (listed.length > 1) {
-        const shown = listed.slice(0, SERIES_HINT_LIMIT);
-        const list = shown
-          .map((s) => `${s.seriesId}${s.ticker ? ` (${s.ticker})` : ''}`)
-          .join(', ');
-        const more =
-          listed.length > shown.length ? ` and ${listed.length - shown.length} more` : '';
-        throw ctx.fail(
-          'series_required',
-          `'${input.fund}' is a registrant with ${listed.length} fund series, each filing its own NPORT-P report. Name one: ${list}${more}.`,
-          {
-            registrant_cik: registrantCik,
-            series: shown.map((s) => ({ series_id: s.seriesId, ticker: s.ticker })),
-          },
-        );
+      // A registrant naming no series is only answerable when it runs exactly one fund. The
+      // fund ticker file settles that without a request; a trust whose series carry no listed
+      // ticker returns nothing here and falls through to the header scan below.
+      if (!targetSeries) {
+        const listed = await api.listFundSeries(registrantCik, scope);
+        let unavailable: string | undefined;
+        if (
+          listed.length > 1 &&
+          match.name &&
+          input.fund.toUpperCase() !== match.ticker &&
+          !match.reading
+        ) {
+          const named = await fundNameMatch(api, input.fund, scope, match);
+          targetSeries = named?.match?.seriesId;
+          if (named?.match?.reading) ctx.enrich({ resolvedAs: named.match.reading });
+          unavailable = named?.notice;
+        }
+        if (listed.length === 1 && listed[0]) {
+          targetSeries = listed[0].seriesId;
+          isBareCikFallback = false;
+        } else if (listed.length > 1 && !targetSeries) {
+          const shown = listed.slice(0, SERIES_HINT_LIMIT);
+          const list = shown
+            .map((s) => `${s.seriesId}${s.ticker ? ` (${s.ticker})` : ''}`)
+            .join(', ');
+          const more =
+            listed.length > shown.length ? ` and ${listed.length - shown.length} more` : '';
+          throw ctx.fail(
+            'series_required',
+            `'${input.fund}' is a registrant with ${listed.length} fund series, each filing its own NPORT-P report. Name one: ${list}${more}.${unavailable ? ` ${unavailable}` : ''}`,
+            {
+              registrant_cik: registrantCik,
+              series: shown.map((s) => ({ series_id: s.seriesId, ticker: s.ticker })),
+            },
+          );
+        }
       }
     }
-
     // Phase 2 — candidate reports for the fund. Series-scoped browse answers in one call;
     // reading candidate headers is the fallback for a series it does not index.
     let candidates: NportCandidate[] = [];

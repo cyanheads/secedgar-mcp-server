@@ -108,14 +108,25 @@ export const filingResultSchema = z.object({
         ),
       auxiliary: z
         .array(documentEntrySchema)
-        .describe('Other supporting documents: cover pages, consent letters, graphics.'),
+        .describe('Other supporting documents, including graphics with include_images=true.'),
+      images: z
+        .object({
+          count: z.number().int().describe('Number of graphics left out of auxiliary.'),
+          bytes: z
+            .number()
+            .int()
+            .optional()
+            .describe('Total listed bytes, absent if any size is unknown.'),
+        })
+        .optional()
+        .describe('Graphics omitted from this page. Set include_images=true to list them.'),
       xbrl: z
         .array(documentEntrySchema)
         .optional()
         .describe('XBRL viewer artifacts and taxonomy files. Present only when include_xbrl=true.'),
     })
     .describe(
-      'Filing documents by category. Any name is a valid document input except entries with binary: true, which fail with binary_document; scans can outnumber readable documents.',
+      'Filing documents by category. Scans can outnumber readable documents. Use include_images and include_xbrl for the full list. Pass a filename as document. Entries with binary: true fail with binary_document.',
     ),
   content: z.string().describe('Document text content for this page window.'),
   content_truncated: z.boolean().describe('True if content was truncated at content_limit.'),
@@ -219,6 +230,14 @@ export function formatFilingResult(result: z.infer<typeof filingResultSchema>): 
   return `${header}\n${dateLine}${laterLine}\n${meta}${docs}${outlineText}${occurrencesText}${url}\n\n${FILING_CONTENT_BEGIN}\n${body}\n${FILING_CONTENT_END}`;
 }
 
+/** The same count and size appear in successful reads and in error catalogs. */
+export function imageSummary({
+  count,
+  bytes,
+}: NonNullable<CategorizedDocuments['images']>): string {
+  return `Images omitted: ${count}${bytes === undefined ? '' : ` (${bytes} bytes)`}`;
+}
+
 function formatDocumentSection(docs: CategorizedDocuments): string {
   const sections: string[] = [];
   if (docs.primary.length) {
@@ -232,6 +251,7 @@ function formatDocumentSection(docs: CategorizedDocuments): string {
       `Auxiliary (${docs.auxiliary.length}): ${formatDocList(docs.auxiliary, MAX_DOCUMENTS_IN_FORMAT)}`,
     );
   }
+  if (docs.images) sections.push(imageSummary(docs.images));
   if (docs.xbrl?.length) {
     sections.push(
       `XBRL (${docs.xbrl.length}): ${formatDocList(docs.xbrl, MAX_DOCUMENTS_IN_FORMAT)}`,

@@ -62,7 +62,6 @@ import {
   relatedTagReadings,
   relatedTagsAhead,
   relatedTagsFor,
-  revenueSubsetCaveat,
   seriesFromCompanyFacts,
   seriesStalenessCaveats,
   taxonomyRetry,
@@ -77,6 +76,7 @@ import { filerName } from '@/services/edgar/filer-name.js';
 import { AND, quarterGapCaveats } from '@/services/edgar/fiscal-periods.js';
 import { newRegistrantCaveat } from '@/services/edgar/former-tickers.js';
 import { nonUsListingNote } from '@/services/edgar/listing-codes.js';
+import { revenueSubsetCaveat } from '@/services/edgar/revenue-subset.js';
 import { annualHoleCaveat } from '@/services/edgar/series-holes.js';
 import {
   basisBreakCaveat,
@@ -667,7 +667,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
     caveats: z
       .array(z.string())
       .describe(
-        'Warnings (company ones prefixed): a newer taxonomy; an annual report missing XBRL; missing quarters or annual years; mixed reporting bases, period ends, or units; stale lines, related tags, or ASC 606 revenue below Revenues; annual instants off year-end; merged inputs; ticker readings.',
+        'Warnings (company ones prefixed): a newer taxonomy, missing statements or periods, mixed reporting bases, period ends or units, stale lines, related tags, ASC 606 revenue below a broader measure, off-year-end balances, merged inputs or ticker readings.',
       ),
     dataset: datasetSchema
       .optional()
@@ -821,6 +821,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
     /** Each company-concept series behind the cells, newest first, with the facts it was read from. */
     const alignedLines: Array<{
       concept: string;
+      effectiveConcept: string;
       defined: string[];
       facts: CompanyFactsResponse;
       fiscalYearKey: () => ReadonlyMap<string, string>;
@@ -828,7 +829,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
       quarters: QuarterlySeries | undefined;
       related: RelatedTagReading[];
       rows: AlignedRow[];
-      target: { tags: readonly string[]; taxonomy: string };
+      target: ReturnType<typeof resolveConceptTarget>;
     }> = [];
     const gaps: Array<{
       cik: string;
@@ -1168,6 +1169,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
         unitsByConcept.set(concept, units);
         alignedLines.push({
           concept,
+          effectiveConcept,
           defined: relatedTagsAhead(checked.newest, checked.related).map(({ tag }) => tag),
           facts,
           fiscalYearKey,
@@ -1312,6 +1314,7 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
     // values shown side by side (#337), per company and concept — both from facts in hand.
     for (const {
       concept,
+      effectiveConcept,
       defined,
       facts,
       fiscalYearKey,
@@ -1335,11 +1338,18 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
         });
         if (hole) caveatSet.add(`${name} / ${concept}: ${hole}`);
       }
-      const caveat = basisBreakCaveat(
-        rows.filter(({ period }) => inlineSet.has(period)),
-        indexPeriodFacts(ownFacts),
-        input.period_type,
-      );
+      const visible = rows.filter(({ period }) => inlineSet.has(period));
+      const newest = visible.find((row) => !row.derivedFrom);
+      if (newest) {
+        const warning = revenueSubsetCaveat(
+          effectiveConcept,
+          target.taxonomy,
+          [{ ...newest, period: newest.frame }],
+          { kind: 'facts', facts },
+        );
+        if (warning) caveatSet.add(`${name} / ${concept}: ${warning}`);
+      }
+      const caveat = basisBreakCaveat(visible, indexPeriodFacts(ownFacts), input.period_type);
       if (caveat) caveatSet.add(`${name} / ${concept}: ${caveat}`);
     }
 
@@ -1383,31 +1393,6 @@ export const compareCompaniesTool = tool('secedgar_compare_companies', {
         );
       }
     }
-    // Check each company's newest shown inline revenue cell against broader `Revenues` (#290).
-    for (const { company, facts, name } of companyFacts) {
-      if (!facts) continue;
-      for (const { concept, effectiveConcept, target } of resolvedTargets) {
-        const newestCell = inlineCells.find(
-          (c) => c.cik === company.cik && c.concept === concept && !c.derived_from,
-        );
-        if (!newestCell) continue;
-        const caveat = revenueSubsetCaveat(
-          effectiveConcept,
-          target.taxonomy,
-          [
-            {
-              period: newestCell.frame,
-              tag: newestCell.tag,
-              unit: newestCell.unit,
-              val: newestCell.value,
-            },
-          ],
-          { kind: 'facts', facts },
-        );
-        if (caveat) caveatSet.add(`${name} / ${concept}: ${caveat}`);
-      }
-    }
-
     /**
      * The window follows whichever filer has reached the newest period, so a
      * company reporting a concept only for older periods has no value inline —

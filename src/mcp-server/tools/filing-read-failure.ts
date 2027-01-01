@@ -6,6 +6,7 @@
 
 import type { HandlerContext } from '@cyanheads/mcp-ts-core';
 import type { McpError } from '@cyanheads/mcp-ts-core/errors';
+import { imageSummary } from '@/mcp-server/tools/filing-result.js';
 import type { DocumentMiss } from '@/services/edgar/document-search.js';
 import { filingArchiveUrl } from '@/services/edgar/edgar-api-service.js';
 import type { ReadMiss } from '@/services/edgar/filing-archive.js';
@@ -73,7 +74,7 @@ export function filingReadFailure(
         ? `${useDocument(readable)}, or pick another filename from the list above.${
             readable.role === 'other'
               ? ''
-              : ' Call secedgar_get_filing again with the same accession_number and no document argument for the complete catalog.'
+              : ' Call secedgar_get_filing again with the same accession_number, include_images=true, include_xbrl=true and no document argument for the complete catalog.'
           }`
         : noReadableDocument(primary?.name === submission);
     return documentNotFound(ctx, resolved, catalogBlock, hint);
@@ -231,7 +232,7 @@ export function filingSaveFailure(
   // The list above is cut and leaves XBRL files out; a read that answers gives all of it.
   const complete =
     readable && readable.role !== 'other'
-      ? ' secedgar_get_filing with include_xbrl=true lists every document of the filing.'
+      ? ' secedgar_get_filing with include_images=true and include_xbrl=true lists every document of the filing.'
       : '';
   const hint = notServed
     ? `${lookupNote}Pass ${FILER_CIK}${whole}.`
@@ -312,6 +313,8 @@ function renderDocumentCatalog(documents: CategorizedDocuments): string {
   addCategory('Primary', documents.primary);
   addCategory('Exhibits', documents.exhibits);
   addCategory('Auxiliary', documents.auxiliary);
+  if (documents.images)
+    sections.push(`${imageSummary(documents.images)}. Set include_images=true to list them.`);
   if (documents.xbrl) addCategory('XBRL', documents.xbrl);
 
   if (sections.length === 0) return '';

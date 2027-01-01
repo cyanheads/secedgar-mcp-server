@@ -8,6 +8,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import { companyProfile } from '@/services/edgar/company-profile.js';
 import {
   parseSeriesFilingFeed,
   pickPreferredTicker,
@@ -15,6 +16,41 @@ import {
 } from '@/services/edgar/edgar-api-service.js';
 import { trigramScorer } from '@/services/edgar/trigram-similarity.js';
 import type { CikMatch } from '@/services/edgar/types.js';
+
+describe('submissions profile', () => {
+  it('retains a foreign address without a zip or US state and omits placeholders', () => {
+    const profile = companyProfile({
+      addresses: {
+        business: {
+          street1: 'Point Building',
+          street2: '3 Waterloo Lane',
+          city: 'Pembroke',
+          stateOrCountry: '',
+          foreignStateTerritory: null,
+          country: 'Bermuda',
+        },
+      },
+      phone: null,
+      ein: '00-0000000',
+      category: ' ',
+      formerNames: [null],
+    });
+    expect(profile).toEqual({
+      business_address: 'Point Building, 3 Waterloo Lane, Pembroke, Bermuda',
+    });
+  });
+  it('omits blank metadata and ignores the mailing address', () => {
+    expect(
+      companyProfile({
+        addresses: { mailing: { street1: 'not business' } },
+        category: null,
+        phone: ' ',
+        ein: '000000000',
+        formerNames: [],
+      }),
+    ).toEqual({});
+  });
+});
 
 const match = (ticker: string, cik = '0000000001', name?: string): CikMatch => ({
   cik,

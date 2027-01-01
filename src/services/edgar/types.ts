@@ -46,7 +46,11 @@ export interface CikMatch {
 
 /** Submissions API response (data.sec.gov/submissions/CIK*.json). */
 export interface SubmissionsResponse {
+  /** Optional identity fields validated when company_search projects them. */
+  addresses?: unknown;
+  category?: unknown;
   cik: string;
+  ein?: unknown;
   entityType: string;
   /** Listed exchanges. SEC returns `null` elements for entities with no listed exchange (e.g. private or pre-IPO filers). */
   exchanges: Array<string | null>;
@@ -56,7 +60,9 @@ export interface SubmissionsResponse {
   };
   /** Fiscal year end (MMDD). `null` for filers SEC records no fiscal year end for. */
   fiscalYearEnd: string | null;
+  formerNames?: unknown;
   name: string;
+  phone?: unknown;
   sic: string;
   sicDescription: string;
   stateOfIncorporation?: string;
@@ -266,7 +272,7 @@ export interface FrameEntry {
 
 /** Financial statement grouping for XBRL concepts. */
 export type ConceptGroup =
-  'income_statement' | 'balance_sheet' | 'cash_flow' | 'per_share' | 'entity_info';
+  'income_statement' | 'balance_sheet' | 'cash_flow' | 'per_share' | 'entity_info' | 'banking';
 
 /** XBRL taxonomy a concept belongs to. */
 export type ConceptTaxonomy = 'us-gaap' | 'ifrs-full' | 'dei';
@@ -322,6 +328,8 @@ export interface ConceptMapping {
    * is never one. Lookup and search only — the concept listings never show them.
    */
   aliases?: readonly string[];
+  /** Clarifies the concept's scope when its label alone is ambiguous. */
+  description?: string;
   group: ConceptGroup;
   /**
    * How to pick among `ifrsTags` for a filer reporting several of them. Defaults

@@ -103,6 +103,7 @@ const mockEftsResponse: EftsResponse & { aggregations: unknown } = {
 const mockApi = {
   searchFilings: vi.fn(),
   resolveCik: vi.fn(),
+  listedCompany: vi.fn(),
   resolveEntityByName: vi.fn(),
   resolveNameFallback: vi.fn(),
   getSubmissions: vi.fn(),
@@ -195,7 +196,7 @@ describe('searchFilingsTool', () => {
     expect(mockApi.searchFilings.mock.calls[0]?.[1].signal).toBe(ctx.signal);
   });
 
-  it('over-fetches and applies offset client-side under date sort', async () => {
+  it('passes the offset to EDGAR under date sort', async () => {
     const ctx = createMockContext({ errors: searchFilingsTool.errors });
     const input = searchFilingsTool.input.parse({
       query: 'revenue growth',
@@ -205,16 +206,15 @@ describe('searchFilingsTool', () => {
     });
     await searchFilingsTool.handler(input, ctx);
 
-    // Default sort is filing_date_desc → fetch the EFTS window (size=100, from=0)
-    // so we have enough hits to sort and paginate over.
     expect(mockApi.searchFilings).toHaveBeenCalledWith(
       {
         query: 'revenue growth',
         forms: ['10-K'],
         startDate: undefined,
         endDate: undefined,
-        from: 0,
-        size: 100,
+        sort: 'desc',
+        from: 20,
+        size: 10,
       },
       expect.any(CallScope),
     );
@@ -932,42 +932,45 @@ describe('searchFilingsTool', () => {
     expect(enrichment.notice).toContain('2022-06-30');
   });
 
-  // --- Offset-exceeds-window notice (wideFetch path) vs genuine no-match (#56) ---
+  // --- Offset-exceeds-window notice (split forms) vs genuine no-match (#56) ---
 
   it('fires window-exceeded notice (not no-match) when total > 0 but offset >= fetched window', async () => {
-    // EFTS returns total=10000 but only 2 hits in the window (simulates a narrow wideFetch)
-    mockApi.searchFilings.mockResolvedValue({
-      ...mockEftsResponse,
-      hits: {
-        total: { value: 10000, relation: 'eq' },
-        hits: [
-          {
-            _id: 'a',
-            _source: {
-              adsh: 'A',
-              form: '10-K',
-              file_date: '2024-01-01',
-              display_names: ['Test Corp'],
-              ciks: ['0001234567'],
+    // EFTS returns total=10000 but only 2 hits in the window (simulates a narrow split window)
+    mockApi.searchFilings
+      .mockResolvedValueOnce({
+        ...mockEftsResponse,
+        hits: {
+          total: { value: 10000, relation: 'eq' },
+          hits: [
+            {
+              _id: 'a',
+              _source: {
+                adsh: 'A',
+                form: '10-K',
+                file_date: '2024-01-01',
+                display_names: ['Test Corp'],
+                ciks: ['0001234567'],
+              },
             },
-          },
-          {
-            _id: 'b',
-            _source: {
-              adsh: 'B',
-              form: '10-K',
-              file_date: '2024-01-02',
-              display_names: ['Test Corp'],
-              ciks: ['0001234567'],
+            {
+              _id: 'b',
+              _source: {
+                adsh: 'B',
+                form: '10-K',
+                file_date: '2024-01-02',
+                display_names: ['Test Corp'],
+                ciks: ['0001234567'],
+              },
             },
-          },
-        ],
-      },
-    });
+          ],
+        },
+      })
+      .mockResolvedValueOnce({ hits: { total: { value: 0, relation: 'eq' }, hits: [] } });
     const ctx = createMockContext({ errors: searchFilingsTool.errors });
     // offset=5 exceeds the 2-hit window → sliced to empty, but total > 0
     const input = searchFilingsTool.input.parse({
       query: 'annual report',
+      forms: ['10-K', '8-K/A'],
       limit: 3,
       offset: 5,
     });
@@ -979,7 +982,7 @@ describe('searchFilingsTool', () => {
 
     const enrichment = getEnrichment(ctx);
     expect(typeof enrichment.notice).toBe('string');
-    // Must mention the offset value and a route to sort=relevance or dataframe
+    expect(enrichment.notice).toContain('search one forms group per call');
     expect(enrichment.notice).toContain('5');
     // Must NOT use the no-match phrasing
     expect(enrichment.notice).not.toContain('No filings matched');
@@ -2498,13 +2501,15 @@ describe('searchFilingsTool — one row per filing (#124)', () => {
 
   it('tells an offset past a window that held every match to lower it, without a 100-document window', async () => {
     mockApi.resolveCik.mockResolvedValue(tsla);
-    mockApi.searchFilings.mockResolvedValue(eftsWindow(tslaHits()));
+    mockApi.searchFilings.mockResolvedValue(eftsWindow([], 18));
 
     const result = await call({ query: '"going concern" ticker:TSLA', offset: 50 });
     const out = result.structuredContent as SearchContent;
 
     expect(out.results).toHaveLength(0);
-    expect(out.notice).toBe('Offset (50) exceeds the 14 matching filings — lower the offset.');
+    expect(out.notice).toBe(
+      'Offset (50) is past the 18 matching documents — under filing_date_desc offset counts documents, not filings, so lower it.',
+    );
   });
 
   describe('a forms- or entity-only browse matches one document per filing', () => {
@@ -2545,7 +2550,9 @@ describe('searchFilingsTool — one row per filing (#124)', () => {
       expect(out.dataset).toMatchObject({ row_count: 3, truncated: true });
       expect(out.form_distribution).toEqual({ 'S-1': 3 });
       expect(out.truncated).toBe(true);
-      expect(out.notice).toContain('The rows fetched are the first 3 of 264 matching filings');
+      expect(out.notice).toContain(
+        'The rows fetched are the 3 filings from offset 0 of 264 matching filings',
+      );
       expect(blockText(result.content)).toContain('Found 264 filings (exact)');
     });
 
@@ -2753,9 +2760,9 @@ describe('searchFilingsTool — one row per filing (#124)', () => {
     ]);
   });
 
-  it('says offset counts documents under sort=relevance, so a filing can recur', () => {
+  it('says offset counts documents in all orders, so a filing can recur', () => {
     const description = searchFilingsTool.input.shape.offset.description ?? '';
-    expect(description).toMatch(/counts documents[^.]*under sort=relevance/);
+    expect(description).toMatch(/counts documents[^.]*in all orders/);
     expect(description).toContain('recur');
   });
 });
@@ -2811,7 +2818,7 @@ describe('searchFilingsTool — a text query that names a company', () => {
     const { structuredContent } = await call({ query: 'Apple 8-K', limit: 1 });
 
     expect(bag(structuredContent).notice).toMatch(
-      /^This search matched .+`\. Page on with offset 1\./,
+      /^This search matched .+`\. Page on with offset 1, which counts documents under filing_date_desc, so a filing can recur on the next page\./,
     );
   });
 
@@ -2839,6 +2846,184 @@ describe('searchFilingsTool — a text query that names a company', () => {
   });
 });
 
+describe('searchFilingsTool — location filter (#414)', () => {
+  const call = (args: Record<string, unknown>) => runToolContract(searchFilingsTool, args);
+  it.each([
+    [
+      ['California', 'ny', 'CA', ' Georgia ', '2q'],
+      ['CA', 'NY', 'GA', '2Q'],
+    ],
+    [
+      ['China', 'F4', 'cayman islands', 'X1', 'Z4'],
+      ['F4', 'E9', 'X1', 'Z4'],
+    ],
+    [
+      ['Canada', 'Ontario'],
+      ['A0', 'A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'A7', 'A8', 'A9', 'B0', 'Z4'],
+    ],
+    [
+      ['Québec', 'Yukon, Canada', 'South Korea', 'UK'],
+      ['A8', 'B0', 'M5', 'X0'],
+    ],
+  ])('resolves %o before sending a dated page', async (location, locationCodes) => {
+    mockApi.searchFilings.mockResolvedValue(eftsWindow([], 0));
+    const r = await call({ location, forms: ['S-1'], offset: 100, filed_after: '2001-01-01' });
+    expect(mockApi.searchFilings).toHaveBeenCalledWith(
+      expect.objectContaining({ locationCodes, locationType: 'business', from: 100, sort: 'desc' }),
+      expect.any(CallScope),
+    );
+    for (const key of ['effectiveQuery', 'notice'])
+      expect(bag(r.structuredContent)[key]).toContain(
+        `business location [${locationCodes.join(', ')}]`,
+      );
+    expect(allText(r)).toContain('business location');
+  });
+
+  it.each([
+    [{ location: ['NY', 'zz'] }, 'invalid_location'],
+    [{ location: ['United States'] }, 'invalid_location'],
+    [{ location: [''] }, 'invalid_location'],
+    [{ location: [] }, 'invalid_location'],
+    [{ location_type: 'incorporated' }, 'invalid_location'],
+    [{ location: ['FL'], filed_before: '1999-01-01' }, 'pre2001_location'],
+    [{ location: ['FL'], filed_after: '2000-12-31' }, 'pre2001_location'],
+    [{ company: undefined, location: ['FL'] }, 'missing_criteria'],
+    [{ query: 'ticker:AAPL', location: ['FL'] }, 'unsupported_entity_scope'],
+  ] as const)('rejects %o before a request', async (args, reason) => {
+    const r = await call({ company: 'Apple', ...args });
+    expect(wireError(r).data.reason).toBe(reason);
+    expect(wireError(r).data.recovery).toBeDefined();
+    expect(allText(r)).toContain(reason);
+    if (reason === 'pre2001_location') expect(allText(r)).toContain('2001-01-01');
+    expect(mockApi.resolveCik).not.toHaveBeenCalled();
+    expect(mockApi.getSubmissions).not.toHaveBeenCalled();
+    expect(mockApi.searchFilings).not.toHaveBeenCalled();
+  });
+
+  it('retains the filter on both forms groups, dataset and suggested scoped call', async () => {
+    mockApi.resolveCik.mockImplementation(async (name: string) =>
+      name === 'Tesla' ? { cik: '0001318605', ticker: 'TSLA', name: 'Tesla, Inc.' } : [],
+    );
+    const registerDataframe = vi.fn().mockResolvedValue({
+      tableName: 'df_TEST1_TEST2',
+      rowCount: 2,
+      expiresAt: '2027-01-01T00:00:00.000Z',
+    });
+    vi.mocked(getCanvasBridge, { partial: true }).mockReturnValue({ registerDataframe });
+    const r = await call({
+      query: 'Tesla',
+      forms: ['10-K', '8-K/A'],
+      location: ['New York'],
+      location_type: 'incorporated',
+      sort: 'filing_date_asc',
+      limit: 1,
+    });
+    expect(mockApi.searchFilings).toHaveBeenCalledTimes(2);
+    for (const [params] of mockApi.searchFilings.mock.calls)
+      expect(params).toMatchObject({
+        locationCodes: ['NY'],
+        locationType: 'incorporated',
+        from: 0,
+        sort: 'asc',
+      });
+    expect(registerDataframe.mock.calls[0]?.[1].queryParams).toMatchObject({
+      location: ['NY'],
+      location_type: 'incorporated',
+    });
+    expect(bag(r.structuredContent).notice).toContain(
+      '"location":["NY"],"location_type":"incorporated"',
+    );
+    expect(allText(r)).toContain('ticker:TSLA');
+  });
+});
+
+describe('searchFilingsTool — additional parties (#415)', () => {
+  const call = (args: Record<string, unknown> = {}) =>
+    runToolContract(searchFilingsTool, { forms: ['POSASR'], ...args });
+  function answer(count: number) {
+    const h = documentHit('ABC:filing.htm', 'POSASR', 'POSASR', null, '2026-08-07');
+    for (let i = 1; i <= count; i++) {
+      const cik = String(i).padStart(10, '0');
+      h._source.display_names.push(`Name, *${i}* (T${i}) (CIK ${cik})`);
+      h._source.ciks.push(cik);
+    }
+    return h;
+  }
+  it('keeps sparse name and CIK slots in order and collapses exhibits once', async () => {
+    const hit = answer(3);
+    hit._source.display_names[2] = '';
+    hit._source.ciks.pop();
+    hit._source.display_names.push('Last, Inc.');
+    mockApi.searchFilings.mockResolvedValue(eftsWindow([hit, { ...hit, _id: 'ABC:exhibit.htm' }]));
+    const r = await call({ query: 'risk' });
+    expect(r.structuredContent).toMatchObject({
+      total: 1,
+      results: [
+        {
+          other_party_count: 4,
+          other_parties: [
+            { name: 'Name, *1*', ticker: 'T1', cik: '0000000001' },
+            { cik: '0000000002' },
+            { name: 'Name, *3*', ticker: 'T3', cik: '0000000003' },
+            { name: 'Last, Inc.' },
+          ],
+        },
+      ],
+    });
+    const text = readCommonMark(allText(r));
+    expect(text).toContain('Name, *1*');
+    expect(text).toContain('CIK 0000000002');
+    expect(text).toContain('T3');
+    expect(text).toContain('Last, Inc.');
+  });
+  it.each(['no bridge', 'failed', 'staged', 'straddle'])(
+    'only previews with the full list available: %s',
+    async (mode) => {
+      const registerDataframe = vi
+        .fn()
+        .mockResolvedValue(
+          mode === 'failed'
+            ? undefined
+            : { tableName: 'df_TEST1_TEST2', rowCount: 1, expiresAt: '2027-01-01T00:00:00.000Z' },
+        );
+      if (mode !== 'no bridge')
+        vi.mocked(getCanvasBridge, { partial: true }).mockReturnValue({ registerDataframe });
+      mockApi.searchFilings.mockResolvedValue(eftsWindow([answer(255)]));
+      mockApi.getSubmissions.mockResolvedValue(submissionsWith([]));
+      const r = await call(
+        mode === 'straddle' ? { company: '320193', filed_after: '2000-12-31' } : {},
+      );
+      const staged = mode === 'staged' || mode === 'straddle';
+      const row = at(records(bag(r.structuredContent).results));
+      expect(row.other_party_count).toBe(255);
+      expect(row.other_parties).toHaveLength(staged ? 5 : 255);
+      expect(allText(r)).toContain(staged ? '5 of 255' : '255 of 255');
+      if (!staged) {
+        expect(allText(r)).toContain('CIK 0000000255');
+        expect(bag(r.structuredContent).dataset).toBeUndefined();
+        return;
+      }
+      expect(allText(r)).not.toContain('CIK 0000000255');
+      expect(allText(r)).toContain('df_TEST1_TEST2');
+      expect(bag(r.structuredContent).dataset).toMatchObject({ row_count: 1, truncated: false });
+      const data = registerDataframe.mock.calls[0]?.[1].rows[0];
+      expect(JSON.parse(data.other_party_names)[254]).toBe('Name, *255*');
+      expect(JSON.parse(data.other_party_ciks)[254]).toBe('0000000255');
+      expect(JSON.parse(data.other_party_tickers)[254]).toBe('T255');
+    },
+  );
+  it.each([0, 5])('does not stage %i extra parties on their own', async (n) => {
+    const registerDataframe = vi.fn();
+    vi.mocked(getCanvasBridge, { partial: true }).mockReturnValue({ registerDataframe });
+    mockApi.searchFilings.mockResolvedValue(eftsWindow([answer(n)]));
+    const r = await call();
+    const row = at(records(bag(r.structuredContent).results));
+    expect(row.other_party_count).toBe(n || undefined);
+    if (n === 0) expect(row.other_parties).toBeUndefined();
+    expect(registerDataframe).not.toHaveBeenCalled();
+  });
+});
+
 describe('searchFilingsTool — company scope (#398)', () => {
   const apple = { cik: '0000320193', name: 'Apple Inc.', ticker: 'AAPL' };
   const call = (args: Record<string, unknown>) => runToolContract(searchFilingsTool, args);
@@ -2848,13 +3033,145 @@ describe('searchFilingsTool — company scope (#398)', () => {
     const result = await call({ [key]: key === 'cik' ? 320193 : ' AAPL ' });
     expect(result.structuredContent).toMatchObject({
       total: 2,
-      effectiveQuery: '(entity scope: CIK 0000320193)',
+      effectiveQuery:
+        key === 'cik'
+          ? '(entity scope: CIK 0000320193)'
+          : '(entity scope: CIK 0000320193, Apple Inc.)',
     });
     expect(allText(result)).toContain('entity scope: CIK 0000320193');
     expect(mockApi.searchFilings).toHaveBeenCalledWith(
       expect.objectContaining({ ciks: ['0000320193'], query: '' }),
       expect.any(CallScope),
     );
+  });
+
+  it.each([{ company: '716634' }, { query: 'cik:716634' }])(
+    'keeps numeric scope lookup-free across pages: %o',
+    async (args) => {
+      const result = await call({ ...args, forms: ['10-K'], sort: 'relevance', offset: 100 });
+      expect(result.structuredContent).toMatchObject({
+        effectiveQuery: '(entity scope: CIK 0000716634)',
+      });
+      expect(mockApi.searchFilings).toHaveBeenCalledWith(
+        expect.objectContaining({ ciks: ['0000716634'], from: 100 }),
+        expect.any(CallScope),
+      );
+      expect(mockApi.resolveCik).not.toHaveBeenCalled();
+      expect(mockApi.listedCompany).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([{ company: 'Citadel' }, { query: 'ticker:Citadel' }])(
+    'discloses the former name and present listing (#408): %o',
+    async (args) => {
+      mockApi.resolveCik.mockResolvedValue({ cik: '0000716634', name: 'citadel holding corp' });
+      mockApi.listedCompany.mockResolvedValueOnce({
+        cik: '0000716634',
+        ticker: 'RDI',
+        name: 'READING *INTERNATIONAL* INC',
+      });
+      mockApi.searchFilings.mockResolvedValue({
+        hits: { total: { value: 0, relation: 'eq' }, hits: [] },
+      });
+      const result = await call({ ...args, forms: ['13F-HR'] });
+      for (const field of ['effectiveQuery', 'notice']) {
+        expect(bag(result.structuredContent)[field]).toContain('former name citadel holding corp');
+        const value = String(bag(result.structuredContent)[field]);
+        expect(field === 'notice' ? readCommonMark(value) : value).toContain(
+          'READING *INTERNATIONAL* INC',
+        );
+      }
+      expect(readCommonMark(allText(result))).toContain('READING *INTERNATIONAL* INC');
+    },
+  );
+
+  it.each([
+    ['filing_date_desc', 'desc'],
+    ['filing_date_asc', 'asc'],
+  ])('pages date results upstream (#409) %s', async (sort, order) => {
+    const result = await call({
+      forms: ['10-K', '10-K/A'],
+      query: 'cik:320193 revenue',
+      offset: 100,
+      sort,
+      limit: 1,
+    });
+    expect(mockApi.searchFilings).toHaveBeenCalledWith(
+      expect.objectContaining({ sort: order, from: 100, forms: ['10-K'], ciks: ['0000320193'] }),
+      expect.any(CallScope),
+    );
+    expect(result.structuredContent).toMatchObject({ total_is_exact: false });
+  });
+
+  it.each(['2000-12-31', '2002-12-31'])(
+    'names a current prefix match on an empty archive range through %s (#408)',
+    async (filed_before) => {
+      mockApi.resolveCik.mockResolvedValue({
+        cik: '0001341317',
+        ticker: 'BWB',
+        name: 'Bridgewater Bancshares Inc',
+      });
+      mockApi.getSubmissions.mockResolvedValue(submissionsWith([]));
+      mockApi.searchFilings.mockResolvedValue(eftsWindow([]));
+      const result = await call({
+        company: 'Bridgewater',
+        forms: ['13F-HR'],
+        filed_after: '1999-01-01',
+        filed_before,
+      });
+      expect(result.structuredContent).toMatchObject({
+        total: 0,
+        effectiveQuery: expect.stringContaining('CIK 0001341317, Bridgewater Bancshares Inc'),
+        notice: expect.stringContaining('CIK 0001341317, Bridgewater Bancshares Inc'),
+      });
+      expect(allText(result)).not.toContain('former name');
+      expect(mockApi.listedCompany).not.toHaveBeenCalled();
+    },
+  );
+
+  it('follows ascending document offsets through a repeated accession, a last page and an empty page (#409)', async () => {
+    const hits = ['A:a', 'A:b', 'A:c', 'B:d', 'C:e'].map((id, index) =>
+      documentHit(id, '8-K', '8-K', null, `2026-01-0${Math.max(1, index - 1)}`),
+    );
+    mockApi.searchFilings.mockImplementation(async ({ from }: { from: number }) =>
+      eftsWindow(hits.slice(from), 5),
+    );
+    for (const [offset, expected, next] of [
+      [0, ['A'], 2],
+      [2, ['A', 'B'], 4],
+      [4, ['C'], undefined],
+      [5, [], undefined],
+    ] as const) {
+      const result = await call({ query: 'risk', sort: 'filing_date_asc', limit: 2, offset });
+      const out = bag(result.structuredContent);
+      expect(records(out.results).map((row) => row.accession_number)).toEqual(expected);
+      expect(out.next_offset).toBe(next);
+      expect(out.total_is_exact).toBe(offset === 0);
+      if (next) expect(allText(result)).toContain(`Next offset: ${next}`);
+      if (offset === 5) expect(allText(result)).toContain('past the 5 matching documents');
+    }
+  });
+
+  it('keeps the ASC order and warns of missing later documents in both groups across 2001 (#409)', async () => {
+    mockApi.getSubmissions.mockResolvedValue(submissionsWith([]));
+    mockApi.searchFilings.mockResolvedValue(
+      eftsWindow([documentHit('A:a', '10-K', '10-K', null, '2001-02-01')], 120),
+    );
+    const r = await call({
+      company: '320193',
+      forms: ['10-K', '8-K/A'],
+      filed_after: '2000-12-31',
+      filed_before: '2002-12-31',
+      sort: 'filing_date_asc',
+    });
+    expect(mockApi.searchFilings).toHaveBeenCalledTimes(2);
+    for (const [p] of mockApi.searchFilings.mock.calls)
+      expect(p).toMatchObject({ from: 0, sort: 'asc', startDate: '2001-01-01' });
+    expect(bag(r.structuredContent).notice).toContain(
+      'The remaining documents are outside the merged rows',
+    );
+    expect(allText(r)).toContain('one forms group per call');
+    expect(allText(r)).not.toContain('jump');
   });
 
   it('keeps an unlisted filer and its reading on a page without hits', async () => {
@@ -2899,9 +3216,11 @@ describe('searchFilingsTool — company scope (#398)', () => {
       notice: expect.stringContaining('Keep company set'),
     });
     expect(allText(first)).toContain('"fund risk" OR "material impact"');
+    mockApi.searchFilings.mockResolvedValueOnce(eftsWindow([], 2));
     const past = await call({ ...args, limit: 100, offset: 2 });
     expect(past.structuredContent).toMatchObject({
-      total: 2,
+      total: 0,
+      total_documents: 2,
       results: [],
       effectiveQuery: 'fund risk OR material impact (entity scope: CIK 0000320193)',
     });
@@ -4516,7 +4835,7 @@ describe('searchFilingsTool — a form listed beside an amendment (#286)', () =>
       expect(staged.truncated).toBe(true);
       expect(out(result).dataset?.truncated).toBe(true);
       expect(out(result).notice).toBe(
-        `Page on with offset 20. The rows fetched are 101 of 151 matching filings, from the first window of each forms group, ${split}: [10-K] 100 of 150, [8-K/A] 1 of 1 — search one forms group per call to page deeper under sort=relevance, or narrow with dates or entity targeting to reach the rest. The rows fetched are staged as df_SPLIT_BRWS1 (101 rows), not the full set — use secedgar_dataframe_describe to inspect its columns, then secedgar_dataframe_query to analyze it with SQL.`,
+        `Page on with offset 20. The rows fetched are 101 of 151 matching filings, from the first window of each forms group, ${split}: [10-K] 100 of 150, [8-K/A] 1 of 1 — search one forms group per call to page deeper, or narrow with dates or entity targeting to reach the rest. The rows fetched are staged as df_SPLIT_BRWS1 (101 rows), not the full set — use secedgar_dataframe_describe to inspect its columns, then secedgar_dataframe_query to analyze it with SQL.`,
       );
       expect(allText(result)).toContain(String(out(result).notice));
     });
@@ -4540,7 +4859,7 @@ describe('searchFilingsTool — a form listed beside an amendment (#286)', () =>
       expect(out(result).results).toHaveLength(1);
       expect(out(result).next_offset).toBeUndefined();
       expect(out(result).notice).toBe(
-        `total counts the filings among 101 of 151 matching documents, from the first window of each forms group, ${split}: [10-K] 100 of 150, [8-K/A] 1 of 1 — search one forms group per call to page deeper under sort=relevance, or narrow with dates to reach the rest.`,
+        `total counts the filings among 101 of 151 matching documents, from the first window of each forms group, ${split}: [10-K] 100 of 150, [8-K/A] 1 of 1 — search one forms group per call to page deeper, or narrow with dates to reach the rest.`,
       );
     });
 
@@ -4552,14 +4871,14 @@ describe('searchFilingsTool — a form listed beside an amendment (#286)', () =>
       expect(mockApi.searchFilings.mock.calls.map(([p]) => p.from)).toEqual([0, 0]);
       expect(out(result).results).toEqual([]);
       expect(out(result).notice).toBe(
-        `Offset (9950) exceeds the 101 filings in the fetched windows (the first of each forms group, ${split}: [10-K] 100 of 150, [8-K/A] 1 of 1 matching filings): search one forms group per call for EDGAR-side pagination under sort=relevance, or narrow the search with dates or entity targeting.`,
+        `Offset (9950) exceeds the 101 filings in the fetched windows (the first of each forms group, ${split}: [10-K] 100 of 150, [8-K/A] 1 of 1 matching filings): search one forms group per call for EDGAR-side pagination, or narrow the search with dates or entity targeting.`,
       );
     });
 
     it('says offset counts this call’s filings, with no 9900 bound, on a search split this way', () => {
       const description = searchFilingsTool.input.shape.offset.description ?? '';
       expect(description).toContain(
-        "with no base form beside another form's /A, else this call's filings",
+        "With a base form beside another form's /A, or a range reaching before 2001, it counts filings assembled by this call",
       );
       expect(description).not.toContain('no ticker:/cik: scope');
     });
@@ -4600,7 +4919,7 @@ describe('searchFilingsTool — a form listed beside an amendment (#286)', () =>
       expect(sentForms()).toEqual([['10-K'], ['8-K/A']]);
       expect(out(result)).toMatchObject({ total: 101, total_is_exact: false });
       expect(out(result).notice).toContain(
-        ` The 2001-01-01-onward side contributed the 101 filings of the first 100-document window of each forms group, ${split} ([10-K] 100 of 150, [8-K/A] 1 of 1), so the merged rows jump from the end of those windows straight to 2000-12-31 — search 2001-01-01 to 2024-12-31 on its own, one forms group per call, to page through the rest.`,
+        ` The 2001-01-01-onward side contributed the 101 filings of the first 100-document window of each forms group, ${split} ([10-K] 100 of 150, [8-K/A] 1 of 1). The remaining documents are outside the merged rows — search 2001-01-01 to 2024-12-31 on its own, one forms group per call, to page through the rest.`,
       );
     });
 
@@ -4871,19 +5190,16 @@ describe('searchFilingsTool — relevance offsets past what EDGAR serves (#214)'
       expect(blockText(result.content)).toContain('[0001318605-26-000000]');
     });
 
-    it('fetches from 0 and pages the window itself under a date sort at offset 9950', async () => {
-      mockApi.searchFilings.mockResolvedValue(window(100));
-
-      const result = await call({ query: 'revenue', offset: 9950, limit: 50 });
-
-      expect(mockApi.searchFilings).toHaveBeenCalledWith(
-        expect.objectContaining({ from: 0, size: 100 }),
-        expect.any(CallScope),
-      );
-      expect(result.isError).toBeFalsy();
-      expect((result.structuredContent as SearchContent).notice).toContain(
-        'Offset (9950) exceeds the 100 filings in the fetched window',
-      );
+    it.each([9901, 9950, 9999])('rejects date offset %i before any lookup', async (offset) => {
+      const result = await call({ company: 'AAPL', query: 'revenue', offset, limit: 50 });
+      expect(wireError(result).data).toMatchObject({
+        reason: 'offset_out_of_range',
+        offset,
+        max_offset: 9900,
+      });
+      expect(allText(result)).toContain('filing_date_desc');
+      expect(mockApi.resolveCik).not.toHaveBeenCalled();
+      expect(mockApi.searchFilings).not.toHaveBeenCalled();
     });
 
     it('sends offset 9900 as EDGAR from for an entity-scoped relevance search (#308)', async () => {
@@ -4904,7 +5220,7 @@ describe('searchFilingsTool — relevance offsets past what EDGAR serves (#214)'
       expect((result.structuredContent as SearchContent).results).toHaveLength(50);
     });
 
-    it('fetches from 0 for an entity-scoped date sort at offset 9950 (#308)', async () => {
+    it('rejects offset 9950 for an entity-scoped date sort (#308)', async () => {
       mockApi.searchFilings.mockResolvedValue(window(100));
 
       const result = await call({
@@ -4913,11 +5229,8 @@ describe('searchFilingsTool — relevance offsets past what EDGAR serves (#214)'
         limit: 50,
       });
 
-      expect(mockApi.searchFilings).toHaveBeenCalledWith(
-        expect.objectContaining({ from: 0, size: 100, ciks: ['0001318605'] }),
-        expect.any(CallScope),
-      );
-      expect(result.isError).toBeFalsy();
+      expect(wireError(result).data.reason).toBe('offset_out_of_range');
+      expect(mockApi.searchFilings).not.toHaveBeenCalled();
     });
 
     it('pages a pre-2001 browse past 9,900 rows under sort=relevance', async () => {
@@ -5018,9 +5331,9 @@ describe('searchFilingsTool — relevance offsets past what EDGAR serves (#214)'
     );
   });
 
-  it('names 9900 as the deepest relevance offset in the offset description', () => {
+  it('names 9900 as the deepest document offset in the offset description', () => {
     const description = searchFilingsTool.input.shape.offset.description ?? '';
-    expect(description).toContain('max 9900) under sort=relevance');
+    expect(description).toContain('max 9900) in all orders');
   });
 
   // The schema keeps its 9999 bound for every path; 9900 binds only where offset is sent as from (#214).
@@ -5058,14 +5371,26 @@ describe('searchFilingsTool — the last page and next_offset (#259)', () => {
     vi.mocked(getCanvasBridge).mockReturnValue({ registerDataframe } as any);
   };
 
-  describe('a date sort or entity scope pages the one window it fetched', () => {
+  describe('a date sort on mixed forms pages assembled filing rows', () => {
     beforeEach(() => {
       mockApi.resolveCik.mockResolvedValue(tsla);
-      mockApi.searchFilings.mockResolvedValue(eftsWindow(tslaHits()));
+      mockApi.searchFilings.mockImplementation(async ({ forms }: { forms: string[] }) =>
+        eftsWindow(
+          tslaHits().filter(
+            (hit) =>
+              forms.includes(hit._source.form) ||
+              forms.includes(hit._source.form.split('/')[0] ?? ''),
+          ),
+        ),
+      );
     });
 
     it('names next_offset on a page short of the window that held every match', async () => {
-      const result = await call({ query: '"going concern" ticker:TSLA', limit: 10 });
+      const result = await call({
+        query: '"going concern" ticker:TSLA',
+        forms: Object.keys(TSLA_FILINGS_BY_FORM),
+        limit: 10,
+      });
 
       expect(out(result).results).toHaveLength(10);
       expect(out(result).next_offset).toBe(10);
@@ -5077,7 +5402,12 @@ describe('searchFilingsTool — the last page and next_offset (#259)', () => {
     });
 
     it('closes the window on its last page: no next_offset, truncated, or notice', async () => {
-      const result = await call({ query: '"going concern" ticker:TSLA', limit: 10, offset: 10 });
+      const result = await call({
+        query: '"going concern" ticker:TSLA',
+        forms: Object.keys(TSLA_FILINGS_BY_FORM),
+        limit: 10,
+        offset: 10,
+      });
 
       expect(out(result).results).toHaveLength(4);
       expect(out(result).total).toBe(14);
@@ -5091,7 +5421,12 @@ describe('searchFilingsTool — the last page and next_offset (#259)', () => {
     it('points a last page at its staged dataframe without paging on', async () => {
       staging('df_TSLA_GC', 14);
 
-      const result = await call({ query: '"going concern" ticker:TSLA', limit: 10, offset: 10 });
+      const result = await call({
+        query: '"going concern" ticker:TSLA',
+        forms: Object.keys(TSLA_FILINGS_BY_FORM),
+        limit: 10,
+        offset: 10,
+      });
 
       expect(out(result).truncated).toBeUndefined();
       expect(out(result).next_offset).toBeUndefined();
@@ -5101,8 +5436,8 @@ describe('searchFilingsTool — the last page and next_offset (#259)', () => {
     });
   });
 
-  describe('a window short of the match set keeps truncated with no offset to page', () => {
-    /** 30 one-document filings, the first window of 200 matching documents. */
+  describe('a date page short of the match set names the next document offset', () => {
+    /** 30 one-document filings, one window of 200 matching documents. */
     const shortWindow = () =>
       eftsWindow(
         Array.from({ length: 30 }, (_, i) =>
@@ -5117,16 +5452,16 @@ describe('searchFilingsTool — the last page and next_offset (#259)', () => {
         200,
       );
 
-    it('says to switch sort or narrow on the page that ends the window', async () => {
+    it('pages on even where the previous window ended', async () => {
       mockApi.searchFilings.mockResolvedValue(shortWindow());
 
       const result = await call({ query: '"going concern"', limit: 10, offset: 20 });
 
       expect(out(result).results).toHaveLength(10);
-      expect(out(result).next_offset).toBeUndefined();
+      expect(out(result).next_offset).toBe(30);
       expect(out(result).truncated).toBe(true);
       expect(out(result).notice).toBe(
-        'total counts the filings among the first 30 of 200 matching documents — switch to sort=relevance to page deeper, or narrow with forms, dates, or entity targeting to reach the rest.',
+        'total counts the filings among the 30 documents fetched from offset 20 of 200 matching documents — page on with offset 30, which counts documents under filing_date_desc, so a filing can recur on the next page.',
       );
     });
 
@@ -5140,39 +5475,39 @@ describe('searchFilingsTool — the last page and next_offset (#259)', () => {
       const result = await call({ query: '"going concern"', limit: 10, offset: 20 });
 
       expect(out(result).notice).toBe(
-        'total counts the filings among the first 30 of 10000+ matching documents — switch to sort=relevance to page deeper, or narrow with forms, dates, or entity targeting to reach the rest.',
+        'total counts the filings among the 30 documents fetched from offset 20 of 10000+ matching documents — page on with offset 30, which counts documents under filing_date_desc, so a filing can recur on the next page.',
       );
     });
 
-    it('marks that floor with + when an offset passes the window too', async () => {
+    it('marks that floor with + at the deepest page', async () => {
       const window = shortWindow();
       mockApi.searchFilings.mockResolvedValue({
         ...window,
         hits: { ...window.hits, total: { value: 10_000, relation: 'gte' } },
       });
 
-      const result = await call({ query: '"going concern"', limit: 10, offset: 40 });
+      const result = await call({ query: '"going concern"', limit: 10, offset: 9900 });
 
-      expect(out(result).results).toEqual([]);
+      expect(out(result).results).toHaveLength(10);
       expect(out(result).next_offset).toBeUndefined();
       expect(out(result).notice).toBe(
-        'Offset (40) exceeds the 30 filings in the fetched window (the first 30 of 10000+ matching documents — date sorts fetch a single window): switch to sort=relevance for EDGAR-side pagination up to 10,000 matching documents, or narrow the search with forms, dates, or entity targeting.',
+        'total counts the filings among the 30 documents fetched from offset 9900 of 10000+ matching documents — EDGAR serves no filing_date_desc page past offset 9900, so narrow the search with a shorter filed_after/filed_before window, a forms filter, or more specific terms to reach the rest.',
       );
     });
 
-    it('recommends sort=relevance (without entity targeting) on an entity-scoped date-sort window (#308)', async () => {
+    it('pages past the first window (without entity targeting) on an entity-scoped date-sort window (#308)', async () => {
       mockApi.resolveCik.mockResolvedValue(tsla);
       mockApi.searchFilings.mockResolvedValue(shortWindow());
 
       const atEnd = await call({ query: 'revenue ticker:TSLA', limit: 10, offset: 20 });
       expect(out(atEnd).notice).toBe(
-        'total counts the filings among the first 30 of 200 matching documents — switch to sort=relevance to page deeper, or narrow with forms or dates to reach the rest.',
+        'total counts the filings among the 30 documents fetched from offset 20 of 200 matching documents — page on with offset 30, which counts documents under filing_date_desc, so a filing can recur on the next page.',
       );
       expect(allText(atEnd)).not.toContain('entity targeting');
 
       const pastEnd = await call({ query: 'revenue ticker:TSLA', limit: 10, offset: 40 });
       expect(out(pastEnd).notice).toBe(
-        'Offset (40) exceeds the 30 filings in the fetched window (the first 30 of 200 matching documents — date sorts fetch a single window): switch to sort=relevance for EDGAR-side pagination up to 10,000 matching documents, or narrow the search with forms or dates.',
+        'total counts the filings among the 30 documents fetched from offset 40 of 200 matching documents — page on with offset 50, which counts documents under filing_date_desc, so a filing can recur on the next page.',
       );
       expect(allText(pastEnd)).not.toContain('entity targeting');
     });
@@ -5184,7 +5519,7 @@ describe('searchFilingsTool — the last page and next_offset (#259)', () => {
 
       expect(out(result).next_offset).toBe(20);
       expect(out(result).notice).toBe(
-        'Page on with offset 20. total counts the filings among the first 30 of 200 matching documents — switch to sort=relevance to page deeper, or narrow with forms, dates, or entity targeting to reach the rest.',
+        'total counts the filings among the 30 documents fetched from offset 10 of 200 matching documents — page on with offset 20, which counts documents under filing_date_desc, so a filing can recur on the next page.',
       );
     });
   });
@@ -5537,7 +5872,11 @@ describe('searchFilingsTool — the shapes an entity token takes (#243)', () => 
           expect.any(CallScope),
         );
         const structured = bag(result.structuredContent);
-        expect(structured.effectiveQuery).toBe('(entity scope: CIK 0000320193)');
+        expect(structured.effectiveQuery).toBe(
+          query.includes('ticker:')
+            ? '(entity scope: CIK 0000320193, Apple Inc.)'
+            : '(entity scope: CIK 0000320193)',
+        );
         expect(allText(result)).toContain('Found 0 filings');
       },
     );
@@ -5735,10 +6074,10 @@ describe('searchFilingsTool — a ticker spelling EDGAR does not list (#235)', (
     mockApi.resolveCik.mockImplementation(async (input: string) =>
       input === 'UEC.N' ? { ...UEC, reading: READING } : UEC,
     );
-    mockApi.searchFilings.mockResolvedValue({
+    mockApi.searchFilings.mockImplementation(async ({ from }: { from: number }) => ({
       ...mockEftsResponse,
-      hits: { total: { value: 4, relation: 'eq' }, hits: [1, 2, 3, 4].map(uecHit) },
-    });
+      hits: { total: { value: 4, relation: 'eq' }, hits: [4, 3, 2, 1].slice(from).map(uecHit) },
+    }));
     mockApi.getSubmissions.mockResolvedValue(
       submissionsWith(
         [
@@ -5762,7 +6101,7 @@ describe('searchFilingsTool — a ticker spelling EDGAR does not list (#235)', (
       'a full-text range, listed',
       'uranium ticker:UEC',
       FULL_TEXT,
-      'uranium (entity scope: CIK 0001334933)',
+      'uranium (entity scope: CIK 0001334933, URANIUM ENERGY CORP)',
     ],
     [
       'a pre-2001 range, read',
@@ -5774,7 +6113,7 @@ describe('searchFilingsTool — a ticker spelling EDGAR does not list (#235)', (
       'a pre-2001 range, listed',
       'ticker:UEC',
       PRE_2001,
-      '(pre-2001 archive: CIK 0001334933, forms 8-K, 1996-01-01 to 1999-12-31)',
+      '(pre-2001 archive: CIK 0001334933, URANIUM ENERGY CORP, forms 8-K, 1996-01-01 to 1999-12-31)',
     ],
     [
       'a range split at 2001, read',
@@ -5810,7 +6149,9 @@ describe('searchFilingsTool — a ticker spelling EDGAR does not list (#235)', (
       const typed = mockApi.resolveCik.mock.calls.filter(([input]) => input === 'UEC.N');
       expect(typed).toHaveLength(2);
       const [firstSearch, secondSearch] = mockApi.searchFilings.mock.calls.map((call) => call[0]);
-      expect(secondSearch).toEqual(firstSearch);
+      expect(secondSearch).toEqual(
+        window === FULL_TEXT ? { ...firstSearch, from: 2 } : firstSearch,
+      );
       const [firstFeed, secondFeed] = mockApi.getSubmissions.mock.calls.map((call) => call[0]);
       expect(secondFeed).toEqual(firstFeed);
     },

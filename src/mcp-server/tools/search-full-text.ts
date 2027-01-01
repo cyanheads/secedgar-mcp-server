@@ -56,6 +56,9 @@ export async function searchFormGroups(
     endDate: string | undefined;
     from: number;
     size: number;
+    sort?: 'asc' | 'desc' | undefined;
+    locationCodes?: string[] | undefined;
+    locationType?: 'business' | 'incorporated' | undefined;
   },
 ): Promise<FormWindow[]> {
   const api = getEdgarApiService();
@@ -153,6 +156,7 @@ export async function fetchEftsRows(
     query: string;
     formGroups: Array<string[] | undefined>;
     entityCik: string | undefined;
+    sort?: 'asc' | 'desc' | undefined;
     startDate: string;
     endDate: string;
   },
@@ -167,6 +171,7 @@ export async function fetchEftsRows(
     ciks: args.entityCik ? [args.entityCik] : undefined,
     startDate: args.startDate,
     endDate: args.endDate,
+    sort: args.sort,
     from: 0,
     size: 100,
   });

@@ -24,6 +24,10 @@ describe('conceptsResource', () => {
     const text = conceptsResource.handler({}, ctx) as string;
     expect(text).toContain('## Income Statement');
     expect(text).toContain('## Balance Sheet');
+    expect(text).toContain('## Banking');
+    expect(text).toContain('InterestIncomeExpenseNet');
+    expect(text).toContain('DepositsFromCustomers');
+    expect(text).toContain('excluding accrued interest');
     expect(text).toContain('## Cash Flow');
     expect(text).toContain('## Per Share');
     expect(text).toContain('## Entity Info');

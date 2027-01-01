@@ -48,6 +48,7 @@ import {
   allText,
   bag,
   blockText,
+  records,
   untypedWhenAllNull,
   wireError,
 } from '../../../support/assertions.js';
@@ -138,6 +139,7 @@ function stubBridge() {
 }
 
 const mockApi = {
+  findFundNames: vi.fn(),
   resolveCik: vi.fn(),
   resolveFundSeries: vi.fn(),
   listFundSeries: vi.fn(),
@@ -161,6 +163,7 @@ beforeEach(() => {
     classId: 'C000092055',
   });
   mockApi.resolveFundSeries.mockResolvedValue({ cik: '0000036405', ticker: 'VFINX' });
+  mockApi.findFundNames.mockResolvedValue({ funds: [], exact: false });
   mockApi.listFundSeries.mockResolvedValue([]);
   mockApi.getFundSeriesFilings.mockResolvedValue({
     registrantCik: '0000036405',
@@ -196,6 +199,74 @@ beforeEach(() => {
 });
 
 describe('getFundHoldingsTool — routing', () => {
+  it('reports the full match count and a way to reach series past the ambiguity limit', async () => {
+    mockApi.resolveCik.mockResolvedValue([]);
+    mockApi.findFundNames.mockResolvedValue({
+      exact: false,
+      funds: Array.from({ length: 11 }, (_, i) => ({
+        seriesId: `S${String(i + 1).padStart(9, '0')}`,
+        name: `Growth Fund ${i}`,
+        cik: '0000000001',
+        tickers: [`ABC${i}`],
+      })),
+    });
+    const result = await runToolContract(getFundHoldingsTool, { fund: 'Growth Fund' });
+    const error = wireError(result);
+    expect(error.data.total_matches).toBe(11);
+    expect(records(error.data.series)).toHaveLength(10);
+    expect(allText(result)).toContain('Showing 10 of 11 matches');
+    expect(allText(result)).toContain('ABC9');
+    expect(allText(result)).toContain('full series name');
+  });
+  it('routes a name through series browse, retaining report_date and paging', async () => {
+    mockApi.resolveCik.mockResolvedValue([]);
+    mockApi.findFundNames.mockResolvedValue({
+      exact: true,
+      funds: [
+        {
+          cik: '0000036405',
+          seriesId: 'S000002839',
+          name: 'Vanguard 500 Index Fund',
+          tickers: ['VOO'],
+        },
+      ],
+    });
+    const result = await runToolContract(getFundHoldingsTool, {
+      fund: 'Vanguard 500 Index Fund',
+      report_date: '2026-03-31',
+      limit: 1,
+      offset: 999,
+    });
+    expect(result.structuredContent).toMatchObject({
+      series_id: 'S000002839',
+      resolvedAs: expect.stringContaining('Vanguard 500 Index Fund'),
+      holdings: [],
+      offset: 999,
+    });
+    expect(allText(result)).toContain('series S000002839');
+  });
+  it('lists even one partial match without reading its holdings', async () => {
+    mockApi.resolveCik.mockResolvedValue([]);
+    mockApi.findFundNames.mockResolvedValue({
+      exact: false,
+      funds: [
+        {
+          cik: '0000036405',
+          seriesId: 'S000002839',
+          name: 'Vanguard 500 Index Fund',
+          tickers: ['VOO'],
+        },
+      ],
+    });
+    const result = await runToolContract(getFundHoldingsTool, { fund: '500 Index' });
+    const error = wireError(result);
+    expect(error.data).toMatchObject({
+      reason: 'ambiguous_fund',
+      series: [{ series_id: 'S000002839', tickers: ['VOO'] }],
+    });
+    expect(allText(result)).toContain('S000002839');
+    expect(mockApi.getFundSeriesFilings).not.toHaveBeenCalled();
+  });
   it('routes a fund ticker through its series, not through the registrant filing list', async () => {
     const ctx = createMockContext({ errors: getFundHoldingsTool.errors });
     const input = getFundHoldingsTool.input.parse({ fund: 'VOO' });
@@ -229,6 +300,29 @@ describe('getFundHoldingsTool — routing', () => {
     expect(result.registrant_cik).toBe('0000036405');
   });
 
+  it('distinguishes the name match from the explicit series used for positions', async () => {
+    mockApi.resolveCik.mockResolvedValue([]);
+    mockApi.findFundNames.mockResolvedValue({
+      exact: true,
+      funds: [
+        {
+          cik: '0000036405',
+          seriesId: 'S000002848',
+          name: 'Vanguard Total Stock Market Index Fund',
+          tickers: ['VTI'],
+        },
+      ],
+    });
+    const result = await runToolContract(getFundHoldingsTool, {
+      fund: 'Vanguard Total Stock Market Index Fund',
+      series_id: 'S000002839',
+    });
+    expect(bag(result.structuredContent).series_id).toBe('S000002839');
+    for (const text of [bag(result.structuredContent).resolvedAs, allText(result)]) {
+      expect(text).toContain('S000002848');
+      expect(text).toContain('holdings use the explicit series_id S000002839');
+    }
+  });
   it('lets an explicit series_id override the series the fund input implies', async () => {
     const ctx = createMockContext({ errors: getFundHoldingsTool.errors });
     const input = getFundHoldingsTool.input.parse({
@@ -1974,10 +2068,15 @@ describe('getFundHoldingsTool — ticker readings (#235)', () => {
   it('keeps the message unchanged for any other miss', async () => {
     mockApi.resolveCik.mockResolvedValue([]);
 
-    const error = wireError(await call({ fund: 'XYZNOTREAL' }));
+    const result = await call({ fund: 'XYZNOTREAL' });
+    const error = wireError(result);
 
     expect(error.message).toBe("Fund 'XYZNOTREAL' not found in EDGAR.");
     expect(error.data).toMatchObject({ reason: 'fund_not_found' });
+    for (const text of [bag(error.data.recovery).hint, readCommonMark(allText(result))]) {
+      expect(text).toContain('annual series file');
+      expect(text).toContain('secedgar_company_search');
+    }
   });
 });
 

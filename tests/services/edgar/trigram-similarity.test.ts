@@ -194,10 +194,39 @@ describe('trigramScorer', () => {
 });
 
 describe('findUnknownConcept suggestions', () => {
-  /** The reference ranking: name and label scored, the higher kept, ≥ 0.3, ties by name, top three. */
+  /** Word matches come before trigram scores, including a word inside a related tag. */
+  const spellings = Object.entries(getAllConcepts())
+    .sort(([a, x], [b, y]) => x.group.localeCompare(y.group) || a.localeCompare(b))
+    .map(([name, mapping]) => ({
+      name,
+      words: [
+        name,
+        mapping.label,
+        ...(mapping.aliases ?? []),
+        ...mapping.tags,
+        ...(mapping.ifrsTags ?? []),
+        ...(mapping.relatedTags ?? []).map(({ tag }) => tag),
+      ]
+        .map((s) =>
+          (s.match(/[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+/g) ?? []).map((word) => word.toLowerCase()),
+        )
+        .filter((tokens) => tokens.length <= 9),
+    }));
+
+  /** Independently rank the catalog by word prefixes, then by the better name or label score. */
   function referenceNearest(key: string): string[] {
     const words = key.replace(/_/g, ' ');
-    return Object.entries(getAllConcepts())
+    const parts = words.split(' ').filter(Boolean);
+    const byWords = spellings
+      .filter((entry) =>
+        entry.words.some((tokens) =>
+          parts.every((part) =>
+            tokens.some((token) => (part.length < 3 ? token === part : token.startsWith(part))),
+          ),
+        ),
+      )
+      .map((entry) => entry.name);
+    const byLetters = Object.entries(getAllConcepts())
       .map(([name, mapping]) => ({
         name,
         score: Math.max(
@@ -207,9 +236,13 @@ describe('findUnknownConcept suggestions', () => {
       }))
       .filter((candidate) => candidate.score >= 0.3)
       .sort((a, b) => b.score - a.score || a.name.localeCompare(b.name))
-      .slice(0, 3)
       .map((candidate) => candidate.name);
+    return [...new Set([...byWords, ...byLetters])].slice(0, 3);
   }
+
+  it('finds goodwill both by name and within IntangibleAssetsNetExcludingGoodwill', () => {
+    expect(findUnknownConcept('goodw')?.suggestions).toEqual(['goodwill', 'intangible_assets']);
+  });
 
   it('suggests the reference’s names in its order for seeded near-misses of names and labels', () => {
     const rand = seeded(0xc0de);

@@ -36,6 +36,7 @@ import {
 } from '@/services/edgar/concept-map.js';
 import { relatedTagsFor } from '@/services/edgar/concept-series.js';
 import { frameWindowClosesMs, getEdgarApiService } from '@/services/edgar/edgar-api-service.js';
+import { filerName } from '@/services/edgar/filer-name.js';
 import { fiscalQ4Caveats } from '@/services/edgar/fiscal-periods.js';
 import { reconcileJointFilings } from '@/services/edgar/joint-filings.js';
 import {
@@ -59,7 +60,9 @@ function businessLocation(loc: string): string | undefined {
 /** The tags of the catalog's balance-sheet concepts, which filers report only as of a date. */
 const BALANCE_SHEET_TAGS: ReadonlySet<string> = new Set(
   listConcepts()
-    .filter(({ group }) => group === 'balance_sheet')
+    .filter(
+      ({ group, name }) => group === 'balance_sheet' || name === 'deposits' || name === 'loans_net',
+    )
     .flatMap(({ relatedTags = [], tags }) => [...tags, ...relatedTags.map(({ tag }) => tag)]),
 );
 
@@ -362,7 +365,9 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
         z
           .object({
             rank: z.number().describe('Rank in sorted order.'),
-            company_name: z.string().describe('Entity name.'),
+            company_name: z
+              .string()
+              .describe('Current listed name for the reporting CIK, otherwise the frame name.'),
             cik: z.string().describe('Company CIK, zero-padded to 10 digits.'),
             ticker: z.string().optional().describe('Ticker symbol (if available).'),
             value: z.number().describe('Reported value.'),
@@ -429,7 +434,7 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
     caveats: z
       .array(z.string())
       .describe(
-        'Completeness warnings, else empty: what a sic ranking leaves out, fiscal-Q4 filers missing from quarterly frames, which ranks of annual net income were checked against annual reports, 10-Q trailing-year figures in an annual frame through the next October, split or scale artifacts in top rows.',
+        'Completeness warnings, else empty: SIC exclusions, loan frame coverage, missing fiscal Q4s, ranks checked against annual reports for net income, 10-Q trailing years in annual frames through the next October, and split or scale artifacts in top rows.',
       ),
   }),
 
@@ -613,15 +618,23 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
     const sorted = await Promise.all(
       ranked.map(async (entry) => {
         const cik = String(entry.cik).padStart(10, '0');
-        const ticker = await api.cikToTicker(cik, scope);
-        return { entry, cik, ticker, location: businessLocation(entry.loc) };
+        // Joint attribution needs the original SEC name. Only the final CIK supplies a display name.
+        const listed = await api.listedCompany(cik, scope);
+        const company = filerName(listed ?? { cik }, entry.entityName) ?? entry.entityName;
+        return {
+          entry,
+          cik,
+          company,
+          ticker: listed?.ticker,
+          location: businessLocation(entry.loc),
+        };
       }),
     );
     const sliced = sorted.slice(input.offset, pageEnd);
     const nextOffset = pageEnd < sorted.length ? pageEnd : undefined;
-    const data = sliced.map(({ entry, cik, ticker, location }, i) => ({
+    const data = sliced.map(({ entry, cik, company, ticker, location }, i) => ({
       rank: input.offset + i + 1,
-      company_name: entry.entityName,
+      company_name: company,
       cik,
       ticker: ticker || undefined,
       value: entry.val,
@@ -634,9 +647,9 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
     let dataset: { name: string; row_count: number; expires_at: string } | undefined;
     const bridge = getCanvasBridge();
     if (bridge) {
-      const allRows = sorted.map(({ entry, cik, ticker, location }) => ({
+      const allRows = sorted.map(({ entry, cik, company, ticker, location }) => ({
         cik,
-        company_name: entry.entityName,
+        company_name: company,
         ticker: ticker ?? null,
         value: entry.val,
         ...(proxyRepeated && { frame_value: entry.frameVal ?? null }),
@@ -716,6 +729,12 @@ export const fetchFramesTool = tool('secedgar_fetch_frames', {
     ];
 
     if (proxyRepeated) caveats.push(proxyCaveat(tag, { through, total: ranked.length, unread }));
+
+    if (taxonomy === 'us-gaap' && resolveConcept('loans_net')?.tags.includes(tag)) {
+      caveats.push(
+        'SEC loan frames can omit filers with reported balances. Check a missing company’s facts with secedgar_get_financials using concept "loans_net".',
+      );
+    }
 
     /**
      * SEC frames any year-long duration as `CY####`, including the

@@ -128,8 +128,8 @@ const NOTICES: Array<[string, 'search' | 'company', Input, () => void, RegExp | 
     'a date-sorted offset past the matches',
     'search',
     { query: 'x', offset: 50 },
-    () => mockApi.searchFilings.mockResolvedValue(fullTextHits(3)),
-    /^Offset \(50\) exceeds/,
+    () => mockApi.searchFilings.mockResolvedValue(fullTextHits(0, 3)),
+    /^Offset \(50\) is past the 3 matching documents/,
   ],
   [
     'a page with more behind it',
@@ -144,7 +144,21 @@ const NOTICES: Array<[string, 'search' | 'company', Input, () => void, RegExp | 
     { query: 'x', limit: 2, offset: 2 },
     () => {
       serveCanvas();
-      mockApi.searchFilings.mockResolvedValue(fullTextHits(3));
+      // EDGAR pages by document. The last hit still stages a table when its
+      // other parties exceed the inline preview.
+      const page = fullTextHits(1, 3);
+      page.query.from = 2;
+      for (const { _source } of page.hits.hits) {
+        _source.ciks.push(
+          '0000000001',
+          '0000000002',
+          '0000000003',
+          '0000000004',
+          '0000000005',
+          '0000000006',
+        );
+      }
+      mockApi.searchFilings.mockResolvedValue(page);
     },
     /df_ABCDE_FGHIJ/,
   ],
@@ -319,8 +333,15 @@ describe('forms close to an unfamiliar one', () => {
   });
 
   it('are not suggested for an offset past the matches', async () => {
-    mockApi.searchFilings.mockResolvedValue(fullTextHits(3));
+    mockApi.searchFilings.mockResolvedValue(fullTextHits(0, 3));
     const result = await call('search', { query: 'x', forms: ['10-K', '13F'], offset: 50 });
-    expect(bag(result.structuredContent).notice).toMatch(/^Offset \(50\) exceeds.*offset\.$/);
+    expect(mockApi.searchFilings).toHaveBeenCalledWith(
+      expect.objectContaining({ from: 50, sort: 'desc' }),
+      expect.anything(),
+    );
+    expect(bag(result.structuredContent).notice).toBe(
+      'Offset (50) is past the 3 matching documents — under filing_date_desc offset counts documents, not filings, so lower it.',
+    );
+    expect(allText(result)).not.toContain('Common forms like');
   });
 });

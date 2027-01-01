@@ -121,6 +121,7 @@ export async function collectSubmissionsRows(
         ticker: null,
         file_description: null,
         matched_documents: null,
+        other_parties: null,
         items: isMaterialEventForm(form)
           ? parseEightKItems(block.items?.[i]).map(decodeEightKItem)
           : null,
@@ -198,6 +199,7 @@ export async function collectFullIndexRows(
         ticker: null,
         file_description: null,
         matched_documents: null,
+        other_parties: null,
         // `master.idx` lists no items, so an 8-K's are unknown here, not none.
         items: null,
         sic: null,

@@ -5813,7 +5813,7 @@ describe('getFinancialsTool — #290, #291, #292, #301', () => {
     expect(blockText(result.content)).toContain(
       `Caveat: ${escapeMarkdownInline(output.caveats![0]!)}`,
     );
-    expect(mockApi.tryGetCompanyConcept).toHaveBeenCalledTimes(5);
+    expect(mockApi.tryGetCompanyConcept).toHaveBeenCalledTimes(6);
 
     // Silent when Revenues is smaller (BNSF), equal, absent, or queried as a raw tag
     for (const [concept, revVal] of [

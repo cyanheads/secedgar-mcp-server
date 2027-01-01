@@ -66,7 +66,12 @@ const frame = (tag = 'RevenueFromContractWithCustomerExcludingAssessedTax') => (
 });
 
 const api = {
-  cikToTicker: vi.fn(async (cik: string) => `T${Number(cik)}`),
+  listedCompany: vi.fn(
+    async (cik: string): Promise<{ cik: string; ticker?: string; name?: string } | undefined> => ({
+      cik,
+      ticker: `T${Number(cik)}`,
+    }),
+  ),
   getFilerSicCodes: vi.fn(),
   tryGetCompanyConcept: vi.fn(),
   tryGetFrames: vi.fn(),
@@ -97,6 +102,52 @@ const call = (args: Record<string, unknown> = {}) =>
   runToolContract(fetchFramesTool, { concept: 'revenue', period: 'CY2024', ...args } as never);
 
 describe('secedgar_fetch_frames — sic', () => {
+  it.each([true, false])(
+    'labels the reconciled CIK on both surfaces and beyond the first page (stored %s, #412)',
+    async (stored) => {
+      const data = [
+        { ...entry(70858, 300), entityName: 'BofA Finance LLC' },
+        { ...entry(75488, 200), entityName: 'PG&E CORP', accn: '0001004980-26-000055' },
+        entry(3, 100),
+        entry(4, 50),
+        entry(5, 20),
+      ];
+      api.tryGetFrames.mockResolvedValue({
+        ...frame('Assets'),
+        holderFormsResolved: stored,
+        data,
+        pts: data.length,
+      });
+      api.listedCompany
+        .mockResolvedValueOnce({
+          cik: '0000070858',
+          ticker: 'BAC',
+          name: 'BANK OF AMERICA CORP /DE/',
+        })
+        .mockResolvedValueOnce({ cik: '0001004980', ticker: 'PCG', name: 'PG&E Corp' })
+        .mockResolvedValueOnce({ cik: '0000000003', ticker: 'THREE' })
+        .mockResolvedValueOnce({ cik: '0000000004', name: 'Unlisted' })
+        .mockResolvedValueOnce(undefined);
+      const result = await call({ concept: 'assets', period: 'CY2026Q3I', limit: 1 });
+      expect(bag(result.structuredContent).data).toMatchObject([
+        {
+          rank: 1,
+          cik: '0000070858',
+          value: 300,
+          ticker: 'BAC',
+          company_name: 'BANK OF AMERICA CORP /DE/',
+        },
+      ]);
+      expect(allText(result)).toContain('BANK OF AMERICA CORP /DE/');
+      expect(bridge.registerDataframe.mock.calls[0]?.[1].rows).toMatchObject([
+        { company_name: 'BANK OF AMERICA CORP /DE/' },
+        { cik: '0001004980', company_name: 'PG&E Corp', ticker: 'PCG' },
+        { company_name: 'Company 3', ticker: 'THREE' },
+        { company_name: 'Company 4', ticker: null },
+        { company_name: 'Company 5', ticker: null },
+      ]);
+    },
+  );
   it('ranks and counts that industry alone, inline, staged, and in content[]', async () => {
     const result = await call({ sic: '3674' });
     expect(result.isError).toBeFalsy();

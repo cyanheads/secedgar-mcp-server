@@ -1,5 +1,5 @@
 /**
- * @fileoverview Find companies and retrieve entity info with optional recent filings.
+ * @fileoverview Find a company or fund, with former names, filer category, business address, phone, EIN and optional filings. A fund name can identify a series. Its filings still cover the trust.
  * Entry point for most SEC EDGAR workflows.
  * @module mcp-server/tools/definitions/company-search
  */
@@ -11,6 +11,7 @@ import { ambiguousMatches, type MatchTotal } from '@/mcp-server/tools/ambiguous-
 import { datasetSchema } from '@/mcp-server/tools/dataset-schema.js';
 import { checkFilingDates, filingDateField } from '@/mcp-server/tools/filing-dates.js';
 import { formNotices, normalizeFormFilter } from '@/mcp-server/tools/form-filter.js';
+import { fundNameMatch } from '@/mcp-server/tools/fund-name-match.js';
 import {
   type LimitClampOptions,
   limitClamp,
@@ -41,6 +42,7 @@ import {
   nameQuery,
   nameTier,
 } from '@/services/edgar/company-names.js';
+import { companyProfile } from '@/services/edgar/company-profile.js';
 import {
   type EntityNameMatch,
   type EntityNameResolution,
@@ -271,7 +273,7 @@ export const companySearchTool = tool('secedgar_company_search', {
       code: JsonRpcErrorCode.NotFound,
       when: "No company matches the query in SEC's ticker file, the former names it records, or EDGAR's entity index of every filer",
       recovery:
-        'SEC\'s ticker index reflects the filer\'s own submissions record, which can differ from the exchange-listed symbol. ETFs and mutual funds resolve only by ticker (e.g. "VOO"); operating companies also resolve by full legal name or 10-digit CIK.',
+        'SEC’s ticker may differ from the exchange symbol. Try the company’s full legal name or 10-digit CIK. A fund may be newer than the annual series file. Try its SEC ticker (e.g. "VOO").',
     },
     {
       reason: 'ambiguous_company',
@@ -290,7 +292,7 @@ export const companySearchTool = tool('secedgar_company_search', {
         .trim()
         .min(1, 'Query cannot be blank')
         .describe(
-          'Company ticker ("AAPL"; equities, ETFs, and mutual funds), name ("Apple"), or CIK ("320193"). Tickers resolve in feed spellings ("BRK.B", "UEC.N") and former tickers. Names match current and former names; the corporate suffix can be left off, but one you include must match.',
+          'Company or fund ticker ("AAPL", "VOO"), name ("Apple", "Fidelity Contrafund"), or CIK ("320193"). Tickers resolve in feed spellings ("BRK.B", "UEC.N") and former tickers. Names match current and former names; the corporate suffix can be left off, but one you include must match.',
         ),
       include_filings: z
         .boolean()
@@ -338,6 +340,30 @@ export const companySearchTool = tool('secedgar_company_search', {
   output: z.object({
     cik: z.string().describe('Central Index Key, zero-padded to 10 digits.'),
     name: z.string().describe('SEC-conformed company name.'),
+    former_names: z
+      .array(
+        z
+          .object({
+            name: z.string().describe('Former SEC name.'),
+            from: z
+              .string()
+              .optional()
+              .describe('First date SEC records for the name (YYYY-MM-DD).'),
+            to: z.string().optional().describe('Last date SEC records for the name (YYYY-MM-DD).'),
+          })
+          .describe('One name and its SEC date range.'),
+      )
+      .optional()
+      .describe(
+        'SEC name history in source order. Intervals can overlap and do not establish legal change dates.',
+      ),
+    filer_category: z.string().optional().describe('SEC filing statuses, separated by commas.'),
+    business_address: z.string().optional().describe('Business address on the submissions record.'),
+    phone: z.string().optional().describe('Business phone as supplied to SEC.'),
+    ein: z
+      .string()
+      .optional()
+      .describe('Employer identification number (NN-NNNNNNN), excluding all-zero placeholders.'),
     tickers: z.array(z.string()).describe('Associated ticker symbols.'),
     exchanges: z.array(z.string()).describe('Exchanges where listed.'),
     sic: z.string().describe('SIC industry code.'),
@@ -358,12 +384,12 @@ export const companySearchTool = tool('secedgar_company_search', {
       .string()
       .optional()
       .describe(
-        'SEC fund series ID (e.g. "S000002839"), when the query resolved via a fund ticker (ETF or mutual fund).',
+        'SEC fund series ID (e.g. "S000002839") for a fund ticker or series name. Filings cover the trust.',
       ),
     class_id: z
       .string()
       .optional()
-      .describe('SEC fund class ID (e.g. "C000092055"), present alongside series_id.'),
+      .describe('SEC fund class ID (e.g. "C000092055") when the ticker identifies a class.'),
     filings: z
       .array(
         z
@@ -472,9 +498,18 @@ export const companySearchTool = tool('secedgar_company_search', {
           );
         } else if (listed) {
           match = withIndexNamesakes(listed, exact);
-        } else if (best && best.hits.length > 1) {
+        } else if (exact.length > 1) {
+          throw ambiguous(exact, partialIndexTotal(index));
+        }
+      }
+      if (!match && index) {
+        const named = await fundNameMatch(api, input.query, scope);
+        if (best && best.hits.length > 1 && !named?.match && !named?.exact) {
           throw ambiguous(best.hits, partialIndexTotal(index));
         }
+        if (named?.ambiguity)
+          throw ctx.fail('ambiguous_company', named.ambiguity.message, named.ambiguity.data);
+        match = named?.match;
       }
       if (!match) {
         // A lone hit at the prefix or substring tier is a near match, never a resolution (#41);
@@ -517,10 +552,22 @@ export const companySearchTool = tool('secedgar_company_search', {
         );
       }
     }
-    if (match.reading) ctx.enrich({ resolvedAs: match.reading });
-
     const submissions = await readFilerFeed(api, match, scope);
     if (!submissions) throw ctx.fail('no_match', `No company found for '${input.query}'.`);
+    const notices = formNotices(ctx, input.include_filings ? input.forms : undefined);
+    if (
+      !match.seriesId &&
+      input.query.toUpperCase() !== match.ticker &&
+      (submissions.entityType === 'investment' ||
+        submissions.entityType === 'investment-company' ||
+        submissions.sic === '6722' ||
+        submissions.filings.recent.form.includes('NPORT-P'))
+    ) {
+      const named = await fundNameMatch(api, input.query, scope, match);
+      if (named?.notice) notices.open(named.notice);
+      if (named?.match) match = named.match;
+    }
+    if (match.reading) ctx.enrich({ resolvedAs: match.reading });
 
     ctx.log.info('Company resolved', {
       query: input.query,
@@ -548,9 +595,6 @@ export const companySearchTool = tool('secedgar_company_search', {
     const hasDateFilter = Boolean(filedAfter || filedBefore);
     // Blank elements are no filter: they must not trigger the under-fill archive walk (#194).
     const formTypes = normalizeFormFilter(input.forms);
-    // Every notice below goes through this, which opens it with a respelled form's reading
-    // (#335). An entity-only lookup reads no filings, so it has no reading to give.
-    const notices = formNotices(ctx, input.include_filings ? input.forms : undefined);
 
     if (input.include_filings) {
       const matches = (f: FilingEntry) =>
@@ -695,6 +739,7 @@ export const companySearchTool = tool('secedgar_company_search', {
       cik: match.cik,
       name: submissions.name,
       tickers: submissions.tickers,
+      ...companyProfile(submissions),
       exchanges: submissions.exchanges.filter((e): e is string => e !== null),
       sic: submissions.sic,
       sic_description: submissions.sicDescription,
@@ -725,6 +770,17 @@ export const companySearchTool = tool('secedgar_company_search', {
     const sic = result.sic ? ` | SIC: ${result.sic}${sicTitle}` : '';
     const exchange = result.exchanges.length ? ` | Exchange: ${result.exchanges.join(', ')}` : '';
     lines.push(`CIK: ${result.cik}${sic}${exchange}`);
+    if (result.filer_category)
+      lines.push(`Filer category: ${escapeMarkdownInline(result.filer_category)}`);
+    if (result.business_address)
+      lines.push(`Business address: ${escapeMarkdownInline(result.business_address)}`);
+    if (result.phone) lines.push(`Phone: ${escapeMarkdownInline(result.phone)}`);
+    if (result.ein) lines.push(`EIN: ${result.ein}`);
+    for (const entry of result.former_names ?? []) {
+      lines.push(
+        `Former name (SEC): ${escapeMarkdownInline(entry.name)}${entry.from ? ` from ${entry.from}` : ''}${entry.to ? ` to ${entry.to}` : ''}`,
+      );
+    }
     if (result.fiscal_year_end) {
       lines.push(`Fiscal year end: ${result.fiscal_year_end}`);
     }

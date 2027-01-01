@@ -4765,6 +4765,57 @@ describe('compareCompaniesTool — #290, #291, #301', () => {
     mockApi.getSubmissions.mockResolvedValue(feed([]));
   });
 
+  it('warns about net revenue and points a gap at it without filling it (#410)', async () => {
+    const year = (n: number) => ({ label: '', units: { USD: [decemberYear('bank', 2025, n)] } });
+    wireFilers({
+      AXP: {
+        cik: '0000004962',
+        name: 'American Express',
+        facts: {
+          facts: {
+            'us-gaap': {
+              RevenueFromContractWithCustomerExcludingAssessedTax: year(41304),
+              RevenuesNetOfInterestExpense: year(72229),
+              InterestIncomeExpenseNet: year(17364),
+            },
+          },
+        },
+      },
+      GS: {
+        cik: '0000886982',
+        name: 'Goldman Sachs',
+        facts: {
+          facts: {
+            'us-gaap': {
+              RevenuesNetOfInterestExpense: year(58283),
+              InterestIncomeExpenseNet: year(13559),
+            },
+          },
+        },
+      },
+    });
+    const r = await runToolContract(compareCompaniesTool, {
+      companies: ['AXP', 'GS'],
+      concepts: ['revenue', 'netInterestIncome'],
+      periods: 1,
+    });
+    const out = compareCompaniesTool.output.parse(r.structuredContent);
+    expect(out.cells.filter((c) => c.concept === 'revenue')).toMatchObject([
+      { company: 'American Express', value: 41304 },
+    ]);
+    expect(out.cells.filter((c) => c.tag === 'InterestIncomeExpenseNet')).toHaveLength(2);
+    expect(out.caveats).toContainEqual(
+      expect.stringContaining('American Express / revenue: For CY2025'),
+    );
+    expect(
+      out.caveats.some(
+        (c) => c.includes('Goldman Sachs') && c.includes('RevenuesNetOfInterestExpense'),
+      ),
+    ).toBe(true);
+    expect(blockText(r.content)).toContain('72,229 USD');
+    expect(mockApi.tryGetCompanyFacts).toHaveBeenCalledTimes(2);
+  });
+
   it('emits revenue subset caveat for MET and WMT, none for BNSF or Revenues itself (#290)', async () => {
     const revFiler = (prefix: string, asc606: number, rev: number): CompanyFactsResponse => ({
       facts: {
